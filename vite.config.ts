@@ -400,6 +400,12 @@ export default defineConfig({
         },
       },
       {
+        // The workbench sidecar is a standalone Node 22 subproject with its own
+        // tsconfig; it is not part of the web bundle and uses default imports.
+        files: ["workbench-sidecar/**"],
+        rules: { "t3code/namespace-node-imports": "off" },
+      },
+      {
         files: ["apps/server/src/mcp/McpHttpServer.ts"],
         rules: { "t3code/no-raw-mcp-registration": "off" },
       },

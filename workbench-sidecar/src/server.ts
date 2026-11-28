@@ -1,0 +1,469 @@
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+
+import type { SidecarConfig } from "./config.ts";
+import { LocalEnvironmentResolver, SessionAuthenticator, requireLocalEnvironment } from "./auth.ts";
+import { SidecarError, unauthorized } from "./errors.ts";
+import type { Installer, InstallResolution, TargetMode } from "./skills/installer.ts";
+import type { SkillsShService } from "./skills/skills-sh.ts";
+import { requireCommitSha } from "./skills/skills-sh.ts";
+import { describeTargets, type TargetDescription } from "./skills/targets.ts";
+import { isRecord, readCookieHeader, readJsonBody, readString, sendJson } from "./util.ts";
+
+export interface ServerDependencies {
+  readonly config: SidecarConfig;
+  readonly skills: SkillsShService;
+  readonly installer: Installer;
+  readonly auth: SessionAuthenticator;
+  readonly localEnvironment: LocalEnvironmentResolver;
+  /** Shared with the installer so both see the same live Magpie state. */
+  readonly resolveTargets?: (
+    environmentId: string,
+    instanceId: string,
+  ) => Promise<TargetDescription>;
+  readonly now?: () => number;
+  readonly startedAt?: number;
+  readonly pid?: number;
+}
+
+const HEALTH_PATH = "/api/workbench/health";
+const SKILLS_PREFIX = "/api/workbench/skills/";
+const SAFE_DETAIL_KEYS: ReadonlySet<string> = new Set([
+  "conflict",
+  "skillName",
+  "targetPath",
+  "sourceMatches",
+  "canOverwrite",
+  "agents",
+  "httpStatus",
+  "upstreamCode",
+  "backupPath",
+  "backupRetained",
+  "failedThreadIds",
+  "deletedThreadIds",
+]);
+
+function requireString(source: Readonly<Record<string, unknown>>, key: string): string {
+  const value = readString(source, key);
+  if (value === null) {
+    throw new SidecarError("invalid_request", `"${key}" is required.`, 400);
+  }
+  return value;
+}
+
+function readTargetMode(source: Readonly<Record<string, unknown>>): TargetMode {
+  return source.targetMode === "magpie" ? "magpie" : "agent";
+}
+
+function readResolution(source: Readonly<Record<string, unknown>>): InstallResolution {
+  const value = source.resolution;
+  if (value === "ask" || value === "reuse" || value === "overwrite") return value;
+  throw new SidecarError("invalid_request", "resolution must be ask, reuse, or overwrite.", 400);
+}
+
+function normalizeOriginUrl(raw: string): URL | null {
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeOrigin(raw: string): string | null {
+  return normalizeOriginUrl(raw)?.origin ?? null;
+}
+
+interface CanonicalHost {
+  readonly hostname: string;
+  /** Hostname plus a non-default port: two equal keys are the same HTTP(S) host. */
+  readonly key: string;
+}
+
+const DEFAULT_PORTS = new Set(["", "80", "443"]);
+
+/**
+ * One canonicalization for a URL and a raw Host header: `:80` and `:443` are
+ * defaults on one of http/https, so neither may make one hostname look like two.
+ */
+function canonicalHost(url: URL): CanonicalHost {
+  const port = DEFAULT_PORTS.has(url.port) ? "" : url.port;
+  return {
+    hostname: url.hostname.toLowerCase(),
+    key: port === "" ? url.hostname.toLowerCase() : `${url.hostname.toLowerCase()}:${port}`,
+  };
+}
+
+function requestHost(rawHost: string): CanonicalHost | null {
+  const host = rawHost.trim();
+  if (host.length === 0) return null;
+  try {
+    const url = new URL(`http://${host}`);
+    if (
+      url.username !== "" ||
+      url.password !== "" ||
+      url.pathname !== "/" ||
+      url.search !== "" ||
+      url.hash !== "" ||
+      url.hostname === ""
+    ) {
+      return null;
+    }
+    return canonicalHost(url);
+  } catch {
+    return null;
+  }
+}
+
+function trustedOriginsFor(request: IncomingMessage, config: SidecarConfig): ReadonlySet<string> {
+  const origins = new Set<string>();
+  const configuredUrl = normalizeOriginUrl(config.t3ServerOrigin);
+  const configured = configuredUrl?.origin ?? null;
+  const configuredHost = configuredUrl === null ? null : canonicalHost(configuredUrl);
+  for (const extra of config.allowedOrigins) {
+    const normalized = normalizeOrigin(extra);
+    if (normalized !== null) origins.add(normalized);
+  }
+  // The dev web server proxies `/api/workbench` while keeping its own Host, and
+  // a same-origin deployment shares the sidecar's Host. Both forms are trusted.
+  const host = request.headers.host;
+  const parsedHost = typeof host === "string" ? requestHost(host) : null;
+  if (typeof host === "string" && isTrustworthyHost(parsedHost, configuredHost)) {
+    // One request has one scheme. Accepting both lets a page on https://<host>
+    // pass an Origin check meant for plain http (and the other way around).
+    const origin = normalizeOrigin(
+      `${requestScheme(request, config, host, configuredUrl)}://${host}`,
+    );
+    if (origin !== null) origins.add(origin);
+  }
+  // `T3_SERVER_ORIGIN` may name another host (for a reverse proxy or the dev
+  // server). When it names this request's Host, the request itself decides the
+  // scheme; adding the configured one would mint a second, wrong-scheme origin.
+  if (configured !== null && !configuredOriginMatchesHost(configuredUrl, host)) {
+    origins.add(configured);
+  }
+  return origins;
+}
+
+function configuredOriginMatchesHost(configuredUrl: URL | null, host: string | undefined): boolean {
+  if (configuredUrl === null || host === undefined) return false;
+  return requestHost(host)?.key === canonicalHost(configuredUrl).key;
+}
+
+function requestScheme(
+  request: IncomingMessage,
+  config: SidecarConfig,
+  host: string,
+  configuredUrl: URL | null,
+): "http" | "https" {
+  if ((request.socket as { readonly encrypted?: boolean }).encrypted === true) return "https";
+  if (config.trustedProxyProto) {
+    const forwarded = request.headers["x-forwarded-proto"];
+    const first =
+      typeof forwarded === "string" ? forwarded.split(",")[0]?.trim().toLowerCase() : "";
+    if (first === "http" || first === "https") return first;
+  }
+  // A deployment that terminates TLS in front of the sidecar configures its
+  // public origin as T3_SERVER_ORIGIN; the request Host matches it, so the
+  // configured scheme is the only trustworthy one.
+  if (configuredUrl !== null && configuredOriginMatchesHost(configuredUrl, host)) {
+    return configuredUrl.protocol === "https:" ? "https" : "http";
+  }
+  return "http";
+}
+
+/**
+ * A proxy or same-origin deployment keeps the browser's Host. Only loopback
+ * names and the configured T3 host are trusted, so a DNS-rebound attacker
+ * domain cannot mint itself an Origin exception.
+ */
+function isTrustworthyHost(
+  host: CanonicalHost | null,
+  configuredHost: CanonicalHost | null,
+): boolean {
+  if (host === null) return false;
+  const loopback = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+  if (loopback.has(host.hostname)) return true;
+  return configuredHost !== null && configuredHost.hostname === host.hostname;
+}
+
+/**
+ * A `Sec-Fetch-Site: same-site` request from another port or subdomain is a
+ * different origin and must be refused, so only a strict Origin match passes.
+ */
+function requireSameOrigin(request: IncomingMessage, config: SidecarConfig): string | null {
+  const site = request.headers["sec-fetch-site"];
+  if (typeof site === "string") {
+    const value = site.toLowerCase();
+    if (value !== "same-origin" && value !== "none") {
+      throw new SidecarError("cross_site_refused", "Cross-site requests are not allowed.", 403);
+    }
+  }
+  const header = request.headers.origin;
+  const method = request.method ?? "GET";
+  if (header === undefined) {
+    // Browsers omit Origin on same-origin GETs, but never on a POST.
+    if (method === "GET" || method === "HEAD") return null;
+    throw new SidecarError(
+      "origin_required",
+      "This request must come from the workbench page.",
+      403,
+    );
+  }
+  if (typeof header !== "string") {
+    throw new SidecarError("origin_refused", "This request has an unusable Origin.", 403);
+  }
+  const origin = normalizeOrigin(header);
+  if (origin === null || !trustedOriginsFor(request, config).has(origin)) {
+    throw new SidecarError("origin_refused", "This request comes from an untrusted origin.", 403);
+  }
+  return origin;
+}
+
+function requireJsonContentType(request: IncomingMessage): void {
+  const header = request.headers["content-type"];
+  const value = typeof header === "string" ? header.split(";")[0]?.trim().toLowerCase() : "";
+  if (value !== "application/json") {
+    throw new SidecarError(
+      "unsupported_media_type",
+      "Write requests must be JSON with content-type: application/json.",
+      415,
+    );
+  }
+}
+
+function sanitizeDetails(
+  details: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  if (details === undefined) return undefined;
+  const safe: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(details)) {
+    if (!SAFE_DETAIL_KEYS.has(key)) continue;
+    if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
+      safe[key] = value;
+      continue;
+    }
+    if (typeof value === "string") {
+      safe[key] = value.replace(/[\u0000-\u001f\u007f]/gu, " ").slice(0, 512);
+      continue;
+    }
+    if (Array.isArray(value) && value.every((entry) => typeof entry === "string")) {
+      safe[key] = value.slice(0, 64).map((entry) => (entry as string).slice(0, 128));
+    }
+  }
+  return safe;
+}
+
+export function createServer(dependencies: ServerDependencies): http.Server {
+  const { config, skills, installer, auth, localEnvironment } = dependencies;
+  const now = dependencies.now ?? Date.now;
+  const startedAt = dependencies.startedAt ?? now();
+  const pid = dependencies.pid ?? process.pid;
+
+  const targetsFor = async (environmentId: string, instanceId: string) => {
+    const localEnvironmentId = await localEnvironment.get();
+    requireLocalEnvironment(environmentId, localEnvironmentId);
+    if (dependencies.resolveTargets !== undefined) {
+      return dependencies.resolveTargets(environmentId, instanceId);
+    }
+    return describeTargets({
+      environmentId,
+      instanceId,
+      localEnvironmentId,
+      stateDir: config.t3StateDir,
+      homeDir: config.homeDir,
+      magpieConfigDir: config.magpieConfigDir,
+      magpieLibraryDir: config.magpieLibraryDir,
+      allowMagpie: true,
+    });
+  };
+
+  const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    const pathname = url.pathname;
+
+    if (pathname === HEALTH_PATH) {
+      if (request.method !== "GET") {
+        throw new SidecarError("method_not_allowed", "Use GET for health.", 405);
+      }
+      let localEnvironmentId: string;
+      try {
+        localEnvironmentId = await localEnvironment.get();
+      } catch (error) {
+        const message =
+          error instanceof SidecarError
+            ? error.message
+            : "The local T3 Code server is unreachable.";
+        sendJson(response, 503, {
+          ok: false,
+          pid,
+          uptimeMs: Math.max(0, now() - startedAt),
+          localEnvironmentId: null,
+          error: { code: "environment_unavailable", message },
+        });
+        return;
+      }
+      sendJson(response, 200, {
+        ok: true,
+        pid,
+        uptimeMs: Math.max(0, now() - startedAt),
+        localEnvironmentId,
+      });
+      return;
+    }
+
+    if (!pathname.startsWith(SKILLS_PREFIX)) {
+      throw new SidecarError("not_found", "Unknown workbench sidecar route.", 404);
+    }
+
+    // Every skill route — including the read-only search — is only for the
+    // workbench page itself.
+    const origin = requireSameOrigin(request, config);
+    if (request.method === "POST") requireJsonContentType(request);
+    const authenticated = await auth.isAuthenticated(readCookieHeader(request), { origin });
+    if (!authenticated) throw unauthorized();
+
+    const action = pathname.slice(SKILLS_PREFIX.length);
+    switch (action) {
+      case "targets": {
+        if (request.method !== "POST") {
+          throw new SidecarError("method_not_allowed", "Use POST for targets.", 405);
+        }
+        const body = await readJsonBody(request);
+        const environmentId = requireString(body, "environmentId");
+        const instanceId = requireString(body, "instanceId");
+        const target = await targetsFor(environmentId, instanceId);
+        sendJson(response, 200, target);
+        return;
+      }
+      case "search": {
+        if (request.method !== "GET") {
+          throw new SidecarError("method_not_allowed", "Use GET for search.", 405);
+        }
+        const query = url.searchParams.get("q") ?? "";
+        const rawLimit = url.searchParams.get("limit");
+        const limit = rawLimit === null ? 20 : Number(rawLimit);
+        if (rawLimit !== null && (!Number.isFinite(limit) || limit <= 0)) {
+          throw new SidecarError("invalid_request", "limit must be a positive number.", 400);
+        }
+        sendJson(response, 200, await skills.search(query, limit));
+        return;
+      }
+      case "preview": {
+        if (request.method !== "POST") {
+          throw new SidecarError("method_not_allowed", "Use POST for preview.", 405);
+        }
+        const body = await readJsonBody(request);
+        sendJson(
+          response,
+          200,
+          await skills.preview({
+            source: requireString(body, "source"),
+            skillId: requireString(body, "skillId"),
+          }),
+        );
+        return;
+      }
+      case "check-conflict": {
+        if (request.method !== "POST") {
+          throw new SidecarError("method_not_allowed", "Use POST for check-conflict.", 405);
+        }
+        const body = await readJsonBody(request);
+        const environmentId = requireString(body, "environmentId");
+        const instanceId = requireString(body, "instanceId");
+        const localEnvironmentId = await localEnvironment.get();
+        requireLocalEnvironment(environmentId, localEnvironmentId);
+        sendJson(
+          response,
+          200,
+          await installer.checkConflict({
+            environmentId,
+            instanceId,
+            targetMode: readTargetMode(body),
+            source: requireString(body, "source"),
+            skillId: requireString(body, "skillId"),
+            commitSha: readString(body, "commitSha") ?? undefined,
+          }),
+        );
+        return;
+      }
+      case "install": {
+        if (request.method !== "POST") {
+          throw new SidecarError("method_not_allowed", "Use POST for install.", 405);
+        }
+        const body = await readJsonBody(request);
+        const environmentId = requireString(body, "environmentId");
+        const instanceId = requireString(body, "instanceId");
+        const localEnvironmentId = await localEnvironment.get();
+        requireLocalEnvironment(environmentId, localEnvironmentId);
+        const commitSha = requireCommitSha(body.commitSha);
+        sendJson(
+          response,
+          200,
+          await installer.install({
+            environmentId,
+            instanceId,
+            targetMode: readTargetMode(body),
+            source: requireString(body, "source"),
+            skillId: requireString(body, "skillId"),
+            commitSha,
+            resolution: readResolution(body),
+          }),
+        );
+        return;
+      }
+      default:
+        throw new SidecarError("not_found", "Unknown workbench sidecar route.", 404);
+    }
+  };
+
+  const server = http.createServer((request, response) => {
+    response.setHeader("x-content-type-options", "nosniff");
+    response.setHeader("referrer-policy", "no-referrer");
+    handle(request, response).catch((error: unknown) => {
+      if (response.headersSent) {
+        response.end();
+        return;
+      }
+      if (error instanceof SidecarError) {
+        const details = sanitizeDetails(error.details);
+        sendJson(response, error.status, {
+          error: {
+            code: error.code,
+            message: error.message,
+            ...(details === undefined ? {} : { details }),
+          },
+        });
+        return;
+      }
+      sendJson(response, 500, {
+        error: {
+          code: "internal_error",
+          message: "The workbench sidecar hit an unexpected error.",
+        },
+      });
+    });
+  });
+
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 120_000;
+  return server;
+}
+
+export function readHealthBody(value: unknown): {
+  readonly ok: boolean;
+  readonly pid: number;
+  readonly uptimeMs: number;
+  readonly localEnvironmentId: string | null;
+} | null {
+  if (!isRecord(value)) return null;
+  const localEnvironmentId =
+    typeof value.localEnvironmentId === "string" ? value.localEnvironmentId : null;
+  if (typeof value.pid !== "number" || typeof value.uptimeMs !== "number") return null;
+  return {
+    ok: value.ok === true,
+    pid: value.pid,
+    uptimeMs: value.uptimeMs,
+    localEnvironmentId,
+  };
+}

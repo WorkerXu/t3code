@@ -1,0 +1,981 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import http, { type Server } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
+import type { SidecarConfig } from "../src/config.ts";
+import { SidecarError } from "../src/errors.ts";
+import { createServer } from "../src/server.ts";
+import type { Installer } from "../src/skills/installer.ts";
+import type { SkillsShService } from "../src/skills/skills-sh.ts";
+import { jsonResponse, recordingFetch } from "./helpers.ts";
+
+const SHA = "c".repeat(40);
+
+interface HarnessOptions {
+  readonly stateDir?: string;
+  readonly homeDir?: string;
+  readonly magpieConfigDir?: string;
+  readonly magpieLibraryDir?: string;
+  readonly environmentId?: string;
+  readonly authenticated?: boolean;
+  readonly environmentFails?: boolean;
+  readonly skills?: Partial<SkillsShService>;
+  readonly installer?: Partial<Installer>;
+  readonly config?: Partial<SidecarConfig>;
+}
+
+function makeConfig(overrides: Partial<SidecarConfig>): SidecarConfig {
+  return {
+    host: "127.0.0.1",
+    port: 0,
+    t3ServerOrigin: "http://127.0.0.1:5733",
+    t3StateDir: "/nonexistent",
+    homeDir: "/home/tester",
+    magpieBaseUrl: "http://127.0.0.1:3881",
+    magpieWebKey: null,
+    magpieConfigDir: "/nonexistent-magpie",
+    magpieLibraryDir: "/nonexistent-magpie",
+    allowedOrigins: [],
+    trustedProxyProto: false,
+    githubToken: null,
+    fetchTimeoutMs: 5000,
+    ...overrides,
+  };
+}
+
+async function withServer(
+  options: HarnessOptions,
+  run: (baseUrl: string) => Promise<void>,
+): Promise<void> {
+  const stateDir =
+    options.stateDir ?? (await fs.mkdtemp(path.join(os.tmpdir(), "workbench-server-state-")));
+  const homeDir = options.homeDir ?? stateDir;
+  const magpieConfigDir = options.magpieConfigDir ?? path.join(stateDir, "magpie");
+  const config = makeConfig({
+    t3StateDir: stateDir,
+    homeDir,
+    magpieConfigDir,
+    magpieLibraryDir: options.magpieLibraryDir ?? path.join(magpieConfigDir, "library"),
+    ...options.config,
+  });
+  const environmentId = options.environmentId ?? "env-local";
+  const environmentFetch = recordingFetch(() => {
+    if (options.environmentFails === true) throw new Error("offline");
+    return jsonResponse({ environmentId });
+  });
+  const authFetch = recordingFetch(() =>
+    jsonResponse({ authenticated: options.authenticated !== false }),
+  );
+  const localEnvironment = new LocalEnvironmentResolver({
+    origin: config.t3ServerOrigin,
+    fetchImpl: environmentFetch.fetch,
+    cacheTtlMs: 10,
+  });
+  const auth = new SessionAuthenticator({
+    origin: config.t3ServerOrigin,
+    fetchImpl: authFetch.fetch,
+  });
+  const skills = {
+    search: async (query: string) => ({ query, items: [] }),
+    preview: async () => ({
+      name: "pdf",
+      description: "Fills PDF forms.",
+      contentPreview: "body",
+      repoUrl: "https://github.com/anthropics/skills",
+      commitSha: SHA,
+      archiveUrl: `https://codeload.github.com/anthropics/skills/tar.gz/${SHA}`,
+      skillPath: "pdf",
+    }),
+    ...options.skills,
+  } as unknown as SkillsShService;
+  const installer = {
+    checkConflict: async () => ({
+      conflict: false,
+      skillName: "pdf",
+      targetPath: "/home/tester/.codex/skills/pdf",
+      canOverwrite: true,
+    }),
+    install: async () => ({
+      status: "installed",
+      skillName: "pdf",
+      targetPath: "/home/tester/.codex/skills/pdf",
+      targetMode: "agent",
+      commitSha: SHA,
+    }),
+    ...options.installer,
+  } as unknown as Installer;
+
+  const server: Server = createServer({
+    config,
+    skills,
+    installer,
+    auth,
+    localEnvironment,
+    startedAt: 1000,
+    now: () => 1500,
+    pid: 4242,
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  const port = typeof address === "object" && address !== null ? address.port : 0;
+  try {
+    await run(`http://127.0.0.1:${String(port)}`);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    // Every harness-owned folder goes away, including the caller's state dir.
+    await fs.rm(stateDir, { recursive: true, force: true });
+  }
+}
+
+function withCookie(init: RequestInit, cookie = "t3=good"): RequestInit {
+  return {
+    ...init,
+    headers: {
+      origin: "http://127.0.0.1:5733",
+      ...(init.headers as Record<string, string>),
+      cookie,
+    },
+  };
+}
+
+function requestWithHost(
+  baseUrl: string,
+  pathname: string,
+  init: {
+    readonly method?: string;
+    readonly headers: Record<string, string>;
+    readonly body?: string;
+  },
+): Promise<{ readonly status: number | undefined; readonly body: string }> {
+  const url = new URL(baseUrl);
+  return new Promise((resolve, reject) => {
+    const request = http.request(
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: pathname,
+        method: init.method ?? "GET",
+        headers: init.headers,
+      },
+      (response) => {
+        let body = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => {
+          body += chunk;
+        });
+        response.on("end", () => resolve({ status: response.statusCode, body }));
+      },
+    );
+    request.on("error", reject);
+    if (init.body !== undefined) request.write(init.body);
+    request.end();
+  });
+}
+
+test("health reports the local environment without authentication", async () => {
+  await withServer({}, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/workbench/health`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      ok: true,
+      pid: 4242,
+      uptimeMs: 500,
+      localEnvironmentId: "env-local",
+    });
+  });
+});
+
+test("health reports 503 when the local T3 server is unreachable", async () => {
+  await withServer({ environmentFails: true }, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/workbench/health`);
+    assert.equal(response.status, 503);
+    const body = (await response.json()) as { ok: boolean; localEnvironmentId: string | null };
+    assert.equal(body.ok, false);
+    assert.equal(body.localEnvironmentId, null);
+  });
+});
+
+test("skill endpoints require an authenticated session", async () => {
+  await withServer({ authenticated: false }, async (baseUrl) => {
+    const response = await fetch(
+      `${baseUrl}/api/workbench/skills/targets`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ environmentId: "env-local", instanceId: "codex" }),
+      }),
+    );
+    assert.equal(response.status, 401);
+  });
+});
+
+test("skill endpoints refuse requests without a cookie", async () => {
+  await withServer({}, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/workbench/skills/search?q=pdf`);
+    assert.equal(response.status, 401);
+  });
+});
+
+test("targets resolves the local instance skills folder", async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-server-"));
+  await fs.writeFile(
+    path.join(stateDir, "settings.json"),
+    JSON.stringify({
+      providerInstances: { "codex-personal": { driver: "codex", config: { homePath: "/codex" } } },
+    }),
+    "utf8",
+  );
+  await withServer({ stateDir }, async (baseUrl) => {
+    const response = await fetch(
+      `${baseUrl}/api/workbench/skills/targets`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ environmentId: "env-local", instanceId: "codex-personal" }),
+      }),
+    );
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as {
+      isLocal: boolean;
+      driver: string;
+      agentSkillsDir: string;
+      magpie: { available: boolean };
+    };
+    assert.equal(body.isLocal, true);
+    assert.equal(body.driver, "codex");
+    assert.equal(body.agentSkillsDir, "/codex/skills");
+    assert.equal(body.magpie.available, false);
+  });
+});
+
+test("targets rejects a remote environment", async () => {
+  await withServer({}, async (baseUrl) => {
+    const response = await fetch(
+      `${baseUrl}/api/workbench/skills/targets`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ environmentId: "env-remote", instanceId: "codex" }),
+      }),
+    );
+    assert.equal(response.status, 400);
+    const body = (await response.json()) as { error: { code: string } };
+    assert.equal(body.error.code, "not_local_environment");
+  });
+});
+
+test("targets rejects a non-string provider homePath instead of using the default", async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-server-bad-home-"));
+  await fs.writeFile(
+    path.join(stateDir, "settings.json"),
+    JSON.stringify({
+      providerInstances: { "codex-personal": { driver: "codex", config: { homePath: 42 } } },
+    }),
+    "utf8",
+  );
+  await withServer({ stateDir }, async (baseUrl) => {
+    const response = await fetch(
+      `${baseUrl}/api/workbench/skills/targets`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ environmentId: "env-local", instanceId: "codex-personal" }),
+      }),
+    );
+    assert.equal(response.status, 400);
+    const body = (await response.json()) as { error: { code: string } };
+    assert.equal(body.error.code, "settings_invalid");
+  });
+});
+
+test("accepts only the request's own scheme for its Host", async () => {
+  let installs = 0;
+  await withServer(
+    {
+      installer: {
+        install: async () => {
+          installs += 1;
+          return {
+            status: "installed",
+            skillName: "pdf",
+            targetPath: "/home/tester/.codex/skills/pdf",
+            targetMode: "agent",
+            commitSha: SHA,
+          };
+        },
+      },
+    },
+    async (baseUrl) => {
+      const host = new URL(baseUrl).host;
+      const body = JSON.stringify({
+        environmentId: "env-local",
+        instanceId: "codex",
+        targetMode: "agent",
+        source: "anthropics/skills",
+        skillId: "pdf",
+        commitSha: SHA,
+        resolution: "ask",
+      });
+      const send = (origin: string, extraHeaders: Record<string, string> = {}) =>
+        fetch(`${baseUrl}/api/workbench/skills/install`, {
+          method: "POST",
+          headers: {
+            origin,
+            "content-type": "application/json",
+            cookie: "t3=good",
+            ...extraHeaders,
+          },
+          body,
+        });
+
+      const wrongScheme = await send(`https://${host}`);
+      assert.equal(wrongScheme.status, 403);
+      assert.equal(installs, 0);
+
+      // A header alone must not mint a second scheme.
+      const forwarded = await send(`https://${host}`, { "x-forwarded-proto": "https" });
+      assert.equal(forwarded.status, 403);
+      assert.equal(installs, 0);
+
+      const sameScheme = await send(`http://${host}`);
+      assert.equal(sameScheme.status, 200);
+      assert.equal(installs, 1);
+    },
+  );
+});
+
+test("trusts the forwarded scheme only when the deployment opts in", async () => {
+  await withServer({ config: { trustedProxyProto: true } }, async (baseUrl) => {
+    const host = new URL(baseUrl).host;
+    const response = await fetch(`${baseUrl}/api/workbench/skills/search?q=pdf`, {
+      headers: {
+        origin: `https://${host}`,
+        "x-forwarded-proto": "https",
+        cookie: "t3=good",
+      },
+    });
+    assert.equal(response.status, 200);
+  });
+});
+
+test("a Host keeps one scheme even when T3_SERVER_ORIGIN names it with another", async () => {
+  let installs = 0;
+  await withServer(
+    {
+      config: {
+        trustedProxyProto: true,
+        t3ServerOrigin: "http://example:3880",
+      },
+      installer: {
+        install: async () => {
+          installs += 1;
+          return {
+            status: "installed",
+            skillName: "pdf",
+            targetPath: "/tmp/pdf",
+            targetMode: "agent",
+            commitSha: SHA,
+          };
+        },
+      },
+    },
+    async (baseUrl) => {
+      const host = "example:3880";
+      const baseHeaders = {
+        host,
+        "x-forwarded-proto": "https",
+        cookie: "t3=good",
+      };
+      const wrongOrigin = "http://example:3880";
+
+      const search = await requestWithHost(baseUrl, "/api/workbench/skills/search?q=pdf", {
+        headers: { ...baseHeaders, origin: wrongOrigin },
+      });
+      assert.equal(search.status, 403);
+      assert.equal(
+        (JSON.parse(search.body) as { error: { code: string } }).error.code,
+        "origin_refused",
+      );
+
+      const targets = await requestWithHost(baseUrl, "/api/workbench/skills/targets", {
+        method: "POST",
+        headers: { ...baseHeaders, origin: wrongOrigin, "content-type": "application/json" },
+        body: JSON.stringify({ environmentId: "env-local", instanceId: "codex" }),
+      });
+      assert.equal(targets.status, 403);
+
+      const install = await requestWithHost(baseUrl, "/api/workbench/skills/install", {
+        method: "POST",
+        headers: { ...baseHeaders, origin: wrongOrigin, "content-type": "application/json" },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          instanceId: "codex",
+          targetMode: "agent",
+          source: "anthropics/skills",
+          skillId: "pdf",
+          commitSha: SHA,
+          resolution: "ask",
+        }),
+      });
+      assert.equal(install.status, 403);
+      assert.equal(installs, 0);
+
+      const sameScheme = await requestWithHost(baseUrl, "/api/workbench/skills/search?q=pdf", {
+        headers: { ...baseHeaders, origin: "https://example:3880" },
+      });
+      assert.equal(sameScheme.status, 200);
+    },
+  );
+});
+
+test("normalizes an explicit https default port on the request Host", async () => {
+  let installs = 0;
+  await withServer(
+    {
+      config: {
+        trustedProxyProto: true,
+        t3ServerOrigin: "http://example.com",
+      },
+      installer: {
+        install: async () => {
+          installs += 1;
+          return {
+            status: "installed",
+            skillName: "pdf",
+            targetPath: "/tmp/pdf",
+            targetMode: "agent",
+            commitSha: SHA,
+          };
+        },
+      },
+    },
+    async (baseUrl) => {
+      const headers = {
+        host: "example.com:443",
+        "x-forwarded-proto": "https",
+        cookie: "t3=good",
+        "content-type": "application/json",
+      };
+      const body = JSON.stringify({
+        environmentId: "env-local",
+        instanceId: "codex",
+        targetMode: "agent",
+        source: "anthropics/skills",
+        skillId: "pdf",
+        commitSha: SHA,
+        resolution: "ask",
+      });
+
+      const wrongScheme = await requestWithHost(baseUrl, "/api/workbench/skills/install", {
+        method: "POST",
+        headers: { ...headers, origin: "http://example.com" },
+        body,
+      });
+      assert.equal(wrongScheme.status, 403);
+      assert.equal(
+        (JSON.parse(wrongScheme.body) as { error: { code: string } }).error.code,
+        "origin_refused",
+      );
+      assert.equal(installs, 0);
+
+      const sameScheme = await requestWithHost(baseUrl, "/api/workbench/skills/install", {
+        method: "POST",
+        headers: { ...headers, origin: "https://example.com" },
+        body,
+      });
+      assert.equal(sameScheme.status, 200);
+      assert.equal(installs, 1);
+    },
+  );
+});
+
+test("normalizes an explicit http default port on the request Host", async () => {
+  let installs = 0;
+  await withServer(
+    {
+      config: {
+        trustedProxyProto: true,
+        t3ServerOrigin: "https://example.com",
+      },
+      installer: {
+        install: async () => {
+          installs += 1;
+          return {
+            status: "installed",
+            skillName: "pdf",
+            targetPath: "/tmp/pdf",
+            targetMode: "agent",
+            commitSha: SHA,
+          };
+        },
+      },
+    },
+    async (baseUrl) => {
+      const headers = {
+        host: "example.com:80",
+        "x-forwarded-proto": "http",
+        cookie: "t3=good",
+        "content-type": "application/json",
+      };
+      const body = JSON.stringify({
+        environmentId: "env-local",
+        instanceId: "codex",
+        targetMode: "agent",
+        source: "anthropics/skills",
+        skillId: "pdf",
+        commitSha: SHA,
+        resolution: "ask",
+      });
+
+      const wrongScheme = await requestWithHost(baseUrl, "/api/workbench/skills/install", {
+        method: "POST",
+        headers: { ...headers, origin: "https://example.com" },
+        body,
+      });
+      assert.equal(wrongScheme.status, 403);
+      assert.equal(
+        (JSON.parse(wrongScheme.body) as { error: { code: string } }).error.code,
+        "origin_refused",
+      );
+      assert.equal(installs, 0);
+
+      const sameScheme = await requestWithHost(baseUrl, "/api/workbench/skills/install", {
+        method: "POST",
+        headers: { ...headers, origin: "http://example.com" },
+        body,
+      });
+      assert.equal(sameScheme.status, 200);
+      assert.equal(installs, 1);
+    },
+  );
+});
+
+test("search proxies the query and rejects a missing one", async () => {
+  await withServer(
+    {
+      skills: {
+        search: async (query: string, limit: number) => ({
+          query,
+          items: [
+            {
+              id: `${query}-id`,
+              source: "anthropics/skills",
+              skillId: query,
+              name: query,
+              installs: limit,
+            },
+          ],
+        }),
+      },
+    },
+    async (baseUrl) => {
+      const response = await fetch(
+        `${baseUrl}/api/workbench/skills/search?q=pdf&limit=5`,
+        withCookie({}),
+      );
+      assert.equal(response.status, 200);
+      const body = (await response.json()) as { items: { installs: number }[] };
+      assert.equal(body.items[0]?.installs, 5);
+    },
+  );
+});
+
+test("preview and check-conflict round-trip", async () => {
+  await withServer({}, async (baseUrl) => {
+    const preview = await fetch(
+      `${baseUrl}/api/workbench/skills/preview`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ source: "anthropics/skills", skillId: "pdf" }),
+      }),
+    );
+    assert.equal(preview.status, 200);
+    assert.equal(((await preview.json()) as { commitSha: string }).commitSha, SHA);
+
+    const conflict = await fetch(
+      `${baseUrl}/api/workbench/skills/check-conflict`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          instanceId: "codex",
+          targetMode: "agent",
+          source: "anthropics/skills",
+          skillId: "pdf",
+        }),
+      }),
+    );
+    assert.equal(conflict.status, 200);
+    assert.equal(((await conflict.json()) as { conflict: boolean }).conflict, false);
+  });
+});
+
+test("install requires a pinned commit and a resolution", async () => {
+  await withServer({}, async (baseUrl) => {
+    const badCommit = await fetch(
+      `${baseUrl}/api/workbench/skills/install`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          instanceId: "codex",
+          targetMode: "agent",
+          source: "anthropics/skills",
+          skillId: "pdf",
+          commitSha: "main",
+          resolution: "ask",
+        }),
+      }),
+    );
+    assert.equal(badCommit.status, 400);
+
+    const ok = await fetch(
+      `${baseUrl}/api/workbench/skills/install`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          instanceId: "codex",
+          targetMode: "agent",
+          source: "anthropics/skills",
+          skillId: "pdf",
+          commitSha: SHA,
+          resolution: "ask",
+        }),
+      }),
+    );
+    assert.equal(ok.status, 200);
+    assert.equal(((await ok.json()) as { status: string }).status, "installed");
+  });
+});
+
+test("install surfaces a conflict as 409", async () => {
+  await withServer(
+    {
+      installer: {
+        install: async () => {
+          throw new SidecarError("skill_conflict", "exists", 409);
+        },
+      },
+    },
+    async (baseUrl) => {
+      const response = await fetch(
+        `${baseUrl}/api/workbench/skills/install`,
+        withCookie({
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            environmentId: "env-local",
+            instanceId: "codex",
+            targetMode: "agent",
+            source: "anthropics/skills",
+            skillId: "pdf",
+            commitSha: SHA,
+            resolution: "ask",
+          }),
+        }),
+      );
+      assert.equal(response.status, 409);
+    },
+  );
+});
+
+test("rejects cross-site writes, unknown routes, and wrong methods", async () => {
+  await withServer({}, async (baseUrl) => {
+    const crossSite = await fetch(
+      `${baseUrl}/api/workbench/skills/targets`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json", "sec-fetch-site": "cross-site" },
+        body: JSON.stringify({ environmentId: "env-local", instanceId: "codex" }),
+      }),
+    );
+    assert.equal(crossSite.status, 403);
+
+    const unknown = await fetch(`${baseUrl}/api/workbench/skills/nope`, withCookie({}));
+    assert.equal(unknown.status, 404);
+
+    const wrongMethod = await fetch(`${baseUrl}/api/workbench/skills/targets`, withCookie({}));
+    assert.equal(wrongMethod.status, 405);
+
+    const outside = await fetch(`${baseUrl}/api/other`, withCookie({}));
+    assert.equal(outside.status, 404);
+  });
+});
+
+test("rejects a same-site request from another origin without writing", async () => {
+  let installCalls = 0;
+  await withServer(
+    {
+      installer: {
+        install: async () => {
+          installCalls += 1;
+          return {
+            status: "installed",
+            skillName: "pdf",
+            targetPath: "/tmp/pdf",
+            targetMode: "agent",
+            commitSha: SHA,
+          };
+        },
+      },
+    },
+    async (baseUrl) => {
+      const response = await fetch(
+        `${baseUrl}/api/workbench/skills/install`,
+        withCookie({
+          method: "POST",
+          headers: {
+            origin: "http://127.0.0.1:5174",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            environmentId: "env-local",
+            instanceId: "codex",
+            targetMode: "agent",
+            source: "anthropics/skills",
+            skillId: "pdf",
+            commitSha: SHA,
+            resolution: "ask",
+          }),
+        }),
+      );
+      assert.equal(response.status, 403);
+      assert.equal(
+        ((await response.json()) as { error: { code: string } }).error.code,
+        "origin_refused",
+      );
+      assert.equal(installCalls, 0);
+    },
+  );
+});
+
+test("rejects an explicit cross-site Origin without writing", async () => {
+  let installCalls = 0;
+  await withServer(
+    {
+      installer: {
+        install: async () => {
+          installCalls += 1;
+          return {
+            status: "installed",
+            skillName: "pdf",
+            targetPath: "/tmp/pdf",
+            targetMode: "agent",
+            commitSha: SHA,
+          };
+        },
+      },
+    },
+    async (baseUrl) => {
+      const response = await fetch(
+        `${baseUrl}/api/workbench/skills/install`,
+        withCookie({
+          method: "POST",
+          headers: {
+            origin: "https://evil.example",
+            "sec-fetch-site": "cross-site",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            environmentId: "env-local",
+            instanceId: "codex",
+            targetMode: "agent",
+            source: "anthropics/skills",
+            skillId: "pdf",
+            commitSha: SHA,
+            resolution: "ask",
+          }),
+        }),
+      );
+      assert.equal(response.status, 403);
+      assert.equal(installCalls, 0);
+    },
+  );
+});
+
+test("requires an Origin on POST requests", async () => {
+  await withServer({}, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/workbench/skills/targets`, {
+      method: "POST",
+      headers: { cookie: "t3=good", "content-type": "application/json" },
+      body: JSON.stringify({ environmentId: "env-local", instanceId: "codex" }),
+    });
+    assert.equal(response.status, 403);
+    assert.equal(
+      ((await response.json()) as { error: { code: string } }).error.code,
+      "origin_required",
+    );
+  });
+});
+
+test("accepts a matching Origin with a trailing slash", async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-server-origin-"));
+  await fs.writeFile(
+    path.join(stateDir, "settings.json"),
+    JSON.stringify({ providerInstances: { codex: { driver: "codex" } } }),
+    "utf8",
+  );
+  await withServer({ stateDir }, async (baseUrl) => {
+    const response = await fetch(
+      `${baseUrl}/api/workbench/skills/targets`,
+      withCookie({
+        method: "POST",
+        headers: {
+          origin: "http://127.0.0.1:5733/",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ environmentId: "env-local", instanceId: "codex" }),
+      }),
+    );
+    assert.equal(response.status, 200);
+  });
+});
+
+test("rejects explicit null homePath and provider environment values", async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-server-null-config-"));
+  await fs.writeFile(
+    path.join(stateDir, "settings.json"),
+    JSON.stringify({
+      providerInstances: {
+        "null-home": { driver: "codex", config: { homePath: null } },
+        "null-env": {
+          driver: "codex",
+          environment: [{ name: "CODEX_HOME", value: null }],
+        },
+      },
+    }),
+    "utf8",
+  );
+  await withServer({ stateDir }, async (baseUrl) => {
+    for (const instanceId of ["null-home", "null-env"]) {
+      const response = await fetch(
+        `${baseUrl}/api/workbench/skills/targets`,
+        withCookie({
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ environmentId: "env-local", instanceId }),
+        }),
+      );
+      assert.equal(response.status, 400);
+      assert.equal(
+        ((await response.json()) as { error: { code: string } }).error.code,
+        "settings_invalid",
+      );
+    }
+  });
+});
+
+test("refuses a non-JSON write before touching the installer", async () => {
+  let installCalls = 0;
+  let conflictCalls = 0;
+  await withServer(
+    {
+      installer: {
+        install: async () => {
+          installCalls += 1;
+          throw new Error("must not run");
+        },
+        checkConflict: async () => {
+          conflictCalls += 1;
+          throw new Error("must not run");
+        },
+      },
+    },
+    async (baseUrl) => {
+      for (const contentType of ["text/plain", "application/x-www-form-urlencoded", ""]) {
+        const response = await fetch(
+          `${baseUrl}/api/workbench/skills/install`,
+          withCookie({
+            method: "POST",
+            headers: contentType === "" ? {} : { "content-type": contentType },
+            body: JSON.stringify({
+              environmentId: "env-local",
+              instanceId: "codex",
+              targetMode: "agent",
+              source: "anthropics/skills",
+              skillId: "pdf",
+              commitSha: SHA,
+              resolution: "ask",
+            }),
+          }),
+        );
+        assert.equal(response.status, 415, contentType);
+      }
+      assert.equal(installCalls, 0);
+      assert.equal(conflictCalls, 0);
+    },
+  );
+});
+
+test("targets reads the standard sibling library.json layout", async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-server-magpie-"));
+  await fs.writeFile(
+    path.join(stateDir, "settings.json"),
+    JSON.stringify({ providerInstances: { codex: { driver: "codex" } } }),
+    "utf8",
+  );
+  const configDir = path.join(stateDir, "magpie");
+  await fs.mkdir(path.join(configDir, "library", "skills"), { recursive: true });
+  await fs.writeFile(
+    path.join(configDir, "library.json"),
+    JSON.stringify({ skills: [], sharedSkills: false, skillRouter: true }),
+    "utf8",
+  );
+  await withServer({ stateDir }, async (baseUrl) => {
+    const response = await fetch(
+      `${baseUrl}/api/workbench/skills/targets`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ environmentId: "env-local", instanceId: "codex" }),
+      }),
+    );
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as {
+      magpie: {
+        available: boolean;
+        libraryDir: string;
+        sharedMode: boolean;
+        routerEnabled: boolean;
+        agentId: string;
+      };
+    };
+    assert.equal(body.magpie.available, true);
+    assert.equal(body.magpie.libraryDir, path.join(configDir, "library"));
+    assert.equal(body.magpie.sharedMode, false);
+    assert.equal(body.magpie.routerEnabled, true);
+    assert.equal(body.magpie.agentId, "codex");
+  });
+});
+
+test("targets hydrates a built-in default instance missing from settings", async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-server-default-"));
+  await fs.writeFile(path.join(stateDir, "settings.json"), JSON.stringify({}), "utf8");
+  await withServer({ stateDir }, async (baseUrl) => {
+    const response = await fetch(
+      `${baseUrl}/api/workbench/skills/targets`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ environmentId: "env-local", instanceId: "claudeAgent" }),
+      }),
+    );
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { driver: string; agentSkillsDir: string };
+    assert.equal(body.driver, "claudeAgent");
+    assert.equal(body.agentSkillsDir, path.join(stateDir, ".claude", "skills"));
+  });
+});

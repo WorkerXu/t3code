@@ -1,0 +1,92 @@
+import os from "node:os";
+import path from "node:path";
+
+import { SidecarError } from "./errors.ts";
+
+export interface SidecarConfig {
+  readonly host: string;
+  readonly port: number;
+  readonly t3ServerOrigin: string;
+  readonly t3StateDir: string;
+  readonly homeDir: string;
+  readonly magpieBaseUrl: string;
+  readonly magpieWebKey: string | null;
+  /**
+   * Magpie's config folder. `library.json` is a sibling of the skill library
+   * folder here, not a file inside it.
+   */
+  readonly magpieConfigDir: string;
+  readonly magpieLibraryDir: string;
+  /** Extra browser origins the sidecar accepts, on top of the T3 server origin. */
+  readonly allowedOrigins: readonly string[];
+  /**
+   * Whether `X-Forwarded-Proto` may decide the browser-facing scheme. Only a
+   * deployment behind an explicit TLS proxy should trust a client header here.
+   */
+  readonly trustedProxyProto: boolean;
+  readonly githubToken: string | null;
+  readonly fetchTimeoutMs: number;
+}
+
+function readOrigin(raw: string | undefined, fallback: string): string {
+  const value = (raw ?? fallback).trim().replace(/\/+$/u, "");
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new SidecarError("invalid_config", "T3_SERVER_ORIGIN must be an absolute URL.", 500);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new SidecarError("invalid_config", "T3_SERVER_ORIGIN must use http or https.", 500);
+  }
+  return url.toString().replace(/\/+$/u, "");
+}
+
+function readPort(raw: string | undefined, fallback: number): number {
+  const value = raw === undefined || raw.trim() === "" ? String(fallback) : raw.trim();
+  if (!/^\d{1,5}$/u.test(value)) {
+    throw new SidecarError("invalid_config", "PORT must be a TCP port number.", 500);
+  }
+  const port = Number(value);
+  if (port < 1 || port > 65535) {
+    throw new SidecarError("invalid_config", "PORT must be between 1 and 65535.", 500);
+  }
+  return port;
+}
+
+export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig {
+  const homeDir = (env.HOME?.trim() || os.homedir()).replace(/\/+$/u, "");
+  const t3StateDir = (env.T3_STATE_DIR?.trim() || path.join(homeDir, ".t3", "userdata")).replace(
+    /\/+$/u,
+    "",
+  );
+  const magpieConfigDir = (
+    env.MAGPIE_CONFIG_DIR?.trim() || path.join(homeDir, ".config", "magpie")
+  ).replace(/\/+$/u, "");
+  const magpieLibraryDir = (
+    env.MAGPIE_LIBRARY_DIR?.trim() || path.join(magpieConfigDir, "library")
+  ).replace(/\/+$/u, "");
+  const timeout = Number(env.SIDECAR_FETCH_TIMEOUT_MS ?? "15000");
+  const allowedOrigins = (env.WORKBENCH_ALLOWED_ORIGINS ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+    .map((entry) => readOrigin(entry, entry));
+  const trustedProxyProto = /^(?:1|true)$/iu.test(env.WORKBENCH_TRUSTED_PROXY_PROTO?.trim() ?? "");
+
+  return {
+    host: env.HOST?.trim() || "127.0.0.1",
+    port: readPort(env.PORT, 3880),
+    t3ServerOrigin: readOrigin(env.T3_SERVER_ORIGIN, "http://127.0.0.1:5733"),
+    t3StateDir,
+    homeDir,
+    magpieBaseUrl: readOrigin(env.MAGPIE_URL, "http://127.0.0.1:3881"),
+    magpieWebKey: env.MAGPIE_WEB_KEY?.trim() || null,
+    magpieConfigDir,
+    magpieLibraryDir,
+    allowedOrigins,
+    trustedProxyProto,
+    githubToken: env.GITHUB_TOKEN?.trim() || null,
+    fetchTimeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 15000,
+  };
+}
