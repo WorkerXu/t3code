@@ -105,9 +105,12 @@ import { environmentPresentations } from "../../state/presentation";
 import {
   approvalRedirectNotice,
   composerDraftContentChanged,
+  disallowedProviderSendBlock,
+  isPendingQuestionAnswer,
   loadBalancingSendWarning,
   multipleModelSendBlock,
   referencedThreadContexts,
+  sideChatProviderBlock,
 } from "./composerSend.logic";
 import { useMultipleModelSend } from "./useMultipleModelSend";
 import type { SideChatMessage } from "./useSideChat";
@@ -472,7 +475,13 @@ export function useComposerSend(input: ComposerSendInput) {
       onSideChat !== undefined && sideChatCommand !== null && sideChatDisabledReason === null;
     // An answer responds to the open request rather than starting a turn, so the new-message
     // guards below (loading, busy, provider) must not swallow it.
-    if (answeringQuestion && !startsSideChat && !directAnnotation) {
+    if (
+      isPendingQuestionAnswer({
+        answeringPendingUserInput: answeringQuestion,
+        startsSideChat,
+        directAnnotation: directAnnotation !== undefined,
+      })
+    ) {
       if (readEnvironmentScope(environmentId, AuthOrchestrationOperateScope) && activeThread) {
         onAdvanceActivePendingUserInput();
       }
@@ -659,6 +668,16 @@ export function useComposerSend(input: ComposerSendInput) {
         );
         return;
       }
+      // `/side` runs before the single-model provider check below, so it must
+      // apply the same final whitelist before it turns text into a new turn.
+      const providerBlock = sideChatProviderBlock({
+        driver: sendCtx.selectedProvider,
+        sendsInitialMessage: hasSendableContent,
+      });
+      if (providerBlock !== null) {
+        setThreadError(activeThread.id, providerBlock);
+        return;
+      }
       if (warnStrandedThreadContext(prompt, sendCtx.threadContexts)) return;
       const snapshot = snapshotComposerSend({
         ...sendCtx,
@@ -760,6 +779,13 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     const multipleModelSelections = sendCtx.multipleModelSelections;
+    if (multipleModelSelections === null) {
+      const providerBlock = disallowedProviderSendBlock(sendCtx.selectedProvider);
+      if (providerBlock !== null) {
+        setThreadError(activeThread.id, providerBlock);
+        return;
+      }
+    }
     const approvalFeedbackTarget = pendingApprovalsRef.current.find(
       (approval) =>
         approval.supportsFeedback && approval.requestId === sendCtx.shownPendingApprovalIds[0],

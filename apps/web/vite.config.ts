@@ -197,6 +197,7 @@ function resolveDevProxyTarget(
 }
 
 const devProxyTarget = resolveDevProxyTarget(process.env.T3CODE_PORT, configuredWsUrl);
+const workbenchSidecarTarget = process.env.WORKBENCH_SIDECAR_URL?.trim() || "http://127.0.0.1:3880";
 
 // Brotli quality 5 encodes in hundreds of ms; default quality 11 would replace transfer stalls with encode stalls.
 function devCompressionPlugin(): Plugin {
@@ -375,10 +376,15 @@ export default defineConfig(({ command }) => {
         clientFiles: ["./src/main.tsx"],
       },
       watch: { exclude: rolldownWatchExclude },
-      ...(devProxyTarget
-        ? {
-            // Share prefixes with the backend catch-all so the proxy and 404 lists cannot drift.
-            proxy: Object.fromEntries(
+      proxy: {
+        // The workbench sidecar answers /api/workbench itself; it must win over the /api catch-all.
+        "/api/workbench": {
+          target: workbenchSidecarTarget,
+          changeOrigin: false,
+        },
+        ...(devProxyTarget
+          ? // Share prefixes with the backend catch-all so the proxy and 404 lists cannot drift.
+            Object.fromEntries(
               DEV_PROXIED_PATH_PREFIXES.map((prefix) => [
                 prefix,
                 {
@@ -389,9 +395,9 @@ export default defineConfig(({ command }) => {
                   ...(prefix === "/ws" || prefix === "/api" ? { ws: true } : {}),
                 },
               ]),
-            ),
-          }
-        : {}),
+            )
+          : {}),
+      },
       // Electron needs an explicit HMR host; elsewhere derive it from page origin for Tailscale/LAN.
       ...(explicitHost
         ? {

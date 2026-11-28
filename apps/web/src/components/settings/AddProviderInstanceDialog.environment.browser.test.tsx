@@ -1,4 +1,4 @@
-import { EnvironmentId, ProviderDriverKind, type AcpRegistrySearchAgent } from "@t3tools/contracts";
+import { EnvironmentId, type AcpRegistrySearchAgent } from "@t3tools/contracts";
 import { userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -127,7 +127,6 @@ async function type(selector: string, value: string) {
   await userEvent.fill(input(selector), value);
   await act(async () => input(selector).blur());
 }
-const signInStep = () => document.querySelector('[aria-label="Sign-in step"]');
 
 async function prepareCodexInstance() {
   await using stack = new AsyncDisposableStack();
@@ -173,122 +172,54 @@ describe("AddProviderInstanceDialog environment routing", () => {
   it("includes the explicitly added default accent color when creating a provider", async () => {
     setup();
     await using _screen = await render(dialog());
-    await click("Show more");
-    await click("Use Kilo Code");
+    await click("Configure manually");
     await act(async () =>
       document
-        .querySelector<HTMLButtonElement>('button[aria-label="Add accent color for Kilo Code"]')!
+        .querySelector<HTMLButtonElement>('button[aria-label="Add accent color for Codex"]')!
         .click(),
     );
     await click("Add color");
-    await click("Continue to sign-in");
+    await click("Next");
+    await click("Add instance");
 
     expect(settingsHooks.mutate).toHaveBeenCalledWith({
       operation: "create",
-      instanceId: "acpRegistry_kilo_code",
+      instanceId: "codex_2",
       instance: expect.objectContaining({ accentColor: "#2563eb" }),
     });
   });
 
-  it("keeps fx and the ACP Registry under Show more", async () => {
+  it("offers only the agents this build ships", async () => {
     setup();
     await using _screen = await render(dialog());
     expect(radio("Codex")).toBeDefined();
+    expect(radio("Claude")).toBeDefined();
+    expect(radio("Antigravity")).toBeDefined();
     expect(radio("fx")).toBeUndefined();
+    expect(radio("Cursor")).toBeUndefined();
     expect(document.body.textContent).not.toContain("Use Kilo Code");
-
-    await click("Show more");
-    button("Use Kilo Code");
-    await act(async () => radio("fx")!.click());
-    await click("Next");
-    await click("Next");
-    await click("Add instance");
-    expect(settingsHooks.mutate).toHaveBeenCalledWith({
-      operation: "create",
-      instanceId: "fx",
-      instance: { driver: "fx", enabled: true, displayName: "fx" },
-    });
   });
 
-  it("awaits an atomic create before closing and retains prepared ACP metadata", async () => {
+  it("keeps an in-flight async create open and only submits once", async () => {
     setup();
     const mutation = deferred<{ readonly _tag: "Success"; readonly value: unknown }>();
     settingsHooks.mutate.mockReturnValueOnce(mutation.promise);
     await using _screen = await render(dialog());
-    await click("Show more");
-    await click("Use Kilo Code");
-
-    expect(document.body.textContent).toContain("v4.2.0 · binary");
-    await click("Continue to sign-in");
-    expect(settingsHooks.mutate).toHaveBeenCalledWith({
-      operation: "create",
-      instanceId: "acpRegistry_kilo_code",
-      instance: {
-        driver: ProviderDriverKind.make("acpRegistry"),
-        enabled: true,
-        displayName: "Kilo Code",
-        config: {
-          agentId: "kilo",
-          distribution: "auto",
-          registryIconUrl: "https://cdn.agentclientprotocol.com/registry/v1/latest/kilo.svg",
-        },
-      },
-    });
-    expect(signInStep()).toBeNull();
-
-    await act(async () => mutation.resolve({ _tag: "Success", value: {} }));
-    expect(actions.onOpenChange).not.toHaveBeenCalled();
-    expect(signInStep()?.textContent).toContain("remote-device/acpRegistry_kilo_code");
-    expect(settingsHooks.mutate).toHaveBeenCalledTimes(1);
-    await click("Finish sign-in");
-    expect(actions.onOpenChange).toHaveBeenCalledWith(false);
-  });
-
-  it("creates a local command in the selected environment without a sign-in step", async () => {
-    setup();
-    await using _screen = await render(dialog());
-    await click("Show more");
-    await click("Use local command");
+    await click("Configure manually");
     await click("Next");
-    expect(document.body.textContent).toContain("Executable is required.");
-    expect(settingsHooks.mutate).not.toHaveBeenCalled();
-
-    await type("#add-provider-acpRegistry-manual-commandPath", "dsh");
-    const commandArgs = ["--profile", "acp", " literal $(value) ; ", ""];
-    for (const [index, argument] of commandArgs.entries()) {
-      await click("Add argument");
-      if (argument) await type(`input[aria-label="Argument ${index + 1}"]`, argument);
-    }
-    await click("Add variable");
-    await type('input[aria-label="Environment variable name 1"]', "DSH_PROFILE");
-    await act(async () =>
-      document
-        .querySelector<HTMLButtonElement>(
-          'button[aria-label="Mark environment variable DSH_PROFILE as sensitive"]',
-        )!
-        .click(),
-    );
-    await type('input[aria-label="Environment variable value 1"]', "work");
-    await click("Next");
-    await type("#add-provider-label", "Deepseek Harness");
     await click("Add instance");
 
-    expect(settingsHooks.useMutation).toHaveBeenCalledWith(remoteEnvironmentId);
+    expect(settingsHooks.mutate).toHaveBeenCalledOnce();
     expect(settingsHooks.mutate).toHaveBeenCalledWith({
       operation: "create",
-      instanceId: "acpRegistry_deepseek_harness",
-      instance: {
-        driver: "acpRegistry",
-        enabled: true,
-        displayName: "Deepseek Harness",
-        config: { source: "local", commandPath: "dsh", commandArgs },
-        environment: [
-          expect.objectContaining({ name: "DSH_PROFILE", value: "work", sensitive: false }),
-        ],
-      },
+      instanceId: "codex_2",
+      instance: expect.objectContaining({ driver: "codex" }),
     });
+    expect(actions.onOpenChange).not.toHaveBeenCalled();
+
+    await act(async () => mutation.resolve({ _tag: "Success", value: {} }));
     expect(actions.onOpenChange).toHaveBeenCalledWith(false);
-    expect(signInStep()).toBeNull();
+    expect(settingsHooks.mutate).toHaveBeenCalledOnce();
   });
 
   it("rejects a queued save after the provider grant is revoked", async () => {

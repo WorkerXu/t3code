@@ -1,0 +1,548 @@
+import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
+import { useLayoutEffect, useState } from "react";
+import { expect, it, vi } from "vite-plus/test";
+
+import { act, render } from "../../../test/render";
+import { SkillSearchDialog } from "./SkillSearchDialog";
+
+const api = vi.hoisted(() => ({
+  targets: vi.fn(),
+  search: vi.fn(),
+  preview: vi.fn(),
+  conflict: vi.fn(),
+  install: vi.fn(),
+}));
+
+vi.mock(import("./api"), async (original) => ({
+  ...(await original()),
+  fetchWorkbenchTargets: api.targets,
+  searchWorkbenchSkills: api.search,
+  previewWorkbenchSkill: api.preview,
+  checkWorkbenchConflict: api.conflict,
+  installWorkbenchSkill: api.install,
+}));
+
+const environmentId = EnvironmentId.make("env-local");
+const instanceId = ProviderInstanceId.make("codex");
+
+const items = [
+  { id: "a", source: "acme/skills", skillId: "alpha", name: "Alpha", installs: 3 },
+  { id: "b", source: "acme/skills", skillId: "beta", name: "Beta", installs: 2 },
+];
+
+function previewFor(name: string, commitSha: string) {
+  return {
+    name,
+    source: "acme/skills",
+    description: `${name} description`,
+    contentPreview: `${name} body`,
+    repoUrl: "https://github.com/acme/skills",
+    commitSha,
+    archiveUrl: `https://codeload.github.com/acme/skills/tar.gz/${commitSha}`,
+    skillPath: name.toLowerCase(),
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function buttonsWithText(text: string): HTMLButtonElement[] {
+  return [...document.querySelectorAll<HTMLButtonElement>("button")].filter((button) =>
+    button.textContent?.includes(text),
+  );
+}
+
+it("searches the $query it opened with and freezes the previewed skill on install", async () => {
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/home/tester/.codex/skills",
+    magpie: { available: false },
+  });
+  api.search.mockReset().mockResolvedValue({ query: "pdf", items });
+  const alphaPreview = deferred<ReturnType<typeof previewFor>>();
+  const betaPreview = deferred<ReturnType<typeof previewFor>>();
+  api.preview
+    .mockReset()
+    .mockImplementation(async ({ skillId }: { skillId: string }) =>
+      skillId === "alpha" ? alphaPreview.promise : betaPreview.promise,
+    );
+  api.conflict.mockReset().mockResolvedValue({
+    conflict: false,
+    skillName: "beta",
+    targetPath: "/home/tester/.codex/skills/beta",
+    canOverwrite: true,
+  });
+  const onInstalled = vi.fn();
+  api.install.mockReset().mockResolvedValue({
+    status: "installed",
+    skillName: "Beta",
+    targetPath: "/home/tester/.codex/skills/Beta",
+    targetMode: "agent",
+    commitSha: "b".repeat(40),
+  });
+
+  await using _screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={onInstalled}
+    />,
+  );
+
+  // The dialog starts from `$pdf` instead of an empty box.
+  await vi.waitFor(() => expect(api.search).toHaveBeenCalled());
+  expect(api.search.mock.calls[0]?.[0]).toMatchObject({ query: "pdf" });
+  await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+
+  await act(async () => buttonsWithText("Alpha")[0]!.click());
+  await act(async () => buttonsWithText("Beta")[0]!.click());
+  // Beta answers first, then the stale Alpha preview arrives.
+  await act(async () => betaPreview.resolve(previewFor("Beta", "b".repeat(40))));
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Beta description"));
+  await act(async () => alphaPreview.resolve(previewFor("Alpha", "a".repeat(40))));
+  await act(async () => {});
+  expect(document.body.textContent).not.toContain("Alpha description");
+
+  const installButton = buttonsWithText("安装").find(
+    (button) => button.textContent?.trim() === "安装",
+  );
+  expect(installButton).toBeDefined();
+  await act(async () => installButton!.click());
+  await vi.waitFor(() => expect(api.install).toHaveBeenCalledOnce());
+  expect(api.install.mock.calls[0]?.[0]).toMatchObject({
+    source: "acme/skills",
+    skillId: "beta",
+    commitSha: "b".repeat(40),
+    targetMode: "agent",
+  });
+  expect(onInstalled).toHaveBeenCalledOnce();
+});
+
+it("drops a conflict confirmation when the active provider instance changes", async () => {
+  const claude = ProviderInstanceId.make("claudeAgent");
+  api.targets.mockReset().mockImplementation(async ({ instanceId }: { instanceId: string }) => ({
+    isLocal: true,
+    driver: instanceId === claude ? "claudeAgent" : "codex",
+    agentSkillsDir:
+      instanceId === claude ? "/home/tester/.claude/skills" : "/home/tester/.codex/skills",
+    magpie: { available: false },
+  }));
+  api.search.mockReset().mockResolvedValue({ query: "pdf", items });
+  api.preview.mockReset().mockResolvedValue(previewFor("Alpha", "a".repeat(40)));
+  api.conflict.mockReset().mockResolvedValue({
+    conflict: true,
+    skillName: "alpha",
+    targetPath: "/home/tester/.codex/skills/alpha",
+    sourceMatches: false,
+    canOverwrite: true,
+  });
+  api.install.mockReset().mockResolvedValue({
+    status: "overwritten",
+    skillName: "Alpha",
+    targetPath: "/home/tester/.codex/skills/alpha",
+    targetMode: "agent",
+    commitSha: "a".repeat(40),
+  });
+
+  await using screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+  await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+  await act(async () => buttonsWithText("Alpha")[0]!.click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Alpha description"));
+  const installButton = buttonsWithText("安装").find(
+    (button) => button.textContent?.trim() === "安装",
+  );
+  await act(async () => installButton!.click());
+  await vi.waitFor(() => expect(buttonsWithText("覆盖安装")).toHaveLength(1));
+  expect(api.conflict.mock.calls[0]?.[0]).toMatchObject({
+    environmentId,
+    instanceId,
+  });
+
+  await screen.rerender(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={claude}
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+
+  await vi.waitFor(() => expect(buttonsWithText("覆盖安装")).toHaveLength(0));
+  expect(api.install).not.toHaveBeenCalled();
+});
+
+it("drops a conflict confirmation when only the cwd changes", async () => {
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/home/tester/.codex/skills",
+    magpie: { available: false },
+  });
+  api.search.mockReset().mockResolvedValue({ query: "pdf", items });
+  api.preview.mockReset().mockResolvedValue(previewFor("Alpha", "a".repeat(40)));
+  api.conflict.mockReset().mockResolvedValue({
+    conflict: true,
+    skillName: "alpha",
+    targetPath: "/home/tester/.codex/skills/alpha",
+    sourceMatches: false,
+    canOverwrite: true,
+  });
+  api.install.mockReset();
+
+  await using screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      cwd="/repo/one"
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+  await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+  await act(async () => buttonsWithText("Alpha")[0]!.click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Alpha description"));
+  const installButton = buttonsWithText("安装").find(
+    (button) => button.textContent?.trim() === "安装",
+  );
+  await act(async () => installButton!.click());
+  await vi.waitFor(() => expect(buttonsWithText("覆盖安装")).toHaveLength(1));
+
+  await screen.rerender(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      cwd="/repo/two"
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+
+  await vi.waitFor(() => expect(buttonsWithText("覆盖安装")).toHaveLength(0));
+  expect(api.install).not.toHaveBeenCalled();
+  expect(document.body.textContent).toContain("当前智能体实例已切换");
+});
+
+it("hides the previous provider's targets and blocks install while the new ones load", async () => {
+  const claude = ProviderInstanceId.make("claudeAgent");
+  const claudeTargets = deferred<{
+    isLocal: boolean;
+    driver: string;
+    agentSkillsDir: string;
+    magpie: { available: boolean };
+  }>();
+  api.targets.mockReset().mockImplementation(async ({ instanceId }: { instanceId: string }) =>
+    instanceId === claude
+      ? claudeTargets.promise
+      : {
+          isLocal: true,
+          driver: "codex",
+          agentSkillsDir: "/home/tester/.codex/skills",
+          magpie: { available: false },
+        },
+  );
+  api.search.mockReset().mockResolvedValue({ query: "pdf", items });
+  api.preview.mockReset().mockResolvedValue(previewFor("Alpha", "a".repeat(40)));
+  api.conflict.mockReset();
+  api.install.mockReset();
+
+  await using screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+  await vi.waitFor(() => expect(document.body.textContent).toContain("/home/tester/.codex/skills"));
+  await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+  await act(async () => buttonsWithText("Alpha")[0]!.click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Alpha description"));
+
+  await screen.rerender(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={claude}
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+
+  await vi.waitFor(() =>
+    expect(document.body.textContent).not.toContain("/home/tester/.codex/skills"),
+  );
+  expect(document.body.textContent).toContain("正在读取…");
+  const pendingInstallButton = buttonsWithText("安装").find(
+    (button) => button.textContent?.trim() === "安装",
+  );
+  expect(pendingInstallButton?.disabled).toBe(true);
+  await act(async () => pendingInstallButton!.click());
+  expect(api.conflict).not.toHaveBeenCalled();
+  expect(api.install).not.toHaveBeenCalled();
+
+  await act(async () =>
+    claudeTargets.resolve({
+      isLocal: true,
+      driver: "claudeAgent",
+      agentSkillsDir: "/home/tester/.claude/skills",
+      magpie: { available: false },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("/home/tester/.claude/skills"),
+  );
+  expect(
+    buttonsWithText("安装").find((button) => button.textContent?.trim() === "安装")?.disabled,
+  ).toBe(false);
+});
+
+it("ignores a conflict check that resolves after the cwd changes", async () => {
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/home/tester/.codex/skills",
+    magpie: { available: false },
+  });
+  api.search.mockReset().mockResolvedValue({ query: "pdf", items });
+  api.preview.mockReset().mockResolvedValue(previewFor("Alpha", "a".repeat(40)));
+  const conflictCheck = deferred<{
+    conflict: boolean;
+    skillName: string;
+    targetPath: string;
+    canOverwrite: boolean;
+  }>();
+  api.conflict.mockReset().mockReturnValue(conflictCheck.promise);
+  api.install.mockReset();
+
+  await using screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      cwd="/repo/one"
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+  await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+  await act(async () => buttonsWithText("Alpha")[0]!.click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Alpha description"));
+  const installButton = buttonsWithText("安装").find(
+    (button) => button.textContent?.trim() === "安装",
+  );
+  expect(installButton?.disabled).toBe(false);
+  await act(async () => installButton!.click());
+  await vi.waitFor(() => expect(api.conflict).toHaveBeenCalledOnce());
+  expect(api.install).not.toHaveBeenCalled();
+
+  await screen.rerender(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      cwd="/repo/two"
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+  await vi.waitFor(() => expect(document.body.textContent).toContain("当前智能体实例已切换"));
+
+  // The stale answer must not open a conflict dialog or install anything.
+  await act(async () =>
+    conflictCheck.resolve({
+      conflict: false,
+      skillName: "Alpha",
+      targetPath: "/home/tester/.codex/skills/alpha",
+      canOverwrite: true,
+    }),
+  );
+  await act(async () => {});
+  expect(buttonsWithText("覆盖安装")).toHaveLength(0);
+  expect(api.install).not.toHaveBeenCalled();
+});
+
+it("does not install when the conflict check resolves between the cwd commit and its effects", async () => {
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/home/tester/.codex/skills",
+    magpie: { available: false },
+  });
+  api.search.mockReset().mockResolvedValue({ query: "pdf", items });
+  api.preview.mockReset().mockResolvedValue(previewFor("Alpha", "a".repeat(40)));
+  const conflictCheck = deferred<{
+    conflict: boolean;
+    skillName: string;
+    targetPath: string;
+    canOverwrite: boolean;
+  }>();
+  api.conflict.mockReset().mockReturnValue(conflictCheck.promise);
+  api.install.mockReset();
+
+  let changeCwd: ((cwd: string) => void) | null = null;
+  let committedNewCwd = false;
+  const noticeCwdCommit = (cwd: string) => {
+    if (cwd !== "/repo/two") return;
+    // The dialog's own layout effects run first (children commit before parents),
+    // so this resolution lands in the microtask checkpoint right after the cwd
+    // commit and before the passive effects that commit scheduled.
+    committedNewCwd = true;
+    conflictCheck.resolve({
+      conflict: false,
+      skillName: "Alpha",
+      targetPath: "/home/tester/.codex/skills/alpha",
+      canOverwrite: true,
+    });
+  };
+  function CwdHost() {
+    const [cwd, setCwd] = useState("/repo/one");
+    useLayoutEffect(() => {
+      changeCwd = setCwd;
+    }, []);
+    useLayoutEffect(() => {
+      noticeCwdCommit(cwd);
+    }, [cwd]);
+    return (
+      <SkillSearchDialog
+        environmentId={environmentId}
+        instanceId={instanceId}
+        cwd={cwd}
+        initialQuery="pdf"
+        onClose={() => {}}
+        onInstalled={() => {}}
+      />
+    );
+  }
+
+  await using _screen = await render(<CwdHost />);
+  await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+  await act(async () => buttonsWithText("Alpha")[0]!.click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Alpha description"));
+  const installButton = buttonsWithText("安装").find(
+    (button) => button.textContent?.trim() === "安装",
+  );
+  expect(installButton?.disabled).toBe(false);
+  await act(async () => installButton!.click());
+  await vi.waitFor(() => expect(api.conflict).toHaveBeenCalledOnce());
+  expect(api.install).not.toHaveBeenCalled();
+
+  // Not wrapped in act: a normal update renders in its own task, so the answer
+  // above settles in the microtask window before the passive effects that commit
+  // scheduled.
+  changeCwd!("/repo/two");
+  await vi.waitFor(() => expect(committedNewCwd).toBe(true));
+  expect(buttonsWithText("覆盖安装")).toHaveLength(0);
+  expect(api.install).not.toHaveBeenCalled();
+});
+
+it("waits for the newest targets request after a Codex → Claude → Codex round trip", async () => {
+  const claude = ProviderInstanceId.make("claudeAgent");
+  const claudeTargets = deferred<{
+    isLocal: boolean;
+    driver: string;
+    agentSkillsDir: string;
+    magpie: { available: boolean };
+  }>();
+  const newestCodexTargets = deferred<{
+    isLocal: boolean;
+    driver: string;
+    agentSkillsDir: string;
+    magpie: { available: boolean };
+  }>();
+  let codexCalls = 0;
+  api.targets.mockReset().mockImplementation(({ instanceId }: { instanceId: string }) => {
+    if (instanceId === claude) return claudeTargets.promise;
+    codexCalls += 1;
+    return codexCalls === 1
+      ? Promise.resolve({
+          isLocal: true,
+          driver: "codex",
+          agentSkillsDir: "/home/tester/.codex/skills",
+          magpie: { available: false },
+        })
+      : newestCodexTargets.promise;
+  });
+  api.search.mockReset().mockResolvedValue({ query: "pdf", items });
+  api.preview.mockReset().mockResolvedValue(previewFor("Alpha", "a".repeat(40)));
+  api.conflict.mockReset();
+  api.install.mockReset();
+
+  await using screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+  await vi.waitFor(() => expect(document.body.textContent).toContain("/home/tester/.codex/skills"));
+  await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+  await act(async () => buttonsWithText("Alpha")[0]!.click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Alpha description"));
+  const installButton = () =>
+    buttonsWithText("安装").find((button) => button.textContent?.trim() === "安装");
+  expect(installButton()?.disabled).toBe(false);
+
+  await screen.rerender(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={claude}
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+  await vi.waitFor(() =>
+    expect(document.body.textContent).not.toContain("/home/tester/.codex/skills"),
+  );
+  expect(document.body.textContent).toContain("正在读取…");
+  expect(installButton()?.disabled).toBe(true);
+
+  await screen.rerender(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+  // The first Codex response belongs to an older request and must stay hidden.
+  expect(document.body.textContent).not.toContain("/home/tester/.codex/skills");
+  expect(document.body.textContent).toContain("正在读取…");
+  expect(installButton()?.disabled).toBe(true);
+
+  await act(async () =>
+    newestCodexTargets.resolve({
+      isLocal: true,
+      driver: "codex",
+      agentSkillsDir: "/home/tester/.codex/new-skills",
+      magpie: { available: false },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("/home/tester/.codex/new-skills"),
+  );
+  expect(installButton()?.disabled).toBe(false);
+});

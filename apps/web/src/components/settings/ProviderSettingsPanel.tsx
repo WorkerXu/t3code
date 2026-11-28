@@ -135,6 +135,10 @@ import {
   resolveSelectedProviderEnvironmentId,
 } from "./ProviderSettingsPanel.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import {
+  filterAllowedProviderDefinitions,
+  isAllowedProviderDriver,
+} from "../../custom/providers/allowedProviders";
 
 function providerInstanceName(instance: ProviderInstanceConfig): string {
   return (
@@ -169,10 +173,12 @@ function providerConfigString(config: unknown, key: string): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-const PROVIDER_SETTINGS = providerClients.definitions.map((definition) => ({
-  provider: definition.driverKind,
-  hasDefaultInstance: definition.hasDefaultInstance !== false,
-}));
+const PROVIDER_SETTINGS = filterAllowedProviderDefinitions(providerClients.definitions).map(
+  (definition) => ({
+    provider: definition.driverKind,
+    hasDefaultInstance: definition.hasDefaultInstance !== false,
+  }),
+);
 
 function configuredBinaryPath(config: unknown): string {
   if (config === null || typeof config !== "object" || !("binaryPath" in config)) return "";
@@ -799,6 +805,9 @@ export function EnvironmentProviderSettings({
     }
   }
   for (const [driver, list] of instancesByDriver) {
+    // A historical thread may still use a driver this build does not ship, but
+    // its settings row is not offered here.
+    if (!isAllowedProviderDriver(driver)) continue;
     if (visibleDriverKinds.has(driver)) continue;
     for (const [id, instance] of list) {
       rows.push({

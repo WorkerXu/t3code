@@ -28,6 +28,10 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { Link, useBlocker } from "@tanstack/react-router";
+import {
+  filterAllowedProviders,
+  isAllowedProviderDriver,
+} from "../../custom/providers/allowedProviders";
 import * as Schema from "effect/Schema";
 import {
   CheckIcon,
@@ -423,7 +427,8 @@ interface AgentTerminalSession {
 
 // Shared by the page (to enable Start) and the agents section, so both agree on what is ready.
 function useWelcomeAgents(environmentId: EnvironmentId) {
-  const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
+  const serverProviders = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
+  const providers = serverProviders == null ? undefined : filterAllowedProviders(serverProviders);
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const managedPolicy = serverConfig?.managedPolicy;
   return {
@@ -439,8 +444,6 @@ const isImportSource = Schema.is(AgentSessionSource);
 
 // The setup card opens below a long list, so bring it into view once.
 const revealOnMount = (node: HTMLElement | null) => node?.scrollIntoView({ block: "nearest" });
-
-const ACP_REGISTRY_DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 
 function AgentsSection({
   environmentId,
@@ -477,7 +480,8 @@ function AgentsSection({
   // status can be wrong, so this waits for the checks, and a later check never closes it.
   if (moreOpen === null && !checking && found.length === 0) setMoreOpen(true);
   const showMore = moreOpen ?? false;
-  const acpAllowed = isManagedDriverAllowed(serverConfig?.managedPolicy, ACP_REGISTRY_DRIVER_KIND);
+  // This build ships exactly three agents, so the ACP Registry is never offered.
+  const acpAllowed = false;
   const stateOf = (provider: ServerProvider) => welcomeAgentState(provider, serverConfig?.settings);
   const needsInstallOrSignIn = (provider: ServerProvider) => {
     const state = stateOf(provider);
@@ -1949,9 +1953,12 @@ const IMPORT_SOURCE_NAMES: Record<AgentSessionSource, string> = {
   codex: "Codex",
   pi: "Pi",
 };
+const IMPORT_SOURCES = AgentSessionSource.literals.filter((source) =>
+  isAllowedProviderDriver(source),
+);
 function useImportSourcesLabel() {
   return new Intl.ListFormat(useLocale(), { type: "conjunction" }).format(
-    AgentSessionSource.literals.map((source) => IMPORT_SOURCE_NAMES[source]),
+    IMPORT_SOURCES.map((source) => IMPORT_SOURCE_NAMES[source]),
   );
 }
 
@@ -1978,7 +1985,7 @@ function ImportRowMeta({
     <span className="ml-auto grid shrink-0 grid-cols-[1rem_1rem_1rem_2.5rem_2.25rem] items-center gap-x-1 text-xs text-muted-foreground tabular-nums">
       {AgentSessionSource.literals.map((source) => (
         <span key={source} className="flex size-4 items-center justify-center">
-          {sources?.includes(source) ? (
+          {sources?.includes(source) && isAllowedProviderDriver(source) ? (
             <span role="img" aria-label={IMPORT_SOURCE_NAMES[source]}>
               <ProviderInstanceIcon
                 driverKind={ProviderDriverKind.make(source)}

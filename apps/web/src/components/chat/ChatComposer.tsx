@@ -263,6 +263,12 @@ import { assistantCitationLabel } from "@t3tools/shared/assistantCitations";
 import { assistantCitationNavigation } from "../../lib/assistantCitationNavigation";
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
+import { SkillSearchDialog } from "../../custom/skill-search/SkillSearchDialog";
+import {
+  useSkillSearchInstall,
+  type SkillSearchRequest,
+} from "../../custom/skill-search/useSkillSearchInstall";
+import type { WorkbenchInstallResult } from "../../custom/skill-search/api";
 import { useManagedPolicy } from "../../state/managedPolicy";
 import { hasProviderSetup } from "./ProviderStatusBanner";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
@@ -1114,6 +1120,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isLiteralPendingAnswer ? null : detectComposerTrigger(prompt, prompt.length),
   );
   const [composerHighlightedItemId, setComposerHighlightedItemId] = useState<string | null>(null);
+  const [skillSearch, setSkillSearch] = useState<{
+    readonly request: SkillSearchRequest;
+    readonly query: string;
+  } | null>(null);
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
   const promptHistoryPositionRef = useRef<{
@@ -1257,6 +1267,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     freshSessionAvailable: props.onFreshSession !== undefined,
     compactSlashCommandAvailable,
     selectedProvider,
+    selectedInstanceId,
     selectedProviderSkills,
     selectedProviderSlashCommands,
     showSkillsInSlashMenu: settings.showSkillsInSlashMenu,
@@ -1954,6 +1965,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     return true;
   };
   const applyPromptReplacementStable = useStableCallback(applyPromptReplacement);
+  const insertInstalledSkill = useStableCallback((skillName: string, request: SkillSearchRequest) =>
+    applyPromptReplacement(request.rangeStart, request.rangeEnd, `$${skillName} `, {
+      expectedText: request.expectedText,
+    }),
+  );
+  const skillSearchInstall = useSkillSearchInstall({
+    environmentId,
+    instanceId: selectedProviderEntry?.instanceId ?? null,
+    cwd: gitCwd,
+    skills: selectedProviderSkills,
+    onInsert: insertInstalledSkill,
+  });
 
   const readComposerSnapshot = (): {
     value: string;
@@ -2089,6 +2112,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     });
     const { snapshot, trigger } = resolveActiveComposerTrigger();
     if (!trigger) return;
+    if (item.type === "skill-search") {
+      if (trigger.kind !== "skill") return;
+      setSkillSearch({
+        request: {
+          rangeStart: trigger.rangeStart,
+          rangeEnd: trigger.rangeEnd,
+          expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
+        },
+        query: trigger.query,
+      });
+      dismissComposerTrigger(trigger);
+      setComposerHighlightedItemId(null);
+      return;
+    }
     if (item.type === "path") {
       if (!isPathSuggestionCurrent(item.searchTarget, trigger, environmentId, gitCwd)) return;
       const replacement = `${serializeComposerFileLink(item.path)} `;
@@ -3941,6 +3978,36 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
               {composerAttachmentFileList}
 
+              {skillSearchInstall.status.kind === "waiting" ||
+              skillSearchInstall.status.kind === "failed" ? (
+                <div
+                  className={cn(
+                    "mb-2 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs",
+                    skillSearchInstall.status.kind === "failed"
+                      ? "border-destructive/40 bg-destructive/5"
+                      : "border-border bg-muted/40 text-muted-foreground",
+                  )}
+                >
+                  {skillSearchInstall.status.kind === "waiting" ? (
+                    <Spinner size="sm" aria-hidden="true" />
+                  ) : null}
+                  <span className="min-w-0 flex-1">
+                    {skillSearchInstall.status.kind === "waiting"
+                      ? gt("正在刷新技能清单…")
+                      : skillSearchInstall.status.message}
+                  </span>
+                  {skillSearchInstall.status.kind === "failed" &&
+                  skillSearchInstall.status.retryable ? (
+                    <Button size="xs" variant="outline" onClick={skillSearchInstall.retryRefresh}>
+                      {gt("重试刷新")}
+                    </Button>
+                  ) : null}
+                  <Button size="xs" variant="ghost" onClick={skillSearchInstall.dismissStatus}>
+                    {gt("关闭")}
+                  </Button>
+                </div>
+              ) : null}
+
               <div
                 className={cn(
                   "relative transition-opacity duration-150",
@@ -4225,6 +4292,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           </div>
         </ComposerSurface.Main>
       </div>
+      {skillSearch === null ? null : (
+        <SkillSearchDialog
+          environmentId={environmentId}
+          instanceId={selectedProviderEntry?.instanceId ?? null}
+          cwd={gitCwd ?? null}
+          initialQuery={skillSearch.query}
+          onClose={() => setSkillSearch(null)}
+          onInstalled={(result: WorkbenchInstallResult) => {
+            const request = skillSearch.request;
+            setSkillSearch(null);
+            void skillSearchInstall.beginInstall(result, request);
+          }}
+        />
+      )}
     </form>
   );
 });

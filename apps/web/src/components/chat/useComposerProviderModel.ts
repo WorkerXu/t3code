@@ -19,6 +19,7 @@ import {
 import { type UnifiedSettings } from "@t3tools/contracts/settings";
 import { getComposerPromptInjectionState, getComposerProviderState } from "./composerProviderState";
 import { resolveComposerProviderSelection } from "../ChatView.logic";
+import { filterAllowedProviderInstanceEntries } from "../../custom/providers/allowedProviders";
 
 const NO_PROVIDER_MODELS: ServerProvider["models"] = [];
 
@@ -53,11 +54,12 @@ export function useComposerProviderModel(
     threadStarted,
   } = input;
   const draftModelState = useComposerDraftModelState(threadRef);
-  const providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry> = providerInstanceEntriesFor(
-    providerStatuses,
-    settings,
-    activeProjectId,
-  );
+  // Only the three shipped agents can be selected or operated from the
+  // composer; historical threads still resolve their models below.
+  const providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry> =
+    filterAllowedProviderInstanceEntries(
+      providerInstanceEntriesFor(providerStatuses, settings, activeProjectId),
+    );
   const selection = resolveComposerProviderSelection({
     entries: providerInstanceEntries,
     candidateInstanceIds: [

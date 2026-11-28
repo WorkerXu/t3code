@@ -383,14 +383,9 @@ describe("EnvironmentProviderSettings routing", () => {
     ]);
   });
 
-  it("routes explicit ACP browser authentication consent to the selected environment", async () => {
+  it("does not offer a configured ACP Registry instance in provider settings", async () => {
     await setup();
     const instanceId = ProviderInstanceId.make("acpRegistry_antigravity");
-    const action = {
-      elicitationId: "google-login-1",
-      url: "https://accounts.google.com/login",
-      message: "Continue with Google",
-    };
     state.settings = {
       ...DEFAULT_UNIFIED_SETTINGS,
       providerInstances: {
@@ -406,18 +401,13 @@ describe("EnvironmentProviderSettings routing", () => {
         ...provider(),
         instanceId,
         driver: ProviderDriverKind.make("acpRegistry"),
-        auth: { status: "unauthenticated", action },
+        auth: { status: "unauthenticated" },
       },
     ]);
     await using _screen = await render(panel({ targetInstanceId: instanceId }));
-    const link = page.getByRole("link", { name: "Continue authentication" });
-    link.element().addEventListener("click", (event) => event.preventDefault());
-    await userEvent.click(link);
-
-    expect(state.acceptUrlAuth).toHaveBeenCalledWith({
-      environmentId,
-      input: { instanceId, elicitationId: action.elicitationId },
-    });
+    expect(page.getByRole("link", { name: "Continue authentication" }).elements()).toHaveLength(0);
+    expect(document.body.textContent).not.toContain("acpRegistry_antigravity");
+    expect(state.acceptUrlAuth).not.toHaveBeenCalled();
   });
 
   it("lets a signed-out managed Codex account switch to the existing CLI", async () => {

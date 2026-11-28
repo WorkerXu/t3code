@@ -48,6 +48,7 @@ import { deadlineAfter, deadlineStore, type ClockStore } from "@t3tools/client-r
 import { useDeadlinePassed } from "../hooks/useDeadline";
 import { legacyProjectCwdPreferenceKey } from "../uiStateStore";
 import { isElectron } from "../env";
+import { forkThreadKey, hiddenForkThreadKeys } from "../custom/fork-visibility/forkTree";
 import { shouldShowThreadJumpHintsForModifiers } from "../keybindings";
 import { isTerminalFocused, subscribeToTerminalFocusChanges } from "../lib/terminalFocus";
 import { isPreviewFocused } from "../lib/previewFocus";
@@ -570,7 +571,7 @@ export async function deleteSelectedThreadEntries<
   entries: readonly TEntry[];
   delete: (
     entry: TEntry,
-    deletedThreadKeys: ReadonlySet<string>,
+    deletedThreadKeys: Set<string>,
   ) => Promise<AtomCommandResult<unknown, unknown> | null>;
 }) {
   const deletedThreadKeys = new Set<string>();
@@ -591,6 +592,28 @@ export async function deleteSelectedThreadEntries<
 }
 
 /**
+ * Each selected root may only delete the forks that the family read found
+ * under that root. Passing one batch-wide fork set to every root would let a
+ * later root delete another root's forks even when that root failed.
+ */
+export function buildBulkDeleteForkPlans(input: {
+  readonly roots: ReadonlyArray<{ readonly environmentId: string; readonly id: string }>;
+  readonly cascades: ReadonlyArray<{
+    readonly forks: ReadonlyArray<{ readonly environmentId: string; readonly id: string }>;
+  } | null>;
+}): ReadonlyMap<string, ReadonlySet<string>> {
+  const plans = new Map<string, ReadonlySet<string>>();
+  input.roots.forEach((root, index) => {
+    const forks = input.cascades[index]?.forks ?? [];
+    plans.set(
+      `${root.environmentId}:${root.id}`,
+      new Set(forks.map((fork) => `${fork.environmentId}:${fork.id}`)),
+    );
+  });
+  return plans;
+}
+
+/**
  * `delegatedUnderParent` holds the tasks linked environments run for a thread
  * the sidebar lists, by thread key; they show under that thread, as subagents do.
  */
@@ -602,8 +625,12 @@ export function filterSidebarV2VisibleThreads<
   threads: readonly T[],
   scopedProjectKeys: ReadonlySet<string> | null,
   delegatedUnderParent: ReadonlySet<string>,
+  options: { readonly includeForks?: boolean } = {},
 ): T[] {
-  return threads.filter(
+  // Scope first: a fork whose parent is outside the current project scope has
+  // no visible row above it, so it must fall back into this list rather than
+  // disappear with its parent.
+  const listed = threads.filter(
     (thread) =>
       thread.archivedAt === null &&
       !isShownUnderParent(
@@ -613,6 +640,11 @@ export function filterSidebarV2VisibleThreads<
       ) &&
       (scopedProjectKeys === null ||
         scopedProjectKeys.has(`${thread.environmentId}:${thread.projectId}`)),
+  );
+  if (options.includeForks === true) return listed;
+  const hiddenForks = hiddenForkThreadKeys(listed);
+  return listed.filter(
+    (thread) => !hiddenForks.has(forkThreadKey(thread.environmentId, thread.id)),
   );
 }
 

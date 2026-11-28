@@ -49,6 +49,7 @@ import {
 } from "../ChatView.logic";
 import { readPreparedConnection } from "../../state/session";
 import { recallComposerMessage } from "./composerPromptHistory";
+import { isAllowedProviderDriver } from "../../custom/providers/allowedProviders";
 
 // Kept per route so a send in flight, and the multiple-model selections, survive
 // ChatView remounting while the user navigates.
@@ -363,6 +364,15 @@ export function resolveMultipleModelTargets(input: {
     const provider = input.providerInstanceEntries.find(
       (entry) => entry.instanceId === selection.instanceId,
     );
+    if (provider !== undefined && !isAllowedProviderDriver(provider.driverKind)) {
+      return {
+        error: m(
+          msg("The provider for {model} is not available in this build.", {
+            model: selection.model,
+          }),
+        ),
+      };
+    }
     if (!provider?.enabled || !provider.isAvailable || provider.status !== "ready") {
       return { error: m(msg("Provider for {model} is unavailable.", { model: selection.model })) };
     }

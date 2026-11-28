@@ -21,6 +21,7 @@ import {
   MessagesSquareIcon,
   PackageIcon,
   SettingsIcon,
+  SearchIcon,
   UserRoundIcon,
   type LucideIcon,
 } from "lucide-react";
@@ -68,6 +69,12 @@ export type ComposerCommandItem =
       type: "skill";
       provider: ProviderDriverKind;
       skill: ServerProviderSkill;
+      label: string;
+      description: string;
+    }
+  | {
+      id: string;
+      type: "skill-search";
       label: string;
       description: string;
     }
@@ -282,6 +289,9 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
           className="size-4 shrink-0"
           iconClassName="size-4"
         />
+      ) : null}
+      {props.item.type === "skill-search" ? (
+        <SearchIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
       ) : null}
       {pullRequestPresentation ? (
         <pullRequestPresentation.Icon

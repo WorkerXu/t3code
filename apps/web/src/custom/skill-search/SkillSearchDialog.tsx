@@ -1,0 +1,548 @@
+import type { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
+import { useGT } from "gt-react";
+import { DownloadIcon } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+
+import { Button } from "../../components/ui/button";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPopup,
+  DialogTitle,
+} from "../../components/ui/dialog";
+import { Input } from "../../components/ui/input";
+import { Spinner } from "../../components/ui/spinner";
+import { Switch } from "../../components/ui/switch";
+import {
+  checkWorkbenchConflict,
+  fetchWorkbenchTargets,
+  installWorkbenchSkill,
+  previewWorkbenchSkill,
+  searchWorkbenchSkills,
+  WorkbenchRequestError,
+  type WorkbenchConflict,
+  type WorkbenchInstallResult,
+  type WorkbenchPreview,
+  type WorkbenchSearchItem,
+  type WorkbenchTargetMode,
+  type WorkbenchTargets,
+} from "./api";
+import { SkillConflictDialog, type SkillConflictChoice } from "./SkillConflictDialog";
+import {
+  freezeInstallPayload,
+  installPayloadMatchesContext,
+  PreviewRequests,
+  type SkillInstallPayload,
+} from "./skillSearchState";
+
+const SEARCH_DEBOUNCE_MS = 320;
+const MIN_QUERY_LENGTH = 2;
+
+type SearchState =
+  | {
+      readonly query: string;
+      readonly kind: "ready";
+      readonly items: ReadonlyArray<WorkbenchSearchItem>;
+    }
+  | { readonly query: string; readonly kind: "error"; readonly message: string };
+
+function describeError(error: unknown): string {
+  if (error instanceof WorkbenchRequestError) return error.message;
+  if (error instanceof Error) return error.message;
+  return "";
+}
+
+export function SkillSearchDialog(props: {
+  readonly environmentId: EnvironmentId;
+  readonly instanceId: ProviderInstanceId | null;
+  readonly cwd?: string | null | undefined;
+  /** The `$query` the menu opened with, so the dialog starts on that search. */
+  readonly initialQuery?: string | undefined;
+  readonly onClose: () => void;
+  readonly onInstalled: (result: WorkbenchInstallResult) => void;
+}) {
+  const gt = useGT();
+  const [query, setQuery] = useState(props.initialQuery ?? "");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [searchState, setSearchState] = useState<SearchState | null>(null);
+  const [targetsEntry, setTargetsEntry] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly instanceId: ProviderInstanceId;
+    readonly requestSeq: number;
+    readonly value: WorkbenchTargets;
+  } | null>(null);
+  const [targetsFailure, setTargetsFailure] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly instanceId: ProviderInstanceId;
+    readonly requestSeq: number;
+    readonly message: string;
+  } | null>(null);
+  const [targetsRequestSeq, setTargetsRequestSeq] = useState(0);
+  const [useMagpie, setUseMagpie] = useState(false);
+  const [selected, setSelected] = useState<WorkbenchSearchItem | null>(null);
+  const [preview, setPreview] = useState<WorkbenchPreview | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const [conflict, setConflict] = useState<WorkbenchConflict | null>(null);
+  const [pendingInstall, setPendingInstall] = useState<Readonly<SkillInstallPayload> | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
+  const previewRequests = useRef(new PreviewRequests());
+  const targetsRequestSeqRef = useRef(0);
+  const targetsContextRef = useRef<string | null>(null);
+  const actionSeqRef = useRef(0);
+  const conflictRequestRef = useRef<AbortController | null>(null);
+
+  const { environmentId, instanceId } = props;
+  const cwd = props.cwd ?? null;
+  const actionContextRef = useRef({
+    environmentId,
+    instanceId,
+    cwd,
+    selectedSkillId: selected?.id ?? null,
+  });
+  // A response belongs to the exact provider context that asked for it; the
+  // display and the install button never read another context's folders, and a
+  // rapid round trip must wait for the newest request rather than revive an
+  // older response that happens to share the same instance id.
+  const targets =
+    instanceId !== null &&
+    targetsEntry !== null &&
+    targetsEntry.environmentId === environmentId &&
+    targetsEntry.instanceId === instanceId &&
+    targetsEntry.requestSeq === targetsRequestSeq
+      ? targetsEntry.value
+      : null;
+  const targetsError =
+    targets === null &&
+    instanceId !== null &&
+    targetsFailure !== null &&
+    targetsFailure.environmentId === environmentId &&
+    targetsFailure.instanceId === instanceId &&
+    targetsFailure.requestSeq === targetsRequestSeq
+      ? targetsFailure.message
+      : null;
+  const targetsLoading = instanceId !== null && targets === null && targetsError === null;
+  const targetsReady = targets !== null && !targetsLoading;
+
+  // A dialog closed mid-preview must not resolve into a later selection.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts an in-flight request when the dialog unmounts
+  useEffect(() => {
+    const requests = previewRequests.current;
+    return () => {
+      requests.cancel();
+      actionSeqRef.current += 1;
+      conflictRequestRef.current?.abort();
+    };
+  }, []);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounces a network search against skills.sh
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a provider switch must hide the previous folders before paint
+  useLayoutEffect(() => {
+    const contextKey = `${environmentId}\u0000${instanceId ?? ""}`;
+    if (targetsContextRef.current === contextKey) return;
+    targetsContextRef.current = contextKey;
+    targetsRequestSeqRef.current += 1;
+    setTargetsRequestSeq(targetsRequestSeqRef.current);
+    setTargetsEntry(null);
+    setTargetsFailure(null);
+  }, [environmentId, instanceId]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the sidecar's local target folders
+  useEffect(() => {
+    if (instanceId === null) return;
+    const requestSeq = targetsRequestSeqRef.current;
+    const controller = new AbortController();
+    void fetchWorkbenchTargets({ environmentId, instanceId, signal: controller.signal })
+      .then((value) => {
+        if (controller.signal.aborted || targetsRequestSeqRef.current !== requestSeq) return;
+        setTargetsEntry({ environmentId, instanceId, requestSeq, value });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || targetsRequestSeqRef.current !== requestSeq) return;
+        setTargetsFailure({ environmentId, instanceId, requestSeq, message: describeError(error) });
+      });
+    return () => controller.abort();
+  }, [environmentId, instanceId]);
+
+  // A new target context or a new skill invalidates any conflict check that is
+  // still in flight; only the check started in this exact context may install.
+  // This must run during the commit, before any post-commit microtask can settle
+  // an older check against the context that is no longer on screen.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the action's identity is its frozen context and selected skill
+  useLayoutEffect(() => {
+    actionSeqRef.current += 1;
+    actionContextRef.current = {
+      environmentId,
+      instanceId,
+      cwd,
+      selectedSkillId: selected?.id ?? null,
+    };
+    conflictRequestRef.current?.abort();
+    conflictRequestRef.current = null;
+  }, [cwd, environmentId, instanceId, selected]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- searches skills.sh whenever the debounced query settles
+  useEffect(() => {
+    if (debouncedQuery.length < MIN_QUERY_LENGTH) return;
+    const controller = new AbortController();
+    void searchWorkbenchSkills({ query: debouncedQuery, limit: 20, signal: controller.signal })
+      .then((value) => {
+        if (!controller.signal.aborted) {
+          setSearchState({ query: debouncedQuery, kind: "ready", items: value.items });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          setSearchState({
+            query: debouncedQuery,
+            kind: "error",
+            message: describeError(error),
+          });
+        }
+      });
+    return () => controller.abort();
+  }, [debouncedQuery]);
+
+  const activeQuery = query.trim();
+  const searchSettled = searchState !== null && searchState.query === debouncedQuery;
+  const searchActive = activeQuery.length >= MIN_QUERY_LENGTH;
+  const searching = searchActive && (activeQuery !== debouncedQuery || !searchSettled);
+  const results =
+    searchActive && searchSettled && searchState?.kind === "ready" ? searchState.items : [];
+  const searchError =
+    searchActive && searchSettled && searchState?.kind === "error" ? searchState.message : null;
+
+  const magpie = targets?.magpie ?? null;
+  const canUseMagpie = magpie?.available === true && magpie.sharedMode !== true;
+  const targetMode: WorkbenchTargetMode = useMagpie && canUseMagpie ? "magpie" : "agent";
+  const targetDirectory =
+    targetMode === "magpie" && magpie?.libraryDir !== undefined
+      ? `${magpie.libraryDir}/skills`
+      : (targets?.agentSkillsDir ?? null);
+
+  const choose = async (item: WorkbenchSearchItem) => {
+    const token = previewRequests.current.begin();
+    setSelected(item);
+    setPreview(null);
+    setPreviewing(true);
+    setInstallError(null);
+    try {
+      const value = await previewWorkbenchSkill({
+        source: item.source,
+        skillId: item.skillId,
+        signal: token.signal,
+      });
+      if (!previewRequests.current.isCurrent(token.sequence)) return;
+      setPreview(value);
+    } catch (error) {
+      if (!previewRequests.current.isCurrent(token.sequence)) return;
+      setInstallError(describeError(error));
+    } finally {
+      if (previewRequests.current.isCurrent(token.sequence)) setPreviewing(false);
+    }
+  };
+
+  const runInstall = async (
+    payload: Readonly<SkillInstallPayload>,
+    resolution: "ask" | "reuse" | "overwrite",
+    seq: number,
+  ) => {
+    if (
+      actionSeqRef.current !== seq ||
+      !installPayloadMatchesContext(payload, actionContextRef.current)
+    ) {
+      setConflict(null);
+      setPendingInstall(null);
+      setInstallError(gt("当前智能体实例已切换，请重新选择 Skill 并安装。"));
+      return;
+    }
+    setBusy(true);
+    setInstallError(null);
+    try {
+      const result = await installWorkbenchSkill({
+        environmentId: payload.environmentId,
+        instanceId: payload.instanceId,
+        targetMode: payload.targetMode,
+        source: payload.source,
+        skillId: payload.skillId,
+        commitSha: payload.commitSha,
+        resolution,
+      });
+      setConflict(null);
+      setPendingInstall(null);
+      props.onInstalled(result);
+    } catch (error) {
+      if (error instanceof WorkbenchRequestError && error.code === "skill_conflict") {
+        const controller = new AbortController();
+        conflictRequestRef.current?.abort();
+        conflictRequestRef.current = controller;
+        const checked = await checkWorkbenchConflict({
+          environmentId: payload.environmentId,
+          instanceId: payload.instanceId,
+          targetMode: payload.targetMode,
+          source: payload.source,
+          skillId: payload.skillId,
+          commitSha: payload.commitSha,
+          signal: controller.signal,
+        }).catch(() => null);
+        if (conflictRequestRef.current === controller) conflictRequestRef.current = null;
+        if (
+          checked !== null &&
+          actionSeqRef.current === seq &&
+          installPayloadMatchesContext(payload, actionContextRef.current)
+        ) {
+          setConflict(checked);
+          setPendingInstall(payload);
+          return;
+        }
+      }
+      setInstallError(describeError(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startInstall = async () => {
+    if (instanceId === null || preview === null || selected === null || !targetsReady) return;
+    const payload = freezeInstallPayload({
+      environmentId,
+      instanceId,
+      driver: targets?.driver ?? null,
+      cwd,
+      source: preview.source,
+      skillId: selected.skillId,
+      name: preview.name,
+      commitSha: preview.commitSha,
+      targetMode,
+    });
+    const seq = actionSeqRef.current;
+    const controller = new AbortController();
+    conflictRequestRef.current?.abort();
+    conflictRequestRef.current = controller;
+    setPendingInstall(payload);
+    setBusy(true);
+    setInstallError(null);
+    try {
+      const checked = await checkWorkbenchConflict({
+        environmentId: payload.environmentId,
+        instanceId: payload.instanceId,
+        targetMode: payload.targetMode,
+        source: payload.source,
+        skillId: payload.skillId,
+        commitSha: payload.commitSha,
+        signal: controller.signal,
+      });
+      if (conflictRequestRef.current === controller) conflictRequestRef.current = null;
+      // The dialog may have moved to another instance, folder, or skill while
+      // this check was in flight; its answer no longer belongs to the screen.
+      if (actionSeqRef.current !== seq) return;
+      if (!installPayloadMatchesContext(payload, actionContextRef.current)) return;
+      if (checked.conflict) {
+        setConflict(checked);
+        return;
+      }
+      await runInstall(payload, "ask", seq);
+    } catch (error) {
+      if (actionSeqRef.current !== seq) return;
+      setInstallError(describeError(error));
+    } finally {
+      if (conflictRequestRef.current === controller) conflictRequestRef.current = null;
+      setBusy(false);
+    }
+  };
+
+  const handleConflictChoice = (choice: SkillConflictChoice) => {
+    if (choice === "cancel" || pendingInstall === null) {
+      setConflict(null);
+      setPendingInstall(null);
+      return;
+    }
+    void runInstall(pendingInstall, choice, actionSeqRef.current);
+  };
+
+  // A confirmation opened for one agent must never execute against another.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the active provider instance is external state
+  useEffect(() => {
+    if (pendingInstall === null) return;
+    if (
+      pendingInstall.environmentId === environmentId &&
+      pendingInstall.instanceId === instanceId &&
+      pendingInstall.cwd === cwd
+    ) {
+      return;
+    }
+    // oxlint-disable-next-line react/set-state-in-effect -- a new active instance invalidates the open confirmation
+    setConflict(null);
+    setPendingInstall(null);
+    setInstallError(gt("当前智能体实例已切换，请重新选择 Skill 并安装。"));
+  }, [cwd, environmentId, instanceId, pendingInstall, gt]);
+
+  return (
+    <>
+      <Dialog
+        open
+        onOpenChange={(open) => {
+          if (!open && !busy) props.onClose();
+        }}
+      >
+        <DialogPopup className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{gt("从 skills.sh 搜索并安装 Skill")}</DialogTitle>
+            <DialogDescription>
+              {gt("只在这台机器生效。安装完成后会刷新当前智能体的技能清单，再插入 Skill 芯片。")}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <Input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder={gt("搜索 skills.sh 上的 Skill，例如 pdf、release-notes")}
+              autoFocus
+            />
+
+            <div className="space-y-1.5 rounded-lg border border-border bg-muted/40 p-3 text-xs leading-relaxed">
+              <p className="flex items-center gap-2">
+                <span className="text-muted-foreground">{gt("安装到")}</span>
+                <span className="truncate font-mono text-foreground">
+                  {instanceId === null
+                    ? gt("当前没有可用的本机智能体")
+                    : (targetDirectory ?? gt("正在读取…"))}
+                </span>
+              </p>
+              {targetsError === null ? null : <p className="text-destructive">{targetsError}</p>}
+              {magpie?.available === true ? (
+                <label className="flex items-center justify-between gap-3 pt-1">
+                  <span className="flex min-w-0 flex-col">
+                    <span className="text-foreground">{gt("安装到 Magpie Skill 资源库")}</span>
+                    <span className="text-muted-foreground">
+                      {magpie.sharedMode === true
+                        ? gt(
+                            "Magpie 正在使用共享目录模式，所有智能体共用一份 Skill，因此这里禁用。",
+                          )
+                        : gt("只分发给当前智能体（{agent}）。", {
+                            agent: magpie.agentId ?? "unknown",
+                          })}
+                    </span>
+                  </span>
+                  <Switch
+                    checked={useMagpie && canUseMagpie}
+                    disabled={!canUseMagpie}
+                    onCheckedChange={(checked) => setUseMagpie(checked)}
+                    aria-label={gt("安装到 Magpie Skill 资源库")}
+                  />
+                </label>
+              ) : null}
+            </div>
+
+            <div className="max-h-72 min-h-24 overflow-y-auto rounded-lg border border-border">
+              {searching ? (
+                <div className="flex items-center gap-2 p-4 text-sm text-muted-foreground">
+                  <Spinner size="sm" aria-hidden="true" />
+                  {gt("正在搜索 skills.sh…")}
+                </div>
+              ) : searchError !== null ? (
+                <p className="p-4 text-sm text-destructive">{searchError}</p>
+              ) : !searchActive ? (
+                <p className="p-4 text-sm text-muted-foreground">
+                  {gt("输入至少 {count} 个字符开始搜索。", { count: MIN_QUERY_LENGTH })}
+                </p>
+              ) : results.length === 0 ? (
+                <p className="p-4 text-sm text-muted-foreground">{gt("没有匹配的 Skill。")}</p>
+              ) : (
+                <ul className="divide-y divide-border">
+                  {results.map((item) => (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-accent ${
+                          selected?.id === item.id ? "bg-accent" : ""
+                        }`}
+                        onClick={() => void choose(item)}
+                      >
+                        <span className="min-w-0">
+                          <span className="block truncate text-sm font-medium">{item.name}</span>
+                          <span className="block truncate text-xs text-muted-foreground">
+                            {item.source}
+                          </span>
+                        </span>
+                        <span className="shrink-0 text-xs text-muted-foreground">
+                          {gt("{count} 次安装", { count: item.installs.toLocaleString() })}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {selected === null ? null : (
+              <div className="space-y-2 rounded-lg border border-border p-3">
+                {previewing ? (
+                  <p className="flex items-center gap-2 text-sm text-muted-foreground">
+                    <Spinner size="sm" aria-hidden="true" />
+                    {gt("正在读取 SKILL.md…")}
+                  </p>
+                ) : preview === null ? null : (
+                  <>
+                    <div className="flex items-center justify-between gap-3">
+                      <p className="text-sm font-medium">{preview.name}</p>
+                      <span className="shrink-0 font-mono text-2xs text-muted-foreground">
+                        {preview.commitSha.slice(0, 8)}
+                      </span>
+                    </div>
+                    {preview.description.length === 0 ? null : (
+                      <p className="text-xs text-muted-foreground">{preview.description}</p>
+                    )}
+                    {preview.contentPreview.length === 0 ? null : (
+                      <p className="line-clamp-4 text-xs leading-relaxed text-secondary-label">
+                        {preview.contentPreview}
+                      </p>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
+            {installError === null ? null : (
+              <p className="text-sm text-destructive">{installError}</p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="ghost" size="sm" disabled={busy} onClick={props.onClose}>
+              {gt("关闭")}
+            </Button>
+            <Button
+              size="sm"
+              disabled={
+                busy || previewing || preview === null || instanceId === null || !targetsReady
+              }
+              onClick={() => void startInstall()}
+            >
+              {busy ? (
+                <Spinner size="sm" aria-hidden="true" />
+              ) : (
+                <DownloadIcon className="size-4" />
+              )}
+              {gt("安装")}
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
+      {conflict === null ? null : (
+        <SkillConflictDialog
+          conflict={conflict}
+          targetMode={pendingInstall?.targetMode ?? targetMode}
+          busy={busy}
+          onChoose={handleConflictChoice}
+        />
+      )}
+    </>
+  );
+}

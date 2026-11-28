@@ -56,6 +56,8 @@ import {
   searchSlashCommandItems,
   slashCommandItemsForPromptPosition,
 } from "./composerSlashCommandSearch";
+import { useWorkbenchLocalEnvironment } from "../../custom/skill-search/useSkillSearchInstall";
+import { NO_PROVIDER_MODEL_SELECTION } from "../../providerInstances";
 
 const COMPOSER_PULL_REQUEST_LIST_LIMIT = 99;
 const COMPOSER_PULL_REQUEST_RESULT_LIMIT = 12;
@@ -77,6 +79,7 @@ export function useComposerMenuItems({
   freshSessionAvailable,
   compactSlashCommandAvailable,
   selectedProvider,
+  selectedInstanceId,
   selectedProviderSkills,
   selectedProviderSlashCommands,
   showSkillsInSlashMenu,
@@ -97,6 +100,7 @@ export function useComposerMenuItems({
   readonly freshSessionAvailable: boolean;
   readonly compactSlashCommandAvailable: boolean;
   readonly selectedProvider: ProviderDriverKind;
+  readonly selectedInstanceId: ProviderInstanceId | null;
   readonly selectedProviderSkills: ServerProvider["skills"];
   readonly selectedProviderSlashCommands: ServerProvider["slashCommands"];
   readonly showSkillsInSlashMenu: boolean;
@@ -109,6 +113,14 @@ export function useComposerMenuItems({
 }) {
   const gt = useGT();
   const messages = useMessages();
+  // Re-probe when the `$` menu opens: the sidecar can start or stop after the
+  // composer mounted, and fetchWorkbenchHealth keeps its own short TTL.
+  const workbenchLocal = useWorkbenchLocalEnvironment(
+    environmentId,
+    composerTrigger?.kind === "skill",
+  );
+  const hasRealInstance =
+    selectedInstanceId !== null && selectedInstanceId !== NO_PROVIDER_MODEL_SELECTION.instanceId;
   // Thread mentions rank by recency as of when the composer mounted.
   const [now] = useState(() => Date.now());
   const composerTriggerKind = composerTrigger?.kind ?? null;
@@ -332,17 +344,33 @@ export function useComposerMenuItems({
       return searchSlashCommandItems(slashCommandItems, query);
     }
     if (composerTrigger.kind === "skill") {
-      return searchProviderSkills(selectedProviderSkills, composerTrigger.query).map((skill) => ({
-        id: `skill:${selectedProvider}:${skill.name}`,
-        type: "skill" as const,
-        provider: selectedProvider,
-        skill,
-        label: formatProviderSkillDisplayName(skill),
-        description:
-          skill.shortDescription ??
-          skill.description ??
-          (skill.scope ? gt("{scope} skill", { scope: skill.scope }) : gt("Run provider skill")),
-      }));
+      const skillItems = searchProviderSkills(selectedProviderSkills, composerTrigger.query).map(
+        (skill) => ({
+          id: `skill:${selectedProvider}:${skill.name}`,
+          type: "skill" as const,
+          provider: selectedProvider,
+          skill,
+          label: formatProviderSkillDisplayName(skill),
+          description:
+            skill.shortDescription ??
+            skill.description ??
+            (skill.scope ? gt("{scope} skill", { scope: skill.scope }) : gt("Run provider skill")),
+        }),
+      );
+      // Pinned above the local matches, and still there when none match: this is
+      // the only way to get a skill that is not installed yet.
+      const pinned =
+        workbenchLocal && hasRealInstance
+          ? [
+              {
+                id: "skill-search",
+                type: "skill-search" as const,
+                label: gt("搜索并安装 Skill"),
+                description: gt("从 skills.sh 搜索并安装到这台机器"),
+              },
+            ]
+          : [];
+      return [...pinned, ...skillItems];
     }
     if (
       composerTrigger.kind === "pull-request" &&

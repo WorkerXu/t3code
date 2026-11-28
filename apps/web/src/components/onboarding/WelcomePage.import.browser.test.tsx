@@ -630,6 +630,26 @@ it("keeps the project controls when a later scan fails", async () => {
   expect(button("Retry").disabled).toBe(false);
 });
 
+it("never lists Pi as an agent or an import source in this build", async () => {
+  using _now = setup();
+  const piProvider: ServerProvider = {
+    ...readyClaude,
+    instanceId: ProviderInstanceId.make("pi"),
+    driver: ProviderDriverKind.make("pi"),
+  };
+  state.providers = Atom.make<ReadonlyArray<ServerProvider>>([readyClaude, piProvider]).pipe(
+    Atom.keepAlive,
+  );
+  appAtomRegistry.set(candidatesAtom(), [candidate("/projects/first", { sources: ["pi"] })]);
+
+  await using _screen = await mountWelcome();
+
+  await vi.waitFor(() => expect(pageText()).toContain("Claude Code"));
+  expect(document.querySelector('[aria-label="Pi"]')).toBeNull();
+  expect(pageText()).not.toContain("Pi agent");
+  expect(pageText()).not.toMatch(/\bPi\b/u);
+});
+
 it("keeps saved picks when Start comes before the project list loads", async () => {
   using _now = setup();
   const saved = JSON.stringify({ knownKeys: ["a"], keys: ["a"], optedOut: false });

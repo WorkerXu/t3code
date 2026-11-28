@@ -3,6 +3,7 @@ import { msg } from "gt-react";
 import { m, type MessageResolver } from "../../i18n/messages";
 import { collectInlineContextIds } from "../../lib/composerContextReferences";
 import type { ComposerThreadDraftState } from "../../composerDraftStore";
+import { isAllowedProviderDriver } from "../../custom/providers/allowedProviders";
 
 /** Compare immutable user content without copying image bytes or upload metadata. */
 export function composerDraftContentChanged(
@@ -95,6 +96,48 @@ export function multipleModelSendBlock(input: {
     return "needs-new-git-thread";
   }
   return null;
+}
+
+/**
+ * The final gate for a single-model send. Multi-model sends check every target;
+ * the normal path must reject a driver this build does not ship too.
+ */
+export function disallowedProviderSendBlock(
+  driver: string | null | undefined,
+  resolve: MessageResolver = m,
+): string | null {
+  return isAllowedProviderDriver(driver)
+    ? null
+    : resolve(msg("The selected provider is not available in this build."));
+}
+
+/**
+ * The same final provider gate for a side chat that carries an initial
+ * message. `/side` and `/btw` run before the single-model check, so without
+ * this a disallowed driver could still fork a thread and send a turn. An empty
+ * side chat only forks and keeps its provider pick on the draft.
+ */
+export function sideChatProviderBlock(
+  input: {
+    readonly driver: string | null | undefined;
+    readonly sendsInitialMessage: boolean;
+  },
+  resolve: MessageResolver = m,
+): string | null {
+  if (!input.sendsInitialMessage) return null;
+  return disallowedProviderSendBlock(input.driver, resolve);
+}
+
+/**
+ * An answer to an open question is settled before the provider and side-chat
+ * gates: it resumes the pending request instead of starting a turn.
+ */
+export function isPendingQuestionAnswer(input: {
+  readonly answeringPendingUserInput: boolean;
+  readonly startsSideChat: boolean;
+  readonly directAnnotation: boolean;
+}): boolean {
+  return input.answeringPendingUserInput && !input.startsSideChat && !input.directAnnotation;
 }
 
 /** Why a message sent over pending approvals did not go out, or null to stop quietly. */
