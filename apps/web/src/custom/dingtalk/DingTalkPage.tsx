@@ -1,6 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench page */
 import { useAtomValue } from "@effect/atom-react";
-import { ProviderInstanceId, type EnvironmentId, type ProjectId } from "@t3tools/contracts";
+import {
+  ProviderInstanceId,
+  type EnvironmentId,
+  type ModelSelection,
+  type ProjectId,
+  type ThreadId,
+} from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { Link } from "@tanstack/react-router";
 import {
@@ -29,12 +35,19 @@ import {
 } from "react";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
+import { useEnvironmentSettings } from "../../hooks/useSettings";
+import { ProviderModelPicker } from "../../components/chat/ProviderModelPicker";
+import { TraitsPicker } from "../../components/chat/TraitsPicker";
 import { Button } from "../../components/ui/button";
 import { SidebarInset } from "../../components/ui/sidebar";
 import { Spinner } from "../../components/ui/spinner";
 import { newMessageId, newThreadId } from "../../lib/utils";
+import { getCustomModelOptionsByInstance, selectsPlanAgent } from "../../modelSelection";
+import { providerInstanceEntriesFor } from "../../providerInstances";
 import { useProjects } from "../../state/entities";
+import { useEnvironmentProviders } from "../../state/environments";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import {
@@ -71,6 +84,50 @@ const PENDING_POLL_MAX_ATTEMPTS = 30;
 const BACKGROUND_REFRESH_MS = 15_000;
 const TOP_LOAD_THRESHOLD_PX = 80;
 const GROUP_WINDOW_MS = 5 * 60_000;
+const MAX_TEMP_INSTRUCTIONS_LENGTH = 2_000;
+const DIRECT_PROJECT_STORAGE_KEY = "t3.dingtalk.directProjectId";
+const DIRECT_MODEL_STORAGE_KEY = "t3.dingtalk.directModelSelection";
+
+function readStoredString(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredString(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function readStoredModelSelection(): ModelSelection | null {
+  const raw = readStoredString(DIRECT_MODEL_STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ModelSelection>;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof parsed.instanceId === "string" &&
+      parsed.instanceId.trim() &&
+      typeof parsed.model === "string" &&
+      parsed.model.trim()
+    ) {
+      return createModelSelection(
+        ProviderInstanceId.make(parsed.instanceId),
+        parsed.model,
+        Array.isArray(parsed.options) ? parsed.options : undefined,
+      );
+    }
+  } catch {
+    // Ignore invalid JSON.
+  }
+  return null;
+}
 
 const AVATAR_PALETTES = [
   "bg-primary/15 text-primary",
@@ -279,9 +336,17 @@ export function DingTalkPage() {
 
   // Dispatch modal
   const [dispatchMessage, setDispatchMessage] = useState<DingTalkMessageData | null>(null);
+  const [dispatchMode, setDispatchMode] = useState<"agent" | "direct">("agent");
   const [scoreResult, setScoreResult] = useState<DingTalkScoreResultData | null>(null);
   const [scoring, setScoring] = useState(false);
   const [selectedAgents, setSelectedAgents] = useState<readonly string[]>([]);
+  const [agentExtraInstructions, setAgentExtraInstructions] = useState("");
+  const [directProjectId, setDirectProjectId] = useState("");
+  const [directReplyScope, setDirectReplyScope] = useState<"group" | "direct">("group");
+  const [directInstructions, setDirectInstructions] = useState("");
+  const [directModelSelection, setDirectModelSelection] = useState<ModelSelection | null>(() =>
+    readStoredModelSelection(),
+  );
   const [dispatching, setDispatching] = useState(false);
 
   // Reply composer & @mentions
@@ -296,6 +361,7 @@ export function DingTalkPage() {
   const activeConvRef = useRef<{ conversationId: string; lastMessageAt: number } | null>(null);
   const conversationEpochRef = useRef(0);
   const searchEpochRef = useRef(0);
+  const scoreEpochRef = useRef(0);
   const convPollTimerRef = useRef<number | null>(null);
   const msgPollTimerRef = useRef<number | null>(null);
   const sseConvTimerRef = useRef<number | null>(null);
@@ -322,6 +388,54 @@ export function DingTalkPage() {
   );
 
   const localProjects = allProjects.filter((project) => project.environmentId === envId);
+  const envSettings = useEnvironmentSettings((envId ?? null) as EnvironmentId | null);
+  const providersByEnvironment = useEnvironmentProviders();
+  const envProviders =
+    (envId ? providersByEnvironment.get(envId as EnvironmentId) : undefined) ??
+    EMPTY_SERVER_PROVIDERS;
+  const selectedDirectProject =
+    localProjects.find((project) => project.id === directProjectId) ?? localProjects[0] ?? null;
+  const directInstanceEntries = providerInstanceEntriesFor(
+    envProviders,
+    envSettings,
+    selectedDirectProject?.id ?? null,
+  );
+  const defaultDirectModelSelection: ModelSelection | null = (() => {
+    const enabledEntries = directInstanceEntries.filter((entry) => entry.enabled);
+    const candidates: (ModelSelection | null | undefined)[] = [
+      selectedDirectProject?.defaultModelSelection,
+      envSettings.defaultModelSelection,
+    ];
+    for (const candidate of candidates) {
+      if (candidate && enabledEntries.some((entry) => entry.instanceId === candidate.instanceId)) {
+        return candidate;
+      }
+    }
+    const first = enabledEntries[0] ?? directInstanceEntries[0];
+    const firstModel = first?.models[0]?.slug;
+    return first && firstModel ? createModelSelection(first.instanceId, firstModel) : null;
+  })();
+  const activeDirectModelSelection: ModelSelection | null =
+    directModelSelection &&
+    directInstanceEntries.some(
+      (entry) => entry.instanceId === directModelSelection.instanceId && entry.enabled,
+    )
+      ? directModelSelection
+      : defaultDirectModelSelection;
+  const activeDirectInstanceId =
+    activeDirectModelSelection?.instanceId ??
+    directInstanceEntries[0]?.instanceId ??
+    ("" as ProviderInstanceId);
+  const activeDirectModel = activeDirectModelSelection?.model ?? "";
+  const activeDirectEntry = directInstanceEntries.find(
+    (entry) => entry.instanceId === activeDirectInstanceId,
+  );
+  const directModelOptionsByInstance = getCustomModelOptionsByInstance(
+    envSettings,
+    envProviders,
+    activeDirectInstanceId,
+    activeDirectModel,
+  );
 
   const loadConversations = useStableCallback(async (targetEnvId: string): Promise<void> => {
     const runAttempt = async (attempt: number): Promise<void> => {
@@ -797,23 +911,46 @@ export function DingTalkPage() {
 
   const handleOpenDispatch = async (msg: DingTalkMessageData) => {
     if (!envId) return;
+    scoreEpochRef.current += 1;
+    const epoch = scoreEpochRef.current;
     setDispatchMessage(msg);
+    setDispatchMode("agent");
     setScoreResult(null);
     setSelectedAgents([]);
+    setAgentExtraInstructions("");
+    setDirectInstructions("");
+    setDirectReplyScope(selectedConversation?.singleChat ? "direct" : "group");
+    const savedProjectId = readStoredString(DIRECT_PROJECT_STORAGE_KEY);
+    const resolvedProjectId =
+      (savedProjectId && localProjects.some((p) => p.id === savedProjectId)
+        ? savedProjectId
+        : null) ??
+      (directProjectId && localProjects.some((p) => p.id === directProjectId)
+        ? directProjectId
+        : null) ??
+      localProjects[0]?.id ??
+      "";
+    setDirectProjectId(resolvedProjectId);
     setScoring(true);
     try {
       const res = await scoreDingTalkDispatch(envId, msg.conversationId, msg.messageId);
+      if (scoreEpochRef.current !== epoch) return;
       setScoreResult(res);
       if (res.suggestedAgentId) {
         setSelectedAgents([res.suggestedAgentId]);
+      } else if (res.candidates.length === 0) {
+        setDispatchMode("direct");
       }
     } catch (error) {
+      if (scoreEpochRef.current !== epoch) return;
       setNotice({
         tone: "error",
         text: error instanceof WorkbenchApiError ? error.message : "评分失败，请手动勾选智能体。",
       });
     }
-    setScoring(false);
+    if (scoreEpochRef.current === epoch) {
+      setScoring(false);
+    }
   };
 
   const toggleAgentSelection = (agentId: string) => {
@@ -823,16 +960,57 @@ export function DingTalkPage() {
   };
 
   const handleConfirmDispatch = async () => {
-    if (!envId || !dispatchMessage || selectedAgents.length === 0) return;
+    if (!envId || !dispatchMessage) return;
+    const isDirect = dispatchMode === "direct";
+    if (isDirect) {
+      if (!selectedDirectProject) {
+        setNotice({ tone: "error", text: "请先选择工作项目。" });
+        return;
+      }
+      if (directInstructions.trim().length > MAX_TEMP_INSTRUCTIONS_LENGTH) {
+        setNotice({
+          tone: "error",
+          text: `临时指令不能超过 ${MAX_TEMP_INSTRUCTIONS_LENGTH} 字。`,
+        });
+        return;
+      }
+    } else {
+      if (selectedAgents.length === 0) return;
+      if (agentExtraInstructions.trim().length > MAX_TEMP_INSTRUCTIONS_LENGTH) {
+        setNotice({
+          tone: "error",
+          text: `临时补充指令不能超过 ${MAX_TEMP_INSTRUCTIONS_LENGTH} 字。`,
+        });
+        return;
+      }
+    }
     setDispatching(true);
     setNotice(null);
     try {
-      const prepared = await prepareDingTalkDispatch(
-        envId,
-        dispatchMessage.conversationId,
-        dispatchMessage.messageId,
-        selectedAgents,
-      );
+      const prepared = isDirect
+        ? await prepareDingTalkDispatch(
+            envId,
+            dispatchMessage.conversationId,
+            dispatchMessage.messageId,
+            [],
+            {
+              directDispatch: {
+                projectId: selectedDirectProject!.id,
+                projectName: selectedDirectProject!.title,
+                instructions: directInstructions.trim() || null,
+                replyScope: selectedConversation?.singleChat ? "direct" : directReplyScope,
+              },
+            },
+          )
+        : await prepareDingTalkDispatch(
+            envId,
+            dispatchMessage.conversationId,
+            dispatchMessage.messageId,
+            selectedAgents,
+            {
+              extraInstructions: agentExtraInstructions.trim() || null,
+            },
+          );
       const startedNames: string[] = [];
       const errors: string[] = [];
       for (const item of prepared.items) {
@@ -840,63 +1018,79 @@ export function DingTalkPage() {
           errors.push(`${item.name}：${item.error ?? "配置不完整"}`);
           continue;
         }
-        const threadId = newThreadId();
-        const messageId = newMessageId();
-        const createdAt = new Date().toISOString();
-        const modelSelection = createModelSelection(
-          ProviderInstanceId.make("codex"),
-          item.model || "gpt-5.4",
-          item.reasoningEffort
-            ? [{ id: "reasoningEffort", value: item.reasoningEffort }]
-            : undefined,
-        );
-        const turnResult = await startThreadTurn({
-          environmentId: envId as EnvironmentId,
-          input: {
-            threadId,
-            message: {
-              messageId,
-              role: "user",
-              text: item.prompt,
-              attachments: [],
-            },
-            modelSelection,
-            titleSeed: item.title,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            bootstrap: {
-              createThread: {
-                projectId: item.projectId as ProjectId,
-                title: item.title,
-                modelSelection,
-                runtimeMode: "full-access",
-                interactionMode: "default",
-                branch: null,
-                worktreePath: null,
-                createdAt,
+        try {
+          const threadId = item.threadId ? (item.threadId as ThreadId) : newThreadId();
+          const messageId = newMessageId();
+          const createdAt = new Date().toISOString();
+          const modelSelection = isDirect
+            ? (activeDirectModelSelection ??
+              createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.4"))
+            : createModelSelection(
+                ProviderInstanceId.make("codex"),
+                item.model || "gpt-5.4",
+                item.reasoningEffort
+                  ? [{ id: "reasoningEffort", value: item.reasoningEffort }]
+                  : undefined,
+              );
+          const turnResult = await startThreadTurn({
+            environmentId: envId as EnvironmentId,
+            input: {
+              threadId,
+              message: {
+                messageId,
+                role: "user",
+                text: item.prompt,
+                attachments: [],
               },
+              modelSelection,
+              titleSeed: item.title,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              bootstrap: {
+                createThread: {
+                  projectId: item.projectId as ProjectId,
+                  title: item.title,
+                  modelSelection,
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  branch: null,
+                  worktreePath: null,
+                  createdAt,
+                },
+              },
+              createdAt,
             },
-            createdAt,
-          },
-        });
-        if (turnResult._tag === "Failure") {
-          errors.push(`${item.name}：创建 T3 会话失败`);
-          continue;
-        }
-        const track = await trackDingTalkDispatch(envId, {
-          conversationId: dispatchMessage.conversationId,
-          messageId: dispatchMessage.messageId,
-          agentId: item.agentId,
-          threadId,
-        });
-        startedNames.push(item.name);
-        if (!track.cardSent && track.error) {
-          errors.push(`${item.name}：${track.error}`);
+          });
+          if (turnResult._tag === "Failure") {
+            errors.push(`${item.name}：创建 T3 会话失败`);
+            continue;
+          }
+          startedNames.push(item.name);
+          try {
+            const track = await trackDingTalkDispatch(envId, {
+              conversationId: dispatchMessage.conversationId,
+              messageId: dispatchMessage.messageId,
+              agentId: item.agentId,
+              threadId,
+              ...(item.replyScope ? { replyScope: item.replyScope } : {}),
+              ...(item.projectName ? { projectName: item.projectName } : {}),
+              agentName: item.name,
+            });
+            if (!track.cardSent && track.error) {
+              errors.push(`${item.name}：${track.error}`);
+            }
+          } catch {
+            // Sidecar pre-registered the threadId on prepare() and will still track & reply to DingTalk.
+          }
+        } catch (error) {
+          errors.push(
+            `${item.name}：${error instanceof WorkbenchApiError ? error.message : "派发失败"}`,
+          );
         }
       }
       setDispatchMessage(null);
       if (selectedId) {
-        void loadMessages(envId, selectedId, { epoch: conversationEpochRef.current });
+        void loadMessages(envId, selectedId, { epoch: conversationEpochRef.current, silent: true });
       }
       if (errors.length > 0 && startedNames.length === 0) {
         setNotice({ tone: "error", text: errors.join("；") });
@@ -2032,78 +2226,264 @@ export function DingTalkPage() {
         {/* Manual dispatch modal */}
         {dispatchMessage ? (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-xs">
-            <div className="flex max-h-[80vh] w-full max-w-lg flex-col rounded-xl border border-border bg-card shadow-lg">
+            <div className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-xl border border-border bg-card shadow-lg">
               <div className="flex items-center justify-between border-b border-border px-4 py-3">
-                <h2 className="text-sm font-semibold">手动派发给智能体</h2>
+                <h2 className="text-sm font-semibold">手动派发处理</h2>
                 <Button size="xs" variant="ghost" onClick={() => setDispatchMessage(null)}>
                   <XIcon className="size-4" />
                 </Button>
               </div>
               <div className="flex-1 space-y-3 overflow-y-auto p-4">
-                <div className="rounded-lg border border-warning/40 bg-warning/10 p-2.5 text-xs text-warning">
-                  安全提示：派发会为所选智能体创建全权限 Codex
-                  会话（可读写对应项目并执行命令）。外部钉钉消息可能包含提示注入，请先确认消息可信再派发。
+                <div className="inline-flex w-full rounded-lg border border-border bg-muted/40 p-0.5 text-xs">
+                  <button
+                    type="button"
+                    className={`flex-1 rounded-md px-3 py-1.5 font-medium transition-colors ${
+                      dispatchMode === "agent"
+                        ? "bg-card text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                    onClick={() => setDispatchMode("agent")}
+                  >
+                    使用智能体
+                  </button>
+                  <button
+                    type="button"
+                    className={`flex-1 rounded-md px-3 py-1.5 font-medium transition-colors ${
+                      dispatchMode === "direct"
+                        ? "bg-card text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                    onClick={() => setDispatchMode("direct")}
+                  >
+                    直接派发
+                  </button>
                 </div>
+
+                <div className="rounded-lg border border-warning/40 bg-warning/10 p-2.5 text-xs text-warning">
+                  安全提示：派发会创建全权限会话（可读写对应项目并执行命令），结果统一回传至钉钉。外部钉钉消息可能包含提示注入，请先确认消息可信再派发。
+                </div>
+
                 <div className="rounded-lg border border-border bg-background p-2.5 text-xs text-muted-foreground">
                   <div className="font-medium text-foreground">{dispatchMessage.senderName}</div>
-                  <div className="mt-1 line-clamp-3">{dispatchMessage.text}</div>
+                  <div className="mt-1 line-clamp-3">{dispatchMessage.text || "[非文本消息]"}</div>
                 </div>
-                {scoring ? (
-                  <div className="text-xs text-muted-foreground">
-                    正在使用 Gemini 评估匹配智能体…
-                  </div>
-                ) : !scoreResult || scoreResult.candidates.length === 0 ? (
-                  <div className="text-xs text-muted-foreground">
-                    暂无已启用的智能体，请先在「智能体配置」中启用并绑定项目。
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {scoreResult.failed ? (
-                      <div className="rounded-lg border border-border bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
-                        {describeScoreError(scoreResult.errorCode)}
+
+                {dispatchMode === "agent" ? (
+                  <>
+                    {scoring ? (
+                      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <Spinner size="xs" aria-hidden="true" />
+                        <span>正在使用 Gemini 评估匹配智能体…</span>
                       </div>
-                    ) : null}
-                    {scoreResult.candidates.map((candidate) => {
-                      const isSuggested = scoreResult.suggestedAgentId === candidate.agentId;
-                      return (
-                        <label
-                          key={candidate.agentId}
-                          className="flex items-start gap-2.5 rounded-lg border border-border bg-background p-2.5 text-xs"
-                        >
-                          <input
-                            type="checkbox"
-                            className="mt-0.5"
-                            disabled={!candidate.ready}
-                            checked={selectedAgents.includes(candidate.agentId)}
-                            onChange={() => toggleAgentSelection(candidate.agentId)}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="flex items-center gap-1.5 font-medium text-foreground">
-                                {candidate.name}
-                                {isSuggested ? (
-                                  <span className="rounded bg-primary/12 px-1.5 py-0 text-2xs font-medium leading-4 text-primary">
-                                    推荐
-                                  </span>
-                                ) : null}
-                              </span>
-                              {candidate.score !== null ? (
-                                <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-2xs font-medium text-primary">
-                                  匹配度 {Math.round(candidate.score * 100)}%
-                                </span>
-                              ) : null}
-                            </div>
-                            <div className="text-muted-foreground">{candidate.description}</div>
-                            {candidate.reason ? (
-                              <div className="mt-0.5 text-foreground/75">{candidate.reason}</div>
-                            ) : null}
-                            {!candidate.ready ? (
-                              <div className="text-destructive">未绑定工作项目，无法派发</div>
-                            ) : null}
+                    ) : !scoreResult || scoreResult.candidates.length === 0 ? (
+                      <div className="rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
+                        暂无已启用的智能体，可在「智能体配置」中启用，或直接切换上方「直接派发」。
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {scoreResult.failed ? (
+                          <div className="rounded-lg border border-border bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
+                            {describeScoreError(scoreResult.errorCode)}
                           </div>
+                        ) : null}
+                        {scoreResult.candidates.map((candidate) => {
+                          const isSuggested = scoreResult.suggestedAgentId === candidate.agentId;
+                          return (
+                            <label
+                              key={candidate.agentId}
+                              className="flex items-start gap-2.5 rounded-lg border border-border bg-background p-2.5 text-xs"
+                            >
+                              <input
+                                type="checkbox"
+                                className="mt-0.5"
+                                disabled={!candidate.ready}
+                                checked={selectedAgents.includes(candidate.agentId)}
+                                onChange={() => toggleAgentSelection(candidate.agentId)}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="flex items-center gap-1.5 font-medium text-foreground">
+                                    {candidate.name}
+                                    {isSuggested ? (
+                                      <span className="rounded bg-primary/12 px-1.5 py-0 text-2xs font-medium leading-4 text-primary">
+                                        推荐
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                  {candidate.score !== null ? (
+                                    <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-2xs font-medium text-primary">
+                                      匹配度 {Math.round(candidate.score * 100)}%
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <div className="text-muted-foreground">{candidate.description}</div>
+                                {candidate.reason ? (
+                                  <div className="mt-0.5 text-foreground/75">
+                                    {candidate.reason}
+                                  </div>
+                                ) : null}
+                                {!candidate.ready ? (
+                                  <div className="text-destructive">未绑定工作项目，无法派发</div>
+                                ) : null}
+                              </div>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <label
+                          htmlFor="agent-extra-instructions"
+                          className="font-medium text-foreground"
+                        >
+                          临时补充指令（可选）
                         </label>
-                      );
-                    })}
+                        <span className="text-muted-foreground">
+                          {agentExtraInstructions.trim().length}/{MAX_TEMP_INSTRUCTIONS_LENGTH}
+                        </span>
+                      </div>
+                      <textarea
+                        id="agent-extra-instructions"
+                        rows={3}
+                        maxLength={MAX_TEMP_INSTRUCTIONS_LENGTH}
+                        value={agentExtraInstructions}
+                        onChange={(event) => setAgentExtraInstructions(event.target.value)}
+                        placeholder="例如：重点排查锁库存逻辑，先给结论不要改代码（会发送给所有勾选的智能体）"
+                        className="w-full resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-xs leading-5 text-foreground outline-none focus:border-primary/50"
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <div className="space-y-3 text-xs">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="direct-project-select"
+                        className="font-medium text-foreground"
+                      >
+                        工作项目
+                      </label>
+                      {localProjects.length === 0 ? (
+                        <div className="rounded-lg border border-border bg-muted/40 px-2.5 py-2 text-muted-foreground">
+                          当前本机环境暂无已登记项目，请先在左侧添加项目。
+                        </div>
+                      ) : (
+                        <select
+                          id="direct-project-select"
+                          value={selectedDirectProject?.id ?? ""}
+                          onChange={(event) => {
+                            const nextId = event.target.value;
+                            setDirectProjectId(nextId);
+                            if (nextId) writeStoredString(DIRECT_PROJECT_STORAGE_KEY, nextId);
+                          }}
+                          className="w-full rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-primary/50"
+                        >
+                          {localProjects.map((project) => (
+                            <option key={project.id} value={project.id}>
+                              {project.title}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="font-medium text-foreground">模型与推理强度</div>
+                      {directInstanceEntries.length > 0 && envId ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <ProviderModelPicker
+                            environmentId={envId as EnvironmentId}
+                            disabled={dispatching}
+                            activeInstanceId={activeDirectInstanceId}
+                            model={activeDirectModel}
+                            lockedProvider={null}
+                            instanceEntries={directInstanceEntries}
+                            modelOptionsByInstance={directModelOptionsByInstance}
+                            isComposerOwned={false}
+                            onInstanceModelChange={(instanceId, model) => {
+                              const next = createModelSelection(instanceId, model);
+                              setDirectModelSelection(next);
+                              writeStoredString(DIRECT_MODEL_STORAGE_KEY, JSON.stringify(next));
+                            }}
+                          />
+                          {activeDirectModelSelection && activeDirectEntry ? (
+                            <TraitsPicker
+                              provider={activeDirectEntry.driverKind}
+                              models={activeDirectEntry.models}
+                              model={activeDirectModel}
+                              modelOptions={activeDirectModelSelection.options ?? []}
+                              allowPromptInjectedEffort={false}
+                              includePlanAgent={selectsPlanAgent(
+                                activeDirectModelSelection.options,
+                              )}
+                              disabled={dispatching}
+                              onModelOptionsChange={(options) => {
+                                const next = createModelSelection(
+                                  activeDirectInstanceId,
+                                  activeDirectModel,
+                                  options,
+                                );
+                                setDirectModelSelection(next);
+                                writeStoredString(DIRECT_MODEL_STORAGE_KEY, JSON.stringify(next));
+                              }}
+                            />
+                          ) : null}
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-muted-foreground">
+                          默认使用 Codex（gpt-5.4）
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="direct-reply-scope" className="font-medium text-foreground">
+                        回复范围
+                      </label>
+                      {selectedConversation?.singleChat ? (
+                        <div className="rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-muted-foreground">
+                          单聊会话，结果自动回复给对方
+                        </div>
+                      ) : (
+                        <select
+                          id="direct-reply-scope"
+                          value={directReplyScope}
+                          onChange={(event) =>
+                            setDirectReplyScope(
+                              event.target.value === "direct" ? "direct" : "group",
+                            )
+                          }
+                          className="w-full rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-primary/50"
+                        >
+                          <option value="group">原群回复</option>
+                          <option value="direct">私聊发送人</option>
+                        </select>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label
+                          htmlFor="direct-temp-instructions"
+                          className="font-medium text-foreground"
+                        >
+                          临时指令（可选）
+                        </label>
+                        <span className="text-muted-foreground">
+                          {directInstructions.trim().length}/{MAX_TEMP_INSTRUCTIONS_LENGTH}
+                        </span>
+                      </div>
+                      <textarea
+                        id="direct-temp-instructions"
+                        rows={3}
+                        maxLength={MAX_TEMP_INSTRUCTIONS_LENGTH}
+                        value={directInstructions}
+                        onChange={(event) => setDirectInstructions(event.target.value)}
+                        placeholder="留空则直接按钉钉消息与上下文处理；也可填写临时排查要求或跨会话搜索说明"
+                        className="w-full resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-xs leading-5 text-foreground outline-none focus:border-primary/50"
+                      />
+                    </div>
                   </div>
                 )}
               </div>
@@ -2113,7 +2493,14 @@ export function DingTalkPage() {
                 </Button>
                 <Button
                   size="sm"
-                  disabled={dispatching || selectedAgents.length === 0}
+                  disabled={
+                    dispatching ||
+                    (dispatchMode === "agent"
+                      ? selectedAgents.length === 0 ||
+                        agentExtraInstructions.trim().length > MAX_TEMP_INSTRUCTIONS_LENGTH
+                      : !selectedDirectProject ||
+                        directInstructions.trim().length > MAX_TEMP_INSTRUCTIONS_LENGTH)
+                  }
                   onClick={() => void handleConfirmDispatch()}
                 >
                   {dispatching ? "正在派发…" : "确认派发"}

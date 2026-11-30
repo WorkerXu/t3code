@@ -82,6 +82,7 @@ export interface DingTalkLiveStats {
 
 export class DingTalkLiveStore {
   readonly #entries = new Map<string, Entry>();
+  readonly #marks = new Map<string, DingTalkDispatchMark[]>();
   readonly #maxBytes: number;
   #bytes = 0;
   #peakBytes = 0;
@@ -245,9 +246,11 @@ export class DingTalkLiveStore {
     }
     for (const message of input.messages) {
       const previous = byId.get(message.messageId);
+      const persistedMarks = this.#marks.get(`${input.conversationId}\u0000${message.messageId}`);
+      const mergedMarks = previous?.dispatchedAgents ?? persistedMarks;
       byId.set(message.messageId, {
         ...message,
-        ...(previous?.dispatchedAgents ? { dispatchedAgents: previous.dispatchedAgents } : {}),
+        ...(mergedMarks && mergedMarks.length > 0 ? { dispatchedAgents: [...mergedMarks] } : {}),
       });
     }
     entry.messages = [...byId.values()]
@@ -268,14 +271,50 @@ export class DingTalkLiveStore {
     return this.#commit(entry, before);
   }
 
+  restoreDispatchMarks(
+    entries: readonly {
+      readonly conversationId: string;
+      readonly messageId: string;
+      readonly marks: readonly DingTalkDispatchMark[];
+    }[],
+  ): void {
+    for (const item of entries) {
+      if (!item.conversationId || !item.messageId || item.marks.length === 0) continue;
+      const key = `${item.conversationId}\u0000${item.messageId}`;
+      this.#marks.set(
+        key,
+        item.marks.map((mark) => ({ ...mark })),
+      );
+      const entry = this.#entries.get(item.conversationId);
+      if (entry) {
+        const idx = entry.messages.findIndex((row) => row.messageId === item.messageId);
+        if (idx >= 0) {
+          const current = entry.messages[idx]!;
+          entry.messages[idx] = {
+            ...current,
+            dispatchedAgents: item.marks.map((mark) => ({ ...mark })),
+          };
+        }
+      }
+    }
+  }
+
   recordDispatch(message: DingTalkMessage, mark: DingTalkDispatchMark, now: number): void {
+    const key = `${message.conversationId}\u0000${message.messageId}`;
     const entry = this.#ensure(message.conversationId);
     const before = this.#snapshot(entry);
     const existing = entry.messages.find((row) => row.messageId === message.messageId);
-    const marks = [...(existing?.dispatchedAgents ?? [])].filter(
-      (row) => row.agentId !== mark.agentId,
-    );
+    const baseMarks = existing?.dispatchedAgents ?? this.#marks.get(key) ?? [];
+    const marks = [...baseMarks].filter((row) => row.agentId !== mark.agentId);
     marks.push(mark);
+    this.#marks.set(
+      key,
+      marks.map((row) => ({ ...row })),
+    );
+    if (this.#marks.size > 500) {
+      const oldest = this.#marks.keys().next().value;
+      if (oldest !== undefined) this.#marks.delete(oldest);
+    }
     const updated = { ...(existing ?? message), dispatchedAgents: marks };
     entry.messages = [
       updated,

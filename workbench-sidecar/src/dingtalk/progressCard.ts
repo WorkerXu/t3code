@@ -94,6 +94,47 @@ export class DingTalkProgressCard {
     this.service = service;
   }
 
+  bizId(): string | null {
+    return this.#bizId;
+  }
+
+  attach(bizId: string, input: CardTarget, threadId: string, startedAt?: number): void {
+    this.#bizId = bizId;
+    this.#stopped = false;
+    this.#finished = false;
+    this.#webPublicUrl = input.webPublicUrl ?? null;
+    this.#environmentId = input.environmentId ?? null;
+    this.#state = {
+      phase: "running",
+      steps: [
+        {
+          id: "execution",
+          kind: "context",
+          title: "理解问题",
+          detail: "服务已恢复跟踪，正在继续处理",
+          status: "running",
+        },
+      ],
+      status: "正在继续处理…",
+      answer: "",
+      agentName: input.agentName || "智能体",
+      senderName: input.senderName || "发送人",
+      sourceSummary: input.sourceSummary || "钉钉消息",
+      projectName: input.projectName || "工作项目",
+      startedAt: startedAt ?? Date.now(),
+      threadUrl: dingtalkThreadWebUrl(this.#webPublicUrl, this.#environmentId, threadId),
+      mentions:
+        "group" in input.target
+          ? dingtalkMentionLine(
+              input.atOpenDingTalkIds ?? [],
+              input.atAll === true,
+              input.atNames ?? {},
+            )
+          : null,
+    };
+    this.#lastWrite = Date.now();
+  }
+
   async create(input: CardTarget, first: DingTalkProgressStep): Promise<boolean> {
     this.#webPublicUrl = input.webPublicUrl ?? null;
     this.#environmentId = input.environmentId ?? null;

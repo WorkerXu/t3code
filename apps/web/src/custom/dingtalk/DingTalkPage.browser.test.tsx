@@ -237,6 +237,19 @@ describe("DingTalkPage", () => {
       dispatchButton.click();
     });
     await vi.waitFor(() => expect(document.body.textContent).toContain("匹配度 88%"));
-    expect(document.body.textContent).toContain("全权限 Codex 会话");
+    expect(document.body.textContent).toContain("临时补充指令（可选）");
+    expect(document.body.textContent).toContain("使用智能体");
+    expect(document.body.textContent).toContain("直接派发");
+
+    const directTab = [...document.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "直接派发",
+    );
+    expect(directTab).toBeDefined();
+    await act(async () => {
+      directTab!.click();
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("模型与推理强度"));
+    expect(document.body.textContent).toContain("回复范围");
+    expect(document.body.textContent).toContain("临时指令（可选）");
   });
 });

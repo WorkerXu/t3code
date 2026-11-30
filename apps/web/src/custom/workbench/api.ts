@@ -589,13 +589,22 @@ export interface DingTalkScoreResultData {
   readonly errorCode: string | null;
 }
 
+export interface DirectDispatchRequest {
+  readonly projectId: string;
+  readonly projectName?: string | null;
+  readonly instructions?: string | null;
+  readonly replyScope?: "group" | "direct";
+}
+
 export interface PreparedDispatchItemData {
   readonly agentId: string;
   readonly name: string;
   readonly ok: boolean;
   readonly error: string | null;
+  readonly threadId?: string;
   readonly projectId?: string;
   readonly projectName?: string;
+  readonly replyScope?: "group" | "direct";
   readonly title?: string;
   readonly prompt?: string;
   readonly model?: string | null;
@@ -879,10 +888,26 @@ export async function prepareDingTalkDispatch(
   conversationId: string,
   messageId: string,
   agentIds: readonly string[],
+  options: {
+    readonly extraInstructions?: string | null;
+    readonly directDispatch?: DirectDispatchRequest | null;
+  } = {},
 ): Promise<{ items: readonly PreparedDispatchItemData[] }> {
   return requestJson("/dingtalk/dispatch/prepare", {
     method: "POST",
-    body: JSON.stringify({ environmentId, conversationId, messageId, agentIds }),
+    body: JSON.stringify({
+      environmentId,
+      conversationId,
+      messageId,
+      ...(options.directDispatch
+        ? { directDispatch: options.directDispatch }
+        : {
+            agentIds,
+            ...(options.extraInstructions?.trim()
+              ? { extraInstructions: options.extraInstructions.trim() }
+              : {}),
+          }),
+    }),
   });
 }
 
@@ -894,6 +919,9 @@ export async function trackDingTalkDispatch(
     readonly agentId: string;
     readonly threadId: string;
     readonly runId?: string | null;
+    readonly replyScope?: "group" | "direct";
+    readonly projectName?: string | null;
+    readonly agentName?: string | null;
   },
 ): Promise<{ ok: boolean; cardSent: boolean; error: string | null }> {
   return requestJson("/dingtalk/dispatch/track", {

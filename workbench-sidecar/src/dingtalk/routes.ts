@@ -472,16 +472,47 @@ export async function handleDingTalkRoute(
       await helpers.requireSessionScope("orchestration:operate");
       helpers.requireJsonContentType(request);
       const body = await readJsonBody(request);
-      await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+      const environmentId = requireBodyString(body, "environmentId", 512);
+      await helpers.requireLocalEnv(environmentId);
       const conversationId = requireBodyString(body, "conversationId", 512);
       const messageId = requireBodyString(body, "messageId", 512);
       const agentIds = Array.isArray(body.agentIds)
         ? body.agentIds.filter((v): v is string => typeof v === "string")
         : [];
-      if (agentIds.length === 0) {
-        throw new SidecarError("invalid_request", '"agentIds" must be a non-empty array.', 400);
+      const rawExtra = readString(body, "extraInstructions");
+      const rawDirect = isRecord(body.directDispatch) ? body.directDispatch : null;
+      if (rawDirect && agentIds.length > 0) {
+        throw new SidecarError(
+          "invalid_request",
+          'Cannot specify both "agentIds" and "directDispatch".',
+          400,
+        );
       }
-      sendJson(response, 200, await deps.dispatcher.prepare(conversationId, messageId, agentIds));
+      if (!rawDirect && agentIds.length === 0) {
+        throw new SidecarError(
+          "invalid_request",
+          'Either "agentIds" or "directDispatch" is required.',
+          400,
+        );
+      }
+      const directDispatch = rawDirect
+        ? {
+            projectId: requireBodyString(rawDirect, "projectId", 512),
+            projectName: readString(rawDirect, "projectName"),
+            instructions: readString(rawDirect, "instructions"),
+            replyScope:
+              rawDirect.replyScope === "direct" ? ("direct" as const) : ("group" as const),
+          }
+        : null;
+      sendJson(
+        response,
+        200,
+        await deps.dispatcher.prepare(conversationId, messageId, agentIds, {
+          environmentId,
+          extraInstructions: rawExtra,
+          directDispatch,
+        }),
+      );
       return;
     }
     case "dispatch/track": {
@@ -498,6 +529,14 @@ export async function handleDingTalkRoute(
       const agentId = requireBodyString(body, "agentId", 200);
       const threadId = requireBodyString(body, "threadId", 512);
       const runId = readString(body, "runId");
+      const replyScope =
+        body.replyScope === "direct"
+          ? ("direct" as const)
+          : body.replyScope === "group"
+            ? ("group" as const)
+            : undefined;
+      const projectName = readString(body, "projectName");
+      const agentName = readString(body, "agentName");
       sendJson(
         response,
         200,
@@ -508,6 +547,9 @@ export async function handleDingTalkRoute(
           threadId,
           runId,
           environmentId,
+          ...(replyScope ? { replyScope } : {}),
+          ...(projectName !== null ? { projectName } : {}),
+          ...(agentName !== null ? { agentName } : {}),
         }),
       );
       return;

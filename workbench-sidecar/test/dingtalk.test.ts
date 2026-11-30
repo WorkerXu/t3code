@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
+import { MessageChannel } from "node:worker_threads";
 
 import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
 import type { SidecarConfig } from "../src/config.ts";
@@ -19,7 +20,12 @@ import {
   DingTalkAgentSettingsStore,
   parseFlatTomlStrings,
 } from "../src/dingtalk/agents.ts";
-import { DingTalkDispatcher } from "../src/dingtalk/dispatch.ts";
+import {
+  DIRECT_DISPATCH_NAME,
+  DingTalkDispatcher,
+  humanizeProgressStep,
+  splitDingTalkText,
+} from "../src/dingtalk/dispatch.ts";
 import { DingTalkDwsClient } from "../src/dingtalk/dws/client.ts";
 import { DingTalkDwsInstaller } from "../src/dingtalk/dws/install.ts";
 import {
@@ -790,6 +796,326 @@ describe("ThreadProgressReader, DingTalkDispatcher & mentions expand", () => {
       } finally {
         await service.dispose();
         await client.dispose();
+        await logger.close();
+      }
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+
+  it("humanizes non-Codex tool progress without leaking [路径] and splits long fallback text", () => {
+    const readStep = humanizeProgressStep("Read [路径]");
+    assert.deepEqual(readStep, {
+      kind: "context",
+      title: "核对内容",
+      detail: "正在核对相关资料",
+    });
+    const bashStep = humanizeProgressStep("Bash [路径]/script.sh");
+    assert.deepEqual(bashStep, {
+      kind: "command",
+      title: "核验细节",
+      detail: "正在核验结果",
+    });
+    const longText = `${"第一段分析结果。".repeat(300)}\n\n${"第二段排查结论。".repeat(300)}`;
+    const chunks = splitDingTalkText(longText, 3_500);
+    assert.ok(chunks.length >= 2);
+    assert.ok(chunks[0]?.startsWith("(1/"));
+    assert.ok(chunks.every((chunk) => chunk.length <= 3_600));
+  });
+
+  it("supports direct dispatch, dws context guide, deduped track, card-failure fallback, pending auto-track, and restart recovery", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const dataDir = path.join(tmp.path, "data");
+      const logger = new Logger(path.join(tmp.path, "logs"));
+      const cardCreates: unknown[] = [];
+      const cardUpdates: unknown[] = [];
+      const textSends: {
+        target: unknown;
+        content: string;
+        atOpenDingTalkIds?: readonly string[];
+      }[] = [];
+      const waiters: Array<() => void> = [];
+      const notify = () => {
+        for (const fn of waiters.splice(0)) fn();
+      };
+      const waitUntil = (predicate: () => boolean): Promise<void> => {
+        if (predicate()) return Promise.resolve();
+        return new Promise((resolve) => {
+          const channel = new MessageChannel();
+          channel.port1.on("message", () => undefined);
+          const check = () => {
+            if (predicate()) {
+              channel.port1.close();
+              channel.port2.close();
+              resolve();
+            } else {
+              waiters.push(check);
+            }
+          };
+          waiters.push(check);
+        });
+      };
+      let cardShouldFail = false;
+
+      const fakeMessage = {
+        messageId: "m-rich-1",
+        conversationId: "cid-group-9",
+        senderName: "王五",
+        senderId: "dt-wangwu",
+        createdAt: 1760000100000,
+        text: "请帮我查一下这个报错截图",
+        unsupported: false,
+        mine: false,
+        quotedMessage: { senderName: "赵六", text: "之前也出现过锁库存失败" },
+        resources: [
+          {
+            kind: "image" as const,
+            name: "err.png",
+            resourceId: "media-999",
+            resourceIdType: "mediaId",
+          },
+        ],
+      };
+      const fakeConv = {
+        conversationId: "cid-group-9",
+        title: "订单排查群",
+        singleChat: false,
+        unreadCount: 1,
+        lastMessageAt: 1760000100000,
+        muted: false,
+      };
+      const directMineMessage = {
+        messageId: "m-dm-self",
+        conversationId: "cid-dm-1",
+        senderName: "许涛",
+        senderId: "dt-self",
+        createdAt: 1760000200000,
+        text: "我自己发的私聊消息",
+        unsupported: false,
+        mine: true,
+      };
+      const directConv = {
+        conversationId: "cid-dm-1",
+        title: "潘建开",
+        singleChat: true,
+        unreadCount: 0,
+        lastMessageAt: 1760000200000,
+        muted: false,
+      };
+
+      const recordedMarks: { conversationId: string; messageId: string; mark: unknown }[] = [];
+      const fakeService = {
+        message: async (cid: string, mid: string) =>
+          cid === "cid-dm-1" && mid === "m-dm-self" ? directMineMessage : fakeMessage,
+        conversation: async (cid: string) => (cid === "cid-dm-1" ? directConv : fakeConv),
+        resolveDirectPeerId: async () => "dt-peer-pan",
+        recordDispatch: (msg: { conversationId: string; messageId: string }, mark: unknown) => {
+          recordedMarks.push({
+            conversationId: msg.conversationId,
+            messageId: msg.messageId,
+            mark,
+          });
+        },
+        restoreDispatchMarks: () => undefined,
+      } as unknown as DingTalkService;
+
+      const fakeClient = {
+        testSendMode: async () => false,
+        executable: async () => "/opt/dws/dws",
+        environment: async () => ({ HOME: "/home/tester" }),
+        messages: async () => ({
+          messages: [],
+          hasMore: false,
+          nextCursor: null,
+          errorCode: "cli_failed",
+        }),
+        assertCanSend: async () => undefined,
+        sendA2uiCard: async (input: unknown) => {
+          cardCreates.push(input);
+          if (cardShouldFail) return { ok: false, bizId: null, errorCode: "card_err" };
+          return { ok: true, bizId: `biz-${cardCreates.length}`, errorCode: null };
+        },
+        updateA2uiCard: async (input: unknown) => {
+          cardUpdates.push(input);
+          notify();
+          return { ok: true, errorCode: null };
+        },
+        sendMessage: async (input: {
+          target: unknown;
+          content: string;
+          atOpenDingTalkIds?: readonly string[];
+        }) => {
+          textSends.push(input);
+          notify();
+          return { ok: true, openTaskId: "task-fallback", errorCode: null };
+        },
+      } as unknown as DingTalkDwsClient;
+
+      const threadStates = new Map<
+        string,
+        { status: "unknown" | "running" | "completed"; answer: string | null }
+      >();
+      const fakeProgressReader = {
+        readThreadProgress: async ({ threadId }: { threadId: string }) => {
+          const state = threadStates.get(threadId) ?? { status: "unknown" as const, answer: null };
+          return {
+            threadId,
+            runId: state.status === "unknown" ? null : "run-1",
+            status: state.status,
+            progress: state.status === "running" ? "Read /home/tester/app.ts" : null,
+            answer: state.answer,
+            error: null,
+          };
+        },
+      };
+
+      const fakeAgents = {
+        listWithSettings: async () => ({ agents: [] }),
+      } as unknown as DingTalkAgentCatalog;
+      const fakeSettings = {
+        read: async () => ({}),
+      } as unknown as DingTalkAgentSettingsStore;
+      const fakeModel = {
+        generateContent: async () => null,
+      } as unknown as ModelService;
+
+      const dispatcher = new DingTalkDispatcher({
+        service: fakeService,
+        settings: fakeSettings,
+        agents: fakeAgents,
+        model: fakeModel,
+        client: fakeClient,
+        progressReader: fakeProgressReader,
+        logger,
+        dataDir,
+        pollIntervalMs: 25,
+      });
+
+      try {
+        // 1. Direct dispatch prepare: check prompt contents, dws guide, context-failed note, title, and unique agentIds
+        const prep1 = await dispatcher.prepare("cid-group-9", "m-rich-1", [], {
+          environmentId: "env-local",
+          directDispatch: {
+            projectId: "proj-1",
+            projectName: "orders",
+            instructions: "只分析原因不要改代码",
+            replyScope: "group",
+          },
+        });
+        const item1 = prep1.items[0]!;
+        assert.equal(item1.ok, true);
+        assert.equal(item1.name, DIRECT_DISPATCH_NAME);
+        assert.ok(item1.threadId);
+        assert.equal(item1.agentId, `direct:${item1.threadId}`);
+        assert.ok(item1.title?.startsWith("直接派发 · 订单排查群 · "));
+        assert.ok(item1.prompt?.includes('HOME="/home/tester" "/opt/dws/dws"'));
+        assert.ok(item1.prompt?.includes("--page-all --max-items 100"));
+        assert.ok(item1.prompt?.includes('--group "cid-group-9"'));
+        assert.ok(item1.prompt?.includes("download-media"));
+        assert.ok(item1.prompt?.includes("drive +download"));
+        assert.ok(item1.prompt?.includes("m-rich-1"));
+        assert.ok(item1.prompt?.includes("media-999"));
+        assert.ok(item1.prompt?.includes("之前也出现过锁库存失败"));
+        assert.ok(item1.prompt?.includes("读取历史上下文失败"));
+        assert.ok(item1.prompt?.includes("只分析原因不要改代码"));
+        assert.ok(!item1.prompt?.includes("spawn_agent"));
+
+        // 2. Duplicate track() on the same threadId only sends ONE card
+        threadStates.set(item1.threadId!, { status: "running", answer: null });
+        const [t1, t2] = await Promise.all([
+          dispatcher.track({
+            conversationId: "cid-group-9",
+            messageId: "m-rich-1",
+            agentId: item1.agentId,
+            threadId: item1.threadId!,
+            environmentId: "env-local",
+          }),
+          dispatcher.track({
+            conversationId: "cid-group-9",
+            messageId: "m-rich-1",
+            agentId: item1.agentId,
+            threadId: item1.threadId!,
+            environmentId: "env-local",
+          }),
+        ]);
+        assert.equal(t1.cardSent, true);
+        assert.equal(t2.cardSent, true);
+        assert.equal(cardCreates.length, 1);
+
+        // Complete item1
+        threadStates.set(item1.threadId!, { status: "completed", answer: "定位到锁超时" });
+        await waitUntil(() => cardUpdates.length >= 1);
+        assert.ok(cardUpdates.length >= 1);
+
+        // 3. Second direct dispatch on same message without calling track() (browser closed) + card creation fails -> fallback split text
+        cardShouldFail = true;
+        const prep2 = await dispatcher.prepare("cid-group-9", "m-rich-1", [], {
+          environmentId: "env-local",
+          directDispatch: {
+            projectId: "proj-1",
+            projectName: "orders",
+            replyScope: "group",
+          },
+        });
+        const item2 = prep2.items[0]!;
+        assert.notEqual(item2.agentId, item1.agentId);
+        const hugeAnswer = `${"详细排查报告第一部分。".repeat(250)}\n\n${"详细排查报告第二部分。".repeat(250)}`;
+        threadStates.set(item2.threadId!, { status: "completed", answer: hugeAnswer });
+        await waitUntil(() => textSends.length >= 2);
+        assert.ok(textSends.length >= 2);
+        assert.ok(textSends[0]?.content.startsWith("<@dt-wangwu> (1/"));
+        assert.deepEqual(textSends[0]?.atOpenDingTalkIds, ["dt-wangwu"]);
+        // Both direct dispatches recorded distinct marks
+        assert.ok(
+          recordedMarks.some((m) => (m.mark as { agentId: string }).agentId === item1.agentId) &&
+            recordedMarks.some((m) => (m.mark as { agentId: string }).agentId === item2.agentId),
+        );
+
+        // 4. 1:1 chat dispatching own message sends to peer (dt-peer-pan), not self (dt-self)
+        cardShouldFail = false;
+        const prepDm = await dispatcher.prepare("cid-dm-1", "m-dm-self", [], {
+          environmentId: "env-local",
+          directDispatch: { projectId: "proj-1", projectName: "orders", replyScope: "direct" },
+        });
+        const dmItem = prepDm.items[0]!;
+        assert.equal(dmItem.ok, true);
+        threadStates.set(dmItem.threadId!, { status: "running", answer: null });
+        const dmTrack = await dispatcher.track({
+          conversationId: "cid-dm-1",
+          messageId: "m-dm-self",
+          agentId: dmItem.agentId,
+          threadId: dmItem.threadId!,
+          environmentId: "env-local",
+        });
+        assert.equal(dmTrack.cardSent, true);
+        const lastCard = cardCreates.at(-1) as { target: { openDingTalkId?: string } };
+        assert.equal(lastCard.target.openDingTalkId, "dt-peer-pan");
+
+        // 5. Simulate sidecar restart while dmItem is still running -> recover() resumes and finishes card
+        const updatesBeforeRestart = cardUpdates.length;
+        dispatcher.dispose();
+        const recovered = new DingTalkDispatcher({
+          service: fakeService,
+          settings: fakeSettings,
+          agents: fakeAgents,
+          model: fakeModel,
+          client: fakeClient,
+          progressReader: fakeProgressReader,
+          logger,
+          dataDir,
+          pollIntervalMs: 25,
+        });
+        try {
+          await recovered.recover();
+          threadStates.set(dmItem.threadId!, { status: "completed", answer: "重启后恢复完成" });
+          await waitUntil(() => cardUpdates.length > updatesBeforeRestart);
+          assert.ok(cardUpdates.length > updatesBeforeRestart);
+        } finally {
+          recovered.dispose();
+        }
+      } finally {
+        dispatcher.dispose();
         await logger.close();
       }
     } finally {

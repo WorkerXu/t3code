@@ -565,6 +565,23 @@ export class DingTalkService {
     };
   }
 
+  async resolveDirectPeerId(conversationId: string): Promise<string | null> {
+    const stored = this.#live.messages(conversationId, 40, this.#now());
+    let peerId = stored?.messages.find((message) => !message.mine && message.senderId)?.senderId;
+    if (!peerId) {
+      const members = await this.members(conversationId).catch(() => null);
+      const selfName = this.#lastAuth?.userName?.trim();
+      const selfId = this.#lastAuth?.userId?.trim();
+      peerId = members?.members.find(
+        (member) =>
+          member.openDingTalkId &&
+          member.openDingTalkId !== selfId &&
+          (!selfName || member.name !== selfName),
+      )?.openDingTalkId;
+    }
+    return peerId ?? null;
+  }
+
   async sendMessage(input: {
     conversationId: string;
     text: string;
@@ -582,19 +599,7 @@ export class DingTalkService {
     const singleChat = conversation?.singleChat === true;
     let target: { group: string } | { openDingTalkId: string };
     if (singleChat) {
-      const stored = this.#live.messages(input.conversationId, 40, this.#now());
-      let peerId = stored?.messages.find((message) => !message.mine && message.senderId)?.senderId;
-      if (!peerId) {
-        const members = await this.members(input.conversationId).catch(() => null);
-        const selfName = this.#lastAuth?.userName?.trim();
-        const selfId = this.#lastAuth?.userId?.trim();
-        peerId = members?.members.find(
-          (member) =>
-            member.openDingTalkId &&
-            member.openDingTalkId !== selfId &&
-            (!selfName || member.name !== selfName),
-        )?.openDingTalkId;
-      }
+      const peerId = await this.resolveDirectPeerId(input.conversationId);
       if (!peerId) {
         throw new SidecarError(
           "direct_target_not_found",
@@ -699,6 +704,17 @@ export class DingTalkService {
   recordDispatch(message: DingTalkMessage, mark: DingTalkDispatchMark): void {
     if (this.#disposed) return;
     this.#live.recordDispatch(message, mark, this.#now());
+  }
+
+  restoreDispatchMarks(
+    entries: readonly {
+      readonly conversationId: string;
+      readonly messageId: string;
+      readonly marks: readonly DingTalkDispatchMark[];
+    }[],
+  ): void {
+    if (this.#disposed) return;
+    this.#live.restoreDispatchMarks(entries);
   }
 
   async dispose(): Promise<void> {

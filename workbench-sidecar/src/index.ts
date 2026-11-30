@@ -179,6 +179,7 @@ const dingtalkDispatcher = new DingTalkDispatcher({
   client: dingtalkClient,
   progressReader: threadLaunchRelations,
   logger,
+  dataDir: config.workbenchDataDir,
   getWebPublicUrl: async () => (await settingsStore.read()).webPublicUrl,
 });
 const dingtalkMentions = new DingTalkMentionService({
@@ -218,6 +219,7 @@ server.listen(config.port, config.host, () => {
     `workbench-sidecar listening on http://${config.host}:${String(config.port)}\n`,
   );
   void dingtalkService.warmUp();
+  void dingtalkDispatcher.recover();
 });
 
 const shutdown = (signal: NodeJS.Signals) => {
