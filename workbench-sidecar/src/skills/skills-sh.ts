@@ -333,7 +333,7 @@ export class SkillsShService {
     }
     const commitResponse = await this.#request(
       new URL(`${GITHUB_API}/repos/${source}/commits/${encodeURIComponent(defaultBranch)}`),
-      this.#githubHeaders(),
+      this.#githubHeaders("application/vnd.github.sha"),
     );
     const commitBody = await readBoundedResponse(commitResponse, MAX_MARKDOWN_BYTES).catch(
       () => null,
@@ -341,13 +341,19 @@ export class SkillsShService {
     if (commitBody === null || commitResponse.status !== 200) {
       throw upstream("github_unavailable", "GitHub did not answer the commit lookup.");
     }
-    let commit: unknown;
-    try {
-      commit = JSON.parse(commitBody.toString("utf8"));
-    } catch {
-      throw upstream("github_unavailable", "GitHub returned an unreadable commit response.");
+    const rawCommitText = commitBody.toString("utf8").trim();
+    let sha: unknown;
+    if (COMMIT_SHA_PATTERN.test(rawCommitText)) {
+      sha = rawCommitText;
+    } else {
+      let commit: unknown;
+      try {
+        commit = JSON.parse(rawCommitText);
+      } catch {
+        throw upstream("github_unavailable", "GitHub returned an unreadable commit response.");
+      }
+      sha = isRecord(commit) ? commit.sha : undefined;
     }
-    const sha = isRecord(commit) ? commit.sha : undefined;
     if (typeof sha !== "string" || !COMMIT_SHA_PATTERN.test(sha)) {
       throw upstream("github_unavailable", "GitHub did not report a usable commit SHA.");
     }
@@ -389,9 +395,9 @@ export class SkillsShService {
     return pickSkillPath(tree, skillId) ?? pickRootSkillPath(tree) ?? skillId;
   }
 
-  #githubHeaders(): Readonly<Record<string, string>> {
+  #githubHeaders(accept = "application/vnd.github+json"): Readonly<Record<string, string>> {
     return {
-      accept: "application/vnd.github+json",
+      accept,
       "user-agent": "t3code-workbench-sidecar",
       ...(this.#githubToken === null ? {} : { authorization: `Bearer ${this.#githubToken}` }),
     };

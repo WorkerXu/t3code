@@ -176,3 +176,29 @@ test("rejects archives requested with a non-pinned commit", async () => {
     (error: unknown) => error instanceof SidecarError && error.code === "invalid_commit",
   );
 });
+
+test("requests plain 40-byte GitHub SHA to avoid oversized commit diff payloads", async () => {
+  const { fetch, requests } = recordingFetch((request) => {
+    if (request.url === "https://api.github.com/repos/obra/superpowers") {
+      return jsonResponse({ default_branch: "main" });
+    }
+    if (request.url === "https://api.github.com/repos/obra/superpowers/commits/main") {
+      assert.equal(request.headers.accept, "application/vnd.github.sha");
+      return textResponse(`${SHA}\n`);
+    }
+    if (request.url.startsWith("https://api.github.com/repos/obra/superpowers/git/trees/")) {
+      return jsonResponse({
+        tree: [{ path: "skills/brainstorming/SKILL.md", type: "blob" }],
+      });
+    }
+    return textResponse("---\nname: brainstorming\ndescription: Ideas.\n---\nBody");
+  });
+  const service = new SkillsShService({ fetchImpl: fetch });
+  const preview = await service.preview({ source: "obra/superpowers", skillId: "brainstorming" });
+  assert.equal(preview.commitSha, SHA);
+  assert.equal(preview.skillPath, "skills/brainstorming");
+  assert.equal(
+    requests.find((r) => r.url.endsWith("/commits/main"))?.headers.accept,
+    "application/vnd.github.sha",
+  );
+});

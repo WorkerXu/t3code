@@ -44,10 +44,16 @@ const MIN_QUERY_LENGTH = 2;
 type SearchState =
   | {
       readonly query: string;
+      readonly attempt: number;
       readonly kind: "ready";
       readonly items: ReadonlyArray<WorkbenchSearchItem>;
     }
-  | { readonly query: string; readonly kind: "error"; readonly message: string };
+  | {
+      readonly query: string;
+      readonly attempt: number;
+      readonly kind: "error";
+      readonly message: string;
+    };
 
 function describeError(error: unknown): string {
   if (error instanceof WorkbenchRequestError) return error.message;
@@ -67,6 +73,7 @@ export function SkillSearchDialog(props: {
   const gt = useGT();
   const [query, setQuery] = useState(props.initialQuery ?? "");
   const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [searchAttempt, setSearchAttempt] = useState(0);
   const [searchState, setSearchState] = useState<SearchState | null>(null);
   const [targetsEntry, setTargetsEntry] = useState<{
     readonly environmentId: EnvironmentId;
@@ -195,30 +202,39 @@ export function SkillSearchDialog(props: {
     conflictRequestRef.current = null;
   }, [cwd, environmentId, instanceId, selected]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- searches skills.sh whenever the debounced query settles
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- searches skills.sh whenever the debounced query settles or user retries
   useEffect(() => {
     if (debouncedQuery.length < MIN_QUERY_LENGTH) return;
     const controller = new AbortController();
     void searchWorkbenchSkills({ query: debouncedQuery, limit: 20, signal: controller.signal })
       .then((value) => {
         if (!controller.signal.aborted) {
-          setSearchState({ query: debouncedQuery, kind: "ready", items: value.items });
+          setSearchState({
+            query: debouncedQuery,
+            attempt: searchAttempt,
+            kind: "ready",
+            items: value.items,
+          });
         }
       })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) {
           setSearchState({
             query: debouncedQuery,
+            attempt: searchAttempt,
             kind: "error",
             message: describeError(error),
           });
         }
       });
     return () => controller.abort();
-  }, [debouncedQuery]);
+  }, [debouncedQuery, searchAttempt]);
 
   const activeQuery = query.trim();
-  const searchSettled = searchState !== null && searchState.query === debouncedQuery;
+  const searchSettled =
+    searchState !== null &&
+    searchState.query === debouncedQuery &&
+    searchState.attempt === searchAttempt;
   const searchActive = activeQuery.length >= MIN_QUERY_LENGTH;
   const searching = searchActive && (activeQuery !== debouncedQuery || !searchSettled);
   const results =
@@ -460,7 +476,17 @@ export function SkillSearchDialog(props: {
                   {gt("正在搜索 skills.sh…")}
                 </div>
               ) : searchError !== null ? (
-                <p className="p-4 text-sm text-destructive">{searchError}</p>
+                <div className="flex items-center justify-between gap-3 p-4 text-sm text-destructive">
+                  <span>{searchError}</span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => setSearchAttempt((n) => n + 1)}
+                  >
+                    {gt("重试")}
+                  </Button>
+                </div>
               ) : !searchActive ? (
                 <p className="p-4 text-sm text-muted-foreground">
                   {gt("输入至少 {count} 个字符开始搜索。", { count: MIN_QUERY_LENGTH })}
@@ -494,7 +520,7 @@ export function SkillSearchDialog(props: {
               )}
             </div>
 
-            {selected === null ? null : (
+            {!previewing && preview === null ? null : (
               <div className="space-y-2 rounded-lg border border-border p-3">
                 {previewing ? (
                   <p className="flex items-center gap-2 text-sm text-muted-foreground">

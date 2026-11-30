@@ -114,11 +114,36 @@ async function readError(response: Response): Promise<WorkbenchRequestError> {
   return new WorkbenchRequestError(code, message, response.status);
 }
 
-async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+const DEFAULT_REQUEST_TIMEOUT_MS = 25_000;
+const SEARCH_REQUEST_TIMEOUT_MS = 15_000;
+const INSTALL_REQUEST_TIMEOUT_MS = 90_000;
+
+async function requestJson<T>(
+  path: string,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+): Promise<T> {
+  const timeoutController = new AbortController();
+  let timedOut = false;
+  const externalSignal = init.signal;
+  const onExternalAbort = () => timeoutController.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      timeoutController.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort();
+  }, timeoutMs);
+
   let response: Response;
   try {
     response = await fetch(`${WORKBENCH_BASE}${path}`, {
       ...init,
+      signal: timeoutController.signal,
       credentials: "include",
       headers: {
         accept: "application/json",
@@ -127,12 +152,19 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
       },
     });
   } catch {
+    globalThis.clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+    if (timedOut) {
+      throw new WorkbenchRequestError("request_timeout", "请求超时，请检查网络后重试。", 0);
+    }
     throw new WorkbenchRequestError(
       "workbench_unreachable",
       "本机技能服务不可达，请确认 Sidecar 正在运行。",
       0,
     );
   }
+  globalThis.clearTimeout(timer);
+  externalSignal?.removeEventListener("abort", onExternalAbort);
   if (!response.ok) throw await readError(response);
   return (await response.json()) as T;
 }
@@ -207,10 +239,14 @@ export async function searchWorkbenchSkills(input: {
 }): Promise<WorkbenchSearchResult> {
   const params = new URLSearchParams({ q: input.query });
   if (input.limit !== undefined) params.set("limit", String(input.limit));
-  return requestJson<WorkbenchSearchResult>(`/skills/search?${params.toString()}`, {
-    method: "GET",
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
-  });
+  return requestJson<WorkbenchSearchResult>(
+    `/skills/search?${params.toString()}`,
+    {
+      method: "GET",
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    },
+    SEARCH_REQUEST_TIMEOUT_MS,
+  );
 }
 
 export async function previewWorkbenchSkill(input: {
@@ -257,16 +293,20 @@ export async function installWorkbenchSkill(input: {
   readonly commitSha: string;
   readonly resolution: WorkbenchResolution;
 }): Promise<WorkbenchInstallResult> {
-  return requestJson<WorkbenchInstallResult>("/skills/install", {
-    method: "POST",
-    body: JSON.stringify({
-      environmentId: input.environmentId,
-      instanceId: input.instanceId,
-      targetMode: input.targetMode,
-      source: input.source,
-      skillId: input.skillId,
-      commitSha: input.commitSha,
-      resolution: input.resolution,
-    }),
-  });
+  return requestJson<WorkbenchInstallResult>(
+    "/skills/install",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        environmentId: input.environmentId,
+        instanceId: input.instanceId,
+        targetMode: input.targetMode,
+        source: input.source,
+        skillId: input.skillId,
+        commitSha: input.commitSha,
+        resolution: input.resolution,
+      }),
+    },
+    INSTALL_REQUEST_TIMEOUT_MS,
+  );
 }
