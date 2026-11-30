@@ -1122,4 +1122,240 @@ describe("ThreadProgressReader, DingTalkDispatcher & mentions expand", () => {
       await tmp.cleanup();
     }
   });
+
+  it("keeps low-frequency tracking past 1h, falls back to text if card expired, and stops after 24h cap", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const dataDir = path.join(tmp.path, "wb-data-long");
+      const logger = new Logger(dataDir);
+      const cardUpdates: { bizId: string; flowStatus: string; content: string }[] = [];
+      const textSends: {
+        target: unknown;
+        content: string;
+        atOpenDingTalkIds?: readonly string[];
+      }[] = [];
+      let updateCardOk = true;
+      let currentNow = 1_760_000_000_000;
+      const waiters: Array<() => void> = [];
+      const notify = () => {
+        for (const fn of waiters.splice(0)) fn();
+      };
+      const waitUntil = async (predicate: () => boolean) => {
+        if (predicate()) return;
+        const channel = new MessageChannel();
+        channel.port1.on("message", () => undefined);
+        try {
+          await new Promise<void>((resolve) => {
+            const check = () => {
+              if (predicate()) resolve();
+              else waiters.push(check);
+            };
+            waiters.push(check);
+          });
+        } finally {
+          channel.port1.close();
+          channel.port2.close();
+        }
+      };
+
+      const fakeMessage = {
+        messageId: "m-long-1",
+        conversationId: "cid-group-long",
+        senderName: "赵六",
+        senderId: "dt-zhaoliu",
+        createdAt: 1_760_000_000_000,
+        text: "请完整回归所有模块",
+        unsupported: false,
+        mine: false,
+      };
+      const fakeConv = {
+        conversationId: "cid-group-long",
+        title: "长任务测试群",
+        singleChat: false,
+        unreadCount: 0,
+        lastMessageAt: 1_760_000_000_000,
+        muted: false,
+      };
+      const fakeService = {
+        message: async () => fakeMessage,
+        conversation: async () => fakeConv,
+        resolveDirectPeerId: async () => null,
+        recordDispatch: () => undefined,
+        restoreDispatchMarks: () => undefined,
+      } as unknown as DingTalkService;
+
+      let cardSeq = 0;
+      const fakeClient = {
+        testSendMode: async () => false,
+        executable: async () => "/opt/dws/dws",
+        environment: async () => ({ HOME: "/home/tester" }),
+        messages: async () => ({ messages: [], hasMore: false, nextCursor: null, errorCode: null }),
+        assertCanSend: async () => undefined,
+        sendA2uiCard: async () => {
+          cardSeq += 1;
+          return { ok: true, bizId: `biz-long-${cardSeq}`, errorCode: null };
+        },
+        updateA2uiCard: async (input: { bizId: string; flowStatus: string; content: string }) => {
+          cardUpdates.push(input);
+          notify();
+          return { ok: updateCardOk, errorCode: updateCardOk ? null : "card_expired" };
+        },
+        sendMessage: async (input: {
+          target: unknown;
+          content: string;
+          atOpenDingTalkIds?: readonly string[];
+        }) => {
+          textSends.push(input);
+          notify();
+          return { ok: true, openTaskId: "task-long", errorCode: null };
+        },
+      } as unknown as DingTalkDwsClient;
+
+      const threadStates = new Map<
+        string,
+        { status: "unknown" | "running" | "completed"; answer: string | null; reads: number }
+      >();
+      const fakeProgressReader = {
+        readThreadProgress: async ({ threadId }: { threadId: string }) => {
+          const state = threadStates.get(threadId) ?? {
+            status: "unknown" as const,
+            answer: null,
+            reads: 0,
+          };
+          state.reads += 1;
+          threadStates.set(threadId, state);
+          notify();
+          return {
+            threadId,
+            runId: state.status === "unknown" ? null : "run-long",
+            status: state.status,
+            progress: state.status === "running" ? "正在执行回归测试" : null,
+            answer: state.answer,
+            error: null,
+          };
+        },
+      };
+
+      const dispatcher = new DingTalkDispatcher({
+        service: fakeService,
+        settings: { read: async () => ({}) } as unknown as DingTalkAgentSettingsStore,
+        agents: {
+          listWithSettings: async () => ({ agents: [] }),
+        } as unknown as DingTalkAgentCatalog,
+        model: { generateContent: async () => null } as unknown as ModelService,
+        client: fakeClient,
+        progressReader: fakeProgressReader,
+        logger,
+        dataDir,
+        now: () => currentNow,
+        pollIntervalMs: 10,
+        longRunPollIntervalMs: 25,
+        longRunThresholdMs: 60 * 60_000,
+        maxTrackingMs: 24 * 60 * 60_000,
+      });
+
+      try {
+        // 1. Duration formatting past 1 hour in A2UI card
+        const longCardJson = dingtalkA2uiUpdate({
+          phase: "completed",
+          steps: [{ id: "s1", kind: "answer", title: "完成", detail: "已汇总", status: "done" }],
+          status: "已完成",
+          answer: "长任务回归完成",
+          mentions: null,
+          startedAt: 1_000,
+          finishedAt: 1_000 + 3_720_000, // 1h 2m
+        });
+        assert.ok(longCardJson.includes("1 小时 2 分"));
+
+        // 2. Task runs past 1h -> does NOT fail at 1h, stays tracking, finishes after 1.5h
+        const prep1 = await dispatcher.prepare("cid-group-long", "m-long-1", [], {
+          environmentId: "env-local",
+          directDispatch: { projectId: "proj-1", projectName: "orders", replyScope: "group" },
+        });
+        const tid1 = prep1.items[0]!.threadId!;
+        threadStates.set(tid1, { status: "running", answer: null, reads: 0 });
+        await dispatcher.track({
+          conversationId: "cid-group-long",
+          messageId: "m-long-1",
+          agentId: prep1.items[0]!.agentId,
+          threadId: tid1,
+          environmentId: "env-local",
+        });
+
+        // Advance virtual clock to 75 minutes (> 1h threshold)
+        currentNow += 75 * 60_000;
+        await waitUntil(() => (threadStates.get(tid1)?.reads ?? 0) >= 2);
+        // Must NOT have sent a FINISH timeout update
+        assert.equal(
+          cardUpdates.some((u) => u.bizId === "biz-long-1" && u.flowStatus === "FINISH"),
+          false,
+        );
+
+        // Now complete at 90 minutes -> updates card with final answer
+        currentNow += 15 * 60_000;
+        threadStates.set(tid1, {
+          status: "completed",
+          answer: "90 分钟长任务已完成",
+          reads: threadStates.get(tid1)?.reads ?? 0,
+        });
+        await waitUntil(() =>
+          cardUpdates.some((u) => u.bizId === "biz-long-1" && u.flowStatus === "FINISH"),
+        );
+        const finish1 = cardUpdates.find(
+          (u) => u.bizId === "biz-long-1" && u.flowStatus === "FINISH",
+        );
+        assert.ok(finish1?.content.includes("90 分钟长任务已完成"));
+
+        // 3. Past 1h and card expired on DingTalk -> falls back to plain message with @mention
+        updateCardOk = false;
+        const prep2 = await dispatcher.prepare("cid-group-long", "m-long-1", [], {
+          environmentId: "env-local",
+          directDispatch: { projectId: "proj-1", projectName: "orders", replyScope: "group" },
+        });
+        const tid2 = prep2.items[0]!.threadId!;
+        threadStates.set(tid2, { status: "running", answer: null, reads: 0 });
+        await dispatcher.track({
+          conversationId: "cid-group-long",
+          messageId: "m-long-1",
+          agentId: prep2.items[0]!.agentId,
+          threadId: tid2,
+          environmentId: "env-local",
+        });
+        currentNow += 2 * 60 * 60_000;
+        threadStates.set(tid2, { status: "completed", answer: "卡片过期兜底回复", reads: 0 });
+        await waitUntil(() => textSends.length >= 1);
+        assert.ok(textSends[0]?.content.includes("<@dt-zhaoliu> 卡片过期兜底回复"));
+        assert.deepEqual(textSends[0]?.atOpenDingTalkIds, ["dt-zhaoliu"]);
+
+        // 4. Past 24h cap while still running -> stops tracking with 24h notice
+        updateCardOk = true;
+        const prep3 = await dispatcher.prepare("cid-group-long", "m-long-1", [], {
+          environmentId: "env-local",
+          directDispatch: { projectId: "proj-1", projectName: "orders", replyScope: "group" },
+        });
+        const tid3 = prep3.items[0]!.threadId!;
+        threadStates.set(tid3, { status: "running", answer: null, reads: 0 });
+        await dispatcher.track({
+          conversationId: "cid-group-long",
+          messageId: "m-long-1",
+          agentId: prep3.items[0]!.agentId,
+          threadId: tid3,
+          environmentId: "env-local",
+        });
+        currentNow += 25 * 60 * 60_000;
+        await waitUntil(() =>
+          cardUpdates.some((u) => u.bizId === "biz-long-3" && u.flowStatus === "FINISH"),
+        );
+        const finish3 = cardUpdates.find(
+          (u) => u.bizId === "biz-long-3" && u.flowStatus === "FINISH",
+        );
+        assert.ok(finish3?.content.includes("超过 24 小时仍未完成"));
+      } finally {
+        dispatcher.dispose();
+        await logger.close();
+      }
+    } finally {
+      await tmp.cleanup();
+    }
+  });
 });

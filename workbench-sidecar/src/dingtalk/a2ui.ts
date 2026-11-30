@@ -47,10 +47,19 @@ export function dingtalkStepStatus(kind: DingTalkProgressStep["kind"]): string {
 const stepId = (index: number): string => `step_${index + 1}`;
 const stepDetailId = (index: number): string => `step_${index + 1}_detail`;
 
+function formatDurationLabel(seconds: number): string {
+  if (seconds < 3_600) return `${seconds} 秒`;
+  const hours = Math.floor(seconds / 3_600);
+  const minutes = Math.floor((seconds % 3_600) / 60);
+  return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
+}
+
 function panelTitle(state: DingTalkCardState, duration: number): string {
   if (state.phase === "running") return `[AIGenerating]${state.status}`;
   if (state.phase === "completed") {
-    return duration > 0 ? `处理过程 · 用时 ${duration} 秒` : `处理过程 · ${state.steps.length} 步`;
+    return duration > 0
+      ? `处理过程 · 用时 ${formatDurationLabel(duration)}`
+      : `处理过程 · ${state.steps.length} 步`;
   }
   const failed = state.steps.findIndex((step) => step.status === "failed");
   return state.phase === "failed" ? `处理失败（第 ${Math.max(1, failed + 1)} 步）` : "已取消";

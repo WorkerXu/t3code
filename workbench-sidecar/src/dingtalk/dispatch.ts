@@ -25,8 +25,11 @@ const MAX_CONTEXT_MESSAGES = 30;
 const CONTEXT_FETCH_MESSAGES = 40;
 const MAX_RUN_AGENTS = 32;
 const POLL_INTERVAL_MS = 3_000;
+const LONG_RUN_POLL_INTERVAL_MS = 30_000;
 const PENDING_EXPIRE_MS = 10 * 60_000;
-const RUN_TIMEOUT_MS = 60 * 60_000;
+const LONG_RUN_THRESHOLD_MS = 60 * 60_000;
+const MAX_TRACKING_MS = 24 * 60 * 60_000;
+const LONG_RUN_UNKNOWN_LIMIT = 3;
 const MAX_PROGRESS_STEPS = 12;
 const MAX_PERSISTED_MARKS = 300;
 
@@ -294,6 +297,9 @@ export class DingTalkDispatcher {
     readonly dataDir?: string;
     readonly now?: () => number;
     readonly pollIntervalMs?: number;
+    readonly longRunPollIntervalMs?: number;
+    readonly longRunThresholdMs?: number;
+    readonly maxTrackingMs?: number;
     readonly getWebPublicUrl?: () => Promise<string | null>;
   };
   readonly #now: () => number;
@@ -320,6 +326,9 @@ export class DingTalkDispatcher {
     readonly dataDir?: string;
     readonly now?: () => number;
     readonly pollIntervalMs?: number;
+    readonly longRunPollIntervalMs?: number;
+    readonly longRunThresholdMs?: number;
+    readonly maxTrackingMs?: number;
     readonly getWebPublicUrl?: () => Promise<string | null>;
   }) {
     this.#options = options;
@@ -1138,6 +1147,10 @@ export class DingTalkDispatcher {
   ): Promise<void> {
     const startedAt = record.startedAt ?? this.#now();
     const pollIntervalMs = this.#options.pollIntervalMs ?? POLL_INTERVAL_MS;
+    const longRunPollIntervalMs =
+      this.#options.longRunPollIntervalMs ?? Math.max(pollIntervalMs, LONG_RUN_POLL_INTERVAL_MS);
+    const longRunThresholdMs = this.#options.longRunThresholdMs ?? LONG_RUN_THRESHOLD_MS;
+    const maxTrackingMs = this.#options.maxTrackingMs ?? MAX_TRACKING_MS;
     const steps: Array<{
       id: string;
       kind: "context" | "command" | "tool" | "file" | "search" | "answer";
@@ -1146,24 +1159,20 @@ export class DingTalkDispatcher {
     }> = [];
     let lastKey: string | null = null;
     let failures = 0;
+    let inLongRun = false;
+    let unknownAfterLongRun = 0;
     try {
       for (;;) {
         if (this.#disposed) return;
+        const waitMs =
+          inLongRun || this.#now() - startedAt > longRunThresholdMs
+            ? longRunPollIntervalMs
+            : pollIntervalMs;
         await new Promise((resolve) => {
-          const timer = setTimeout(resolve, pollIntervalMs);
+          const timer = setTimeout(resolve, waitMs);
           timer.unref?.();
         });
         if (this.#disposed) return;
-        if (this.#now() - startedAt > RUN_TIMEOUT_MS) {
-          const timeoutText = "处理时间过长，已停止";
-          if (card) {
-            const ok = await card.finish("failed", timeoutText, "处理超时");
-            if (!ok) await this.#sendFallbackText(record, timeoutText);
-          } else {
-            await this.#sendFallbackText(record, timeoutText);
-          }
-          return;
-        }
         let snapshot;
         try {
           snapshot = await this.#options.progressReader.readThreadProgress({
@@ -1184,31 +1193,6 @@ export class DingTalkDispatcher {
             return;
           }
           continue;
-        }
-        if (card) {
-          const progress = snapshot.progress ? sanitizeProgressText(snapshot.progress, 140) : null;
-          const friendly = progress ? humanizeProgressStep(progress) : null;
-          const stepKey = friendly ? `${friendly.title}:${friendly.detail}` : null;
-          if (friendly && stepKey && stepKey !== lastKey) {
-            lastKey = stepKey;
-            const id = `progress-${steps.length + 1}`;
-            steps.push({ id, ...friendly });
-            if (steps.length <= MAX_PROGRESS_STEPS) {
-              for (const entry of steps) {
-                card.progress({
-                  type: "step",
-                  step: {
-                    id: entry.id,
-                    kind: entry.kind,
-                    title: entry.title,
-                    detail: entry.detail,
-                    status: entry.id === id ? "running" : "done",
-                  },
-                });
-              }
-            }
-            card.progress({ type: "status", text: `正在${friendly.title}…` });
-          }
         }
         if (snapshot.status === "completed") {
           const finalAnswer = snapshot.answer?.trim() || "已完成，但没有返回文本。";
@@ -1250,6 +1234,74 @@ export class DingTalkDispatcher {
             await this.#sendFallbackText(record, failText);
           }
           return;
+        }
+
+        const elapsedMs = this.#now() - startedAt;
+        if (elapsedMs > maxTrackingMs) {
+          const timeoutText = "任务超过 24 小时仍未完成，已停止自动跟踪，请在 Web 查看会话详情";
+          if (card) {
+            const ok = await card.finish("failed", timeoutText, "处理超时");
+            if (!ok) await this.#sendFallbackText(record, timeoutText);
+          } else {
+            await this.#sendFallbackText(record, timeoutText);
+          }
+          return;
+        }
+
+        if (elapsedMs > longRunThresholdMs) {
+          if (snapshot.status === "unknown") {
+            unknownAfterLongRun += 1;
+            if (unknownAfterLongRun >= LONG_RUN_UNKNOWN_LIMIT) {
+              const missingText = "未找到对应会话，已停止自动跟踪，请在 Web 查看会话详情";
+              if (card) {
+                const ok = await card.finish("failed", missingText, "会话不存在");
+                if (!ok) await this.#sendFallbackText(record, missingText);
+              } else {
+                await this.#sendFallbackText(record, missingText);
+              }
+              return;
+            }
+          } else {
+            unknownAfterLongRun = 0;
+          }
+          if (!inLongRun) {
+            inLongRun = true;
+            if (card) {
+              card.progress({ type: "status", text: "运行已超 1 小时，转入低频跟踪…" });
+            }
+            void this.#options.logger
+              .info("dingtalk_dispatch_long_run_tracking", {
+                threadId: record.threadId,
+                elapsedMs,
+              })
+              .catch(() => undefined);
+          }
+        }
+
+        if (card) {
+          const progress = snapshot.progress ? sanitizeProgressText(snapshot.progress, 140) : null;
+          const friendly = progress ? humanizeProgressStep(progress) : null;
+          const stepKey = friendly ? `${friendly.title}:${friendly.detail}` : null;
+          if (friendly && stepKey && stepKey !== lastKey) {
+            lastKey = stepKey;
+            const id = `progress-${steps.length + 1}`;
+            steps.push({ id, ...friendly });
+            if (steps.length <= MAX_PROGRESS_STEPS) {
+              for (const entry of steps) {
+                card.progress({
+                  type: "step",
+                  step: {
+                    id: entry.id,
+                    kind: entry.kind,
+                    title: entry.title,
+                    detail: entry.detail,
+                    status: entry.id === id ? "running" : "done",
+                  },
+                });
+              }
+            }
+            card.progress({ type: "status", text: `正在${friendly.title}…` });
+          }
         }
       }
     } finally {
