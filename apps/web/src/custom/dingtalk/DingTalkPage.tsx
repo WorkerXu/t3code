@@ -41,6 +41,7 @@ import {
   WorkbenchApiError,
   cancelDingTalkLogin,
   dingtalkMediaUrl,
+  dingtalkStreamUrl,
   fetchDingTalkAgents,
   fetchDingTalkConversations,
   fetchDingTalkMembers,
@@ -67,7 +68,7 @@ import {
 
 const PENDING_POLL_MS = 350;
 const PENDING_POLL_MAX_ATTEMPTS = 30;
-const BACKGROUND_REFRESH_MS = 10_000;
+const BACKGROUND_REFRESH_MS = 15_000;
 const TOP_LOAD_THRESHOLD_PX = 80;
 const GROUP_WINDOW_MS = 5 * 60_000;
 
@@ -294,8 +295,10 @@ export function DingTalkPage() {
   const envIdRef = useRef<string | null>(null);
   const activeConvRef = useRef<{ conversationId: string; lastMessageAt: number } | null>(null);
   const conversationEpochRef = useRef(0);
+  const searchEpochRef = useRef(0);
   const convPollTimerRef = useRef<number | null>(null);
   const msgPollTimerRef = useRef<number | null>(null);
+  const sseConvTimerRef = useRef<number | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -364,6 +367,7 @@ export function DingTalkPage() {
       options: {
         readonly before?: number;
         readonly epoch: number;
+        readonly silent?: boolean;
       },
     ): Promise<void> => {
       const runAttempt = async (attempt: number): Promise<void> => {
@@ -372,7 +376,7 @@ export function DingTalkPage() {
             window.clearTimeout(msgPollTimerRef.current);
             msgPollTimerRef.current = null;
           }
-          if (attempt === 0) setMessagesLoading(true);
+          if (attempt === 0 && !options.silent) setMessagesLoading(true);
         } else {
           setLoadingOlder(true);
         }
@@ -421,7 +425,7 @@ export function DingTalkPage() {
                 () => undefined,
               );
             }
-            if (attempt === 0 || stickToBottomRef.current) {
+            if ((attempt === 0 && !options.silent) || stickToBottomRef.current) {
               setScrollToBottomSeq((seq) => seq + 1);
             }
           }
@@ -543,17 +547,69 @@ export function DingTalkPage() {
     };
   }, [envId, status?.dws.installing, status?.login.state, loadConversations]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- periodically syncs unread conversations while the DingTalk page is open
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to sidecar SSE push events for real-time conversation and active chat updates
+  useEffect(() => {
+    if (!envId || !status?.auth.authenticated || typeof EventSource === "undefined") return;
+    const source = new EventSource(dingtalkStreamUrl(envId));
+    const scheduleConversationRefresh = () => {
+      if (sseConvTimerRef.current !== null) return;
+      sseConvTimerRef.current = window.setTimeout(() => {
+        sseConvTimerRef.current = null;
+        if (envIdRef.current === envId) {
+          void loadConversations(envId).catch(() => undefined);
+        }
+      }, 150);
+    };
+    const onUpdate = (event: Event) => {
+      const raw = (event as MessageEvent<string>).data;
+      let payload: { type?: string; conversationId?: string } | null = null;
+      try {
+        payload = JSON.parse(raw) as { type?: string; conversationId?: string };
+      } catch {
+        payload = null;
+      }
+      scheduleConversationRefresh();
+      const activeId = activeConvRef.current?.conversationId ?? null;
+      if (
+        payload?.type === "message" &&
+        payload.conversationId &&
+        payload.conversationId === activeId
+      ) {
+        void loadMessages(envId, activeId, {
+          epoch: conversationEpochRef.current,
+          silent: true,
+        }).catch(() => undefined);
+      }
+    };
+    source.addEventListener("update", onUpdate);
+    return () => {
+      source.removeEventListener("update", onUpdate);
+      source.close();
+      if (sseConvTimerRef.current !== null) {
+        window.clearTimeout(sseConvTimerRef.current);
+        sseConvTimerRef.current = null;
+      }
+    };
+  }, [envId, status?.auth.authenticated, loadConversations, loadMessages]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- periodically syncs unread conversations and the active chat as a fallback if SSE misses an event
   useEffect(() => {
     if (!envId || !status?.auth.authenticated) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "hidden") return;
       void loadConversations(envId).catch(() => undefined);
+      const activeId = activeConvRef.current?.conversationId ?? null;
+      if (activeId) {
+        void loadMessages(envId, activeId, {
+          epoch: conversationEpochRef.current,
+          silent: true,
+        }).catch(() => undefined);
+      }
     }, BACKGROUND_REFRESH_MS);
     return () => {
       window.clearInterval(timer);
     };
-  }, [envId, status?.auth.authenticated, loadConversations]);
+  }, [envId, status?.auth.authenticated, loadConversations, loadMessages]);
 
   const handleInstallDws = async () => {
     if (!envId) return;
@@ -656,30 +712,39 @@ export function DingTalkPage() {
   const handleSearchSubmit = async () => {
     if (!envId) return;
     const q = searchText.trim();
+    searchEpochRef.current += 1;
+    const epoch = searchEpochRef.current;
     if (!q) {
       setSearchResults(null);
+      setSearching(false);
       return;
     }
     setSearching(true);
     setNotice(null);
     try {
-      for (let attempt = 0; attempt < 20; attempt += 1) {
+      for (let attempt = 0; attempt < 25; attempt += 1) {
+        if (searchEpochRef.current !== epoch) return;
         const res = await searchDingTalk(envId, q);
+        if (searchEpochRef.current !== epoch) return;
         if (!res.pending) {
           setSearchResults(res.conversations);
           setSearching(false);
           return;
         }
-        await new Promise((resolve) => window.setTimeout(resolve, 400));
+        await new Promise((resolve) => window.setTimeout(resolve, 350));
       }
+      if (searchEpochRef.current !== epoch) return;
       setNotice({ tone: "error", text: "搜索超时，请重试。" });
     } catch (error) {
+      if (searchEpochRef.current !== epoch) return;
       setNotice({
         tone: "error",
         text: error instanceof WorkbenchApiError ? error.message : "搜索失败。",
       });
     }
-    setSearching(false);
+    if (searchEpochRef.current === epoch) {
+      setSearching(false);
+    }
   };
 
   const handleOpenAgents = async () => {
@@ -1132,14 +1197,23 @@ export function DingTalkPage() {
             <aside className="flex w-76 shrink-0 flex-col border-r border-border/80 bg-card/40">
               <div className="flex h-13 shrink-0 items-center gap-1.5 border-b border-border/70 px-3">
                 <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-input bg-background px-2">
-                  <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  {searching ? (
+                    <Spinner size="xs" aria-hidden="true" className="shrink-0" />
+                  ) : (
+                    <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  )}
                   <input
                     type="text"
                     className="w-full min-w-0 bg-transparent py-1.5 text-xs leading-4 text-foreground outline-none placeholder:text-muted-foreground"
                     value={searchText}
                     onChange={(event) => {
-                      setSearchText(event.target.value);
-                      if (!event.target.value.trim()) setSearchResults(null);
+                      const nextValue = event.target.value;
+                      setSearchText(nextValue);
+                      if (!nextValue.trim()) {
+                        searchEpochRef.current += 1;
+                        setSearching(false);
+                        setSearchResults(null);
+                      }
                     }}
                     onKeyDown={(event) => {
                       if (event.key === "Enter") void handleSearchSubmit();
@@ -1152,7 +1226,9 @@ export function DingTalkPage() {
                       aria-label="清空搜索"
                       className="shrink-0 text-muted-foreground hover:text-foreground"
                       onClick={() => {
+                        searchEpochRef.current += 1;
                         setSearchText("");
+                        setSearching(false);
                         setSearchResults(null);
                       }}
                     >
@@ -1187,9 +1263,18 @@ export function DingTalkPage() {
 
               <div className="flex items-center justify-between px-3 py-1.5 text-xs text-muted-foreground">
                 <span className="font-medium text-foreground/80">
-                  {searchResults ? `搜索结果（${visibleConversations.length}）` : "未读消息"}
+                  {searching
+                    ? "正在搜索…"
+                    : searchResults
+                      ? `搜索结果（${visibleConversations.length}）`
+                      : "未读消息"}
                 </span>
-                {conversationsPending ? (
+                {searching ? (
+                  <span className="inline-flex items-center gap-1 text-primary">
+                    <Spinner size="xs" aria-hidden="true" />
+                    搜索中
+                  </span>
+                ) : conversationsPending ? (
                   <span className="inline-flex items-center gap-1">
                     <Spinner size="xs" aria-hidden="true" />
                     同步中
@@ -1198,7 +1283,12 @@ export function DingTalkPage() {
               </div>
 
               <div className="flex-1 space-y-1 overflow-y-auto px-2 pb-2">
-                {visibleConversations.length === 0 ? (
+                {searching ? (
+                  <div className="flex flex-col items-center justify-center gap-2 px-3 py-10 text-center text-xs text-muted-foreground">
+                    <Spinner size="sm" aria-hidden="true" />
+                    <span>正在搜索群聊、联系人和消息…</span>
+                  </div>
+                ) : visibleConversations.length === 0 ? (
                   <div className="px-3 py-8 text-center text-xs text-muted-foreground">
                     {conversationsPending
                       ? "正在同步钉钉未读会话…"
@@ -1443,6 +1533,15 @@ export function DingTalkPage() {
                                         {msg.senderName}
                                       </span>
                                       <span>{formatMessageTime(msg.createdAt)}</span>
+                                      <button
+                                        type="button"
+                                        aria-label="派发智能体"
+                                        className="pointer-events-none inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-border/80 bg-card/95 px-2 py-0.5 text-xs text-muted-foreground opacity-0 shadow-2xs transition-opacity hover:border-primary/40 hover:text-primary focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
+                                        onClick={() => void handleOpenDispatch(msg)}
+                                      >
+                                        <SendIcon className="size-3" />
+                                        派发智能体
+                                      </button>
                                     </div>
                                   ) : null}
 
@@ -1451,17 +1550,19 @@ export function DingTalkPage() {
                                       msg.mine ? "justify-end" : "justify-start"
                                     }`}
                                   >
-                                    <button
-                                      type="button"
-                                      aria-label="派发智能体"
-                                      className={`pointer-events-none absolute -top-3.5 z-10 inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-border/80 bg-card/95 px-2 py-0.5 text-xs text-muted-foreground opacity-0 shadow-xs backdrop-blur-xs transition-opacity hover:border-primary/40 hover:text-primary focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 ${
-                                        msg.mine ? "left-1" : "right-1"
-                                      }`}
-                                      onClick={() => void handleOpenDispatch(msg)}
-                                    >
-                                      <SendIcon className="size-3" />
-                                      派发智能体
-                                    </button>
+                                    {withinGroupWindow ? (
+                                      <button
+                                        type="button"
+                                        aria-label="派发智能体"
+                                        className={`pointer-events-none absolute -top-3 z-10 inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-border/80 bg-card/95 px-2 py-0.5 text-xs text-muted-foreground opacity-0 shadow-xs backdrop-blur-xs transition-opacity hover:border-primary/40 hover:text-primary focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 ${
+                                          msg.mine ? "left-1" : "right-1"
+                                        }`}
+                                        onClick={() => void handleOpenDispatch(msg)}
+                                      >
+                                        <SendIcon className="size-3" />
+                                        派发智能体
+                                      </button>
+                                    ) : null}
                                     {pureImages ? (
                                       <div className="flex flex-wrap gap-1.5">
                                         {imageResources.map((resource) => {

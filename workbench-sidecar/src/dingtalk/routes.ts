@@ -120,6 +120,36 @@ export async function handleDingTalkRoute(
   helpers: DingTalkRouteHelpers,
 ): Promise<void> {
   switch (action) {
+    case "stream": {
+      if (request.method !== "GET") {
+        throw new SidecarError("method_not_allowed", "Use GET for dingtalk stream.", 405);
+      }
+      await helpers.requireSessionScope("orchestration:read");
+      await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+      response.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      });
+      response.write("event: ready\ndata: {}\n\n");
+      const unsubscribe = deps.service.subscribe((event) => {
+        if (response.writableEnded) return;
+        response.write(`event: update\ndata: ${JSON.stringify(event)}\n\n`);
+      });
+      const heartbeat = setInterval(() => {
+        if (response.writableEnded) return;
+        response.write(": keepalive\n\n");
+      }, 25_000);
+      heartbeat.unref?.();
+      const cleanup = () => {
+        clearInterval(heartbeat);
+        unsubscribe();
+      };
+      request.on("close", cleanup);
+      response.on("close", cleanup);
+      return;
+    }
     case "status": {
       if (request.method !== "GET") {
         throw new SidecarError("method_not_allowed", "Use GET for dingtalk status.", 405);

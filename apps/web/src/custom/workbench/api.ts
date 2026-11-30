@@ -545,6 +545,7 @@ export interface DingTalkMessageData {
   readonly text: string;
   readonly unsupported: boolean;
   readonly mine: boolean;
+  readonly bot?: boolean;
   readonly quotedMessage?: { readonly senderName: string; readonly text: string };
   readonly reactions?: readonly { readonly emoji: string; readonly count: number }[];
   readonly resources?: readonly {
@@ -788,6 +789,11 @@ export async function prefetchDingTalkConversations(
     method: "POST",
     body: JSON.stringify({ environmentId, conversationIds }),
   });
+}
+
+export function dingtalkStreamUrl(environmentId: string): string {
+  const params = new URLSearchParams({ environmentId });
+  return `/api/workbench/dingtalk/stream?${params.toString()}`;
 }
 
 export function dingtalkMediaUrl(input: {

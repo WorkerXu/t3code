@@ -685,6 +685,45 @@ describe("ThreadProgressReader, DingTalkDispatcher & mentions expand", () => {
       now: t0 + 15_000,
     });
     assert.equal(store.effectiveUnreadCount("cid-1"), 1);
+
+    // Optimistic local-send message with ms precision is replaced by real second-precision message.
+    store.applyEvent({
+      message: {
+        messageId: "local-send:task-9",
+        conversationId: "cid-1",
+        senderName: "许涛",
+        createdAt: t0 + 20_456,
+        text: "@徐涛 好的",
+        unsupported: false,
+        mine: true,
+      },
+      preview: "@徐涛 好的",
+      title: "devOps 监控",
+      singleChat: false,
+      atMe: false,
+      now: t0 + 20_456,
+    });
+    store.applyMessages({
+      conversationId: "cid-1",
+      messages: [
+        {
+          messageId: "msg-real-9",
+          conversationId: "cid-1",
+          senderName: "许涛",
+          createdAt: t0 + 20_000,
+          text: "@徐涛 好的",
+          unsupported: false,
+          mine: true,
+        },
+      ],
+      hasMore: false,
+      nextCursor: null,
+      preview: "@徐涛 好的",
+      now: t0 + 21_000,
+    });
+    const deduped = store.messages("cid-1", 10, t0 + 21_000)?.messages ?? [];
+    assert.equal(deduped.filter((m) => m.text === "@徐涛 好的").length, 1);
+    assert.equal(deduped[0]?.messageId, "msg-real-9");
   });
 
   it("sends group reply with @mentions and @all placeholders and ai-tag disabled", async () => {
@@ -716,14 +755,20 @@ describe("ThreadProgressReader, DingTalkDispatcher & mentions expand", () => {
       const service = new DingTalkService({ logger, client, installer });
       try {
         await service.conversations();
+        const streamEvents: { type: string; conversationId?: string }[] = [];
+        const unsubscribe = service.subscribe((ev) => streamEvents.push(ev));
         const sent = await service.sendMessage({
           conversationId: "cid-group-1",
           text: "@张三 @所有人 已经处理好了",
           mentions: [{ openDingTalkId: "dt-user-1", name: "张三" }],
           atAll: true,
         });
+        unsubscribe();
         assert.equal(sent.ok, true);
         assert.equal(sent.openTaskId, "task-send-1");
+        assert.ok(
+          streamEvents.some((ev) => ev.type === "message" && ev.conversationId === "cid-group-1"),
+        );
 
         const { readFile } = await import("node:fs/promises");
         const calls = (await readFile(logPath, "utf8"))

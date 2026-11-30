@@ -84,6 +84,10 @@ async function mapLimit<T, R>(
   return results;
 }
 
+export type DingTalkStreamEvent =
+  | { readonly type: "message"; readonly conversationId: string; readonly at: number }
+  | { readonly type: "conversations"; readonly at: number };
+
 export class DingTalkService {
   readonly #logger: Logger;
   readonly #client: DingTalkDwsClient;
@@ -93,6 +97,7 @@ export class DingTalkService {
     maxBytes: DINGTALK_LIVE_MAX_BYTES - SEARCH_CACHE_BYTES,
   });
   readonly #active = new Set<string>();
+  readonly #listeners = new Set<(event: DingTalkStreamEvent) => void>();
   readonly #messageStates = new Map<string, MessageState>();
   readonly #inflight = new Map<string, Promise<unknown>>();
   readonly #searches = new Map<string, SearchJob>();
@@ -115,6 +120,41 @@ export class DingTalkService {
     this.#client = options.client;
     this.#installer = options.installer;
     this.#now = options.now ?? Date.now;
+  }
+
+  subscribe(listener: (event: DingTalkStreamEvent) => void): () => void {
+    this.#listeners.add(listener);
+    void this.#startEventsQuietly();
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  #emit(event: DingTalkStreamEvent): void {
+    for (const listener of this.#listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Ignore broken listener.
+      }
+    }
+  }
+
+  #isMineMessage(message: DingTalkMessage): boolean {
+    if (message.mine) return true;
+    if (message.bot) return false;
+    const selfId = this.#lastAuth?.userId?.trim();
+    if (selfId && message.senderId && message.senderId === selfId) return true;
+    const selfName = this.#lastAuth?.userName?.trim();
+    if (selfName && message.senderName.trim() === selfName) return true;
+    return false;
+  }
+
+  #normalizeMessages(messages: readonly DingTalkMessage[]): DingTalkMessage[] {
+    return messages.map((message) => {
+      const mine = this.#isMineMessage(message);
+      return mine === message.mine ? message : { ...message, mine };
+    });
   }
 
   async status(refreshAuth = false): Promise<{
@@ -315,7 +355,7 @@ export class DingTalkService {
           ? null
           : (this.#live.row(conversationId) ??
             (await this.#client.conversationInfo(conversationId).catch(() => null))),
-      messages: page.messages,
+      messages: this.#normalizeMessages(page.messages),
       hasMore: page.hasMore,
       nextCursor: page.nextCursor,
       cachedAt: page.errorCode === null ? this.#now() : null,
@@ -620,6 +660,7 @@ export class DingTalkService {
       now,
     });
     this.#live.markViewed(input.conversationId, now, now);
+    this.#emit({ type: "message", conversationId: input.conversationId, at: now });
     void this.#reconcileMessages(input.conversationId, 50);
     return sent;
   }
@@ -662,6 +703,7 @@ export class DingTalkService {
 
   async dispose(): Promise<void> {
     this.#disposed = true;
+    this.#listeners.clear();
     this.#live.clear();
     this.#searches.clear();
     await this.#client.stopEvents();
@@ -709,12 +751,15 @@ export class DingTalkService {
         this.#listState = { loading: false, error: unread.errorCode };
         return;
       }
-      this.#live.applyConversations(unread.conversations, {
+      const changed = this.#live.applyConversations(unread.conversations, {
         now: this.#now(),
         keep: [...this.#active],
         eventsAfter: eventMark,
       });
       this.#listState = { loading: false, error: null };
+      if (changed) {
+        this.#emit({ type: "conversations", at: this.#now() });
+      }
     }).catch(() => {
       this.#listState = { loading: false, error: "dws_failed" };
     });
@@ -756,7 +801,7 @@ export class DingTalkService {
     const newest = page.messages[0];
     return this.#live.applyMessages({
       conversationId,
-      messages: page.messages,
+      messages: this.#normalizeMessages(page.messages),
       hasMore: page.hasMore,
       nextCursor: page.nextCursor,
       preview: newest ? previewOf(newest) : null,
@@ -790,6 +835,13 @@ export class DingTalkService {
           "u",
         ).test(record.text));
     const body = parseMessageBody(record.text);
+    const isMine =
+      record.mine === true ||
+      (!record.bot &&
+        ((Boolean(this.#lastAuth?.userId) &&
+          (record.senderId === this.#lastAuth?.userId ||
+            record.senderUserId === this.#lastAuth?.userId)) ||
+          (Boolean(selfName) && record.senderName.trim() === selfName)));
     const message: DingTalkMessage = {
       messageId: record.messageId,
       conversationId: record.conversationId,
@@ -798,19 +850,21 @@ export class DingTalkService {
       createdAt: record.createdAt > 0 ? record.createdAt : this.#now(),
       text: body.text,
       unsupported: body.text.length === 0,
-      mine: record.mine === true,
+      mine: isMine,
       ...(record.bot ? { bot: true } : {}),
       ...(body.cardTitle ? { cardTitle: body.cardTitle } : {}),
       ...(body.format === "markdown" ? { format: "markdown" as const } : {}),
     };
+    const now = this.#now();
     this.#live.applyEvent({
       message,
       preview: previewOf(message),
       title: record.conversationTitle ?? (record.kind === "direct" ? record.senderName : ""),
       singleChat: record.kind === "direct",
       atMe,
-      now: this.#now(),
+      now,
     });
+    this.#emit({ type: "message", conversationId: record.conversationId, at: now });
   }
 
   #dedupe<T>(key: string, run: () => Promise<T>): Promise<T> {

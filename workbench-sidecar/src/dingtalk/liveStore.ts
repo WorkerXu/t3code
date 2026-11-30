@@ -221,10 +221,27 @@ export class DingTalkLiveStore {
     const byId = new Map(entry.messages.map((message) => [message.messageId, message]));
     const liveIds = new Set(input.messages.map(({ messageId }) => messageId));
     const newestAt = input.messages[0]?.createdAt ?? 0;
+    const newestCoveredAt = coverTimestamp(newestAt);
     const oldestAt = input.messages.at(-1)?.createdAt ?? 0;
     for (const [messageId, message] of byId) {
       if (liveIds.has(messageId)) continue;
-      if (message.createdAt <= newestAt && message.createdAt >= oldestAt) byId.delete(messageId);
+      if (messageId.startsWith("local-send:")) {
+        const matchedReal = input.messages.some(
+          (incoming) =>
+            incoming.text.trim() === message.text.trim() &&
+            Math.abs(incoming.createdAt - message.createdAt) <= 120_000,
+        );
+        if (
+          matchedReal ||
+          (message.createdAt <= newestCoveredAt && message.createdAt >= oldestAt)
+        ) {
+          byId.delete(messageId);
+          continue;
+        }
+      }
+      if (message.createdAt <= newestCoveredAt && message.createdAt >= oldestAt) {
+        byId.delete(messageId);
+      }
     }
     for (const message of input.messages) {
       const previous = byId.get(message.messageId);
