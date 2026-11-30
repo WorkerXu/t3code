@@ -225,7 +225,7 @@ test("GeminiClient and ModelService handle key lifecycle, test polling, and HTTP
       assert.equal(polled.state, "done");
       assert.equal(polled.result?.ok, true);
       assert.equal(lastHeaderKey, "SyntheticGeminiKey123456");
-      assert.equal(lastPath, "/v1beta/decisions");
+      assert.equal(lastPath, `/v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`);
 
       const genResult = await service.generateContent({ prompt: "hello" });
       assert.ok(genResult);

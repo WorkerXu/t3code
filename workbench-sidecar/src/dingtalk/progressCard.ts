@@ -149,9 +149,9 @@ export class DingTalkProgressCard {
     };
     this.#updateStep({
       id: "execution",
-      kind: "tool",
-      title: "智能体执行",
-      detail: "会话已创建，正在处理消息",
+      kind: "context",
+      title: "理解问题",
+      detail: "已收到消息，正在分析需求",
       status: "running",
     });
     this.#touch();

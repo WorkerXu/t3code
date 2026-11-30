@@ -573,6 +573,7 @@ export interface DingTalkScoreResultData {
     readonly description: string;
     readonly ready: boolean;
     readonly score: number | null;
+    readonly reason?: string | null;
     readonly alreadyDispatched: boolean;
   }[];
   readonly failed: boolean;
@@ -713,6 +714,17 @@ export async function markDingTalkViewed(
   await requestJson("/dingtalk/mark-viewed", {
     method: "POST",
     body: JSON.stringify({ environmentId, conversationId, lastMessageAt, active }),
+  });
+}
+
+export async function prefetchDingTalkConversations(
+  environmentId: string,
+  conversationIds: readonly string[],
+): Promise<void> {
+  if (conversationIds.length === 0) return;
+  await requestJson("/dingtalk/prefetch", {
+    method: "POST",
+    body: JSON.stringify({ environmentId, conversationIds }),
   });
 }
 

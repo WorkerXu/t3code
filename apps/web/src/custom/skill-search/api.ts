@@ -290,6 +290,31 @@ export async function readWorkbenchSkillFile(input: {
   });
 }
 
+export async function translateWorkbenchSkillFile(input: {
+  readonly source: string;
+  readonly commitSha: string;
+  readonly skillPath: string;
+  readonly filePath: string;
+  readonly content: string;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<{ readonly translated: string; readonly cached: boolean }> {
+  return requestJson<{ readonly translated: string; readonly cached: boolean }>(
+    "/skills/translate",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        source: input.source,
+        commitSha: input.commitSha,
+        skillPath: input.skillPath,
+        filePath: input.filePath,
+        content: input.content,
+      }),
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    },
+    50_000,
+  );
+}
+
 export async function checkWorkbenchConflict(input: {
   readonly environmentId: EnvironmentId;
   readonly instanceId: ProviderInstanceId;

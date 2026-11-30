@@ -43,6 +43,24 @@ interface SearchJob {
   bytes: number;
 }
 
+const COLD_WAIT_MS = 1_500;
+
+async function waitBriefly(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  if (timeoutMs <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function previewOf(row: DingTalkMessage): string {
   return previewOfMessage(row);
 }
@@ -107,8 +125,11 @@ export class DingTalkService {
     live: ReturnType<DingTalkLiveStore["stats"]>;
     list: { cachedAt: number | null; loading: boolean; error: string | null };
   }> {
-    const dws = await this.#installer.status();
-    let auth = await this.#client.authStatus(refreshAuth);
+    const [dws, initialAuth] = await Promise.all([
+      this.#installer.status(),
+      this.#client.authStatus(refreshAuth),
+    ]);
+    let auth = initialAuth;
     if (dws.installed && auth.errorCode === "not_installed") {
       auth = await this.#client.authStatus(true);
     }
@@ -123,6 +144,22 @@ export class DingTalkService {
       live: this.#live.stats(),
       list: { cachedAt: this.#live.listAt(), ...this.#listState },
     };
+  }
+
+  async warmUp(): Promise<void> {
+    if (this.#disposed) return;
+    try {
+      const current = await this.status(false);
+      if (this.#disposed || !current.auth.authenticated) return;
+      await this.#reconcileConversations();
+      if (this.#disposed) return;
+      const topIds = this.#cachedConversations()
+        .slice(0, 6)
+        .map((row) => row.conversationId);
+      if (topIds.length > 0) this.prefetch(topIds);
+    } catch {
+      // Warm-up is best-effort.
+    }
   }
 
   async startEvents(): Promise<void> {
@@ -160,7 +197,18 @@ export class DingTalkService {
         errorCode: null,
       };
     }
-    void this.#reconcileConversations();
+    const reconcile = this.#reconcileConversations();
+    await waitBriefly(reconcile, COLD_WAIT_MS);
+    if (this.#live.hasList()) {
+      return {
+        available: true,
+        conversations: this.#cachedConversations(),
+        cachedAt: this.#live.listAt(),
+        refreshing: this.#listState.loading,
+        pending: false,
+        errorCode: null,
+      };
+    }
     return {
       available: true,
       conversations: [],
@@ -206,8 +254,23 @@ export class DingTalkService {
           errorCode: null,
         };
       }
+      const reconcile = this.#reconcileMessages(conversationId, 50);
+      await waitBriefly(reconcile, COLD_WAIT_MS);
+      const warmed = this.#live.messages(conversationId, limit, this.#now());
+      if (warmed) {
+        return {
+          available: true,
+          conversation: input.includeConversation === false ? null : this.#live.row(conversationId),
+          messages: warmed.messages,
+          hasMore: warmed.hasMore,
+          nextCursor: warmed.nextCursor,
+          cachedAt: warmed.cachedAt,
+          refreshing: false,
+          pending: false,
+          errorCode: null,
+        };
+      }
       const state = this.#messageStates.get(conversationId);
-      void this.#reconcileMessages(conversationId, 50);
       return {
         available: true,
         conversation: input.includeConversation === false ? null : this.#live.row(conversationId),

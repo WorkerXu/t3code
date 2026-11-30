@@ -143,6 +143,7 @@ export interface DingTalkDispatchCandidate {
   description: string;
   ready: boolean;
   score: number | null;
+  reason?: string | null;
 }
 
 export interface DingTalkProgressStep {

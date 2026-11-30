@@ -45,26 +45,19 @@ export class GeminiClient {
     this.#options = options;
   }
 
-  async test(timeoutMs?: number): Promise<ModelTestResult> {
+  async test(timeoutMs?: number, model?: string): Promise<ModelTestResult> {
     const started = Date.now();
     try {
       const key = await this.#options.getApiKey();
       if (!key) throw new SidecarError("missing_key", "Save a Gemini API key first.", 400);
-      await this.#post(
-        "/v1beta/decisions",
-        {
-          model: GEMINI_DECISION_MODEL,
-          input: "测试连接",
-          questions: {
-            mentions_project: {
-              type: "noul",
-              instructions: "判断输入是否点名一个项目。",
-            },
-          },
-        },
-        key,
-        timeoutMs ?? this.#options.timeoutMs ?? 20_000,
-      );
+      const targetModel = assertModelName(model, "gemini-2.5-flash-lite");
+      await this.generateContent({
+        model: targetModel,
+        prompt: "Reply OK.",
+        temperature: 0,
+        maxOutputTokens: 8,
+        timeoutMs: timeoutMs ?? this.#options.timeoutMs ?? 20_000,
+      });
       return { ok: true, latencyMs: Date.now() - started, errorCode: null };
     } catch (error) {
       const code = mapGeminiError(error);
@@ -199,6 +192,22 @@ export class GeminiClient {
     });
     return value;
   }
+}
+
+export function extractGeminiText(response: unknown): string | null {
+  if (!isRecord(response) || !Array.isArray(response.candidates)) return null;
+  const first = response.candidates[0];
+  if (!isRecord(first) || !isRecord(first.content) || !Array.isArray(first.content.parts)) {
+    return null;
+  }
+  const chunks: string[] = [];
+  for (const part of first.content.parts) {
+    if (isRecord(part) && typeof part.text === "string") {
+      chunks.push(part.text);
+    }
+  }
+  const combined = chunks.join("").trim();
+  return combined.length > 0 ? combined : null;
 }
 
 function mapGeminiError(error: unknown): string {

@@ -31,13 +31,6 @@ export interface DingTalkCardState {
   threadUrl?: string | null;
 }
 
-const PHASE = {
-  running: { text: "进行中", theme: "blue" },
-  completed: { text: "已完成", theme: "green" },
-  failed: { text: "失败", theme: "red" },
-  cancelled: { text: "已取消", theme: "gray" },
-} as const;
-
 const STEP_ACTION: Record<DingTalkProgressStep["kind"], string> = {
   context: "读取上下文",
   command: "执行命令",
@@ -54,13 +47,13 @@ export function dingtalkStepStatus(kind: DingTalkProgressStep["kind"]): string {
 const stepId = (index: number): string => `step_${index + 1}`;
 const stepDetailId = (index: number): string => `step_${index + 1}_detail`;
 
-function panelTitle(state: DingTalkCardState): string {
+function panelTitle(state: DingTalkCardState, duration: number): string {
   if (state.phase === "running") return `[AIGenerating]${state.status}`;
   if (state.phase === "completed") {
-    return `已完成 · ${state.steps.length} 步`;
+    return duration > 0 ? `处理过程 · 用时 ${duration} 秒` : `处理过程 · ${state.steps.length} 步`;
   }
   const failed = state.steps.findIndex((step) => step.status === "failed");
-  return state.phase === "failed" ? `失败于第 ${Math.max(1, failed + 1)} 步` : "已取消";
+  return state.phase === "failed" ? `处理失败（第 ${Math.max(1, failed + 1)} 步）` : "已取消";
 }
 
 function stepComponents(step: DingTalkCardStep, index: number): unknown[] {
@@ -72,6 +65,10 @@ function stepComponents(step: DingTalkCardStep, index: number): unknown[] {
         : step.status === "running"
           ? "theme_primary1_color"
           : "common_level3_base_color";
+  const label =
+    step.detail && step.detail !== step.title
+      ? `${step.title} · ${oneLine(step.detail, 80)}`
+      : step.title;
   return [
     {
       id: stepId(index),
@@ -96,7 +93,7 @@ function stepComponents(step: DingTalkCardStep, index: number): unknown[] {
     {
       id: stepDetailId(index),
       component: "Text",
-      text: `${step.title} · ${oneLine(step.detail, 100)}`,
+      text: label,
       colorToken: "common_level2_base_color",
       variant: "caption",
       maxLine: 1,
@@ -105,17 +102,22 @@ function stepComponents(step: DingTalkCardStep, index: number): unknown[] {
   ];
 }
 
-function panel(state: DingTalkCardState, initial: boolean): unknown {
+function panelIdFor(phase: DingTalkCardPhase): string {
+  return phase === "running" ? "executionPanel" : "executionPanelDone";
+}
+
+function panel(state: DingTalkCardState, duration: number): unknown {
+  const running = state.phase === "running";
   return {
-    id: "executionPanel",
+    id: panelIdFor(state.phase),
     component: "CollapsiblePanel",
-    title: panelTitle(state),
-    ...(state.phase === "running" ? { textEffect: "shimmer" } : {}),
+    title: panelTitle(state, duration),
+    ...(running ? { textEffect: "shimmer" } : {}),
     children: ["executionTimeline"],
-    colorToken: "common_level2_base_color",
+    colorToken: "common_level3_base_color",
     variant: "reasoning",
-    fallbackMarkdown: "任务进度",
-    ...(initial ? { defaultExpanded: true } : {}),
+    fallbackMarkdown: "处理进度",
+    defaultExpanded: running,
   };
 }
 
@@ -129,19 +131,25 @@ function timeline(state: DingTalkCardState): unknown {
 }
 
 function root(state: DingTalkCardState): unknown {
+  const running = state.phase === "running";
+  const hasSteps = state.steps.length > 0;
+  const children = running
+    ? [
+        "runningHeader",
+        ...(hasSteps ? [panelIdFor(state.phase)] : []),
+        ...(state.mentions ? ["answer"] : []),
+      ]
+    : [
+        "answer",
+        ...(hasSteps ? [panelIdFor(state.phase)] : []),
+        ...(state.threadUrl ? ["actions"] : []),
+      ];
   return {
     id: "root",
     component: "Column",
     align: "stretch",
-    gap: 6,
-    children: [
-      "headerRow",
-      "source",
-      "executionPanel",
-      ...(state.phase === "running" ? [] : ["answer"]),
-      "divider",
-      "actions",
-    ],
+    gap: 8,
+    children,
   };
 }
 
@@ -183,90 +191,76 @@ export function dingtalkThreadWebUrl(
   }
 }
 
-function chrome(state: DingTalkCardState): unknown[] {
-  const duration = Math.max(
+function durationSecondsOf(state: DingTalkCardState): number {
+  return Math.max(
     0,
     Math.round(((state.finishedAt ?? state.startedAt ?? 0) - (state.startedAt ?? 0)) / 1_000),
   );
-  const phase = PHASE[state.phase];
-  return [
-    {
-      id: "headerRow",
-      component: "Row",
-      align: "center",
-      gap: 8,
-      children: ["header", "headerStatus"],
-    },
-    {
-      id: "header",
-      component: "Text",
-      text: state.agentName || "智能体",
-      bold: true,
-      weight: 1,
-      maxLine: 1,
-      colorToken: "common_level1_base_color",
-    },
-    {
-      id: "headerStatus",
-      component: "Row",
-      align: "center",
-      gap: 8,
-      children: ["status", "elapsed"],
-    },
-    { id: "status", component: "Tag", text: phase.text, theme: phase.theme, variant: "filled" },
-    state.phase === "running"
-      ? {
-          id: "elapsed",
-          component: "ElapsedTime",
-          startTime: state.startedAt ?? 0,
-          prefix: "已用时 ",
-        }
-      : {
-          id: "elapsed",
-          component: "Text",
-          text: `耗时 ${duration} 秒`,
-          variant: "caption",
-          colorToken: "common_level3_base_color",
-        },
-    { id: "divider", component: "Divider", borderColorToken: "common_line_light_color" },
-    {
-      id: "actions",
-      component: "Row",
-      align: "center",
-      gap: 12,
-      children: [...(state.threadUrl ? ["openThread"] : []), "project"],
-    },
-    ...(state.threadUrl
-      ? [
-          {
-            id: "openThread",
-            component: "Button",
-            variant: "primary",
-            child: "openThreadLabel",
-            action: { functionCall: { call: "openUrl", args: { url: state.threadUrl } } },
-          },
-          { id: "openThreadLabel", component: "Text", text: "在 Web 打开会话" },
-        ]
-      : []),
-    {
-      id: "project",
-      component: "Text",
-      text: `项目：${oneLine(state.projectName || "工作项目", 40)}`,
-      variant: "caption",
-      colorToken: "common_level3_base_color",
-      maxLine: 1,
-      weight: 1,
-    },
-  ];
 }
 
-function sourceComponent(state: DingTalkCardState): unknown {
-  const sender = state.mentions || sourceText(state.senderName || "发送人", 24);
-  return {
-    id: "source",
-    component: "Markdown",
-    content: `回复 ${sender}：${sourceText(state.sourceSummary || "钉钉消息", 80)}`,
-  };
+function answerDisplayText(state: DingTalkCardState): string {
+  const mentionPrefix = state.mentions ? `${state.mentions} ` : "";
+  if (state.phase === "running") {
+    return state.mentions ? `${state.mentions} 正在处理中…` : "";
+  }
+  return `${mentionPrefix}${state.answer}`;
+}
+
+function chrome(state: DingTalkCardState): unknown[] {
+  const components: unknown[] = [];
+  if (state.phase === "running") {
+    components.push(
+      {
+        id: "runningHeader",
+        component: "Row",
+        align: "center",
+        gap: 6,
+        children: ["runningSpinner", "runningTitle", "elapsed"],
+      },
+      {
+        id: "runningSpinner",
+        component: "Icon",
+        name: "SpinLoading_L_outlined",
+        colorToken: "theme_primary1_color",
+      },
+      {
+        id: "runningTitle",
+        component: "Text",
+        text: state.status || "正在处理…",
+        textEffect: "shimmer",
+        bold: true,
+        weight: 1,
+        maxLine: 1,
+        colorToken: "common_level1_base_color",
+      },
+      {
+        id: "elapsed",
+        component: "ElapsedTime",
+        startTime: state.startedAt ?? 0,
+        prefix: "",
+      },
+    );
+  }
+  if (state.phase !== "running" && state.threadUrl) {
+    components.push(
+      {
+        id: "actions",
+        component: "Row",
+        align: "center",
+        gap: 8,
+        children: ["openThread"],
+      },
+      {
+        id: "openThread",
+        component: "Button",
+        variant: "text",
+        child: "openThreadLabel",
+        action: { functionCall: { call: "openUrl", args: { url: state.threadUrl } } },
+      },
+      { id: "openThreadLabel", component: "Text", text: "查看会话详情" },
+    );
+  }
+  return components;
 }
 
 function answerComponent(): unknown {
@@ -292,13 +286,14 @@ export function dingtalkMentionLine(
 }
 
 export function dingtalkA2uiCreate(state: DingTalkCardState): string {
+  const duration = durationSecondsOf(state);
   return encode([
     {
       version: "v1.0",
       createSurface: {
         surfaceId: SURFACE,
         catalogId: CATALOG,
-        dataModel: { answer: { displayText: "" } },
+        dataModel: { answer: { displayText: answerDisplayText(state) } },
       },
     },
     {
@@ -308,10 +303,10 @@ export function dingtalkA2uiCreate(state: DingTalkCardState): string {
         components: [
           root(state),
           ...chrome(state),
-          sourceComponent(state),
-          panel(state, true),
-          timeline(state),
-          ...state.steps.flatMap(stepComponents),
+          ...(state.mentions ? [answerComponent()] : []),
+          ...(state.steps.length > 0
+            ? [panel(state, duration), timeline(state), ...state.steps.flatMap(stepComponents)]
+            : []),
         ],
       },
     },
@@ -320,18 +315,19 @@ export function dingtalkA2uiCreate(state: DingTalkCardState): string {
 
 export function dingtalkA2uiUpdate(state: DingTalkCardState): string {
   const terminal = state.phase !== "running";
+  const duration = durationSecondsOf(state);
   return encode([
     {
       version: "v1.0",
       updateComponents: {
         surfaceId: SURFACE,
         components: [
-          panel(state, false),
-          timeline(state),
-          ...state.steps.flatMap(stepComponents),
+          ...(state.steps.length > 0
+            ? [panel(state, duration), timeline(state), ...state.steps.flatMap(stepComponents)]
+            : []),
           root(state),
           ...chrome(state),
-          ...(terminal ? [answerComponent()] : []),
+          ...(terminal || state.mentions ? [answerComponent()] : []),
         ],
       },
     },
@@ -342,7 +338,7 @@ export function dingtalkA2uiUpdate(state: DingTalkCardState): string {
             updateDataModel: {
               surfaceId: SURFACE,
               path: "/answer/displayText",
-              value: state.answer,
+              value: answerDisplayText(state),
             },
           },
         ]

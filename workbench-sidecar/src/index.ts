@@ -217,6 +217,7 @@ server.listen(config.port, config.host, () => {
   process.stdout.write(
     `workbench-sidecar listening on http://${config.host}:${String(config.port)}\n`,
   );
+  void dingtalkService.warmUp();
 });
 
 const shutdown = (signal: NodeJS.Signals) => {

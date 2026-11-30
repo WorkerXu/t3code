@@ -14,7 +14,7 @@ import {
   UsersIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type UIEvent } from "react";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { Button } from "../../components/ui/button";
@@ -34,6 +34,7 @@ import {
   fetchDingTalkMessages,
   fetchDingTalkStatus,
   markDingTalkViewed,
+  prefetchDingTalkConversations,
   prepareDingTalkDispatch,
   resolveWorkbenchLocalEnvironment,
   saveDingTalkAgentSetting,
@@ -49,9 +50,11 @@ import {
   type DingTalkStatusData,
 } from "../workbench/api";
 
-const PENDING_POLL_MS = 650;
+const PENDING_POLL_MS = 350;
 const PENDING_POLL_MAX_ATTEMPTS = 30;
 const BACKGROUND_REFRESH_MS = 10_000;
+const TOP_LOAD_THRESHOLD_PX = 80;
+const GROUP_WINDOW_MS = 5 * 60_000;
 
 const AVATAR_PALETTES = [
   "bg-primary/15 text-primary",
@@ -102,16 +105,44 @@ function formatConversationTime(ts: number | null): string {
 function formatMessageTime(ts: number | null): string {
   if (!ts) return "";
   const date = new Date(ts);
-  const now = new Date();
   const pad = (v: number) => String(v).padStart(2, "0");
-  const sameDay =
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate();
-  if (sameDay) {
-    return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function dayKeyOf(ts: number | null): string {
+  if (!ts) return "";
+  const date = new Date(ts);
+  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+}
+
+function formatDateDivider(ts: number | null): string {
+  if (!ts) return "";
+  const date = new Date(ts);
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const targetStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const diffDays = Math.round((todayStart - targetStart) / 86_400_000);
+  if (diffDays === 0) return "今天";
+  if (diffDays === 1) return "昨天";
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${date.getMonth() + 1}月${date.getDate()}日`;
   }
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+}
+
+function describeScoreError(errorCode: string | null): string {
+  switch (errorCode) {
+    case "missing_key":
+      return "未配置 Gemini API Key，无法自动评分，可前往工作台设置填写；仍可手动勾选派发。";
+    case "unauthorized":
+      return "Gemini API Key 鉴权失败，无法自动评分；仍可手动勾选派发。";
+    case "rate_limited":
+      return "Gemini 评分请求过于频繁，请稍后重试或手动勾选派发。";
+    case "quota_exhausted":
+      return "Gemini 配额不足，无法自动评分；仍可手动勾选派发。";
+    default:
+      return "暂未获取到匹配评分，你仍可直接勾选智能体派发。";
+  }
 }
 
 function formatBytes(bytes: number): string {
@@ -173,6 +204,7 @@ export function DingTalkPage() {
   );
   const [messages, setMessages] = useState<readonly DingTalkMessageData[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [nextCursor, setNextCursor] = useState<number | null>(null);
 
@@ -201,7 +233,18 @@ export function DingTalkPage() {
   const conversationEpochRef = useRef(0);
   const convPollTimerRef = useRef<number | null>(null);
   const msgPollTimerRef = useRef<number | null>(null);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const prefetchedIdsRef = useRef(new Set<string>());
+
+  const triggerPrefetch = useStableCallback(
+    (targetEnvId: string, conversationIds: readonly string[]) => {
+      const fresh = conversationIds.filter((id) => id && !prefetchedIdsRef.current.has(id));
+      if (fresh.length === 0) return;
+      for (const id of fresh) prefetchedIdsRef.current.add(id);
+      void prefetchDingTalkConversations(targetEnvId, fresh).catch(() => undefined);
+    },
+  );
 
   const localProjects = allProjects.filter((project) => project.environmentId === envId);
 
@@ -221,6 +264,12 @@ export function DingTalkPage() {
             item.conversationId === activeId ? { ...item, unreadCount: 0, atMe: false } : item,
           ),
         );
+        if (res.conversations.length > 0) {
+          triggerPrefetch(
+            targetEnvId,
+            res.conversations.slice(0, 6).map((item) => item.conversationId),
+          );
+        }
       }
       if (res.pending && attempt < PENDING_POLL_MAX_ATTEMPTS) {
         convPollTimerRef.current = window.setTimeout(() => {
@@ -248,7 +297,7 @@ export function DingTalkPage() {
           }
           if (attempt === 0) setMessagesLoading(true);
         } else {
-          setMessagesLoading(true);
+          setLoadingOlder(true);
         }
         try {
           const res = await fetchDingTalkMessages(targetEnvId, conversationId, {
@@ -257,13 +306,24 @@ export function DingTalkPage() {
           });
           if (conversationEpochRef.current !== options.epoch) return;
           if (options.before) {
+            const container = messagesContainerRef.current;
+            const previousHeight = container?.scrollHeight ?? 0;
+            const previousTop = container?.scrollTop ?? 0;
             setMessages((prev) => {
               const seen = new Set(prev.map((m) => m.messageId));
               return [...prev, ...res.messages.filter((m) => !seen.has(m.messageId))];
             });
             setHasMore(res.hasMore);
             setNextCursor(res.nextCursor);
-            setMessagesLoading(false);
+            setLoadingOlder(false);
+            if (container) {
+              window.requestAnimationFrame(() => {
+                const delta = container.scrollHeight - previousHeight;
+                if (delta > 0) {
+                  container.scrollTop = previousTop + delta;
+                }
+              });
+            }
             return;
           }
           if (res.conversation) setSelectedConversation(res.conversation);
@@ -302,6 +362,7 @@ export function DingTalkPage() {
             text: error instanceof WorkbenchApiError ? error.message : "读取消息失败。",
           });
           setMessagesLoading(false);
+          setLoadingOlder(false);
         }
       };
       await runAttempt(0);
@@ -310,11 +371,17 @@ export function DingTalkPage() {
 
   const refreshStatus = useStableCallback(
     async (targetEnvId: string, forceAuth: boolean = false) => {
-      const next = await fetchDingTalkStatus(targetEnvId, forceAuth);
+      const statusPromise = fetchDingTalkStatus(targetEnvId, forceAuth);
+      const convPromise = forceAuth ? null : loadConversations(targetEnvId).catch(() => undefined);
+      const next = await statusPromise;
       if (envIdRef.current !== targetEnvId) return next;
       setStatus(next);
       if (next.auth.authenticated) {
-        await loadConversations(targetEnvId);
+        if (convPromise) {
+          await convPromise;
+        } else {
+          await loadConversations(targetEnvId);
+        }
       }
       return next;
     },
@@ -471,6 +538,7 @@ export function DingTalkPage() {
     setSelectedId(conv.conversationId);
     setSelectedConversation({ ...conv, unreadCount: 0, atMe: false });
     setMessages([]);
+    setLoadingOlder(false);
     setHasMore(false);
     setNextCursor(null);
     setConversations((prev) =>
@@ -690,6 +758,19 @@ export function DingTalkPage() {
 
   const visibleConversations = searchResults ?? conversations;
   const activeBadge = selectedConversation ? groupBadgeLabel(selectedConversation) : null;
+  const orderedMessages = messages.slice().reverse();
+
+  const handleMessagesScroll = (event: UIEvent<HTMLDivElement>) => {
+    if (!envId || !selectedId || !hasMore || !nextCursor || loadingOlder || messagesLoading) {
+      return;
+    }
+    if (event.currentTarget.scrollTop <= TOP_LOAD_THRESHOLD_PX) {
+      void loadMessages(envId, selectedId, {
+        before: nextCursor,
+        epoch: conversationEpochRef.current,
+      });
+    }
+  };
 
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
@@ -784,7 +865,7 @@ export function DingTalkPage() {
             </div>
           </div>
         ) : (
-          <div className="flex min-h-0 flex-1">
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
             {/* Left column: native DingTalk conversation list */}
             <aside className="flex w-76 shrink-0 flex-col border-r border-border/80 bg-card/40">
               <div className="flex h-13 shrink-0 items-center gap-1.5 border-b border-border/70 px-3">
@@ -800,7 +881,7 @@ export function DingTalkPage() {
                     onKeyDown={(event) => {
                       if (event.key === "Enter") void handleSearchSubmit();
                     }}
-                    placeholder="搜索群聊、联系人或消息"
+                    placeholder="搜索群聊或联系人"
                     size="sm"
                   />
                   {searchText ? (
@@ -854,7 +935,7 @@ export function DingTalkPage() {
                 ) : null}
               </div>
 
-              <div className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-2">
+              <div className="flex-1 space-y-1 overflow-y-auto px-2 pb-2">
                 {visibleConversations.length === 0 ? (
                   <div className="px-3 py-8 text-center text-xs text-muted-foreground">
                     {conversationsPending
@@ -872,26 +953,42 @@ export function DingTalkPage() {
                       <button
                         key={conv.conversationId}
                         type="button"
-                        className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                        className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2.5 text-left transition-colors ${
                           active ? "bg-primary/12 text-foreground" : "hover:bg-accent/60"
                         }`}
+                        onMouseEnter={() => {
+                          if (envId) triggerPrefetch(envId, [conv.conversationId]);
+                        }}
                         onClick={() => handleSelectConversation(conv)}
                       >
-                        <div
-                          className={`flex size-9 shrink-0 items-center justify-center rounded-lg text-xs font-semibold ${avatarColorClass(
-                            conv.conversationId,
-                          )}`}
-                        >
-                          {avatarLabel(title)}
+                        <div className="relative shrink-0">
+                          <div
+                            className={`flex size-9 items-center justify-center rounded-lg text-xs font-semibold ${avatarColorClass(
+                              conv.conversationId,
+                            )}`}
+                          >
+                            {avatarLabel(title)}
+                          </div>
+                          {conv.unreadCount > 0 ? (
+                            <span
+                              className={`absolute -top-1.5 -right-1.5 inline-flex min-w-4.5 items-center justify-center rounded-full px-1 text-3xs font-semibold leading-4 ring-2 ring-background ${
+                                conv.muted
+                                  ? "bg-muted-foreground/80 text-background"
+                                  : "bg-destructive text-destructive-foreground"
+                              }`}
+                            >
+                              {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
+                            </span>
+                          ) : null}
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-1">
                               <span className="truncate text-sm font-medium text-foreground">
                                 {title}
                               </span>
                               {badge ? (
-                                <span className="shrink-0 rounded border border-primary/35 bg-primary/8 px-1 py-0 text-xs leading-4 text-primary">
+                                <span className="shrink-0 rounded border border-primary/35 bg-primary/8 px-1 py-0 text-2xs leading-4 text-primary">
                                   {badge}
                                 </span>
                               ) : null}
@@ -900,27 +997,13 @@ export function DingTalkPage() {
                               {formatConversationTime(conv.lastMessageAt)}
                             </span>
                           </div>
-                          <div className="mt-0.5 flex items-center justify-between gap-2">
-                            <span className="truncate text-xs text-muted-foreground">
-                              {conv.atMe ? (
-                                <span className="mr-1 font-medium text-warning">[@我]</span>
-                              ) : conv.unreadCount > 0 && conv.muted ? (
-                                <span className="mr-1">[{conv.unreadCount}条]</span>
-                              ) : null}
-                              {conv.preview ?? (conv.singleChat ? "单聊" : "群聊")}
-                            </span>
-                            {conv.unreadCount > 0 ? (
-                              <span
-                                className={`shrink-0 rounded-full px-1.5 py-0 text-xs font-medium leading-4 ${
-                                  conv.muted
-                                    ? "bg-muted text-muted-foreground"
-                                    : "bg-destructive text-destructive-foreground"
-                                }`}
-                              >
-                                {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
+                          {conv.atMe ? (
+                            <div className="mt-1 flex items-center">
+                              <span className="inline-flex rounded bg-warning/15 px-1.5 py-0 text-2xs font-medium leading-4 text-warning">
+                                @我
                               </span>
-                            ) : null}
-                          </div>
+                            </div>
+                          ) : null}
                         </div>
                       </button>
                     );
@@ -945,7 +1028,7 @@ export function DingTalkPage() {
             </aside>
 
             {/* Right column: native DingTalk chat stream */}
-            <section className="flex min-w-0 flex-1 flex-col bg-background">
+            <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
               {!selectedId ? (
                 <div className="flex flex-1 flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
                   <MessageSquareIcon className="size-8 opacity-30" />
@@ -953,7 +1036,7 @@ export function DingTalkPage() {
                 </div>
               ) : (
                 <>
-                  <header className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-border/70 bg-background px-4">
+                  <header className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-border/70 bg-background px-5">
                     <div className="flex min-w-0 items-center gap-2.5">
                       <div
                         className={`flex size-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold ${avatarColorClass(
@@ -962,171 +1045,212 @@ export function DingTalkPage() {
                       >
                         {avatarLabel(selectedConversation?.title || "钉钉")}
                       </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <h1 className="truncate text-sm font-semibold text-foreground">
-                            {selectedConversation?.title || "钉钉会话"}
-                          </h1>
-                          {selectedConversation?.memberCount ? (
-                            <span className="inline-flex shrink-0 items-center gap-0.5 text-xs text-muted-foreground">
-                              <UsersIcon className="size-3" />
-                              {selectedConversation.memberCount}
-                            </span>
-                          ) : null}
-                          {activeBadge ? (
-                            <span className="shrink-0 rounded border border-primary/35 bg-primary/8 px-1.5 py-0 text-xs leading-4 text-primary">
-                              {activeBadge}
-                            </span>
-                          ) : null}
-                        </div>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <h1 className="truncate text-sm font-semibold text-foreground">
+                          {selectedConversation?.title || "钉钉会话"}
+                        </h1>
+                        {selectedConversation?.memberCount ? (
+                          <span className="inline-flex shrink-0 items-center gap-0.5 text-xs text-muted-foreground">
+                            <UsersIcon className="size-3" />
+                            {selectedConversation.memberCount}
+                          </span>
+                        ) : null}
+                        {activeBadge ? (
+                          <span className="shrink-0 rounded border border-primary/35 bg-primary/8 px-1.5 py-0 text-xs leading-4 text-primary">
+                            {activeBadge}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {hasMore && nextCursor && envId ? (
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          disabled={messagesLoading}
-                          onClick={() =>
-                            void loadMessages(envId, selectedId, {
-                              before: nextCursor,
-                              epoch: conversationEpochRef.current,
-                            })
-                          }
-                        >
-                          加载更早消息
-                        </Button>
-                      ) : null}
-                      <Button size="xs" variant="ghost" onClick={() => void handleOpenAgents()}>
-                        <Settings2Icon className="mr-1 size-3.5" />
-                        智能体配置
-                      </Button>
-                    </div>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="shrink-0"
+                      onClick={() => void handleOpenAgents()}
+                    >
+                      <Settings2Icon className="mr-1 size-3.5" />
+                      智能体配置
+                    </Button>
                   </header>
 
-                  <div className="flex-1 space-y-4 overflow-y-auto bg-muted/20 px-5 py-4 dark:bg-background">
-                    {messagesLoading && messages.length === 0 ? (
-                      <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
-                        <Spinner size="sm" aria-hidden="true" />
-                        <span>正在加载消息…</span>
-                      </div>
-                    ) : messages.length === 0 ? (
-                      <div className="py-12 text-center text-xs text-muted-foreground">
-                        暂无消息
-                      </div>
-                    ) : (
-                      messages
-                        .slice()
-                        .reverse()
-                        .map((msg) => (
-                          <div
-                            key={msg.messageId}
-                            className={`group flex items-start gap-2.5 ${
-                              msg.mine ? "flex-row-reverse" : ""
-                            }`}
-                          >
-                            <div
-                              className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold ${avatarColorClass(
-                                msg.senderId ?? msg.senderName,
-                              )}`}
-                            >
-                              {avatarLabel(msg.senderName)}
-                            </div>
-                            <div
-                              className={`flex min-w-0 max-w-[76%] flex-col ${
-                                msg.mine ? "items-end" : "items-start"
-                              }`}
-                            >
-                              <div
-                                className={`mb-1 flex items-center gap-2 text-xs text-muted-foreground ${
-                                  msg.mine ? "flex-row-reverse" : ""
-                                }`}
-                              >
-                                <span className="font-medium text-foreground/80">
-                                  {msg.senderName}
-                                </span>
-                                <span>{formatMessageTime(msg.createdAt)}</span>
-                              </div>
-                              <div
-                                className={`flex items-end gap-2 ${
-                                  msg.mine ? "flex-row-reverse" : ""
-                                }`}
-                              >
-                                <div
-                                  className={`rounded-2xl px-3.5 py-2.5 text-sm leading-6 ${
-                                    msg.mine
-                                      ? "rounded-tr-sm border border-primary/25 bg-primary/12 text-foreground"
-                                      : "rounded-tl-sm border border-border/60 bg-card text-foreground shadow-2xs"
-                                  }`}
-                                >
-                                  {msg.quotedMessage ? (
-                                    <div className="mb-2 rounded-lg border-l-2 border-primary/50 bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground">
-                                      <div className="font-medium text-foreground/80">
-                                        {msg.quotedMessage.senderName}：
-                                      </div>
-                                      <div className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-words">
-                                        {msg.quotedMessage.text}
-                                      </div>
-                                    </div>
-                                  ) : null}
-                                  {msg.cardTitle ? (
-                                    <div className="mb-1 text-xs font-semibold text-primary">
-                                      {msg.cardTitle}
-                                    </div>
-                                  ) : null}
-                                  <div className="whitespace-pre-wrap break-words">
-                                    {msg.text
-                                      ? renderMessageText(msg.text)
-                                      : msg.unsupported
-                                        ? "[非文本消息，请在钉钉客户端查看]"
-                                        : ""}
-                                  </div>
-                                </div>
-                                <div className="shrink-0 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
-                                  <Button
-                                    size="xs"
-                                    variant="outline"
-                                    onClick={() => void handleOpenDispatch(msg)}
-                                  >
-                                    <SendIcon className="mr-1 size-3" />
-                                    派发智能体
-                                  </Button>
-                                </div>
-                              </div>
+                  <div
+                    ref={messagesContainerRef}
+                    onScroll={handleMessagesScroll}
+                    className="scrollbar-gutter-both flex-1 overflow-x-hidden overflow-y-auto bg-muted/20 px-6 py-5 dark:bg-background"
+                  >
+                    <div className="mx-auto flex w-full max-w-4xl flex-col">
+                      {loadingOlder ? (
+                        <div className="mb-4 flex items-center justify-center gap-2 text-xs text-muted-foreground">
+                          <Spinner size="xs" aria-hidden="true" />
+                          <span>正在加载更早消息…</span>
+                        </div>
+                      ) : !hasMore && orderedMessages.length > 0 ? (
+                        <div className="mb-4 text-center text-xs text-muted-foreground/75">
+                          已加载全部历史消息
+                        </div>
+                      ) : null}
 
-                              {(msg.reactions && msg.reactions.length > 0) ||
-                              (msg.dispatchedAgents && msg.dispatchedAgents.length > 0) ? (
-                                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                                  {msg.reactions?.map((reaction) => (
-                                    <span
-                                      key={reaction.emoji}
-                                      className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-card px-2 py-0.5 text-xs text-muted-foreground"
-                                    >
-                                      <span>{reaction.emoji}</span>
-                                      <span>{reaction.count}</span>
-                                    </span>
-                                  ))}
-                                  {msg.dispatchedAgents?.map((mark) => (
-                                    <Link
-                                      key={`${mark.agentId}-${mark.threadId}`}
-                                      to="/$environmentId/$threadId"
-                                      params={{
-                                        environmentId: envId ?? "",
-                                        threadId: mark.threadId,
-                                      }}
-                                      className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-xs text-primary hover:underline"
-                                    >
-                                      <BotIcon className="size-3" />
-                                      已派发：{mark.name}
-                                    </Link>
-                                  ))}
+                      {messagesLoading && orderedMessages.length === 0 ? (
+                        <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+                          <Spinner size="sm" aria-hidden="true" />
+                          <span>正在加载消息…</span>
+                        </div>
+                      ) : orderedMessages.length === 0 ? (
+                        <div className="py-12 text-center text-xs text-muted-foreground">
+                          暂无消息
+                        </div>
+                      ) : (
+                        orderedMessages.map((msg, index) => {
+                          const prev = index > 0 ? (orderedMessages[index - 1] ?? null) : null;
+                          const currentDay = dayKeyOf(msg.createdAt);
+                          const showDateDivider =
+                            currentDay !== "" && currentDay !== dayKeyOf(prev?.createdAt ?? null);
+                          const sameSender =
+                            prev !== null &&
+                            !showDateDivider &&
+                            prev.mine === msg.mine &&
+                            (prev.senderId ?? prev.senderName) === (msg.senderId ?? msg.senderName);
+                          const withinGroupWindow =
+                            sameSender &&
+                            prev !== null &&
+                            Math.abs((msg.createdAt || 0) - (prev.createdAt || 0)) <=
+                              GROUP_WINDOW_MS;
+
+                          return (
+                            <div key={msg.messageId} className="min-w-0">
+                              {showDateDivider ? (
+                                <div className="my-5 flex justify-center">
+                                  <span className="rounded-full bg-muted/80 px-3 py-0.5 text-xs text-muted-foreground">
+                                    {formatDateDivider(msg.createdAt)}
+                                  </span>
                                 </div>
                               ) : null}
+
+                              <div
+                                className={`group flex min-w-0 items-start gap-2.5 ${
+                                  msg.mine ? "flex-row-reverse" : ""
+                                } ${
+                                  index === 0 || showDateDivider
+                                    ? ""
+                                    : withinGroupWindow
+                                      ? "mt-2"
+                                      : "mt-5"
+                                }`}
+                              >
+                                {withinGroupWindow ? (
+                                  <div className="w-8 shrink-0" aria-hidden="true" />
+                                ) : (
+                                  <div
+                                    className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold ${avatarColorClass(
+                                      msg.senderId ?? msg.senderName,
+                                    )}`}
+                                  >
+                                    {avatarLabel(msg.senderName)}
+                                  </div>
+                                )}
+
+                                <div
+                                  className={`flex min-w-0 max-w-[82%] flex-col ${
+                                    msg.mine ? "items-end" : "items-start"
+                                  }`}
+                                >
+                                  {!withinGroupWindow ? (
+                                    <div
+                                      className={`mb-1 flex items-center gap-2 text-xs text-muted-foreground ${
+                                        msg.mine ? "flex-row-reverse" : ""
+                                      }`}
+                                    >
+                                      <span className="font-medium text-foreground/80">
+                                        {msg.senderName}
+                                      </span>
+                                      <span>{formatMessageTime(msg.createdAt)}</span>
+                                    </div>
+                                  ) : null}
+
+                                  <div className="relative min-w-0 max-w-full">
+                                    <div
+                                      className={`min-w-0 max-w-full rounded-xl px-3.5 py-2.5 text-sm leading-6 ${
+                                        msg.mine
+                                          ? "rounded-tr-sm border border-primary/25 bg-primary/12 text-foreground"
+                                          : "rounded-tl-sm border border-border/60 bg-card text-foreground shadow-2xs"
+                                      }`}
+                                    >
+                                      {msg.quotedMessage ? (
+                                        <div className="mb-2 min-w-0 rounded-lg border-l-2 border-primary/50 bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground">
+                                          <div className="font-medium text-foreground/80">
+                                            {msg.quotedMessage.senderName}：
+                                          </div>
+                                          <div className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                                            {msg.quotedMessage.text}
+                                          </div>
+                                        </div>
+                                      ) : null}
+                                      {msg.cardTitle ? (
+                                        <div className="mb-1 text-xs font-semibold text-primary">
+                                          {msg.cardTitle}
+                                        </div>
+                                      ) : null}
+                                      <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                                        {msg.text
+                                          ? renderMessageText(msg.text)
+                                          : msg.unsupported
+                                            ? "[非文本消息，请在钉钉客户端查看]"
+                                            : ""}
+                                      </div>
+                                    </div>
+
+                                    <div
+                                      className={`pointer-events-none absolute -top-3 z-10 rounded-md bg-card opacity-0 shadow-xs transition-opacity focus-within:pointer-events-auto focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 ${
+                                        msg.mine ? "left-2" : "right-2"
+                                      }`}
+                                    >
+                                      <Button
+                                        size="xs"
+                                        variant="outline"
+                                        onClick={() => void handleOpenDispatch(msg)}
+                                      >
+                                        <SendIcon className="mr-1 size-3" />
+                                        派发智能体
+                                      </Button>
+                                    </div>
+                                  </div>
+
+                                  {(msg.reactions && msg.reactions.length > 0) ||
+                                  (msg.dispatchedAgents && msg.dispatchedAgents.length > 0) ? (
+                                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                      {msg.reactions?.map((reaction) => (
+                                        <span
+                                          key={reaction.emoji}
+                                          className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-card px-2 py-0.5 text-xs text-muted-foreground"
+                                        >
+                                          <span>{reaction.emoji}</span>
+                                          <span>{reaction.count}</span>
+                                        </span>
+                                      ))}
+                                      {msg.dispatchedAgents?.map((mark) => (
+                                        <Link
+                                          key={`${mark.agentId}-${mark.threadId}`}
+                                          to="/$environmentId/$threadId"
+                                          params={{
+                                            environmentId: envId ?? "",
+                                            threadId: mark.threadId,
+                                          }}
+                                          className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-xs text-primary hover:underline"
+                                        >
+                                          <BotIcon className="size-3" />
+                                          已派发：{mark.name}
+                                        </Link>
+                                      ))}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              </div>
                             </div>
-                          </div>
-                        ))
-                    )}
-                    <div ref={messagesEndRef} />
+                          );
+                        })
+                      )}
+                      <div ref={messagesEndRef} />
+                    </div>
                   </div>
                 </>
               )}
@@ -1252,34 +1376,52 @@ export function DingTalkPage() {
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {scoreResult.candidates.map((candidate) => (
-                      <label
-                        key={candidate.agentId}
-                        className="flex items-start gap-2.5 rounded-lg border border-border bg-background p-2.5 text-xs"
-                      >
-                        <input
-                          type="checkbox"
-                          className="mt-0.5"
-                          disabled={!candidate.ready}
-                          checked={selectedAgents.includes(candidate.agentId)}
-                          onChange={() => toggleAgentSelection(candidate.agentId)}
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-medium text-foreground">{candidate.name}</span>
-                            {candidate.score !== null ? (
-                              <span className="text-muted-foreground">
-                                匹配度 {Math.round(candidate.score * 100)}%
+                    {scoreResult.failed ? (
+                      <div className="rounded-lg border border-border bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
+                        {describeScoreError(scoreResult.errorCode)}
+                      </div>
+                    ) : null}
+                    {scoreResult.candidates.map((candidate) => {
+                      const isSuggested = scoreResult.suggestedAgentId === candidate.agentId;
+                      return (
+                        <label
+                          key={candidate.agentId}
+                          className="flex items-start gap-2.5 rounded-lg border border-border bg-background p-2.5 text-xs"
+                        >
+                          <input
+                            type="checkbox"
+                            className="mt-0.5"
+                            disabled={!candidate.ready}
+                            checked={selectedAgents.includes(candidate.agentId)}
+                            onChange={() => toggleAgentSelection(candidate.agentId)}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="flex items-center gap-1.5 font-medium text-foreground">
+                                {candidate.name}
+                                {isSuggested ? (
+                                  <span className="rounded bg-primary/12 px-1.5 py-0 text-2xs font-medium leading-4 text-primary">
+                                    推荐
+                                  </span>
+                                ) : null}
                               </span>
+                              {candidate.score !== null ? (
+                                <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-2xs font-medium text-primary">
+                                  匹配度 {Math.round(candidate.score * 100)}%
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="text-muted-foreground">{candidate.description}</div>
+                            {candidate.reason ? (
+                              <div className="mt-0.5 text-foreground/75">{candidate.reason}</div>
+                            ) : null}
+                            {!candidate.ready ? (
+                              <div className="text-destructive">未绑定工作项目，无法派发</div>
                             ) : null}
                           </div>
-                          <div className="text-muted-foreground">{candidate.description}</div>
-                          {!candidate.ready ? (
-                            <div className="text-destructive">未绑定工作项目，无法派发</div>
-                          ) : null}
-                        </div>
-                      </label>
-                    ))}
+                        </label>
+                      );
+                    })}
                   </div>
                 )}
               </div>

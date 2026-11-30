@@ -230,22 +230,28 @@ developer_instructions = """
       threadUrl: url,
     });
     assert.ok(createJson.includes("createSurface"));
-    assert.ok(createJson.includes("https://t3.example.com/env-local/thread-1"));
+    assert.ok(createJson.includes("SpinLoading_L_outlined"));
+    assert.ok(createJson.includes("shimmer"));
+    assert.ok(!createJson.includes("项目："));
+    assert.ok(!createJson.includes("回复 "));
 
     const updateJson = dingtalkA2uiUpdate({
       phase: "completed",
       steps: [
-        { id: "execution", kind: "tool", title: "智能体执行", detail: "已完成", status: "done" },
+        { id: "execution", kind: "context", title: "理解问题", detail: "已完成", status: "done" },
       ],
       status: "已完成",
       answer: "根因是连接池耗尽。",
-      mentions: null,
+      mentions: '<a atId="dt-user-1">张三</a>',
       startedAt: 1760000000000,
       finishedAt: 1760000005000,
       threadUrl: url,
     });
     assert.ok(updateJson.includes("updateDataModel"));
+    assert.ok(updateJson.includes("executionPanelDone"));
+    assert.ok(updateJson.includes("https://t3.example.com/env-local/thread-1"));
     assert.ok(updateJson.includes("根因是连接池耗尽。"));
+    assert.ok(!updateJson.includes("项目："));
   });
 
   it("keeps live store bounded in memory and records dispatch marks", () => {
@@ -392,7 +398,27 @@ describe("ThreadProgressReader, DingTalkDispatcher & mentions expand", () => {
         settings: agentSettings,
         agents: agentCatalog,
         model: {
-          decisions: async () => ({ answers: { agent_0: { score: 0.92 } } }),
+          generateContent: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        scores: [
+                          {
+                            agentId: "order-helper",
+                            score: 92,
+                            reason: "负责订单与发货排查",
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
         },
         client,
         progressReader,
@@ -405,6 +431,7 @@ describe("ThreadProgressReader, DingTalkDispatcher & mentions expand", () => {
       assert.equal(scored.failed, false);
       assert.equal(scored.suggestedAgentId, "order-helper");
       assert.equal(scored.candidates[0]?.score, 0.92);
+      assert.equal(scored.candidates[0]?.reason, "负责订单与发货排查");
 
       const prepared = await dispatcher.prepare("cid-group-1", "m-1", ["order-helper"]);
       assert.equal(prepared.items[0]?.ok, true);

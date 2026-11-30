@@ -1,12 +1,11 @@
 import type { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
-import { DownloadIcon, FileTextIcon } from "lucide-react";
+import { DownloadIcon, FileTextIcon, LanguagesIcon } from "lucide-react";
 import { type UIEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import {
   Dialog,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
@@ -23,6 +22,7 @@ import {
   previewWorkbenchSkill,
   readWorkbenchSkillFile,
   searchWorkbenchSkills,
+  translateWorkbenchSkillFile,
   WorkbenchRequestError,
   type WorkbenchConflict,
   type WorkbenchInstallResult,
@@ -125,12 +125,17 @@ export function SkillSearchDialog(props: {
   const [fileContent, setFileContent] = useState<string | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [translatedByKey, setTranslatedByKey] = useState<Readonly<Record<string, string>>>({});
+  const [showTranslated, setShowTranslated] = useState(false);
+  const [translating, setTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState<string | null>(null);
   const [conflict, setConflict] = useState<WorkbenchConflict | null>(null);
   const [pendingInstall, setPendingInstall] = useState<Readonly<SkillInstallPayload> | null>(null);
   const [busyInstall, setBusyInstall] = useState<Readonly<SkillInstallPayload> | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
   const previewRequests = useRef(new PreviewRequests());
   const fileRequestRef = useRef<AbortController | null>(null);
+  const translateRequestRef = useRef<AbortController | null>(null);
   const targetsRequestSeqRef = useRef(0);
   const targetsContextRef = useRef<string | null>(null);
   const actionSeqRef = useRef(0);
@@ -181,6 +186,7 @@ export function SkillSearchDialog(props: {
     return () => {
       requests.cancel();
       fileRequestRef.current?.abort();
+      translateRequestRef.current?.abort();
       actionSeqRef.current += 1;
       conflictRequestRef.current?.abort();
     };
@@ -349,12 +355,17 @@ export function SkillSearchDialog(props: {
     const token = previewRequests.current.begin();
     fileRequestRef.current?.abort();
     fileRequestRef.current = null;
+    translateRequestRef.current?.abort();
+    translateRequestRef.current = null;
     setSelected(item);
     setPreview(null);
     setActiveFile("SKILL.md");
     setFileContent(null);
     setFileLoading(false);
     setFileError(null);
+    setShowTranslated(false);
+    setTranslating(false);
+    setTranslateError(null);
     setPreviewing(true);
     setInstallError(null);
     try {
@@ -376,8 +387,13 @@ export function SkillSearchDialog(props: {
     if (preview === null) return;
     fileRequestRef.current?.abort();
     fileRequestRef.current = null;
+    translateRequestRef.current?.abort();
+    translateRequestRef.current = null;
     setActiveFile(nextFile);
     setFileError(null);
+    setShowTranslated(false);
+    setTranslating(false);
+    setTranslateError(null);
     if (nextFile === "SKILL.md") {
       setFileContent(null);
       setFileLoading(false);
@@ -405,6 +421,63 @@ export function SkillSearchDialog(props: {
     }
     if (!controller.signal.aborted) {
       setFileLoading(false);
+    }
+  };
+
+  const translationKey =
+    preview === null
+      ? null
+      : `${preview.source}@${preview.commitSha}:${preview.skillPath ?? ""}/${activeFile}`;
+  const activeMarkdownContent =
+    activeFile === "SKILL.md"
+      ? (preview?.markdown ?? preview?.contentPreview ?? null)
+      : activeFile.toLowerCase().endsWith(".md")
+        ? fileContent
+        : null;
+  const translatedMarkdown =
+    translationKey !== null ? (translatedByKey[translationKey] ?? null) : null;
+
+  const toggleTranslate = async () => {
+    if (preview === null || translationKey === null || activeMarkdownContent === null) return;
+    if (showTranslated) {
+      setShowTranslated(false);
+      setTranslateError(null);
+      return;
+    }
+    if (translatedMarkdown !== null) {
+      setShowTranslated(true);
+      setTranslateError(null);
+      return;
+    }
+    translateRequestRef.current?.abort();
+    const controller = new AbortController();
+    translateRequestRef.current = controller;
+    setTranslating(true);
+    setTranslateError(null);
+    try {
+      const result = await translateWorkbenchSkillFile({
+        source: preview.source,
+        commitSha: preview.commitSha,
+        skillPath: preview.skillPath ?? "",
+        filePath: activeFile,
+        content: activeMarkdownContent,
+        signal: controller.signal,
+      });
+      if (!controller.signal.aborted) {
+        setTranslatedByKey((prev) => ({ ...prev, [translationKey]: result.translated }));
+        setShowTranslated(true);
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        if (error instanceof WorkbenchRequestError && error.code === "missing_key") {
+          setTranslateError(gt("未配置 Gemini API Key，请先在工作台设置中填写。"));
+        } else {
+          setTranslateError(describeError(error));
+        }
+      }
+    }
+    if (!controller.signal.aborted) {
+      setTranslating(false);
     }
   };
 
@@ -557,24 +630,19 @@ export function SkillSearchDialog(props: {
       >
         <DialogPopup className="max-w-3xl">
           <DialogHeader>
-            <DialogTitle>{gt("从 skills.sh 搜索并安装 Skill")}</DialogTitle>
-            <DialogDescription>
-              {gt("只在这台机器生效。安装完成后会刷新当前智能体的技能清单，再插入 Skill 芯片。")}
-            </DialogDescription>
+            <DialogTitle>{gt("搜索并安装 Skill")}</DialogTitle>
           </DialogHeader>
           <DialogPanel>
             <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder={gt(
-                "输入至少 2 个字符搜索 skills.sh 上的 Skill，例如 pdf、release-notes",
-              )}
+              placeholder={gt("搜索 Skill，例如 pdf、release-notes")}
               autoFocus
             />
 
             <div className="space-y-1.5 rounded-lg border border-border bg-muted/40 p-3 text-xs leading-relaxed">
               <p className="flex items-center gap-2">
-                <span className="text-muted-foreground">{gt("安装到")}</span>
+                <span className="text-muted-foreground">{gt("安装目录")}</span>
                 <span className="truncate font-mono text-foreground">
                   {instanceId === null
                     ? gt("当前没有可用的本机智能体")
@@ -587,13 +655,11 @@ export function SkillSearchDialog(props: {
               {magpie?.available === true ? (
                 <label className="flex items-center justify-between gap-3 pt-1">
                   <span className="flex min-w-0 flex-col">
-                    <span className="text-foreground">{gt("安装到 Magpie Skill 资源库")}</span>
+                    <span className="text-foreground">{gt("安装到 Magpie 资源库")}</span>
                     <span className="text-muted-foreground">
                       {magpie.sharedMode === true
-                        ? gt(
-                            "Magpie 正在使用共享目录模式，所有智能体共用一份 Skill，因此这里禁用。",
-                          )
-                        : gt("只分发给当前智能体（{agent}）。", {
+                        ? gt("共享目录模式，暂不支持单独分发")
+                        : gt("仅同步至 {agent}", {
                             agent: magpie.agentId ?? "unknown",
                           })}
                     </span>
@@ -739,10 +805,38 @@ export function SkillSearchDialog(props: {
                           </span>
                         )}
                       </div>
-                      <span className="shrink-0 font-mono text-xs text-muted-foreground">
-                        {preview.source} · {preview.commitSha.slice(0, 8)}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {activeMarkdownContent !== null ? (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant={showTranslated ? "secondary" : "outline"}
+                            disabled={translating}
+                            onClick={() => void toggleTranslate()}
+                          >
+                            {translating ? (
+                              <Spinner size="xs" aria-hidden="true" />
+                            ) : (
+                              <LanguagesIcon className="size-3.5" />
+                            )}
+                            {translating
+                              ? gt("翻译中…")
+                              : showTranslated
+                                ? gt("查看原文")
+                                : gt("译为中文")}
+                          </Button>
+                        ) : null}
+                        <span className="font-mono text-xs text-muted-foreground">
+                          {preview.source} · {preview.commitSha.slice(0, 8)}
+                        </span>
+                      </div>
                     </div>
+
+                    {translateError === null ? null : (
+                      <div className="border-b border-border bg-destructive/10 px-4 py-2 text-xs text-destructive">
+                        {translateError}
+                      </div>
+                    )}
 
                     <div className="max-h-[42vh] overflow-y-auto p-4">
                       {activeFile === "SKILL.md" ? (
@@ -769,7 +863,11 @@ export function SkillSearchDialog(props: {
                             </dl>
                           ) : null}
                           <SkillMarkdownView
-                            markdown={preview.markdown ?? preview.contentPreview}
+                            markdown={
+                              showTranslated && translatedMarkdown !== null
+                                ? translatedMarkdown
+                                : (preview.markdown ?? preview.contentPreview)
+                            }
                           />
                         </div>
                       ) : fileLoading ? (
@@ -781,7 +879,13 @@ export function SkillSearchDialog(props: {
                         <p className="text-sm text-destructive">{fileError}</p>
                       ) : fileContent !== null ? (
                         activeFile.toLowerCase().endsWith(".md") ? (
-                          <SkillMarkdownView markdown={fileContent} />
+                          <SkillMarkdownView
+                            markdown={
+                              showTranslated && translatedMarkdown !== null
+                                ? translatedMarkdown
+                                : fileContent
+                            }
+                          />
                         ) : (
                           <pre className="overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs leading-5 text-foreground">
                             <code>{fileContent}</code>

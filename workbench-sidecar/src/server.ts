@@ -16,6 +16,7 @@ import type { DingTalkRouteDeps } from "./dingtalk/routes.ts";
 import { handleDingTalkRoute } from "./dingtalk/routes.ts";
 import type { JarvisRouteDeps } from "./jarvis/routes.ts";
 import { handleJarvisRoute } from "./jarvis/routes.ts";
+import { extractGeminiText } from "./shared/geminiClient.ts";
 import { MentionExpandController, handleMentionRoute } from "./shared/mentionRoutes.ts";
 import type { ModelService } from "./shared/modelService.ts";
 import type { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
@@ -298,11 +299,15 @@ function sanitizeDetails(
 }
 
 export function createServer(dependencies: ServerDependencies): http.Server {
-  const { config, skills, installer, auth, localEnvironment, threadLaunchRelations } = dependencies;
+  const { config, skills, installer, auth, localEnvironment, threadLaunchRelations, modelService } =
+    dependencies;
   const now = dependencies.now ?? Date.now;
   const startedAt = dependencies.startedAt ?? now();
   const pid = dependencies.pid ?? process.pid;
   const mentionController = new MentionExpandController();
+  const skillTranslations = new Map<string, string>();
+  const MAX_TRANSLATION_CACHE = 64;
+  const MAX_TRANSLATE_CHARS = 64 * 1024;
 
   const targetsFor = async (environmentId: string, instanceId: string) => {
     const localEnvironmentId = await localEnvironment.get();
@@ -628,6 +633,58 @@ export function createServer(dependencies: ServerDependencies): http.Server {
             filePath: requireString(body, "filePath"),
           }),
         );
+        return;
+      }
+      case "translate": {
+        if (request.method !== "POST") {
+          throw new SidecarError("method_not_allowed", "Use POST for translate.", 405);
+        }
+        if (!modelService) {
+          throw new SidecarError(
+            "unavailable",
+            "Gemini translation service is not configured.",
+            503,
+          );
+        }
+        const body = await readJsonBody(request);
+        const source = requireString(body, "source");
+        const commitSha = requireCommitSha(body.commitSha);
+        const skillPath = typeof body.skillPath === "string" ? body.skillPath : "";
+        const filePath = requireString(body, "filePath");
+        const rawContent = typeof body.content === "string" ? body.content.trim() : "";
+        if (rawContent.length === 0 || rawContent.length > MAX_TRANSLATE_CHARS) {
+          throw new SidecarError(
+            "invalid_request",
+            "content must be between 1 and 65536 characters.",
+            400,
+          );
+        }
+        const cacheKey = `${source}@${commitSha}:${skillPath}/${filePath}`;
+        const cached = skillTranslations.get(cacheKey);
+        if (cached !== undefined) {
+          skillTranslations.delete(cacheKey);
+          skillTranslations.set(cacheKey, cached);
+          sendJson(response, 200, { translated: cached, cached: true });
+          return;
+        }
+        const rawResponse = await modelService.generateContent({
+          systemInstruction:
+            "你是一位专业的技术文档翻译助手。请将用户提供的 Markdown / SKILL.md 文档完整翻译为自然流畅的简体中文。严格保留所有 Markdown 结构（标题、列表、表格、链接、引用）、代码块（围栏代码块内的代码不要翻译）、行内代码、CLI 命令、文件路径、环境变量和 YAML 键名。只输出翻译后的 Markdown 内容，不要添加额外说明或外层代码围栏。",
+          prompt: rawContent,
+          temperature: 0.1,
+          maxOutputTokens: 8192,
+          timeoutMs: 45_000,
+        });
+        const translated = extractGeminiText(rawResponse);
+        if (!translated) {
+          throw new SidecarError("provider_failed", "Gemini returned an empty translation.", 502);
+        }
+        skillTranslations.set(cacheKey, translated);
+        if (skillTranslations.size > MAX_TRANSLATION_CACHE) {
+          const oldest = skillTranslations.keys().next().value;
+          if (oldest !== undefined) skillTranslations.delete(oldest);
+        }
+        sendJson(response, 200, { translated, cached: false });
         return;
       }
       case "check-conflict": {

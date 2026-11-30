@@ -84,7 +84,7 @@ export class ModelService {
   async test(): Promise<ModelTestResult> {
     const settings = await this.#getSettings();
     const started = this.#now();
-    const result = await this.#gemini.test(settings.geminiTimeoutMs);
+    const result = await this.#gemini.test(settings.geminiTimeoutMs, settings.geminiModel);
     if (result.latencyMs > 0) {
       return { ...result, latencyMs: Math.max(0, this.#now() - started) };
     }
