@@ -1,4 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 import { SidecarError } from "../../errors.ts";
 import type { Logger } from "../../shared/logger.ts";
@@ -206,7 +209,11 @@ export class DingTalkDwsClient {
     return this.#options.installer.resolveExecutable();
   }
 
-  async runJson(args: readonly string[], timeoutMs = DEFAULT_TIMEOUT_MS): Promise<DwsResult> {
+  async runJson(
+    args: readonly string[],
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    cwd?: string,
+  ): Promise<DwsResult> {
     const commandArgs = await this.#sendPolicy.prepare(args);
     const executable = await this.executable();
     if (!executable) {
@@ -245,6 +252,7 @@ export class DingTalkDwsClient {
         child = spawn(executable, [...commandArgs, "--format", "json"], {
           stdio: ["ignore", "pipe", "pipe"],
           env: environment,
+          ...(cwd ? { cwd } : {}),
           detached: true,
           windowsHide: true,
         });
@@ -633,6 +641,66 @@ export class DingTalkDwsClient {
       8_000,
     );
     return { members: parseMembers(result.value), errorCode: result.errorCode };
+  }
+
+  async downloadMedia(input: {
+    readonly conversationId: string;
+    readonly messageId: string;
+    readonly resourceId: string;
+    readonly resourceIdType: string;
+    readonly fileName?: string | undefined;
+    readonly maxBytes?: number | undefined;
+  }): Promise<{
+    readonly bytes: Buffer;
+    readonly fileName: string;
+    readonly errorCode: string | null;
+  }> {
+    const maxBytes = input.maxBytes ?? 12 * 1024 * 1024;
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "t3-dt-media-"));
+    try {
+      const isDriveFile = input.resourceIdType === "fileId";
+      const safeName = (input.fileName ?? "")
+        .replace(/[/\\\u0000-\u001f\u007f]/gu, "_")
+        .trim()
+        .slice(0, 120);
+      const targetName = safeName || (isDriveFile ? "attachment.bin" : "media.bin");
+      const outputPath = path.join(tempDir, targetName);
+      const args = isDriveFile
+        ? ["drive", "+download", "--node", input.resourceId, "--output", targetName]
+        : [
+            "chat",
+            "message",
+            "download-media",
+            "--type",
+            input.resourceIdType || "mediaId",
+            "--resource-id",
+            input.resourceId,
+            "--message-id",
+            input.messageId,
+            "--open-conversation-id",
+            input.conversationId,
+            "--output",
+            outputPath,
+          ];
+      const result = await this.runJson(args, 20_000, isDriveFile ? tempDir : undefined);
+      if (result.errorCode !== null) {
+        return { bytes: Buffer.alloc(0), fileName: targetName, errorCode: result.errorCode };
+      }
+      const entries = await fs.readdir(tempDir);
+      const actualName = entries.includes(targetName) ? targetName : entries[0];
+      if (!actualName) {
+        return { bytes: Buffer.alloc(0), fileName: targetName, errorCode: "media_not_found" };
+      }
+      const actualPath = path.join(tempDir, actualName);
+      const info = await fs.lstat(actualPath);
+      if (!info.isFile() || info.size <= 0 || info.size > maxBytes) {
+        return { bytes: Buffer.alloc(0), fileName: actualName, errorCode: "media_too_large" };
+      }
+      const bytes = await fs.readFile(actualPath);
+      return { bytes, fileName: safeName || actualName, errorCode: null };
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   async sendA2uiCard(input: {

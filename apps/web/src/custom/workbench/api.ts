@@ -735,6 +735,27 @@ export async function prefetchDingTalkConversations(
   });
 }
 
+export function dingtalkMediaUrl(input: {
+  readonly environmentId: string;
+  readonly conversationId: string;
+  readonly messageId: string;
+  readonly resourceId: string;
+  readonly resourceIdType: string;
+  readonly name?: string | undefined;
+  readonly download?: boolean | undefined;
+}): string {
+  const params = new URLSearchParams({
+    environmentId: input.environmentId,
+    conversationId: input.conversationId,
+    messageId: input.messageId,
+    resourceId: input.resourceId,
+    resourceIdType: input.resourceIdType,
+  });
+  if (input.name) params.set("name", input.name);
+  if (input.download) params.set("download", "1");
+  return `${WORKBENCH_BASE}/dingtalk/media?${params.toString()}`;
+}
+
 export async function primeDingTalkMentionMessages(
   environmentId: string,
   input: {

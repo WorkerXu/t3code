@@ -48,6 +48,60 @@ function requireBodyString(
   return value;
 }
 
+interface CachedMedia {
+  readonly bytes: Buffer;
+  readonly mimeType: string;
+  readonly fileName: string;
+}
+
+const mediaCache = new Map<string, CachedMedia>();
+const MAX_MEDIA_CACHE_ITEMS = 32;
+const MAX_MEDIA_CACHE_BYTES = 24 * 1024 * 1024;
+
+function mediaCacheTotalBytes(): number {
+  let total = 0;
+  for (const entry of mediaCache.values()) total += entry.bytes.length;
+  return total;
+}
+
+function sniffMediaMimeType(bytes: Buffer, fileName: string): string {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return "image/png";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (bytes.length >= 6 && bytes.subarray(0, 4).toString("ascii") === "GIF8") {
+    return "image/gif";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
+    bytes.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  if (bytes.length >= 4 && bytes.subarray(0, 4).toString("ascii") === "%PDF") {
+    return "application/pdf";
+  }
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".txt") || lower.endsWith(".log") || lower.endsWith(".md")) {
+    return "text/plain; charset=utf-8";
+  }
+  return "application/octet-stream";
+}
+
 function optionalPositiveInt(raw: string | null, fallback: number, max: number): number {
   if (raw === null || raw.trim() === "") return fallback;
   const num = Number(raw);
@@ -142,6 +196,70 @@ export async function handleDingTalkRoute(
           ...(before !== undefined ? { before } : {}),
         }),
       );
+      return;
+    }
+    case "media": {
+      if (request.method !== "GET") {
+        throw new SidecarError("method_not_allowed", "Use GET for dingtalk media.", 405);
+      }
+      await helpers.requireSessionScope("orchestration:read");
+      await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+      const conversationId = requireQueryString(url, "conversationId");
+      const messageId = requireQueryString(url, "messageId");
+      const resourceId = requireQueryString(url, "resourceId");
+      const resourceIdType = url.searchParams.get("resourceIdType")?.trim() || "mediaId";
+      const fileName = url.searchParams.get("name")?.trim() || undefined;
+      const download = url.searchParams.get("download") === "1";
+      const cacheKey = `${conversationId}\u0000${messageId}\u0000${resourceIdType}\u0000${resourceId}`;
+      let entry = mediaCache.get(cacheKey);
+      if (entry) {
+        mediaCache.delete(cacheKey);
+        mediaCache.set(cacheKey, entry);
+      } else {
+        const downloaded = await deps.client.downloadMedia({
+          conversationId,
+          messageId,
+          resourceId,
+          resourceIdType,
+          fileName,
+        });
+        if (downloaded.errorCode !== null || downloaded.bytes.length === 0) {
+          throw new SidecarError(
+            downloaded.errorCode ?? "media_download_failed",
+            "Could not download DingTalk media resource.",
+            502,
+          );
+        }
+        entry = {
+          bytes: downloaded.bytes,
+          mimeType: sniffMediaMimeType(downloaded.bytes, downloaded.fileName),
+          fileName: downloaded.fileName,
+        };
+        if (entry.bytes.length <= MAX_MEDIA_CACHE_BYTES) {
+          mediaCache.set(cacheKey, entry);
+          while (
+            mediaCache.size > MAX_MEDIA_CACHE_ITEMS ||
+            mediaCacheTotalBytes() > MAX_MEDIA_CACHE_BYTES
+          ) {
+            const oldest = mediaCache.keys().next().value;
+            if (oldest === undefined || oldest === cacheKey) break;
+            mediaCache.delete(oldest);
+          }
+        }
+      }
+      const safeFilename = entry.fileName.replace(/["\\\r\n]/gu, "_");
+      const headers: Record<string, string | number> = {
+        "content-type": entry.mimeType,
+        "content-length": entry.bytes.length,
+        "x-content-type-options": "nosniff",
+        "cache-control": "private, max-age=300",
+      };
+      if (download || !entry.mimeType.startsWith("image/")) {
+        headers["content-disposition"] =
+          `attachment; filename="${safeFilename.replace(/[^\x20-\x7e]/gu, "_")}"; filename*=UTF-8''${encodeURIComponent(safeFilename)}`;
+      }
+      response.writeHead(200, headers);
+      response.end(entry.bytes);
       return;
     }
     case "members": {
