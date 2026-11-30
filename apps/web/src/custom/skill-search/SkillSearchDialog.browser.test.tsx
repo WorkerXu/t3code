@@ -632,3 +632,54 @@ it("auto-loads more search results on scroll until exhausted", async () => {
   expect(api.search).toHaveBeenCalledWith(expect.objectContaining({ query: "pdf", limit: 50 }));
   expect(document.body.textContent).toContain("已加载全部 22 条结果");
 });
+
+it("keeps paginating when filtered items are fewer than requested limit but upstream hasMore is true", async () => {
+  const firstBatch = Array.from({ length: 18 }, (_, index) => ({
+    id: `rea-${index + 1}`,
+    source: "acme/skills",
+    skillId: `rea-${index + 1}`,
+    name: `Rea ${index + 1}`,
+    installs: 50 - index,
+  }));
+  const expandedBatch = [
+    ...firstBatch,
+    { id: "rea-19", source: "acme/skills", skillId: "rea-19", name: "Rea 19", installs: 10 },
+  ];
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/home/tester/.codex/skills",
+    magpie: { available: false },
+  });
+  api.search
+    .mockReset()
+    .mockImplementation(async ({ limit }: { limit: number }) =>
+      limit <= 20
+        ? { query: "rea", items: firstBatch, rawCount: 20, hasMore: true }
+        : { query: "rea", items: expandedBatch, rawCount: 21, hasMore: false },
+    );
+
+  await using _screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="rea"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+
+  await vi.waitFor(() => expect(buttonsWithText("Rea 18")).toHaveLength(1));
+  expect(document.body.textContent).toContain("下滑或点击加载更多（已显示 18 条）");
+
+  const scrollBox = document.querySelector<HTMLDivElement>(".max-h-56.overflow-y-auto");
+  expect(scrollBox).not.toBeNull();
+  await act(async () => {
+    scrollBox!.scrollTop = scrollBox!.scrollHeight;
+    scrollBox!.dispatchEvent(new Event("scroll"));
+  });
+
+  await vi.waitFor(() => expect(buttonsWithText("Rea 19")).toHaveLength(1));
+  expect(api.search).toHaveBeenCalledWith(expect.objectContaining({ query: "rea", limit: 50 }));
+  expect(document.body.textContent).toContain("已加载全部 19 条结果");
+});

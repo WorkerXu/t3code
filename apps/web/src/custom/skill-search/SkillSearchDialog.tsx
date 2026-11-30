@@ -266,7 +266,9 @@ export function SkillSearchDialog(props: {
               : value.items;
           const grew = expandingFrom === null || items.length > expandingFrom.items.length;
           const hasMore =
-            requestedLimit < MAX_SEARCH_LIMIT && value.items.length >= requestedLimit && grew;
+            typeof value.hasMore === "boolean"
+              ? requestedLimit < MAX_SEARCH_LIMIT && value.hasMore
+              : requestedLimit < MAX_SEARCH_LIMIT && value.items.length >= requestedLimit && grew;
           return {
             query: debouncedQuery,
             attempt: searchAttempt,
@@ -628,7 +630,7 @@ export function SkillSearchDialog(props: {
                       {gt("重试")}
                     </Button>
                   </div>
-                ) : results.length === 0 ? (
+                ) : results.length === 0 && !hasMore && !loadingMore ? (
                   <p className="p-4 text-sm text-muted-foreground">{gt("没有匹配的 Skill。")}</p>
                 ) : (
                   <>

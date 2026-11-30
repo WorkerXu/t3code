@@ -9,6 +9,7 @@ const SKILLS_SH_DOWNLOAD_URL = "https://skills.sh/api/download";
 const GITHUB_API = "https://api.github.com";
 const CODELOAD = "https://codeload.github.com";
 const MAX_SEARCH_RESPONSE_BYTES = 1024 * 1024;
+const MAX_SEARCH_LIMIT = 200;
 const MAX_SNAPSHOT_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_MARKDOWN_BYTES = 256 * 1024;
 const MAX_TREE_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -268,7 +269,10 @@ export class SkillsShService {
     this.#maxArchiveBytes = options.maxArchiveBytes ?? 32 * 1024 * 1024;
   }
 
-  async search(query: string, limit: number): Promise<{ query: string; items: SkillSearchItem[] }> {
+  async search(
+    query: string,
+    limit: number,
+  ): Promise<{ query: string; items: SkillSearchItem[]; rawCount: number; hasMore: boolean }> {
     const trimmed = query.trim();
     if (trimmed.length === 0) {
       throw new SidecarError("invalid_query", "Search query is required.", 400);
@@ -277,7 +281,7 @@ export class SkillsShService {
       throw new SidecarError("invalid_query", "Search query is too long.", 400);
     }
     const boundedLimit = Number.isFinite(limit)
-      ? Math.min(Math.max(Math.trunc(limit), 1), 200)
+      ? Math.min(Math.max(Math.trunc(limit), 1), MAX_SEARCH_LIMIT)
       : 20;
     const url = new URL(SKILLS_SH_SEARCH_URL);
     url.searchParams.set("q", trimmed);
@@ -294,6 +298,7 @@ export class SkillsShService {
       throw upstream("search_failed", "skills.sh returned an unreadable search response.");
     }
     const skills = isRecord(parsed) ? parsed.skills : undefined;
+    const rawCount = Array.isArray(skills) ? skills.length : 0;
     const items: SkillSearchItem[] = [];
     if (Array.isArray(skills)) {
       for (const entry of skills) {
@@ -315,7 +320,8 @@ export class SkillsShService {
     }
     const resolvedQuery =
       isRecord(parsed) && typeof parsed.query === "string" ? parsed.query : trimmed;
-    return { query: resolvedQuery, items };
+    const hasMore = boundedLimit < MAX_SEARCH_LIMIT && rawCount >= boundedLimit;
+    return { query: resolvedQuery, items, rawCount, hasMore };
   }
 
   async preview(input: {

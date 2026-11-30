@@ -710,6 +710,8 @@ test("search proxies the query and rejects a missing one", async () => {
               installs: limit,
             },
           ],
+          rawCount: 1,
+          hasMore: false,
         }),
       },
     },

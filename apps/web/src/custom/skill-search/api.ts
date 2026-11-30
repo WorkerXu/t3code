@@ -39,6 +39,8 @@ export interface WorkbenchSearchItem {
 export interface WorkbenchSearchResult {
   readonly query: string;
   readonly items: ReadonlyArray<WorkbenchSearchItem>;
+  readonly rawCount?: number | undefined;
+  readonly hasMore?: boolean | undefined;
 }
 
 export interface WorkbenchFrontmatterEntry {

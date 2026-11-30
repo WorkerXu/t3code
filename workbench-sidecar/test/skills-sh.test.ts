@@ -88,6 +88,8 @@ test("proxies skills.sh search", async () => {
   const service = new SkillsShService({ fetchImpl: fetch });
   const result = await service.search("pdf", 500);
   assert.equal(result.query, "pdf");
+  assert.equal(result.rawCount, 2);
+  assert.equal(result.hasMore, false);
   assert.deepEqual(result.items, [
     { id: "anthropics/skills/pdf", source: SOURCE, skillId: "pdf", name: "pdf", installs: 12 },
   ]);
@@ -95,6 +97,12 @@ test("proxies skills.sh search", async () => {
   assert.equal(url.origin + url.pathname, "https://www.skills.sh/api/search");
   assert.equal(url.searchParams.get("q"), "pdf");
   assert.equal(url.searchParams.get("limit"), "200");
+
+  // Full upstream page still reports hasMore=true even when non-GitHub sources are filtered out.
+  const paged = await service.search("rea", 2);
+  assert.equal(paged.rawCount, 2);
+  assert.equal(paged.items.length, 1);
+  assert.equal(paged.hasMore, true);
 });
 
 test("rejects an empty search query", async () => {
