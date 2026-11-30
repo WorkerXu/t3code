@@ -648,17 +648,23 @@ export async function cancelDingTalkLogin(
 
 export async function fetchDingTalkConversations(
   environmentId: string,
-  signal?: AbortSignal,
+  options: {
+    readonly activeConversationId?: string | null;
+    readonly signal?: AbortSignal;
+  } = {},
 ): Promise<{
   available: boolean;
   conversations: readonly DingTalkConversationData[];
   pending: boolean;
   errorCode: string | null;
 }> {
-  const params = new URLSearchParams({ environmentId });
+  const params = new URLSearchParams({
+    environmentId,
+    activeConversationId: options.activeConversationId ?? "",
+  });
   return requestJson(`/dingtalk/conversations?${params.toString()}`, {
     method: "GET",
-    ...(signal ? { signal } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
   });
 }
 
@@ -676,6 +682,8 @@ export async function fetchDingTalkMessages(
   messages: readonly DingTalkMessageData[];
   hasMore: boolean;
   nextCursor: number | null;
+  cachedAt?: number | null;
+  refreshing?: boolean;
   pending: boolean;
   errorCode: string | null;
 }> {
@@ -721,6 +729,7 @@ export async function markDingTalkViewed(
   await requestJson("/dingtalk/mark-viewed", {
     method: "POST",
     body: JSON.stringify({ environmentId, conversationId, lastMessageAt, active }),
+    ...(!active ? { keepalive: true } : {}),
   });
 }
 

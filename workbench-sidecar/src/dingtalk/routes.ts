@@ -171,7 +171,17 @@ export async function handleDingTalkRoute(
       }
       await helpers.requireSessionScope("orchestration:read");
       await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
-      sendJson(response, 200, await deps.service.conversations());
+      const hasActiveParam = url.searchParams.has("activeConversationId");
+      const activeConversationId = hasActiveParam
+        ? url.searchParams.get("activeConversationId")?.trim() || null
+        : undefined;
+      sendJson(
+        response,
+        200,
+        await deps.service.conversations(
+          activeConversationId !== undefined ? { activeConversationId } : undefined,
+        ),
+      );
       return;
     }
     case "messages": {

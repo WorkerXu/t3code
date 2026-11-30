@@ -17,7 +17,7 @@ import {
   UsersIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode, type UIEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type UIEvent } from "react";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { Button } from "../../components/ui/button";
@@ -221,6 +221,7 @@ export function DingTalkPage() {
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [nextCursor, setNextCursor] = useState<number | null>(null);
+  const [scrollToBottomSeq, setScrollToBottomSeq] = useState(0);
 
   // Search
   const [searchText, setSearchText] = useState("");
@@ -256,7 +257,14 @@ export function DingTalkPage() {
   const msgPollTimerRef = useRef<number | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const prefetchedIdsRef = useRef(new Set<string>());
+
+  const scrollMessagesToBottom = useStableCallback(() => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    container.scrollTop = container.scrollHeight;
+  });
 
   const triggerPrefetch = useStableCallback(
     (targetEnvId: string, conversationIds: readonly string[]) => {
@@ -275,14 +283,19 @@ export function DingTalkPage() {
         window.clearTimeout(convPollTimerRef.current);
         convPollTimerRef.current = null;
       }
-      const res = await fetchDingTalkConversations(targetEnvId);
+      const activeId = activeConvRef.current?.conversationId ?? null;
+      const res = await fetchDingTalkConversations(targetEnvId, {
+        activeConversationId: activeId,
+      });
       if (envIdRef.current !== targetEnvId) return;
       setConversationsPending(res.pending);
       if (res.conversations.length > 0 || !res.pending) {
-        const activeId = activeConvRef.current?.conversationId ?? null;
+        const currentActiveId = activeConvRef.current?.conversationId ?? null;
         setConversations(
           res.conversations.map((item) =>
-            item.conversationId === activeId ? { ...item, unreadCount: 0, atMe: false } : item,
+            item.conversationId === currentActiveId
+              ? { ...item, unreadCount: 0, atMe: false }
+              : item,
           ),
         );
         if (res.conversations.length > 0) {
@@ -365,11 +378,14 @@ export function DingTalkPage() {
                 () => undefined,
               );
             }
-            window.requestAnimationFrame(() => {
-              messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
-            });
+            if (attempt === 0 || stickToBottomRef.current) {
+              setScrollToBottomSeq((seq) => seq + 1);
+            }
           }
-          if (res.pending && attempt < PENDING_POLL_MAX_ATTEMPTS) {
+          if (
+            (res.pending || (res.refreshing === true && attempt < 4)) &&
+            attempt < PENDING_POLL_MAX_ATTEMPTS
+          ) {
             msgPollTimerRef.current = window.setTimeout(() => {
               void runAttempt(attempt + 1);
             }, PENDING_POLL_MS);
@@ -436,6 +452,7 @@ export function DingTalkPage() {
     void init();
     return () => {
       active = false;
+      conversationEpochRef.current += 1;
       if (convPollTimerRef.current !== null) {
         window.clearTimeout(convPollTimerRef.current);
         convPollTimerRef.current = null;
@@ -556,6 +573,7 @@ export function DingTalkPage() {
       conversationId: conv.conversationId,
       lastMessageAt: conv.lastMessageAt ?? 0,
     };
+    stickToBottomRef.current = true;
     setSelectedId(conv.conversationId);
     setSelectedConversation({ ...conv, unreadCount: 0, atMe: false });
     setMessages([]);
@@ -781,11 +799,28 @@ export function DingTalkPage() {
   const activeBadge = selectedConversation ? groupBadgeLabel(selectedConversation) : null;
   const orderedMessages = messages.slice().reverse();
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pins the message list scroll position to the newest message after DOM commit
+  useLayoutEffect(() => {
+    if (scrollToBottomSeq === 0 || !selectedId || !stickToBottomRef.current) return;
+    scrollMessagesToBottom();
+    const frameId = window.requestAnimationFrame(() => {
+      if (stickToBottomRef.current) {
+        scrollMessagesToBottom();
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(frameId);
+    };
+  }, [selectedId, scrollToBottomSeq, scrollMessagesToBottom]);
+
   const handleMessagesScroll = (event: UIEvent<HTMLDivElement>) => {
+    const container = event.currentTarget;
+    stickToBottomRef.current =
+      container.scrollHeight - container.scrollTop - container.clientHeight <= 80;
     if (!envId || !selectedId || !hasMore || !nextCursor || loadingOlder || messagesLoading) {
       return;
     }
-    if (event.currentTarget.scrollTop <= TOP_LOAD_THRESHOLD_PX) {
+    if (container.scrollTop <= TOP_LOAD_THRESHOLD_PX) {
       void loadMessages(envId, selectedId, {
         before: nextCursor,
         epoch: conversationEpochRef.current,
@@ -1261,6 +1296,11 @@ export function DingTalkPage() {
                                                 alt={resource.name || "钉钉图片"}
                                                 loading="lazy"
                                                 className="max-h-56 max-w-xs object-contain"
+                                                onLoad={() => {
+                                                  if (stickToBottomRef.current) {
+                                                    scrollMessagesToBottom();
+                                                  }
+                                                }}
                                                 onError={() =>
                                                   setFailedImages((prevFailed) => ({
                                                     ...prevFailed,
@@ -1347,6 +1387,11 @@ export function DingTalkPage() {
                                                     alt={resource.name || "钉钉图片"}
                                                     loading="lazy"
                                                     className="max-h-48 max-w-xs object-contain"
+                                                    onLoad={() => {
+                                                      if (stickToBottomRef.current) {
+                                                        scrollMessagesToBottom();
+                                                      }
+                                                    }}
                                                     onError={() =>
                                                       setFailedImages((prevFailed) => ({
                                                         ...prevFailed,

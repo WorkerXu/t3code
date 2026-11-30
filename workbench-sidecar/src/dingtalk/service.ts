@@ -177,7 +177,7 @@ export class DingTalkService {
     await this.startEvents();
   }
 
-  async conversations(): Promise<{
+  async conversations(options?: { readonly activeConversationId?: string | null }): Promise<{
     available: boolean;
     conversations: DingTalkConversation[];
     cachedAt: number | null;
@@ -186,6 +186,12 @@ export class DingTalkService {
     errorCode: string | null;
   }> {
     void this.#startEventsQuietly();
+    if (options && options.activeConversationId !== undefined) {
+      this.#active.clear();
+      if (options.activeConversationId) {
+        this.#active.add(options.activeConversationId);
+      }
+    }
     if (this.#live.hasList()) {
       void this.#reconcileConversations();
       return {
@@ -241,15 +247,28 @@ export class DingTalkService {
     if (input.before === undefined) {
       const snapshot = this.#live.messages(conversationId, limit, this.#now());
       if (snapshot) {
-        void this.#reconcileMessages(conversationId, 50);
+        const row = this.#live.row(conversationId);
+        const newestStoredAt = snapshot.messages[0]?.createdAt ?? 0;
+        const newestCoveredAt =
+          newestStoredAt > 0 && newestStoredAt % 1000 === 0 ? newestStoredAt + 999 : newestStoredAt;
+        const snapshotStale =
+          row?.lastMessageAt !== null &&
+          row?.lastMessageAt !== undefined &&
+          newestCoveredAt < row.lastMessageAt;
+        const reconcile = this.#reconcileMessages(conversationId, 50);
+        if (snapshotStale) {
+          await waitBriefly(reconcile, COLD_WAIT_MS);
+        }
+        const current = this.#live.messages(conversationId, limit, this.#now()) ?? snapshot;
+        const stillRefreshing = this.#inflight.has(`live:messages:${conversationId}`);
         return {
           available: true,
           conversation: input.includeConversation === false ? null : this.#live.row(conversationId),
-          messages: snapshot.messages,
-          hasMore: snapshot.hasMore,
-          nextCursor: snapshot.nextCursor,
-          cachedAt: snapshot.cachedAt,
-          refreshing: true,
+          messages: current.messages,
+          hasMore: current.hasMore,
+          nextCursor: current.nextCursor,
+          cachedAt: current.cachedAt,
+          refreshing: stillRefreshing,
           pending: false,
           errorCode: null,
         };
@@ -566,12 +585,13 @@ export class DingTalkService {
       const active = this.#active.has(row.conversationId);
       const lastMessageAt = row.lastMessageAt ?? 0;
       const viewedAt = this.#live.viewedAt(row.conversationId);
+      const unreadCount = active ? 0 : this.#live.effectiveUnreadCount(row.conversationId);
       if (lastMessageAt < cutoff) continue;
-      if (!active && !(row.unreadCount > 0 && lastMessageAt > viewedAt)) continue;
+      if (!active && !(unreadCount > 0 && lastMessageAt > viewedAt)) continue;
       rows.push({
         ...row,
+        unreadCount,
         atMe: row.atMe === true && !active && lastMessageAt > viewedAt,
-        ...(active ? { unreadCount: 0 } : {}),
       });
       if (rows.length >= UNREAD_LIMIT) break;
     }

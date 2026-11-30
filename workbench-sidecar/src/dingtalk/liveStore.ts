@@ -22,8 +22,14 @@ interface Entry {
   nextCursor: number | null;
   touchedAt: number;
   viewedAt: number;
+  viewedUnreadBase: number;
   eventSeq: number;
   bytes: number;
+}
+
+function coverTimestamp(timestamp: number): number {
+  if (timestamp <= 0) return 0;
+  return timestamp % 1000 === 0 ? timestamp + 999 : timestamp;
 }
 
 function normalizedRow(row: DingTalkConversation): DingTalkConversation {
@@ -113,11 +119,31 @@ export class DingTalkLiveStore {
     return this.#entries.get(conversationId)?.viewedAt ?? 0;
   }
 
+  effectiveUnreadCount(conversationId: string): number {
+    const entry = this.#entries.get(conversationId);
+    if (!entry || entry.row.unreadCount <= 0) return 0;
+    const lastMessageAt = entry.row.lastMessageAt ?? 0;
+    if (entry.viewedAt > 0 && lastMessageAt <= entry.viewedAt) return 0;
+    if (entry.viewedAt > 0) {
+      return Math.max(1, entry.row.unreadCount - entry.viewedUnreadBase);
+    }
+    return entry.row.unreadCount;
+  }
+
   markViewed(conversationId: string, lastMessageAt: number, now: number): void {
-    if (lastMessageAt <= this.viewedAt(conversationId)) return;
     const entry = this.#ensure(conversationId);
+    const newestMessageAt = entry.messages[0]?.createdAt ?? 0;
+    const targetViewedAt = Math.max(
+      entry.viewedAt,
+      coverTimestamp(lastMessageAt),
+      entry.row.lastMessageAt ?? 0,
+      coverTimestamp(newestMessageAt),
+    );
+    const nextBase = entry.row.unreadCount;
+    if (targetViewedAt <= entry.viewedAt && entry.viewedUnreadBase === nextBase) return;
     const before = this.#snapshot(entry);
-    entry.viewedAt = lastMessageAt;
+    entry.viewedAt = targetViewedAt;
+    entry.viewedUnreadBase = nextBase;
     entry.touchedAt = now;
     this.#commit(entry, before);
   }
@@ -130,18 +156,37 @@ export class DingTalkLiveStore {
     const incoming = new Map(rows.map((row) => [row.conversationId, row]));
     let changed = false;
     for (const [conversationId, entry] of this.#entries) {
-      if (incoming.has(conversationId) || keep.has(conversationId)) continue;
-      if (entry.messages.length > 0 || entry.members !== null || entry.viewedAt > 0) continue;
+      if (incoming.has(conversationId)) continue;
       if (options.eventsAfter !== undefined && entry.eventSeq > options.eventsAfter) continue;
-      this.#remove(entry);
-      changed = true;
+      if (
+        !keep.has(conversationId) &&
+        entry.messages.length === 0 &&
+        entry.members === null &&
+        entry.viewedAt === 0
+      ) {
+        this.#remove(entry);
+        changed = true;
+        continue;
+      }
+      if (entry.row.unreadCount !== 0 || entry.row.atMe === true || entry.viewedUnreadBase !== 0) {
+        const before = this.#snapshot(entry);
+        entry.viewedUnreadBase = 0;
+        this.#setRow(entry, { ...entry.row, unreadCount: 0, atMe: false });
+        if (this.#commit(entry, before)) changed = true;
+      }
     }
     for (const row of rows) {
       const entry = this.#ensure(row.conversationId);
       const merged = mergeRow(entry.row, row);
-      if (JSON.stringify(merged) !== JSON.stringify(entry.row)) {
+      const nextBase = Math.min(entry.viewedUnreadBase, merged.unreadCount);
+      if (
+        JSON.stringify(merged) !== JSON.stringify(entry.row) ||
+        nextBase !== entry.viewedUnreadBase
+      ) {
+        const before = this.#snapshot(entry);
+        entry.viewedUnreadBase = nextBase;
         this.#setRow(entry, merged);
-        changed = true;
+        if (this.#commit(entry, before)) changed = true;
       }
     }
     this.#listAt = options.now;
@@ -366,6 +411,7 @@ export class DingTalkLiveStore {
       nextCursor: null,
       touchedAt: 0,
       viewedAt: 0,
+      viewedUnreadBase: 0,
       eventSeq: 0,
       bytes: 0,
     };
@@ -396,6 +442,7 @@ export class DingTalkLiveStore {
       entry.hasMore,
       entry.nextCursor,
       entry.viewedAt,
+      entry.viewedUnreadBase,
     ]);
   }
 

@@ -600,4 +600,88 @@ describe("ThreadProgressReader, DingTalkDispatcher & mentions expand", () => {
       await tmp.cleanup();
     }
   });
+
+  it("resets cleared unread counts, baselines viewed unread counts, and covers second-precision timestamps", () => {
+    const store = new DingTalkLiveStore();
+    const t0 = 1796035252920;
+    store.applyConversations(
+      [
+        {
+          conversationId: "cid-1",
+          title: "devOps 监控",
+          singleChat: false,
+          unreadCount: 2,
+          lastMessageAt: t0,
+          muted: false,
+          atMe: true,
+        },
+      ],
+      { now: t0 },
+    );
+    store.applyMessages({
+      conversationId: "cid-1",
+      messages: [
+        {
+          messageId: "m-1",
+          conversationId: "cid-1",
+          senderName: "bot",
+          createdAt: 1796035252000,
+          text: "alert",
+          unsupported: false,
+          mine: false,
+        },
+      ],
+      hasMore: false,
+      nextCursor: null,
+      preview: "alert",
+      now: t0,
+    });
+
+    // Marking viewed with second-truncated message timestamp still covers the .920 ms conversation timestamp.
+    store.markViewed("cid-1", 1796035252000, t0 + 100);
+    assert.ok(store.viewedAt("cid-1") >= t0);
+    assert.equal(store.effectiveUnreadCount("cid-1"), 0);
+
+    // One new message arrives while DingTalk still reports total unreadPoint=3 (2 old + 1 new).
+    store.applyConversations(
+      [
+        {
+          conversationId: "cid-1",
+          title: "devOps 监控",
+          singleChat: false,
+          unreadCount: 3,
+          lastMessageAt: t0 + 5_000,
+          muted: false,
+        },
+      ],
+      { now: t0 + 5_000 },
+    );
+    assert.equal(store.effectiveUnreadCount("cid-1"), 1);
+
+    // When DingTalk no longer lists the conversation as unread, cached entry resets unreadCount to 0.
+    const mark = store.eventMark();
+    store.applyConversations([], { now: t0 + 10_000, eventsAfter: mark });
+    assert.equal(store.row("cid-1")?.unreadCount, 0);
+    assert.equal(store.row("cid-1")?.atMe, false);
+    assert.equal(store.effectiveUnreadCount("cid-1"), 0);
+
+    // A single subsequent realtime event increments from 0 to 1, not from stale 3 to 4.
+    store.applyEvent({
+      message: {
+        messageId: "m-2",
+        conversationId: "cid-1",
+        senderName: "bot",
+        createdAt: t0 + 15_000,
+        text: "new alert",
+        unsupported: false,
+        mine: false,
+      },
+      preview: "new alert",
+      title: "devOps 监控",
+      singleChat: false,
+      atMe: false,
+      now: t0 + 15_000,
+    });
+    assert.equal(store.effectiveUnreadCount("cid-1"), 1);
+  });
 });
