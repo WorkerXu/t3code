@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { DingTalkMentionService } from "../dingtalk/mentions.ts";
 import { SidecarError } from "../errors.ts";
 import type { JarvisMentionService } from "../jarvis/mentions.ts";
+import type { MemoryService } from "../memory/service.ts";
 import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
 import {
   MENTION_EXPAND_TIMEOUT_MS,
@@ -17,6 +18,7 @@ import {
 export interface MentionRouteDeps {
   readonly dingtalk?: DingTalkMentionService;
   readonly jarvis?: JarvisMentionService;
+  readonly memory?: MemoryService;
 }
 
 export interface MentionRouteHelpers {
@@ -28,7 +30,7 @@ export interface MentionRouteHelpers {
 }
 
 export interface ExpandedMentionBlock {
-  readonly sourceId: "dingtalk" | "jarvis";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory";
   readonly filename: string;
   readonly text: string;
 }
@@ -74,7 +76,7 @@ function parseMentions(value: unknown): MentionInput[] {
     const sourceId = readString(entry, "sourceId");
     const itemId = readString(entry, "itemId");
     const label = readString(entry, "label") ?? undefined;
-    if (sourceId !== "dingtalk" && sourceId !== "jarvis") {
+    if (sourceId !== "dingtalk" && sourceId !== "jarvis" && sourceId !== "memory") {
       throw new SidecarError(
         "invalid_request",
         `Unsupported mention source "${sourceId ?? ""}".`,
@@ -89,10 +91,12 @@ function parseMentions(value: unknown): MentionInput[] {
       unique.set(key, { sourceId, itemId, ...(label ? { label: label.slice(0, 256) } : {}) });
     }
   }
-  if (unique.size > MENTION_MAX_ITEMS) {
+  const externalCount = [...unique.values()].filter((m) => m.sourceId !== "memory").length;
+  const memoryCount = [...unique.values()].filter((m) => m.sourceId === "memory").length;
+  if (externalCount > MENTION_MAX_ITEMS || memoryCount > 8) {
     throw new SidecarError(
       "mention_limit_exceeded",
-      `单轮最多引用 ${MENTION_MAX_ITEMS} 条上下文，请减少引用后重试。`,
+      `单轮最多引用 ${MENTION_MAX_ITEMS} 条钉钉/Jarvis 上下文，请减少引用后重试。`,
       400,
     );
   }
@@ -141,8 +145,21 @@ export async function handleMentionRoute(
     try {
       const dingtalkMentions = mentions.filter((m) => m.sourceId === "dingtalk");
       const jarvisMentions = mentions.filter((m) => m.sourceId === "jarvis");
+      const memoryMentions = mentions.filter((m) => m.sourceId === "memory");
 
       const tasks: Promise<ExpandedMentionBlock>[] = [];
+      if (memoryMentions.length > 0) {
+        if (!deps.memory) {
+          throw new SidecarError("service_unavailable", "Magpie 记忆服务未启用。", 503);
+        }
+        tasks.push(
+          deps.memory.expandMentions(memoryMentions, { failClosed: true }).then((raw) => ({
+            sourceId: "memory" as const,
+            filename: "magpie-memory-context.txt",
+            text: truncateMentionText(raw, MENTION_MAX_ITEM_CHARS, "\n…（记忆上下文已截断）"),
+          })),
+        );
+      }
       if (dingtalkMentions.length > 0) {
         if (!deps.dingtalk) {
           throw new SidecarError("service_unavailable", "钉钉服务未启用。", 503);

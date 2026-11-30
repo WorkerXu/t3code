@@ -388,7 +388,7 @@ export function DingTalkPage() {
   );
 
   const localProjects = allProjects.filter((project) => project.environmentId === envId);
-  const envSettings = useEnvironmentSettings((envId ?? null) as EnvironmentId | null);
+  const envSettings = useEnvironmentSettings((envId ?? localEnvironmentId ?? "") as EnvironmentId);
   const providersByEnvironment = useEnvironmentProviders();
   const envProviders =
     (envId ? providersByEnvironment.get(envId as EnvironmentId) : undefined) ??

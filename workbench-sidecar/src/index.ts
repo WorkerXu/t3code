@@ -14,6 +14,7 @@ import { JarvisPickerStore } from "./jarvis/pickerStore.ts";
 import { JarvisService } from "./jarvis/service.ts";
 import { MagpieClient, SerialQueue, readMagpieWebKey } from "./magpie.ts";
 import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
+import { MemoryService } from "./memory/service.ts";
 import { createServer } from "./server.ts";
 import { Logger } from "./shared/logger.ts";
 import { ModelService } from "./shared/modelService.ts";
@@ -108,10 +109,11 @@ const resolveTargets = async (environmentId: string, instanceId: string) =>
     },
   });
 
+const magpieWrites = new SerialQueue();
 const installer = new Installer({
   skills,
   magpie,
-  magpieWrites: new SerialQueue(),
+  magpieWrites,
   readLibrary: readLibrarySnapshot,
   resolveTarget: resolveTargets,
 });
@@ -124,6 +126,12 @@ const modelService = new ModelService({
   logger,
   getSettings: () => settingsStore.read(),
   ...(config.geminiTestOrigin ? { getTestOrigin: async () => config.geminiTestOrigin } : {}),
+});
+const memoryService = new MemoryService({
+  magpie,
+  magpieWrites,
+  model: modelService,
+  logger,
 });
 const jarvisService = new JarvisService({
   dataDir: config.workbenchDataDir,
@@ -212,6 +220,7 @@ const server = createServer({
     dispatcher: dingtalkDispatcher,
     mentions: dingtalkMentions,
   },
+  memory: memoryService,
 });
 
 server.listen(config.port, config.host, () => {

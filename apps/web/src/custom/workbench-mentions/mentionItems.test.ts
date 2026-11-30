@@ -24,7 +24,12 @@ describe("workbench mention items & store", () => {
   });
 
   it("matches @ menu items by Chinese and English keywords", () => {
-    expect(matchWorkbenchMentionMenuItems("").map((i) => i.source)).toEqual(["dingtalk", "jarvis"]);
+    expect(matchWorkbenchMentionMenuItems("").map((i) => i.source)).toEqual([
+      "memory",
+      "dingtalk",
+      "jarvis",
+    ]);
+    expect(matchWorkbenchMentionMenuItems("记忆").map((i) => i.source)).toEqual(["memory"]);
     expect(matchWorkbenchMentionMenuItems("钉钉").map((i) => i.source)).toEqual(["dingtalk"]);
     expect(matchWorkbenchMentionMenuItems("jarvis").map((i) => i.source)).toEqual(["jarvis"]);
     expect(matchWorkbenchMentionMenuItems("unrelated-xyz")).toEqual([]);

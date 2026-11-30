@@ -1,3 +1,4 @@
+import { useMemoryAssistStore } from "../../custom/memory-assist/memoryAssistStore";
 import { expandWorkbenchMentionsForSend } from "../../custom/workbench-mentions/expandWorkbenchMentionsForSend";
 import { useWorkbenchMentionStore } from "../../custom/workbench-mentions/workbenchMentionStore";
 import * as Equal from "effect/Equal";
@@ -1457,11 +1458,15 @@ export function useComposerSend(input: ComposerSendInput) {
     const workbenchMentionsSnapshot = useWorkbenchMentionStore
       .getState()
       .getMentions(workbenchDraftKey);
+    const selectedMemoriesSnapshot = useMemoryAssistStore
+      .getState()
+      .getSelectedMemories(workbenchDraftKey);
     let expandedWorkbenchAttachments: readonly ComposerFileAttachment[] = [];
-    if (workbenchMentionsSnapshot.length > 0) {
+    if (workbenchMentionsSnapshot.length > 0 || selectedMemoriesSnapshot.length > 0) {
       const expanded = await expandWorkbenchMentionsForSend({
         environmentId,
         mentions: workbenchMentionsSnapshot,
+        memoryIds: selectedMemoriesSnapshot.map((memory) => memory.id),
         usesAttachmentUploads: turnUsesAttachmentUploads,
       });
       if (!expanded.ok) {
@@ -1575,6 +1580,7 @@ export function useComposerSend(input: ComposerSendInput) {
     if (workbenchMentionsSnapshot.length > 0) {
       useWorkbenchMentionStore.getState().clearMentions(workbenchDraftKey);
     }
+    useMemoryAssistStore.getState().clearDraft(workbenchDraftKey);
     // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
     if (currentRouteThreadKeyRef.current === routeThreadKey) {
       promptRef.current = "";

@@ -931,13 +931,13 @@ export async function trackDingTalkDispatch(
 }
 
 export interface WorkbenchMentionExpandItem {
-  readonly sourceId: "dingtalk" | "jarvis";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory";
   readonly itemId: string;
   readonly label?: string;
 }
 
 export interface ExpandedMentionBlockData {
-  readonly sourceId: "dingtalk" | "jarvis";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory";
   readonly filename: string;
   readonly text: string;
 }
@@ -956,5 +956,195 @@ export async function expandWorkbenchMentions(
       ...(requestId ? { requestId } : {}),
     }),
     ...(signal ? { signal } : {}),
+  });
+}
+
+export type MagpieMemoryKind =
+  | "profile"
+  | "preference"
+  | "rule"
+  | "fact"
+  | "reference"
+  | "procedure"
+  | "episode";
+
+export type MagpieMemoryStatus = "active" | "candidate" | "archived" | "superseded";
+export type MagpieMemoryOrigin = "user" | "agent" | "inferred";
+
+export interface MagpieMemoryProjectData {
+  readonly key: string;
+  readonly name: string;
+  readonly roots: readonly string[];
+}
+
+export interface MagpieMemoryItemData {
+  readonly id: string;
+  readonly text: string;
+  readonly kind: MagpieMemoryKind;
+  readonly scope: string;
+  readonly scopeLabel: string;
+  readonly tags: readonly string[];
+  readonly why: string;
+  readonly origin: MagpieMemoryOrigin;
+  readonly status: MagpieMemoryStatus;
+  readonly pinned: boolean;
+  readonly created: string;
+  readonly updated: string;
+  readonly edited: string;
+}
+
+export interface MemoryRecallCandidateData {
+  readonly memory: MagpieMemoryItemData;
+  readonly matchKind: "keyword" | "semantic";
+  readonly matchedClauses: readonly string[];
+  readonly matchedTerms: readonly string[];
+  readonly scopeTier: "project" | "global" | "other";
+  readonly tentative: boolean;
+}
+
+export interface MemoryListResponseData {
+  readonly memories: readonly MagpieMemoryItemData[];
+  readonly projects: readonly MagpieMemoryProjectData[];
+  readonly currentProjectKey: string | null;
+  readonly semanticEnabled: boolean;
+}
+
+export interface MemoryRecallResponseData {
+  readonly candidates: readonly MemoryRecallCandidateData[];
+  readonly currentProjectKey: string | null;
+  readonly semanticUsed: boolean;
+}
+
+export interface MemoryOptimizeResponseData {
+  readonly optimizedPrompt: string;
+  readonly notes: string | null;
+}
+
+export interface MemoryDraftTurnInput {
+  readonly role: "user" | "assistant";
+  readonly text: string;
+}
+
+export interface MemoryDraftResponseData {
+  readonly text: string;
+  readonly kind: MagpieMemoryKind;
+  readonly scope: string;
+  readonly why: string;
+  readonly fallback: boolean;
+  readonly error: string | null;
+  readonly similarMemories: readonly MagpieMemoryItemData[];
+}
+
+export interface MemorySaveResponseData {
+  readonly memory: MagpieMemoryItemData;
+  readonly updated: boolean;
+}
+
+export async function fetchMemoryList(
+  environmentId: string,
+  options: {
+    readonly projectCwd?: string | null;
+    readonly includeAllStatuses?: boolean;
+    readonly refresh?: boolean;
+  } = {},
+  signal?: AbortSignal,
+): Promise<MemoryListResponseData> {
+  const params = new URLSearchParams({ environmentId });
+  if (options.projectCwd) params.set("projectCwd", options.projectCwd);
+  if (options.includeAllStatuses) params.set("all", "1");
+  if (options.refresh) params.set("refresh", "1");
+  return requestJson(`/memory/list?${params.toString()}`, {
+    method: "GET",
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function recallMemories(
+  environmentId: string,
+  input: {
+    readonly query: string;
+    readonly projectCwd?: string | null;
+    readonly limit?: number;
+  },
+  signal?: AbortSignal,
+): Promise<MemoryRecallResponseData> {
+  return requestJson("/memory/recall", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      query: input.query,
+      ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function optimizePromptWithMemories(
+  environmentId: string,
+  input: {
+    readonly prompt: string;
+    readonly memoryIds: readonly string[];
+    readonly projectCwd?: string | null;
+  },
+  signal?: AbortSignal,
+): Promise<MemoryOptimizeResponseData> {
+  return requestJson("/memory/optimize", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      prompt: input.prompt,
+      memoryIds: [...input.memoryIds],
+      ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function draftMemoryFromConversation(
+  environmentId: string,
+  input: {
+    readonly targetText: string;
+    readonly turns: readonly MemoryDraftTurnInput[];
+    readonly mode?: "conversation" | "single";
+    readonly projectCwd?: string | null;
+  },
+  signal?: AbortSignal,
+): Promise<MemoryDraftResponseData> {
+  return requestJson("/memory/draft", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      targetText: input.targetText,
+      turns: input.turns,
+      ...(input.mode ? { mode: input.mode } : {}),
+      ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function saveMemoryToMagpie(
+  environmentId: string,
+  input: {
+    readonly id?: string | null;
+    readonly text: string;
+    readonly kind: MagpieMemoryKind;
+    readonly scope: string;
+    readonly why?: string;
+    readonly tags?: readonly string[];
+  },
+): Promise<MemorySaveResponseData> {
+  return requestJson("/memory/save", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      ...(input.id ? { id: input.id } : {}),
+      text: input.text,
+      kind: input.kind,
+      scope: input.scope,
+      why: input.why ?? "",
+      tags: input.tags ?? [],
+    }),
   });
 }

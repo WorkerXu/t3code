@@ -16,6 +16,8 @@ import type { DingTalkRouteDeps } from "./dingtalk/routes.ts";
 import { handleDingTalkRoute } from "./dingtalk/routes.ts";
 import type { JarvisRouteDeps } from "./jarvis/routes.ts";
 import { handleJarvisRoute } from "./jarvis/routes.ts";
+import { handleMemoryRoute } from "./memory/routes.ts";
+import type { MemoryService } from "./memory/service.ts";
 import { extractGeminiText } from "./shared/geminiClient.ts";
 import { MentionExpandController, handleMentionRoute } from "./shared/mentionRoutes.ts";
 import type { ModelService } from "./shared/modelService.ts";
@@ -34,6 +36,7 @@ export interface ServerDependencies {
   readonly modelService?: ModelService;
   readonly jarvis?: JarvisRouteDeps;
   readonly dingtalk?: DingTalkRouteDeps;
+  readonly memory?: MemoryService;
   /** Shared with the installer so both see the same live Magpie state. */
   readonly resolveTargets?: (
     environmentId: string,
@@ -50,6 +53,7 @@ const SETTINGS_PATH = "/api/workbench/settings";
 const MODEL_SERVICE_PREFIX = "/api/workbench/model-service/";
 const JARVIS_PREFIX = "/api/workbench/jarvis/";
 const DINGTALK_PREFIX = "/api/workbench/dingtalk/";
+const MEMORY_PREFIX = "/api/workbench/memory/";
 const MENTIONS_PREFIX = "/api/workbench/mentions/";
 const SKILLS_PREFIX = "/api/workbench/skills/";
 const SAFE_DETAIL_KEYS: ReadonlySet<string> = new Set([
@@ -542,6 +546,27 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       return;
     }
 
+    if (pathname.startsWith(MEMORY_PREFIX)) {
+      if (!dependencies.memory) {
+        throw new SidecarError("service_unavailable", "Memory module is not configured.", 503);
+      }
+      await handleMemoryRoute(
+        pathname.slice(MEMORY_PREFIX.length),
+        request,
+        response,
+        url,
+        dependencies.memory,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
+      );
+      return;
+    }
+
     if (pathname.startsWith(MENTIONS_PREFIX)) {
       await handleMentionRoute(
         pathname.slice(MENTIONS_PREFIX.length),
@@ -550,6 +575,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         {
           ...(dependencies.dingtalk ? { dingtalk: dependencies.dingtalk.mentions } : {}),
           ...(dependencies.jarvis ? { jarvis: dependencies.jarvis.mentions } : {}),
+          ...(dependencies.memory ? { memory: dependencies.memory } : {}),
         },
         mentionController,
         {

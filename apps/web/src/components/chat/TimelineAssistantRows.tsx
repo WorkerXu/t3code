@@ -15,6 +15,8 @@ import { HtmlRenderFrame } from "./HtmlRenderFrame";
 import { McpAppFrame } from "./McpAppFrame";
 import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
 import { MessageCopyButton } from "./MessageCopyButton";
+import { RememberMessageButton } from "../../custom/memory-assist/RememberMessageButton";
+import { useWorkbenchLocalEnvironment } from "../../custom/skill-search/useSkillSearchInstall";
 import { AssistantCitationSource } from "./AssistantCitationSource";
 import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
 import { cn } from "~/lib/utils";
@@ -212,6 +214,13 @@ function AssistantMessageMeta({
 }) {
   const ctx = use(TimelineRowCtx);
   const m = useMessages();
+  const isLocalWorkbenchEnv = useWorkbenchLocalEnvironment(ctx.activeThreadEnvironmentId);
+  const showRememberButton =
+    !message.streaming &&
+    ctx.threadRef !== null &&
+    ctx.onReplyToResponse !== undefined &&
+    isLocalWorkbenchEnv &&
+    message.text.trim().length > 0;
 
   return (
     <div
@@ -236,6 +245,15 @@ function AssistantMessageMeta({
       ) : null}
       {!message.streaming && projectedItem ? (
         <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+      ) : null}
+      {showRememberButton ? (
+        <RememberMessageButton
+          environmentId={ctx.activeThreadEnvironmentId}
+          threadRef={ctx.threadRef}
+          messageId={projectedItem?.sourceItemId ?? message.id}
+          messageText={message.text}
+          projectCwd={ctx.workspaceRoot ?? ctx.markdownCwd ?? null}
+        />
       ) : null}
       {!message.streaming && (
         <SharedTooltipTrigger

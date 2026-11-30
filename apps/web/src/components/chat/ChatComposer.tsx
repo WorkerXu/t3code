@@ -267,12 +267,19 @@ import { assistantCitationLabel } from "@t3tools/shared/assistantCitations";
 import { assistantCitationNavigation } from "../../lib/assistantCitationNavigation";
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
+import { ComposerMemoryBar } from "../../custom/memory-assist/ComposerMemoryBar";
+import { MemoryPickerDialog } from "../../custom/memory-assist/MemoryPickerDialog";
+import {
+  useDraftSelectedMemories,
+  useMemoryAssistStore,
+} from "../../custom/memory-assist/memoryAssistStore";
 import { SkillSearchDialog } from "../../custom/skill-search/SkillSearchDialog";
 import { WorkbenchMentionChips } from "../../custom/workbench-mentions/WorkbenchMentionChips";
 import { WorkbenchMentionPicker } from "../../custom/workbench-mentions/WorkbenchMentionPicker";
 import { useWorkbenchMentionStore } from "../../custom/workbench-mentions/workbenchMentionStore";
 import {
   useSkillSearchInstall,
+  useWorkbenchLocalEnvironment,
   type SkillSearchRequest,
 } from "../../custom/skill-search/useSkillSearchInstall";
 import type { WorkbenchInstallResult } from "../../custom/skill-search/api";
@@ -1151,6 +1158,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const [workbenchMentionPicker, setWorkbenchMentionPicker] = useState<
     "dingtalk" | "jarvis" | null
   >(null);
+  const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);
+  const isLocalWorkbenchEnv = useWorkbenchLocalEnvironment(environmentId);
+  const selectedMemories = useDraftSelectedMemories(composerDraftTargetKey);
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
   const promptHistoryPositionRef = useRef<{
@@ -2177,7 +2187,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
       dismissComposerTrigger(trigger);
       setComposerHighlightedItemId(null);
-      setWorkbenchMentionPicker(item.source);
+      if (item.source === "memory") {
+        setMemoryPickerOpen(true);
+      } else {
+        setWorkbenchMentionPicker(item.source);
+      }
       return;
     }
     if (item.type === "path") {
@@ -3965,6 +3979,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             )}
           >
             <WorkbenchMentionChips draftKey={composerDraftTargetKey} />
+            <ComposerMemoryBar
+              draftKey={composerDraftTargetKey}
+              environmentId={environmentId}
+              prompt={prompt}
+              projectCwd={gitCwd ?? null}
+              enabled={
+                isLocalWorkbenchEnv && !isLiteralPendingAnswer && environmentUnavailable === null
+              }
+              onApplyOptimizedPrompt={(nextPrompt) => {
+                const snapshot = readComposerSnapshot();
+                const applied = applyPromptReplacement(0, snapshot.value.length, nextPrompt, {
+                  expectedText: snapshot.value,
+                  focusEditorAfterReplace: true,
+                });
+                if (!applied) {
+                  setPrompt(nextPrompt);
+                }
+              }}
+              onOpenPicker={() => setMemoryPickerOpen(true)}
+            />
             {showCollapsedMobilePromptRow ? (
               <div className="flex items-center justify-between gap-2 px-3 py-2">
                 <button
@@ -4460,6 +4494,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           }}
         />
       )}
+      {memoryPickerOpen ? (
+        <MemoryPickerDialog
+          environmentId={environmentId}
+          projectCwd={gitCwd ?? null}
+          initialSelected={selectedMemories}
+          onConfirm={(memories) => {
+            useMemoryAssistStore.getState().setMemories(composerDraftTargetKey, memories);
+          }}
+          onClose={() => setMemoryPickerOpen(false)}
+        />
+      ) : null}
     </form>
   );
 });

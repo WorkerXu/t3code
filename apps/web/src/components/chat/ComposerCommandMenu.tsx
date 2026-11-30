@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts";
 import {
   BlocksIcon,
+  BrainIcon,
   BugIcon,
   FolderIcon,
   MessageSquareDotIcon,
@@ -83,7 +84,7 @@ export type ComposerCommandItem =
   | {
       id: string;
       type: "workbench-mention";
-      source: "dingtalk" | "jarvis";
+      source: "dingtalk" | "jarvis" | "memory";
       label: string;
       description: string;
     }
@@ -308,6 +309,8 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
             aria-hidden="true"
             className="size-4 shrink-0 text-secondary-label"
           />
+        ) : props.item.source === "memory" ? (
+          <BrainIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
         ) : (
           <BugIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
         )

@@ -409,6 +409,11 @@ export function readThreadTurnItems(ref: ScopedThreadRef) {
   );
 }
 
+/** The thread's visible turn items including message text, for one-shot extraction handlers. */
+export function readThreadVisibleTurnItems(ref: ScopedThreadRef) {
+  return appAtomRegistry.get(environmentThreadDetails.visibleTurnItemsAtom(ref));
+}
+
 export function readThreadShell(ref: ScopedThreadRef): EnvironmentThreadShell | null {
   return appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref));
 }
