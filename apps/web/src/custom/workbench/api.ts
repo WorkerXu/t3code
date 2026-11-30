@@ -733,6 +733,52 @@ export async function markDingTalkViewed(
   });
 }
 
+export interface DingTalkMemberData {
+  readonly openDingTalkId: string;
+  readonly name: string;
+}
+
+export async function fetchDingTalkMembers(
+  environmentId: string,
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<{
+  available: boolean;
+  members: readonly DingTalkMemberData[];
+  errorCode: string | null;
+}> {
+  const params = new URLSearchParams({ environmentId, conversationId });
+  return requestJson(`/dingtalk/members?${params.toString()}`, {
+    method: "GET",
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function sendDingTalkMessage(
+  environmentId: string,
+  input: {
+    readonly conversationId: string;
+    readonly text: string;
+    readonly mentions?: readonly DingTalkMemberData[];
+    readonly atAll?: boolean;
+  },
+): Promise<{
+  ok: boolean;
+  openTaskId: string | null;
+  errorCode: string | null;
+}> {
+  return requestJson("/dingtalk/send", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      conversationId: input.conversationId,
+      text: input.text,
+      mentions: input.mentions ?? [],
+      atAll: input.atAll === true,
+    }),
+  });
+}
+
 export async function prefetchDingTalkConversations(
   environmentId: string,
   conversationIds: readonly string[],

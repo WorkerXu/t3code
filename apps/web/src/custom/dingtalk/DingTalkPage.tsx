@@ -4,6 +4,7 @@ import { ProviderInstanceId, type EnvironmentId, type ProjectId } from "@t3tools
 import { createModelSelection } from "@t3tools/shared/model";
 import { Link } from "@tanstack/react-router";
 import {
+  AtSignIcon,
   BotIcon,
   DownloadIcon,
   ExternalLinkIcon,
@@ -17,7 +18,15 @@ import {
   UsersIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type UIEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+  type UIEvent,
+} from "react";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { Button } from "../../components/ui/button";
@@ -34,6 +43,7 @@ import {
   dingtalkMediaUrl,
   fetchDingTalkAgents,
   fetchDingTalkConversations,
+  fetchDingTalkMembers,
   fetchDingTalkMessages,
   fetchDingTalkStatus,
   markDingTalkViewed,
@@ -43,11 +53,13 @@ import {
   saveDingTalkAgentSetting,
   scoreDingTalkDispatch,
   searchDingTalk,
+  sendDingTalkMessage,
   startDingTalkDwsInstall,
   startDingTalkLogin,
   trackDingTalkDispatch,
   type DingTalkAgentData,
   type DingTalkConversationData,
+  type DingTalkMemberData,
   type DingTalkMessageData,
   type DingTalkScoreResultData,
   type DingTalkStatusData,
@@ -176,6 +188,27 @@ function normalizeDuplicateMentions(text: string): string {
   return text.replace(/@([^\s@，。！？,.:;；：()（）]{1,24})[（(]\1[）)]/gu, "@$1");
 }
 
+const ALL_MENTION_ID = "__all__";
+
+interface MentionTrigger {
+  readonly start: number;
+  readonly end: number;
+  readonly query: string;
+}
+
+function detectMentionTrigger(text: string, caret: number): MentionTrigger | null {
+  const beforeCaret = text.slice(0, caret);
+  const atIndex = beforeCaret.lastIndexOf("@");
+  if (atIndex === -1) return null;
+  if (atIndex > 0) {
+    const prevChar = beforeCaret[atIndex - 1] ?? "";
+    if (!/[\s，。！？,.:;；：()（）]/u.test(prevChar)) return null;
+  }
+  const query = beforeCaret.slice(atIndex + 1);
+  if (query.length > 24 || /[\s@]/u.test(query)) return null;
+  return { start: atIndex, end: caret, query };
+}
+
 function renderMessageText(text: string): ReactNode {
   const normalized = normalizeDuplicateMentions(text);
   const parts = normalized.split(/(@[^\s@，。！？,.:;；：()（）]{1,24})/gu);
@@ -250,6 +283,14 @@ export function DingTalkPage() {
   const [selectedAgents, setSelectedAgents] = useState<readonly string[]>([]);
   const [dispatching, setDispatching] = useState(false);
 
+  // Reply composer & @mentions
+  const [replyText, setReplyText] = useState("");
+  const [sendingReply, setSendingReply] = useState(false);
+  const [replyMentions, setReplyMentions] = useState<readonly DingTalkMemberData[]>([]);
+  const [groupMembers, setGroupMembers] = useState<readonly DingTalkMemberData[]>([]);
+  const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+
   const envIdRef = useRef<string | null>(null);
   const activeConvRef = useRef<{ conversationId: string; lastMessageAt: number } | null>(null);
   const conversationEpochRef = useRef(0);
@@ -257,6 +298,8 @@ export function DingTalkPage() {
   const msgPollTimerRef = useRef<number | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const membersCacheRef = useRef(new Map<string, readonly DingTalkMemberData[]>());
   const stickToBottomRef = useRef(true);
   const prefetchedIdsRef = useRef(new Set<string>());
 
@@ -580,6 +623,11 @@ export function DingTalkPage() {
     setLoadingOlder(false);
     setHasMore(false);
     setNextCursor(null);
+    setReplyText("");
+    setReplyMentions([]);
+    setMentionTrigger(null);
+    setMentionIndex(0);
+    setGroupMembers(membersCacheRef.current.get(conv.conversationId) ?? []);
     setConversations((prev) =>
       prev.map((item) =>
         item.conversationId === conv.conversationId
@@ -591,6 +639,18 @@ export function DingTalkPage() {
       () => undefined,
     );
     void loadMessages(envId, conv.conversationId, { epoch });
+    if (!conv.singleChat && !membersCacheRef.current.has(conv.conversationId)) {
+      void fetchDingTalkMembers(envId, conv.conversationId)
+        .then((res) => {
+          if (res.available && res.members.length > 0) {
+            membersCacheRef.current.set(conv.conversationId, res.members);
+            if (activeConvRef.current?.conversationId === conv.conversationId) {
+              setGroupMembers(res.members);
+            }
+          }
+        })
+        .catch(() => undefined);
+    }
   };
 
   const handleSearchSubmit = async () => {
@@ -798,6 +858,152 @@ export function DingTalkPage() {
   const visibleConversations = searchResults ?? conversations;
   const activeBadge = selectedConversation ? groupBadgeLabel(selectedConversation) : null;
   const orderedMessages = messages.slice().reverse();
+
+  const isGroupChat = selectedConversation !== null && !selectedConversation.singleChat;
+  const mentionCandidates: readonly DingTalkMemberData[] = (() => {
+    if (!isGroupChat || !mentionTrigger) return [];
+    const byId = new Map<string, DingTalkMemberData>();
+    for (const member of groupMembers) {
+      if (member.openDingTalkId && member.name) {
+        byId.set(member.openDingTalkId, member);
+      }
+    }
+    for (const msg of messages) {
+      if (!msg.mine && !msg.bot && msg.senderId && msg.senderName && !byId.has(msg.senderId)) {
+        byId.set(msg.senderId, { openDingTalkId: msg.senderId, name: msg.senderName });
+      }
+    }
+    const query = mentionTrigger.query.trim().toLocaleLowerCase();
+    const list: DingTalkMemberData[] = [];
+    if (!query || "所有人".includes(query) || "all".includes(query)) {
+      list.push({ openDingTalkId: ALL_MENTION_ID, name: "所有人" });
+    }
+    for (const member of byId.values()) {
+      if (!query || member.name.toLocaleLowerCase().includes(query)) {
+        list.push(member);
+      }
+      if (list.length >= 12) break;
+    }
+    return list;
+  })();
+
+  const activeMentionIndex =
+    mentionCandidates.length > 0 ? Math.min(mentionIndex, mentionCandidates.length - 1) : 0;
+
+  const handleReplyChange = (value: string, caret: number) => {
+    setReplyText(value);
+    if (isGroupChat) {
+      const nextTrigger = detectMentionTrigger(value, caret);
+      setMentionTrigger(nextTrigger);
+      if (nextTrigger) setMentionIndex(0);
+    } else {
+      setMentionTrigger(null);
+    }
+  };
+
+  const handleInsertMention = (member: DingTalkMemberData) => {
+    if (!mentionTrigger) return;
+    const inserted = `@${member.name} `;
+    const nextText =
+      replyText.slice(0, mentionTrigger.start) + inserted + replyText.slice(mentionTrigger.end);
+    const nextCaret = mentionTrigger.start + inserted.length;
+    setReplyText(nextText);
+    setMentionTrigger(null);
+    setMentionIndex(0);
+    if (member.openDingTalkId !== ALL_MENTION_ID) {
+      setReplyMentions((prev) =>
+        prev.some((item) => item.openDingTalkId === member.openDingTalkId)
+          ? prev
+          : [...prev, member],
+      );
+    }
+    window.requestAnimationFrame(() => {
+      const input = replyInputRef.current;
+      if (input) {
+        input.focus();
+        input.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
+  const handleTriggerMentionButton = () => {
+    const input = replyInputRef.current;
+    const caret = input?.selectionStart ?? replyText.length;
+    const prefix =
+      caret > 0 && !/[\s，。！？,.:;；：()（）]/u.test(replyText[caret - 1] ?? "") ? " @" : "@";
+    const nextText = replyText.slice(0, caret) + prefix + replyText.slice(caret);
+    const nextCaret = caret + prefix.length;
+    handleReplyChange(nextText, nextCaret);
+    window.requestAnimationFrame(() => {
+      if (input) {
+        input.focus();
+        input.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
+  const handleSendReply = async () => {
+    if (!envId || !selectedId || sendingReply) return;
+    const trimmed = replyText.trim();
+    if (!trimmed) return;
+    setSendingReply(true);
+    setNotice(null);
+    const activeMentions = isGroupChat
+      ? replyMentions.filter((member) => trimmed.includes(`@${member.name}`))
+      : [];
+    const atAll = isGroupChat && trimmed.includes("@所有人");
+    try {
+      await sendDingTalkMessage(envId, {
+        conversationId: selectedId,
+        text: trimmed,
+        mentions: activeMentions,
+        atAll,
+      });
+      setReplyText("");
+      setReplyMentions([]);
+      setMentionTrigger(null);
+      setMentionIndex(0);
+      stickToBottomRef.current = true;
+      void loadMessages(envId, selectedId, { epoch: conversationEpochRef.current });
+    } catch (error) {
+      setNotice({
+        tone: "error",
+        text: error instanceof WorkbenchApiError ? error.message : "发送钉钉消息失败。",
+      });
+    }
+    setSendingReply(false);
+  };
+
+  const handleReplyKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    if (mentionTrigger && mentionCandidates.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setMentionIndex((prev) => (prev + 1) % mentionCandidates.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setMentionIndex((prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        const picked = mentionCandidates[activeMentionIndex];
+        if (picked) handleInsertMention(picked);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMentionTrigger(null);
+        return;
+      }
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void handleSendReply();
+    }
+  };
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pins the message list scroll position to the newest message after DOM commit
   useLayoutEffect(() => {
@@ -1237,22 +1443,25 @@ export function DingTalkPage() {
                                         {msg.senderName}
                                       </span>
                                       <span>{formatMessageTime(msg.createdAt)}</span>
-                                      <button
-                                        type="button"
-                                        className="inline-flex items-center gap-1 rounded px-1.5 py-0 text-xs text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-primary focus-visible:opacity-100 group-hover:opacity-100"
-                                        onClick={() => void handleOpenDispatch(msg)}
-                                      >
-                                        <SendIcon className="size-3" />
-                                        派发智能体
-                                      </button>
                                     </div>
                                   ) : null}
 
                                   <div
-                                    className={`flex min-w-0 max-w-full items-start gap-2 ${
-                                      msg.mine ? "flex-row-reverse" : ""
+                                    className={`relative inline-flex min-w-[6.5rem] max-w-full ${
+                                      msg.mine ? "justify-end" : "justify-start"
                                     }`}
                                   >
+                                    <button
+                                      type="button"
+                                      aria-label="派发智能体"
+                                      className={`pointer-events-none absolute -top-3.5 z-10 inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-border/80 bg-card/95 px-2 py-0.5 text-xs text-muted-foreground opacity-0 shadow-xs backdrop-blur-xs transition-opacity hover:border-primary/40 hover:text-primary focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 ${
+                                        msg.mine ? "left-1" : "right-1"
+                                      }`}
+                                      onClick={() => void handleOpenDispatch(msg)}
+                                    >
+                                      <SendIcon className="size-3" />
+                                      派发智能体
+                                    </button>
                                     {pureImages ? (
                                       <div className="flex flex-wrap gap-1.5">
                                         {imageResources.map((resource) => {
@@ -1462,18 +1671,6 @@ export function DingTalkPage() {
                                         ) : null}
                                       </div>
                                     )}
-
-                                    {withinGroupWindow ? (
-                                      <button
-                                        type="button"
-                                        aria-label="派发智能体"
-                                        className="mt-1 inline-flex shrink-0 items-center gap-1 rounded-md border border-border/80 bg-card px-2 py-1 text-xs text-muted-foreground opacity-0 shadow-2xs transition-opacity hover:border-primary/40 hover:text-primary focus-visible:opacity-100 group-hover:opacity-100"
-                                        onClick={() => void handleOpenDispatch(msg)}
-                                      >
-                                        <SendIcon className="size-3" />
-                                        派发智能体
-                                      </button>
-                                    ) : null}
                                   </div>
 
                                   {(msg.reactions && msg.reactions.length > 0) ||
@@ -1511,6 +1708,101 @@ export function DingTalkPage() {
                         })
                       )}
                       <div ref={messagesEndRef} />
+                    </div>
+                  </div>
+
+                  <div className="relative shrink-0 border-t border-border/80 bg-background px-4 py-2.5">
+                    {mentionTrigger && mentionCandidates.length > 0 ? (
+                      <div
+                        role="listbox"
+                        aria-label="选择要提及的成员"
+                        className="absolute right-4 bottom-full left-4 z-20 mb-1.5 max-h-52 max-w-xs overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-md"
+                      >
+                        {mentionCandidates.map((member, idx) => (
+                          <button
+                            key={member.openDingTalkId}
+                            type="button"
+                            role="option"
+                            aria-selected={idx === activeMentionIndex}
+                            className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                              idx === activeMentionIndex
+                                ? "bg-accent text-accent-foreground"
+                                : "text-foreground hover:bg-muted/70"
+                            }`}
+                            onMouseDown={(event) => {
+                              event.preventDefault();
+                              handleInsertMention(member);
+                            }}
+                          >
+                            <span
+                              className={`flex size-6 shrink-0 items-center justify-center rounded-md text-2xs font-semibold ${
+                                member.openDingTalkId === ALL_MENTION_ID
+                                  ? "bg-primary/15 text-primary"
+                                  : avatarColorClass(member.openDingTalkId)
+                              }`}
+                            >
+                              {member.openDingTalkId === ALL_MENTION_ID
+                                ? "全"
+                                : avatarLabel(member.name, true)}
+                            </span>
+                            <span className="truncate font-medium">{member.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+
+                    <div className="flex items-end gap-2 rounded-xl border border-border/80 bg-card px-3 py-2 focus-within:border-primary/50">
+                      <textarea
+                        ref={replyInputRef}
+                        rows={1}
+                        aria-label="回复消息"
+                        placeholder={
+                          isGroupChat
+                            ? "输入回复，输入 @ 可提及群成员（Enter 发送，Shift+Enter 换行）"
+                            : "输入回复（Enter 发送，Shift+Enter 换行）"
+                        }
+                        value={replyText}
+                        disabled={sendingReply}
+                        onChange={(event) =>
+                          handleReplyChange(
+                            event.target.value,
+                            event.target.selectionStart ?? event.target.value.length,
+                          )
+                        }
+                        onClick={(event) =>
+                          handleReplyChange(
+                            event.currentTarget.value,
+                            event.currentTarget.selectionStart ?? event.currentTarget.value.length,
+                          )
+                        }
+                        onKeyDown={handleReplyKeyDown}
+                        className="max-h-32 min-h-6 flex-1 resize-none bg-transparent text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground"
+                      />
+                      {isGroupChat ? (
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label="提及群成员"
+                          disabled={sendingReply}
+                          onClick={handleTriggerMentionButton}
+                        >
+                          <AtSignIcon className="size-3.5" />
+                        </Button>
+                      ) : null}
+                      <Button
+                        type="button"
+                        size="xs"
+                        disabled={sendingReply || !replyText.trim()}
+                        onClick={() => void handleSendReply()}
+                      >
+                        {sendingReply ? (
+                          <Spinner className="size-3" />
+                        ) : (
+                          <SendIcon className="size-3" />
+                        )}
+                        发送
+                      </Button>
                     </div>
                   </div>
                 </>

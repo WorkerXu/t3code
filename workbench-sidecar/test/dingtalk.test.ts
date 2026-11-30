@@ -154,6 +154,8 @@ if (args[0] === "--version") {
     ],
     hasMore: false,
   });
+} else if (args[0] === "chat" && args[1] === "message" && args[2] === "send") {
+  out({ success: true, openTaskId: "task-send-1" });
 } else if (args[0] === "chat" && args[1] === "message" && args[2] === "send-a2ui-card") {
   out({ success: true, bizId: "biz-card-1" });
 } else if (args[0] === "chat" && args[1] === "message" && args[2] === "update-a2ui-card") {
@@ -683,5 +685,70 @@ describe("ThreadProgressReader, DingTalkDispatcher & mentions expand", () => {
       now: t0 + 15_000,
     });
     assert.equal(store.effectiveUnreadCount("cid-1"), 1);
+  });
+
+  it("sends group reply with @mentions and @all placeholders and ai-tag disabled", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const logPath = path.join(tmp.path, "dws-send.log");
+      const fakeDws = await writeFakeDws(tmp.path, logPath);
+      const logger = new Logger(path.join(tmp.path, "logs"));
+      const installer = {
+        resolveExecutable: async () => fakeDws,
+        status: async () => ({
+          installed: true,
+          version: "v1.0.68",
+          installing: false,
+          error: null,
+        }),
+      } as unknown as DingTalkDwsInstaller;
+      const client = new DingTalkDwsClient({
+        dataDir: tmp.path,
+        installer,
+        logger,
+        getSettings: async () =>
+          ({
+            clientId: "",
+            clientSecretConfigured: false,
+          }) as unknown as DingTalkSettingsView,
+        sendPolicy: { environment: {} },
+      });
+      const service = new DingTalkService({ logger, client, installer });
+      try {
+        await service.conversations();
+        const sent = await service.sendMessage({
+          conversationId: "cid-group-1",
+          text: "@张三 @所有人 已经处理好了",
+          mentions: [{ openDingTalkId: "dt-user-1", name: "张三" }],
+          atAll: true,
+        });
+        assert.equal(sent.ok, true);
+        assert.equal(sent.openTaskId, "task-send-1");
+
+        const { readFile } = await import("node:fs/promises");
+        const calls = (await readFile(logPath, "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as string[]);
+        const sendCall = calls.find(
+          (args) => args[0] === "chat" && args[1] === "message" && args[2] === "send",
+        );
+        assert.ok(sendCall);
+        assert.ok(sendCall.includes("--ai-tag=false"));
+        assert.equal(sendCall[sendCall.indexOf("--conversation-id") + 1], "cid-group-1");
+        assert.equal(sendCall[sendCall.indexOf("--at-open-dingtalk-ids") + 1], "dt-user-1");
+        assert.ok(sendCall.includes("--at-all"));
+        assert.equal(
+          sendCall[sendCall.indexOf("--content") + 1],
+          "<@dt-user-1> <@all> 已经处理好了",
+        );
+      } finally {
+        await service.dispose();
+        await client.dispose();
+        await logger.close();
+      }
+    } finally {
+      await tmp.cleanup();
+    }
   });
 });

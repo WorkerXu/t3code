@@ -525,6 +525,105 @@ export class DingTalkService {
     };
   }
 
+  async sendMessage(input: {
+    conversationId: string;
+    text: string;
+    mentions?: readonly { openDingTalkId: string; name: string }[];
+    atAll?: boolean;
+  }): Promise<{ ok: boolean; openTaskId: string | null; errorCode: string | null }> {
+    const trimmed = input.text.trim();
+    if (!trimmed) {
+      throw new SidecarError("invalid_request", "消息内容不能为空。", 400);
+    }
+    if (trimmed.length > 4_000) {
+      throw new SidecarError("invalid_request", "消息内容不能超过 4000 字。", 400);
+    }
+    const conversation = await this.conversation(input.conversationId);
+    const singleChat = conversation?.singleChat === true;
+    let target: { group: string } | { openDingTalkId: string };
+    if (singleChat) {
+      const stored = this.#live.messages(input.conversationId, 40, this.#now());
+      let peerId = stored?.messages.find((message) => !message.mine && message.senderId)?.senderId;
+      if (!peerId) {
+        const members = await this.members(input.conversationId).catch(() => null);
+        const selfName = this.#lastAuth?.userName?.trim();
+        const selfId = this.#lastAuth?.userId?.trim();
+        peerId = members?.members.find(
+          (member) =>
+            member.openDingTalkId &&
+            member.openDingTalkId !== selfId &&
+            (!selfName || member.name !== selfName),
+        )?.openDingTalkId;
+      }
+      if (!peerId) {
+        throw new SidecarError(
+          "direct_target_not_found",
+          "暂未获取到私聊对象的钉钉身份，请先刷新会话后重试。",
+          400,
+        );
+      }
+      target = { openDingTalkId: peerId };
+    } else {
+      target = { group: input.conversationId };
+    }
+
+    let content = trimmed;
+    const atOpenDingTalkIds: string[] = [];
+    let atAll = false;
+    if (!singleChat) {
+      const seenIds = new Set<string>();
+      for (const mention of input.mentions ?? []) {
+        const id = mention.openDingTalkId.trim();
+        const name = mention.name.trim();
+        if (!id || !name || seenIds.has(id)) continue;
+        const token = `@${name}`;
+        if (!content.includes(token)) continue;
+        content = content.split(token).join(`<@${id}>`);
+        seenIds.add(id);
+        atOpenDingTalkIds.push(id);
+      }
+      if (input.atAll === true || content.includes("@所有人")) {
+        content = content.includes("@所有人")
+          ? content.split("@所有人").join("<@all>")
+          : `<@all> ${content}`;
+        atAll = true;
+      }
+    }
+
+    await this.#client.assertCanSend(target);
+    const sent = await this.#client.sendMessage({
+      target,
+      content,
+      ...(atOpenDingTalkIds.length > 0 ? { atOpenDingTalkIds } : {}),
+      ...(atAll ? { atAll: true } : {}),
+    });
+    if (!sent.ok) {
+      return sent;
+    }
+
+    const now = this.#now();
+    const optimistic: DingTalkMessage = {
+      messageId: sent.openTaskId ? `local-send:${sent.openTaskId}` : `local-send:${now}`,
+      conversationId: input.conversationId,
+      senderName: this.#lastAuth?.userName?.trim() || "我",
+      createdAt: now,
+      text: trimmed,
+      unsupported: false,
+      mine: true,
+    };
+    this.#live.applyEvent({
+      message: optimistic,
+      preview: previewOf(optimistic),
+      title: conversation?.title ?? "",
+      singleChat,
+      atMe: false,
+      now,
+    });
+    this.#live.markViewed(input.conversationId, now, now);
+    void this.#reconcileMessages(input.conversationId, 50);
+    return sent;
+  }
+
   prefetch(conversationIds: readonly string[]): { started: number } {
     let started = 0;
     for (const conversationId of [...new Set(conversationIds)].slice(0, 20)) {

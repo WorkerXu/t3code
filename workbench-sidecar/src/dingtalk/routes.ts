@@ -282,6 +282,43 @@ export async function handleDingTalkRoute(
       sendJson(response, 200, await deps.service.members(conversationId));
       return;
     }
+    case "send": {
+      if (request.method !== "POST") {
+        throw new SidecarError("method_not_allowed", "Use POST for dingtalk send.", 405);
+      }
+      await helpers.requireSessionScope("orchestration:operate");
+      helpers.requireJsonContentType(request);
+      const body = await readJsonBody(request);
+      await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+      const conversationId = requireBodyString(body, "conversationId", 512);
+      const text = requireBodyString(body, "text", 4_000);
+      const mentions = Array.isArray(body.mentions)
+        ? body.mentions
+            .filter(isRecord)
+            .map((item) => ({
+              openDingTalkId: readString(item, "openDingTalkId") ?? "",
+              name: readString(item, "name") ?? "",
+            }))
+            .filter((item) => item.openDingTalkId.length > 0 && item.name.length > 0)
+            .slice(0, 20)
+        : [];
+      const atAll = body.atAll === true;
+      const result = await deps.service.sendMessage({
+        conversationId,
+        text,
+        mentions,
+        atAll,
+      });
+      if (!result.ok) {
+        throw new SidecarError(
+          result.errorCode ?? "send_failed",
+          "发送钉钉消息失败，请稍后重试。",
+          502,
+        );
+      }
+      sendJson(response, 200, result);
+      return;
+    }
     case "search": {
       if (request.method !== "GET") {
         throw new SidecarError("method_not_allowed", "Use GET for dingtalk search.", 405);

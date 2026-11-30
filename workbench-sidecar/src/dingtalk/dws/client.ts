@@ -703,6 +703,31 @@ export class DingTalkDwsClient {
     }
   }
 
+  async sendMessage(input: {
+    target: { group: string } | { openDingTalkId: string };
+    content: string;
+    atOpenDingTalkIds?: readonly string[];
+    atAll?: boolean;
+  }): Promise<{ ok: boolean; openTaskId: string | null; errorCode: string | null }> {
+    const args = ["chat", "message", "send", "--ai-tag=false"];
+    if ("group" in input.target) {
+      args.push("--conversation-id", input.target.group);
+      if (input.atOpenDingTalkIds?.length) {
+        args.push("--at-open-dingtalk-ids", input.atOpenDingTalkIds.join(","));
+      }
+      if (input.atAll === true) args.push("--at-all");
+    } else {
+      args.push("--open-dingtalk-id", input.target.openDingTalkId);
+    }
+    args.push("--content", input.content, "--yes");
+    const result = await this.runJson(args, 15_000);
+    return {
+      ok: result.errorCode === null && result.exitCode === 0,
+      openTaskId: findString(result.value, ["openTaskId", "open_task_id", "taskId"]),
+      errorCode: result.errorCode,
+    };
+  }
+
   async sendA2uiCard(input: {
     target: { group: string } | { openDingTalkId: string };
     content: string;

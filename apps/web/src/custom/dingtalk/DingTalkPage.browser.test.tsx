@@ -149,6 +149,19 @@ describe("DingTalkPage", () => {
       if (url.includes("/api/workbench/dingtalk/mark-viewed")) {
         return jsonResponse({});
       }
+      if (url.includes("/api/workbench/dingtalk/members")) {
+        return jsonResponse({
+          available: true,
+          errorCode: null,
+          members: [
+            { openDingTalkId: "dt-1", name: "张三" },
+            { openDingTalkId: "dt-2", name: "李四" },
+          ],
+        });
+      }
+      if (url.includes("/api/workbench/dingtalk/send")) {
+        return jsonResponse({ ok: true, openTaskId: "task-1", errorCode: null });
+      }
       if (url.includes("/api/workbench/dingtalk/dispatch/score")) {
         return jsonResponse({
           failed: false,
@@ -186,8 +199,38 @@ describe("DingTalkPage", () => {
     );
     expect(dispatchButtons.length).toBeGreaterThanOrEqual(2);
     const groupedDispatch = dispatchButtons[1]!;
-    await userEvent.hover(groupedDispatch);
+    const groupedBubble = groupedDispatch.parentElement!;
+    await userEvent.hover(groupedBubble);
     expect(groupedDispatch.textContent).toContain("派发智能体");
+
+    const replyBox = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="回复消息"]');
+    expect(replyBox).not.toBeNull();
+    await userEvent.click(replyBox!);
+    await userEvent.type(replyBox!, "@张");
+    await vi.waitFor(() => expect(document.querySelector('[role="listbox"]')).not.toBeNull());
+
+    const option = document.querySelector<HTMLButtonElement>('[role="option"]');
+    expect(option?.textContent).toContain("张三");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(replyBox!.value).toBe("@张三 "));
+    await userEvent.type(replyBox!, "收到");
+
+    const sendButton = [...document.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "发送",
+    );
+    expect(sendButton).toBeDefined();
+    await act(async () => {
+      sendButton!.click();
+    });
+    await vi.waitFor(() =>
+      expect(
+        env.fetchMock.mock.calls.some(([input]) =>
+          String(
+            typeof input === "string" ? input : input instanceof URL ? input : input.url,
+          ).includes("/api/workbench/dingtalk/send"),
+        ),
+      ).toBe(true),
+    );
 
     const dispatchButton = dispatchButtons[0]!;
     await act(async () => {
