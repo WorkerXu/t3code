@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { test } from "node:test";
 
 import { SidecarError } from "../src/errors.ts";
@@ -200,5 +201,90 @@ test("requests plain 40-byte GitHub SHA to avoid oversized commit diff payloads"
   assert.equal(
     requests.find((r) => r.url.endsWith("/commits/main"))?.headers.accept,
     "application/vnd.github.sha",
+  );
+});
+
+test("resolves mismatched directory name via skills.sh snapshot Git blob SHA and returns full markdown/files", async () => {
+  const skillMarkdown = [
+    "---",
+    "name: safe-greeting",
+    "description: A simple greeting skill",
+    "---",
+    "",
+    "# Greeting Skill",
+    "",
+    "Hello world.",
+  ].join("\n");
+  const buf = Buffer.from(skillMarkdown, "utf8");
+  const blobSha = crypto
+    .createHash("sha1")
+    .update(`blob ${buf.byteLength}\0`)
+    .update(buf)
+    .digest("hex");
+  const { fetch } = recordingFetch((request) => {
+    if (request.url === "https://api.github.com/repos/nvidia/skillspector") {
+      return jsonResponse({ default_branch: "main" });
+    }
+    if (request.url === "https://api.github.com/repos/nvidia/skillspector/commits/main") {
+      return textResponse(SHA);
+    }
+    if (request.url.startsWith("https://api.github.com/repos/nvidia/skillspector/git/trees/")) {
+      return jsonResponse({
+        tree: [
+          { path: "tests/fixtures/safe_skill/SKILL.md", type: "blob", sha: blobSha },
+          {
+            path: "tests/fixtures/safe_skill/references/guide.md",
+            type: "blob",
+            sha: "a".repeat(40),
+          },
+        ],
+      });
+    }
+    if (request.url === "https://skills.sh/api/download/nvidia/skillspector/safe-greeting") {
+      return jsonResponse({
+        files: [{ path: "SKILL.md", contents: skillMarkdown }],
+      });
+    }
+    if (request.url.endsWith("/tests/fixtures/safe_skill/references/guide.md")) {
+      return textResponse("# Guide\nDetails.");
+    }
+    return textResponse("Not Found", 404);
+  });
+
+  const service = new SkillsShService({ fetchImpl: fetch });
+  const preview = await service.preview({
+    source: "nvidia/skillspector",
+    skillId: "safe-greeting",
+  });
+  assert.equal(preview.skillPath, "tests/fixtures/safe_skill");
+  assert.equal(preview.name, "safe-greeting");
+  assert.equal(preview.markdown.trim(), "# Greeting Skill\n\nHello world.");
+  assert.deepEqual(preview.frontmatter, [
+    { key: "name", value: "safe-greeting" },
+    { key: "description", value: "A simple greeting skill" },
+  ]);
+  assert.deepEqual(preview.files, ["SKILL.md", "references/guide.md"]);
+  assert.equal(
+    await service.resolveSkillPath("nvidia/skillspector", SHA, "safe-greeting"),
+    "tests/fixtures/safe_skill",
+  );
+
+  const sibling = await service.readSkillFile({
+    source: "nvidia/skillspector",
+    commitSha: SHA,
+    skillPath: preview.skillPath,
+    filePath: "references/guide.md",
+  });
+  assert.equal(sibling.content, "# Guide\nDetails.");
+
+  await assert.rejects(
+    () =>
+      service.readSkillFile({
+        source: "nvidia/skillspector",
+        commitSha: SHA,
+        skillPath: preview.skillPath,
+        filePath: "../secret.txt",
+      }),
+    (error: unknown) => error instanceof SidecarError && error.code === "invalid_request",
   );
 });

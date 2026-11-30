@@ -613,6 +613,23 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         );
         return;
       }
+      case "file": {
+        if (request.method !== "POST") {
+          throw new SidecarError("method_not_allowed", "Use POST for file.", 405);
+        }
+        const body = await readJsonBody(request);
+        sendJson(
+          response,
+          200,
+          await skills.readSkillFile({
+            source: requireString(body, "source"),
+            commitSha: requireCommitSha(body.commitSha),
+            skillPath: typeof body.skillPath === "string" ? body.skillPath : "",
+            filePath: requireString(body, "filePath"),
+          }),
+        );
+        return;
+      }
       case "check-conflict": {
         if (request.method !== "POST") {
           throw new SidecarError("method_not_allowed", "Use POST for check-conflict.", 405);

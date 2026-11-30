@@ -41,11 +41,19 @@ export interface WorkbenchSearchResult {
   readonly items: ReadonlyArray<WorkbenchSearchItem>;
 }
 
+export interface WorkbenchFrontmatterEntry {
+  readonly key: string;
+  readonly value: string;
+}
+
 export interface WorkbenchPreview {
   readonly name: string;
   readonly source: string;
   readonly description: string;
   readonly contentPreview: string;
+  readonly markdown?: string | undefined;
+  readonly frontmatter?: ReadonlyArray<WorkbenchFrontmatterEntry> | undefined;
+  readonly files?: ReadonlyArray<string> | undefined;
   readonly repoUrl: string;
   readonly commitSha: string;
   readonly archiveUrl: string;
@@ -257,6 +265,25 @@ export async function previewWorkbenchSkill(input: {
   return requestJson<WorkbenchPreview>("/skills/preview", {
     method: "POST",
     body: JSON.stringify({ source: input.source, skillId: input.skillId }),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  });
+}
+
+export async function readWorkbenchSkillFile(input: {
+  readonly source: string;
+  readonly commitSha: string;
+  readonly skillPath: string;
+  readonly filePath: string;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<{ readonly filePath: string; readonly content: string }> {
+  return requestJson<{ readonly filePath: string; readonly content: string }>("/skills/file", {
+    method: "POST",
+    body: JSON.stringify({
+      source: input.source,
+      commitSha: input.commitSha,
+      skillPath: input.skillPath,
+      filePath: input.filePath,
+    }),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
 }

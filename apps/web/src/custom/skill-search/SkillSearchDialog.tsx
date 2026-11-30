@@ -1,6 +1,6 @@
 import type { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
-import { DownloadIcon } from "lucide-react";
+import { DownloadIcon, FileTextIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
@@ -21,6 +21,7 @@ import {
   fetchWorkbenchTargets,
   installWorkbenchSkill,
   previewWorkbenchSkill,
+  readWorkbenchSkillFile,
   searchWorkbenchSkills,
   WorkbenchRequestError,
   type WorkbenchConflict,
@@ -31,6 +32,7 @@ import {
   type WorkbenchTargets,
 } from "./api";
 import { SkillConflictDialog, type SkillConflictChoice } from "./SkillConflictDialog";
+import { SkillMarkdownView } from "./SkillMarkdownView";
 import {
   freezeInstallPayload,
   installPayloadMatchesContext,
@@ -92,11 +94,16 @@ export function SkillSearchDialog(props: {
   const [selected, setSelected] = useState<WorkbenchSearchItem | null>(null);
   const [preview, setPreview] = useState<WorkbenchPreview | null>(null);
   const [previewing, setPreviewing] = useState(false);
+  const [activeFile, setActiveFile] = useState("SKILL.md");
+  const [fileContent, setFileContent] = useState<string | null>(null);
+  const [fileLoading, setFileLoading] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
   const [conflict, setConflict] = useState<WorkbenchConflict | null>(null);
   const [pendingInstall, setPendingInstall] = useState<Readonly<SkillInstallPayload> | null>(null);
   const [busyInstall, setBusyInstall] = useState<Readonly<SkillInstallPayload> | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
   const previewRequests = useRef(new PreviewRequests());
+  const fileRequestRef = useRef<AbortController | null>(null);
   const targetsRequestSeqRef = useRef(0);
   const targetsContextRef = useRef<string | null>(null);
   const actionSeqRef = useRef(0);
@@ -146,6 +153,7 @@ export function SkillSearchDialog(props: {
     const requests = previewRequests.current;
     return () => {
       requests.cancel();
+      fileRequestRef.current?.abort();
       actionSeqRef.current += 1;
       conflictRequestRef.current?.abort();
     };
@@ -252,8 +260,14 @@ export function SkillSearchDialog(props: {
 
   const choose = async (item: WorkbenchSearchItem) => {
     const token = previewRequests.current.begin();
+    fileRequestRef.current?.abort();
+    fileRequestRef.current = null;
     setSelected(item);
     setPreview(null);
+    setActiveFile("SKILL.md");
+    setFileContent(null);
+    setFileLoading(false);
+    setFileError(null);
     setPreviewing(true);
     setInstallError(null);
     try {
@@ -269,6 +283,42 @@ export function SkillSearchDialog(props: {
       }
     }
     if (previewRequests.current.isCurrent(token.sequence)) setPreviewing(false);
+  };
+
+  const selectPreviewFile = async (nextFile: string) => {
+    if (preview === null) return;
+    fileRequestRef.current?.abort();
+    fileRequestRef.current = null;
+    setActiveFile(nextFile);
+    setFileError(null);
+    if (nextFile === "SKILL.md") {
+      setFileContent(null);
+      setFileLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    fileRequestRef.current = controller;
+    setFileLoading(true);
+    setFileContent(null);
+    try {
+      const result = await readWorkbenchSkillFile({
+        source: preview.source,
+        commitSha: preview.commitSha,
+        skillPath: preview.skillPath ?? "",
+        filePath: nextFile,
+        signal: controller.signal,
+      });
+      if (!controller.signal.aborted) {
+        setFileContent(result.content);
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setFileError(describeError(error));
+      }
+    }
+    if (!controller.signal.aborted) {
+      setFileLoading(false);
+    }
   };
 
   const runInstall = async (
@@ -418,7 +468,7 @@ export function SkillSearchDialog(props: {
           if (!open && !busy) props.onClose();
         }}
       >
-        <DialogPopup className="max-w-2xl">
+        <DialogPopup className="max-w-3xl">
           <DialogHeader>
             <DialogTitle>{gt("从 skills.sh 搜索并安装 Skill")}</DialogTitle>
             <DialogDescription>
@@ -429,7 +479,9 @@ export function SkillSearchDialog(props: {
             <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder={gt("搜索 skills.sh 上的 Skill，例如 pdf、release-notes")}
+              placeholder={gt(
+                "输入至少 2 个字符搜索 skills.sh 上的 Skill，例如 pdf、release-notes",
+              )}
               autoFocus
             />
 
@@ -469,80 +521,141 @@ export function SkillSearchDialog(props: {
               ) : null}
             </div>
 
-            <div className="max-h-72 min-h-24 overflow-y-auto rounded-lg border border-border">
-              {searching ? (
-                <div className="flex items-center gap-2 p-4 text-sm text-muted-foreground">
-                  <Spinner size="sm" aria-hidden="true" />
-                  {gt("正在搜索 skills.sh…")}
-                </div>
-              ) : searchError !== null ? (
-                <div className="flex items-center justify-between gap-3 p-4 text-sm text-destructive">
-                  <span>{searchError}</span>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    onClick={() => setSearchAttempt((n) => n + 1)}
-                  >
-                    {gt("重试")}
-                  </Button>
-                </div>
-              ) : !searchActive ? (
-                <p className="p-4 text-sm text-muted-foreground">
-                  {gt("输入至少 {count} 个字符开始搜索。", { count: MIN_QUERY_LENGTH })}
-                </p>
-              ) : results.length === 0 ? (
-                <p className="p-4 text-sm text-muted-foreground">{gt("没有匹配的 Skill。")}</p>
-              ) : (
-                <ul className="divide-y divide-border">
-                  {results.map((item) => (
-                    <li key={item.id}>
-                      <button
-                        type="button"
-                        className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-accent ${
-                          selected?.id === item.id ? "bg-accent" : ""
-                        }`}
-                        onClick={() => void choose(item)}
-                      >
-                        <span className="min-w-0">
-                          <span className="block truncate text-sm font-medium">{item.name}</span>
-                          <span className="block truncate text-xs text-muted-foreground">
-                            {item.source}
+            {!searchActive ? null : (
+              <div className="max-h-56 overflow-y-auto rounded-lg border border-border">
+                {searching ? (
+                  <div className="flex items-center gap-2 p-4 text-sm text-muted-foreground">
+                    <Spinner size="sm" aria-hidden="true" />
+                    {gt("正在搜索 skills.sh…")}
+                  </div>
+                ) : searchError !== null ? (
+                  <div className="flex items-center justify-between gap-3 p-4 text-sm text-destructive">
+                    <span>{searchError}</span>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => setSearchAttempt((n) => n + 1)}
+                    >
+                      {gt("重试")}
+                    </Button>
+                  </div>
+                ) : results.length === 0 ? (
+                  <p className="p-4 text-sm text-muted-foreground">{gt("没有匹配的 Skill。")}</p>
+                ) : (
+                  <ul className="divide-y divide-border">
+                    {results.map((item) => (
+                      <li key={item.id}>
+                        <button
+                          type="button"
+                          className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-accent ${
+                            selected?.id === item.id ? "bg-accent" : ""
+                          }`}
+                          onClick={() => void choose(item)}
+                        >
+                          <span className="min-w-0">
+                            <span className="block truncate text-sm font-medium">{item.name}</span>
+                            <span className="block truncate text-xs text-muted-foreground">
+                              {item.source}
+                            </span>
                           </span>
-                        </span>
-                        <span className="shrink-0 text-xs text-muted-foreground">
-                          {gt("{count} 次安装", { count: item.installs.toLocaleString() })}
-                        </span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+                          <span className="shrink-0 text-xs text-muted-foreground">
+                            {gt("{count} 次安装", { count: item.installs.toLocaleString() })}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
 
             {!previewing && preview === null ? null : (
-              <div className="space-y-2 rounded-lg border border-border p-3">
+              <div className="overflow-hidden rounded-xl border border-border bg-card">
                 {previewing ? (
-                  <p className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <p className="flex items-center gap-2 p-4 text-sm text-muted-foreground">
                     <Spinner size="sm" aria-hidden="true" />
                     {gt("正在读取 SKILL.md…")}
                   </p>
                 ) : preview === null ? null : (
                   <>
-                    <div className="flex items-center justify-between gap-3">
-                      <p className="text-sm font-medium">{preview.name}</p>
-                      <span className="shrink-0 font-mono text-2xs text-muted-foreground">
-                        {preview.commitSha.slice(0, 8)}
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-4 py-2.5">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-background text-muted-foreground">
+                          <FileTextIcon className="size-3.5" />
+                        </span>
+                        <span className="truncate text-sm font-semibold text-foreground">
+                          {preview.name}
+                        </span>
+                        {preview.files && preview.files.length > 1 ? (
+                          <select
+                            aria-label={gt("切换预览文件")}
+                            className="max-w-52 rounded-md border border-border bg-background px-2 py-0.5 font-mono text-xs text-foreground"
+                            value={activeFile}
+                            onChange={(event) => void selectPreviewFile(event.target.value)}
+                          >
+                            {preview.files.map((file) => (
+                              <option key={file} value={file}>
+                                {file}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="rounded-md border border-border bg-background px-2 py-0.5 font-mono text-xs text-muted-foreground">
+                            {activeFile}
+                          </span>
+                        )}
+                      </div>
+                      <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                        {preview.source} · {preview.commitSha.slice(0, 8)}
                       </span>
                     </div>
-                    {preview.description.length === 0 ? null : (
-                      <p className="text-xs text-muted-foreground">{preview.description}</p>
-                    )}
-                    {preview.contentPreview.length === 0 ? null : (
-                      <p className="line-clamp-4 text-xs leading-relaxed text-secondary-label">
-                        {preview.contentPreview}
-                      </p>
-                    )}
+
+                    <div className="max-h-[42vh] overflow-y-auto p-4">
+                      {activeFile === "SKILL.md" ? (
+                        <div className="space-y-4">
+                          {(preview.frontmatter && preview.frontmatter.length > 0) ||
+                          preview.description.length > 0 ? (
+                            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 border-b border-border pb-3 text-xs leading-relaxed">
+                              {(preview.frontmatter && preview.frontmatter.length > 0
+                                ? preview.frontmatter
+                                : [
+                                    { key: "name", value: preview.name },
+                                    ...(preview.description.length > 0
+                                      ? [{ key: "description", value: preview.description }]
+                                      : []),
+                                  ]
+                              ).map((entry) => (
+                                <div key={entry.key} className="contents">
+                                  <dt className="font-mono text-muted-foreground">{entry.key}</dt>
+                                  <dd className="min-w-0 break-words text-foreground">
+                                    {entry.value}
+                                  </dd>
+                                </div>
+                              ))}
+                            </dl>
+                          ) : null}
+                          <SkillMarkdownView
+                            markdown={preview.markdown ?? preview.contentPreview}
+                          />
+                        </div>
+                      ) : fileLoading ? (
+                        <p className="flex items-center gap-2 text-sm text-muted-foreground">
+                          <Spinner size="sm" aria-hidden="true" />
+                          {gt("正在读取文件…")}
+                        </p>
+                      ) : fileError !== null ? (
+                        <p className="text-sm text-destructive">{fileError}</p>
+                      ) : fileContent !== null ? (
+                        activeFile.toLowerCase().endsWith(".md") ? (
+                          <SkillMarkdownView markdown={fileContent} />
+                        ) : (
+                          <pre className="overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs leading-5 text-foreground">
+                            <code>{fileContent}</code>
+                          </pre>
+                        )
+                      ) : null}
+                    </div>
                   </>
                 )}
               </div>
