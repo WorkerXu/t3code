@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
@@ -123,6 +124,16 @@ describe("DingTalkPage", () => {
           },
           messages: [
             {
+              messageId: "m-2",
+              conversationId: "cid-1",
+              senderName: "张三",
+              senderId: "dt-1",
+              createdAt: 1760000060000,
+              text: "2026-11-30 17:38:56-环境-PROD\n异常堆栈：\nLine 1: com.example.Service.lock()\nLine 2: com.example.Service.syncOrder()\nLine 3: com.example.Proxy.invoke()\nLine 4: java.lang.reflect.Method.invoke()",
+              unsupported: false,
+              mine: false,
+            },
+            {
               messageId: "m-1",
               conversationId: "cid-1",
               senderName: "张三",
@@ -170,12 +181,17 @@ describe("DingTalkPage", () => {
     });
     await vi.waitFor(() => expect(document.body.textContent).toContain("帮我查一下发货超时"));
 
-    const dispatchButton = [...document.querySelectorAll("button")].find((btn) =>
+    const dispatchButtons = [...document.querySelectorAll("button")].filter((btn) =>
       btn.textContent?.includes("派发智能体"),
     );
-    expect(dispatchButton).toBeDefined();
+    expect(dispatchButtons.length).toBeGreaterThanOrEqual(2);
+    const groupedDispatch = dispatchButtons[1]!;
+    await userEvent.hover(groupedDispatch);
+    expect(groupedDispatch.textContent).toContain("派发智能体");
+
+    const dispatchButton = dispatchButtons[0]!;
     await act(async () => {
-      dispatchButton!.click();
+      dispatchButton.click();
     });
     await vi.waitFor(() => expect(document.body.textContent).toContain("匹配度 88%"));
     expect(document.body.textContent).toContain("全权限 Codex 会话");

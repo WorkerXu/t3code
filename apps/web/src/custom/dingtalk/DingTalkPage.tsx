@@ -1214,7 +1214,7 @@ export function DingTalkPage() {
                                   ) : null}
 
                                   <div
-                                    className={`flex min-w-0 max-w-full items-center gap-1.5 ${
+                                    className={`flex min-w-0 max-w-full items-start gap-2 ${
                                       msg.mine ? "flex-row-reverse" : ""
                                     }`}
                                   >
@@ -1422,10 +1422,11 @@ export function DingTalkPage() {
                                       <button
                                         type="button"
                                         aria-label="派发智能体"
-                                        className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-primary focus-visible:opacity-100 group-hover:opacity-100"
+                                        className="mt-1 inline-flex shrink-0 items-center gap-1 rounded-md border border-border/80 bg-card px-2 py-1 text-xs text-muted-foreground opacity-0 shadow-2xs transition-opacity hover:border-primary/40 hover:text-primary focus-visible:opacity-100 group-hover:opacity-100"
                                         onClick={() => void handleOpenDispatch(msg)}
                                       >
                                         <SendIcon className="size-3" />
+                                        派发智能体
                                       </button>
                                     ) : null}
                                   </div>
