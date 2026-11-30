@@ -10,8 +10,7 @@ import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { useDiffPanelStore } from "../diffPanelStore";
 import { browserMiniPlayerSource, usePreviewMiniPlayerStore } from "../previewMiniPlayerStore";
 import { useRightPanelStore } from "../rightPanelStore";
@@ -34,8 +33,6 @@ const state = vi.hoisted(() => ({
     projectId: ProjectId;
     title: string;
     worktreePath: string | null;
-    archivedAt: string | null;
-    runtime?: { readonly status: string; readonly activeRunId?: string | null } | null;
     lineage: {
       parentThreadId: ThreadId | null;
       relationshipToParent: "fork" | null;
@@ -47,28 +44,7 @@ const state = vi.hoisted(() => ({
   }[],
   familyThreads: [] as {
     id: ThreadId;
-    title?: string;
-    status?: string;
-    activeRunId?: string | null;
-    archivedAt?: string | null;
-    lineage: {
-      parentThreadId: ThreadId | null;
-      sideChat?: boolean;
-      relationshipToParent?: "fork" | "subagent" | null;
-    };
-  }[],
-  archivedLoaded: false,
-  archivedLoadFails: false,
-  archivedLoadCalls: 0,
-  archivedThreads: [] as {
-    id: ThreadId;
-    title: string;
-    archivedAt: string;
-    lineage: {
-      parentThreadId: ThreadId | null;
-      relationshipToParent: "fork" | null;
-      rootThreadId: ThreadId;
-    };
+    lineage: { parentThreadId: ThreadId | null; sideChat?: boolean };
   }[],
   requests: [] as { action: string; environmentId: string; input: { threadId?: string } }[],
   localEffects: [] as string[],
@@ -76,9 +52,6 @@ const state = vi.hoisted(() => ({
   toasts: [] as string[],
   afterRequest: undefined as ((action: string) => void) | undefined,
   sessionLookupFails: false,
-  failThreadIds: new Set<string>(),
-  worktreeThreadIds: [] as ThreadId[],
-  worktreeLookupFails: false,
 }));
 
 vi.mock("react", () => ({
@@ -107,47 +80,29 @@ vi.mock("../state/use-atom-command", () => ({
       state.requests.push({ action, ...request });
       const scope =
         action === "removeWorktree" ? AuthSourceControlWriteScope : AuthOrchestrationOperateScope;
-      if (
-        !state.scopes.get(request.environmentId)?.has(scope) ||
-        (action === "delete" &&
-          request.input.threadId !== undefined &&
-          state.failThreadIds.has(request.input.threadId))
-      ) {
+      if (!state.scopes.get(request.environmentId)?.has(scope)) {
         return AsyncResult.failure(Cause.fail(new Error("Server denied the request")));
       }
       state.afterRequest?.(action);
-      if (action === "delete" && request.input.threadId !== undefined) {
-        state.threads = state.threads.filter((thread) => thread.id !== request.input.threadId);
-      }
       return AsyncResult.success(undefined);
     },
 }));
 vi.mock("../state/use-atom-query-runner", () => ({
-  useAtomQueryRunner: (family: unknown) => async (environmentId: string) => {
-    if (family === "threadFamily") {
-      return state.familyLookupFails
+  useAtomQueryRunner: (family: unknown) => async (environmentId: string) =>
+    family === "threadFamily"
+      ? state.familyLookupFails
         ? AsyncResult.failure(Cause.fail(new Error("Family lookup failed")))
-        : AsyncResult.success({ threads: state.familyThreads });
-    }
-    if (family === "worktreeThreadIds") {
-      return state.worktreeLookupFails
-        ? AsyncResult.failure(Cause.fail(new Error("Worktree lookup failed")))
-        : AsyncResult.success({ threadIds: state.worktreeThreadIds });
-    }
-    return state.sessionLookupFails
-      ? AsyncResult.failure(Cause.fail(new Error("Session lookup failed")))
-      : AsyncResult.success({
-          authenticated: true,
-          scopes: [...(state.scopes.get(environmentId) ?? [])],
-          auth: { serverUpdateScope: "environment:maintain" },
-        });
-  },
+        : AsyncResult.success({ threads: state.familyThreads })
+      : state.sessionLookupFails
+        ? AsyncResult.failure(Cause.fail(new Error("Session lookup failed")))
+        : AsyncResult.success({
+            authenticated: true,
+            scopes: [...(state.scopes.get(environmentId) ?? [])],
+            auth: { serverUpdateScope: "environment:maintain" },
+          }),
 }));
 vi.mock("../state/orchestration", () => ({
-  orchestrationEnvironment: {
-    threadFamily: "threadFamily",
-    worktreeThreadIds: "worktreeThreadIds",
-  },
+  orchestrationEnvironment: { threadFamily: "threadFamily" },
 }));
 vi.mock("../state/server", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../state/server")>();
@@ -217,24 +172,6 @@ vi.mock("../uiStateStore", () => ({
 }));
 vi.mock("../lib/archivedThreadsState", () => ({
   refreshArchivedThreadsForEnvironment: () => state.localEffects.push("refresh-archive"),
-  ensureArchivedThreadsLoaded: async () => {
-    state.archivedLoadCalls += 1;
-    if (state.archivedLoadFails) return false;
-    state.archivedLoaded = true;
-    return true;
-  },
-  readArchivedThreadSnapshotsForEnvironment: (environmentId: EnvironmentId) =>
-    state.archivedLoaded
-      ? {
-          environmentId,
-          snapshot: {
-            schemaVersion: 1,
-            snapshotSequence: 1,
-            projects: [],
-            threads: state.archivedThreads,
-          },
-        }
-      : null,
 }));
 vi.mock("../lib/composerDraftUploads", () => ({
   releaseComposerDraftUploads: (ref: ScopedThreadRef) =>
@@ -261,12 +198,11 @@ vi.mock("./useSettings", () => ({
     select({
       sidebarThreadSortOrder: "createdAt",
       confirmThreadDelete: true,
-      confirmThreadArchive: false,
       confirmThreadUnpin: true,
     }),
 }));
 
-import { ThreadCascadeDeletePartialError, useThreadActions } from "./useThreadActions";
+import { useThreadActions } from "./useThreadActions";
 
 function seedThreadPanelState(ref: ScopedThreadRef) {
   useRightPanelStore.getState().show(ref);
@@ -330,10 +266,6 @@ beforeEach(() => {
   state.serverConfig.shellThreadFamilies = false;
   state.familyLookupFails = false;
   state.familyThreads = [];
-  state.archivedLoaded = false;
-  state.archivedLoadFails = false;
-  state.archivedLoadCalls = 0;
-  state.archivedThreads = [];
   state.scopes = new Map([
     [primary, new Set([AuthOrchestrationOperateScope])],
     [secondary, new Set<string>()],
@@ -345,7 +277,6 @@ beforeEach(() => {
       projectId: ProjectId.make("project"),
       title: "Thread",
       worktreePath: null,
-      archivedAt: null,
       lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: target.threadId },
       session: null,
       latestTurn: null,
@@ -357,9 +288,6 @@ beforeEach(() => {
   state.toasts = [];
   state.afterRequest = undefined;
   state.sessionLookupFails = false;
-  state.failThreadIds = new Set();
-  state.worktreeThreadIds = [];
-  state.worktreeLookupFails = false;
   useRightPanelStore.setState(useRightPanelStore.getInitialState(), true);
   useDiffPanelStore.setState(useDiffPanelStore.getInitialState(), true);
   usePreviewMiniPlayerStore.setState(usePreviewMiniPlayerStore.getInitialState(), true);
@@ -410,7 +338,7 @@ describe("thread action permissions", () => {
       const confirmation = deferred<boolean>();
       state.confirm.mockReturnValue(confirmation.promise);
       const result = useThreadActions()[action](target);
-      await vi.waitFor(() => expect(state.confirm).toHaveBeenCalledOnce());
+      expect(state.confirm).toHaveBeenCalledOnce();
       state.scopes.get(secondary)!.clear();
       confirmation.resolve(true);
       await result;
@@ -438,10 +366,7 @@ describe("thread action permissions", () => {
         id: ThreadId.make("side-chat"),
         lineage: { parentThreadId: target.threadId, sideChat: true },
       },
-      {
-        id: ThreadId.make("fork"),
-        lineage: { parentThreadId: target.threadId, relationshipToParent: "fork" },
-      },
+      { id: ThreadId.make("fork"), lineage: { parentThreadId: target.threadId } },
       {
         id: ThreadId.make("other-side-chat"),
         lineage: { parentThreadId: ThreadId.make("other-parent"), sideChat: true },
@@ -457,33 +382,28 @@ describe("thread action permissions", () => {
     expect((await actions.deleteThread(target))._tag).toBe("Success");
     expect(state.requests).toEqual([
       expect.objectContaining({ action: "delete", environmentId: secondary }),
-      expect.objectContaining({
-        action: "delete",
-        environmentId: secondary,
-        input: { threadId: "fork" },
-      }),
     ]);
     expect(threadPanelStatePresence(target)).toEqual(panelStateCleared);
     expect(state.localEffects).toEqual([
-      "refresh-archive",
       "release-uploads:thread",
       "clear-draft:thread",
       "release-uploads:side-chat",
       "clear-draft:side-chat",
-      "clear-terminal-ui",
-      "release-uploads:fork",
-      "clear-draft:fork",
+      "refresh-archive",
       "clear-terminal-ui",
     ]);
+    expect(state.localEffects).not.toContain("clear-draft:fork");
     expect(state.localEffects).not.toContain("clear-draft:other-side-chat");
 
-    // The family read also finds forks, so a failed read must fail closed.
+    // The family read only finds drafts to clear; it never blocks the delete.
     state.familyLookupFails = true;
     state.requests = [];
     state.localEffects = [];
-    expect((await actions.deleteThread(target))._tag).toBe("Failure");
-    expect(state.requests).toEqual([]);
-    expect(state.localEffects).toEqual([]);
+    expect((await actions.deleteThread(target))._tag).toBe("Success");
+    expect(state.requests).toEqual([
+      expect.objectContaining({ action: "delete", environmentId: secondary }),
+    ]);
+    expect(state.localEffects).toContain("clear-draft:thread");
   });
 
   it("stops before delete and local cleanup when permission is revoked during session stop", async () => {
@@ -572,402 +492,10 @@ describe("thread action permissions", () => {
       const result = await useThreadActions().deleteThread(target);
       expect(result._tag).toBe("Success");
       expect(state.requests.map((request) => request.action)).toEqual(["stopSession", "delete"]);
-      expect(state.toasts).toEqual([]);
+      expect(state.toasts).toContain("Failed to delete worktree");
       expect(state.localEffects).toContain("clear-terminal-ui");
     } finally {
       consoleError.mockRestore();
     }
-  });
-
-  function addFork(id: string, overrides: Partial<(typeof state.threads)[number]> = {}): void {
-    const parent = state.threads[0]!;
-    state.threads.push({
-      ...parent,
-      id: ThreadId.make(id),
-      ...overrides,
-      lineage: {
-        ...parent.lineage,
-        parentThreadId: parent.id,
-        relationshipToParent: "fork",
-      },
-    });
-  }
-
-  it("a failed fork delete prevents force worktree removal", async () => {
-    state.scopes
-      .get(secondary)!
-      .add(AuthOrchestrationOperateScope)
-      .add(AuthSourceControlWriteScope);
-    state.threads[0]!.worktreePath = "/worktrees/thread";
-    addFork("fork");
-    state.failThreadIds.add("fork");
-
-    const result = await useThreadActions().deleteThread(target);
-
-    expect(result._tag).toBe("Failure");
-    if (result._tag !== "Failure") throw new Error("expected a failed cascade delete");
-    expect(squashAtomCommandFailure(result)).toBeInstanceOf(ThreadCascadeDeletePartialError);
-    const actions = state.requests.map((request) => request.action);
-    expect(actions).toEqual(["stopSession", "delete", "delete"]);
-    expect(actions).not.toContain("removeWorktree");
-    expect(actions).not.toContain("refreshStatus");
-    // Only the cascade confirmation; the worktree prompt never runs.
-    expect(state.confirm).toHaveBeenCalledOnce();
-    expect(state.confirm.mock.calls[0]?.[0]).toContain("fork");
-  });
-
-  it("a running fork blocks archiving the parent with zero writes", async () => {
-    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
-    addFork("fork", { runtime: { status: "running", activeRunId: "run" } });
-
-    const result = await useThreadActions().archiveThread(target);
-
-    expect(result._tag).toBe("Failure");
-    expect(state.requests).toEqual([]);
-    expect(state.confirm).not.toHaveBeenCalled();
-  });
-
-  it("deletes only the fork ids that were confirmed", async () => {
-    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
-    addFork("fork-a");
-    addFork("fork-b");
-
-    const result = await useThreadActions().deleteThread(target, {
-      confirmedForkIds: new Set([
-        scopedThreadKey({ environmentId: secondary, threadId: ThreadId.make("fork-a") }),
-      ]),
-      skipForkConfirmation: true,
-    });
-
-    expect(result._tag).toBe("Success");
-    expect(
-      state.requests
-        .filter((request) => request.action === "delete")
-        .map((request) => request.input.threadId),
-    ).toEqual([target.threadId, "fork-a"]);
-    expect(state.threads.map((thread) => thread.id)).toContain("fork-b");
-    expect(state.confirm).not.toHaveBeenCalled();
-  });
-
-  it("does not delete a fork that appeared after an empty confirmation", async () => {
-    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
-    addFork("late-fork");
-
-    const result = await useThreadActions().deleteThread(target, {
-      confirmedForkIds: new Set(),
-      skipForkConfirmation: true,
-    });
-
-    expect(result._tag).toBe("Success");
-    expect(
-      state.requests
-        .filter((request) => request.action === "delete")
-        .map((request) => request.input.threadId),
-    ).toEqual([target.threadId]);
-    expect(state.threads.map((thread) => thread.id)).toContain("late-fork");
-  });
-
-  it("fails closed when the live thread family cannot be loaded", async () => {
-    state.serverConfig.shellThreadFamilies = true;
-    state.familyLookupFails = true;
-    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
-
-    const result = await useThreadActions().deleteThread(target);
-
-    expect(result._tag).toBe("Failure");
-    expect(state.requests).toEqual([]);
-    expect(state.localEffects).toEqual([]);
-  });
-
-  it("rechecks worktree occupants after the confirmation keeps a newly attached thread safe", async () => {
-    state.scopes
-      .get(secondary)!
-      .add(AuthOrchestrationOperateScope)
-      .add(AuthSourceControlWriteScope);
-    state.serverConfig.shellThreadFamilies = true;
-    state.threads[0]!.worktreePath = "/worktrees/thread";
-    const confirmation = deferred<boolean>();
-    state.confirm.mockReturnValue(confirmation.promise);
-
-    const deleting = useThreadActions().deleteThread(target);
-    await vi.waitFor(() => expect(state.confirm).toHaveBeenCalledOnce());
-    // The dialog is open when another thread attaches to the same worktree.
-    state.worktreeThreadIds = [ThreadId.make("late-occupant")];
-    confirmation.resolve(true);
-
-    expect((await deleting)._tag).toBe("Success");
-    const actions = state.requests.map((request) => request.action);
-    expect(actions).toEqual(["stopSession", "delete"]);
-    expect(actions).not.toContain("removeWorktree");
-  });
-
-  it("rechecks live shell occupants after the confirmation, not only the server list", async () => {
-    state.scopes
-      .get(secondary)!
-      .add(AuthOrchestrationOperateScope)
-      .add(AuthSourceControlWriteScope);
-    state.serverConfig.shellThreadFamilies = false;
-    state.threads[0]!.worktreePath = "/worktrees/thread";
-    const baseThread = state.threads[0]!;
-    const confirmation = deferred<boolean>();
-    state.confirm.mockReturnValue(confirmation.promise);
-
-    const deleting = useThreadActions().deleteThread(target);
-    await vi.waitFor(() => expect(state.confirm).toHaveBeenCalledOnce());
-    state.threads.push({
-      ...baseThread,
-      id: ThreadId.make("late-shell"),
-      worktreePath: "/worktrees/thread",
-      lineage: {
-        parentThreadId: null,
-        relationshipToParent: null,
-        rootThreadId: ThreadId.make("late-shell"),
-      },
-    });
-    confirmation.resolve(true);
-
-    expect((await deleting)._tag).toBe("Success");
-    expect(state.requests.map((request) => request.action)).not.toContain("removeWorktree");
-  });
-
-  it("normalizes a trailing slash before force-removing another thread's worktree", async () => {
-    state.scopes
-      .get(secondary)!
-      .add(AuthOrchestrationOperateScope)
-      .add(AuthSourceControlWriteScope);
-    state.serverConfig.shellThreadFamilies = false;
-    state.threads[0]!.worktreePath = "/worktrees/thread";
-    const baseThread = state.threads[0]!;
-    const confirmation = deferred<boolean>();
-    state.confirm.mockReturnValue(confirmation.promise);
-
-    const deleting = useThreadActions().deleteThread(target);
-    await vi.waitFor(() => expect(state.confirm).toHaveBeenCalledOnce());
-    state.threads.push({
-      ...baseThread,
-      id: ThreadId.make("late-shell"),
-      worktreePath: "/worktrees/thread/",
-      lineage: {
-        parentThreadId: null,
-        relationshipToParent: null,
-        rootThreadId: ThreadId.make("late-shell"),
-      },
-    });
-    confirmation.resolve(true);
-
-    expect((await deleting)._tag).toBe("Success");
-    expect(state.requests.map((request) => request.action)).not.toContain("removeWorktree");
-  });
-
-  it("keeps the worktree when the post-confirmation occupant query fails", async () => {
-    state.scopes
-      .get(secondary)!
-      .add(AuthOrchestrationOperateScope)
-      .add(AuthSourceControlWriteScope);
-    state.serverConfig.shellThreadFamilies = true;
-    state.threads[0]!.worktreePath = "/worktrees/thread";
-    const confirmation = deferred<boolean>();
-    state.confirm.mockReturnValue(confirmation.promise);
-
-    const deleting = useThreadActions().deleteThread(target);
-    await vi.waitFor(() => expect(state.confirm).toHaveBeenCalledOnce());
-    state.worktreeLookupFails = true;
-    confirmation.resolve(true);
-
-    expect((await deleting)._tag).toBe("Success");
-    expect(state.requests.map((request) => request.action)).not.toContain("removeWorktree");
-  });
-
-  it("lets a fresh running family row block archiving over a stale idle shell", async () => {
-    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
-    state.serverConfig.shellThreadFamilies = true;
-    addFork("fork", { runtime: { status: "idle" } });
-    state.familyThreads = [
-      {
-        id: ThreadId.make("fork"),
-        title: "Fork",
-        status: "running",
-        activeRunId: "run",
-        lineage: { parentThreadId: target.threadId, relationshipToParent: "fork" },
-      },
-    ];
-
-    const result = await useThreadActions().archiveThread(target);
-
-    expect(result._tag).toBe("Failure");
-    expect(state.requests).toEqual([]);
-    expect(state.confirm).not.toHaveBeenCalled();
-  });
-
-  it("checks the authoritative root runtime even with no forks and no confirmation", async () => {
-    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
-    state.serverConfig.shellThreadFamilies = true;
-    state.familyThreads = [
-      {
-        id: target.threadId,
-        title: "Thread",
-        status: "running",
-        activeRunId: "run",
-        lineage: { parentThreadId: null, relationshipToParent: null },
-      },
-    ];
-
-    const result = await useThreadActions().archiveThread(target);
-
-    expect(result._tag).toBe("Failure");
-    expect(state.requests).toEqual([]);
-    expect(state.confirm).not.toHaveBeenCalled();
-  });
-
-  it("rechecks a fork that starts running while the archive dialog is open", async () => {
-    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
-    state.serverConfig.shellThreadFamilies = true;
-    addFork("fork", { runtime: { status: "idle" } });
-    state.familyThreads = [
-      {
-        id: ThreadId.make("fork"),
-        title: "Fork",
-        status: "idle",
-        lineage: { parentThreadId: target.threadId, relationshipToParent: "fork" },
-      },
-    ];
-    const confirmation = deferred<boolean>();
-    state.confirm.mockReturnValue(confirmation.promise);
-
-    const archiving = useThreadActions().archiveThread(target);
-    await vi.waitFor(() => expect(state.confirm).toHaveBeenCalledOnce());
-    state.familyThreads[0]!.status = "running";
-    state.familyThreads[0]!.activeRunId = "run";
-    confirmation.resolve(true);
-
-    expect((await archiving)._tag).toBe("Failure");
-    expect(state.requests).toEqual([]);
-  });
-
-  it("bridges an archived intermediate fork to a live grandchild", async () => {
-    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
-    state.serverConfig.shellThreadFamilies = true;
-    state.archivedLoaded = true;
-    state.archivedThreads = [
-      {
-        id: ThreadId.make("middle"),
-        title: "Middle fork",
-        archivedAt: "2026-03-09T10:11:00.000Z",
-        lineage: {
-          parentThreadId: target.threadId,
-          relationshipToParent: "fork",
-          rootThreadId: target.threadId,
-        },
-      },
-    ];
-    // The stock family RPC omits archived rows, so only the grandchild is here.
-    state.familyThreads = [
-      {
-        id: ThreadId.make("grandchild"),
-        title: "Live grandchild",
-        status: "idle",
-        lineage: { parentThreadId: ThreadId.make("middle"), relationshipToParent: "fork" },
-      },
-    ];
-
-    expect((await useThreadActions().deleteThread(target))._tag).toBe("Success");
-    expect(
-      state.requests
-        .filter((request) => request.action === "delete")
-        .map((request) => request.input.threadId),
-    ).toEqual([target.threadId, "middle", "grandchild"]);
-  });
-
-  it("loads a cold archived-threads cache before discovering a live grandchild", async () => {
-    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
-    state.serverConfig.shellThreadFamilies = true;
-    state.archivedLoaded = false;
-    state.archivedThreads = [
-      {
-        id: ThreadId.make("middle"),
-        title: "Middle fork",
-        archivedAt: "2026-03-09T10:11:00.000Z",
-        lineage: {
-          parentThreadId: target.threadId,
-          relationshipToParent: "fork",
-          rootThreadId: target.threadId,
-        },
-      },
-    ];
-    state.familyThreads = [
-      {
-        id: ThreadId.make("grandchild"),
-        title: "Live grandchild",
-        status: "idle",
-        lineage: { parentThreadId: ThreadId.make("middle"), relationshipToParent: "fork" },
-      },
-    ];
-
-    expect((await useThreadActions().deleteThread(target))._tag).toBe("Success");
-    expect(state.archivedLoadCalls).toBe(1);
-    expect(
-      state.requests
-        .filter((request) => request.action === "delete")
-        .map((request) => request.input.threadId),
-    ).toEqual([target.threadId, "middle", "grandchild"]);
-  });
-
-  it("fails closed when a cold archived-threads cache cannot load", async () => {
-    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
-    state.serverConfig.shellThreadFamilies = true;
-    state.archivedLoadFails = true;
-
-    const result = await useThreadActions().deleteThread(target);
-
-    expect(result._tag).toBe("Failure");
-    expect(state.archivedLoadCalls).toBe(1);
-    expect(state.requests).toEqual([]);
-  });
-
-  it("reports deleted forks so a bulk batch never deletes one twice", async () => {
-    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
-    addFork("fork");
-    const forkRef = scopeThreadRef(secondary, ThreadId.make("fork"));
-    const reported = new Set<string>();
-
-    expect(
-      (
-        await useThreadActions().deleteThread(target, {
-          confirmedForkIds: new Set([scopedThreadKey(forkRef)]),
-          skipForkConfirmation: true,
-          onDeletedThreadIds: (threadIds) => {
-            for (const threadId of threadIds) reported.add(threadId);
-          },
-        })
-      )._tag,
-    ).toBe("Success");
-    expect([...reported]).toEqual([target.threadId, "fork"]);
-
-    // A later root receives the fork in its already-deleted set and skips it.
-    state.requests = [];
-    const otherRoot = { environmentId: secondary, threadId: ThreadId.make("other-root") };
-    state.threads.push({
-      ...state.threads[0]!,
-      id: otherRoot.threadId,
-      lineage: {
-        parentThreadId: null,
-        relationshipToParent: null,
-        rootThreadId: otherRoot.threadId,
-      },
-    });
-    expect(
-      (
-        await useThreadActions().deleteThread(otherRoot, {
-          deletedThreadKeys: new Set([scopedThreadKey(forkRef)]),
-          confirmedForkIds: new Set([scopedThreadKey(forkRef)]),
-          skipForkConfirmation: true,
-        })
-      )._tag,
-    ).toBe("Success");
-    expect(
-      state.requests
-        .filter((request) => request.action === "delete")
-        .map((request) => request.input.threadId),
-    ).toEqual([otherRoot.threadId]);
   });
 });

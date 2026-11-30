@@ -1,6 +1,7 @@
 import type * as DateTime from "effect/DateTime";
 import { msg } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
+import { useMemo } from "react";
 import type {
   EnvironmentProject,
   EnvironmentThread,
@@ -9,6 +10,17 @@ import type {
   ThreadStructure,
   ThreadStructureVisibleTurnItem,
 } from "@t3tools/client-runtime/state/shell";
+import {
+  ThreadId,
+  type EnvironmentId,
+  type NodeId,
+  type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2RemoteTaskChild,
+  type OrchestrationV2ThreadShell,
+  type ScopedProjectRef,
+  type ScopedThreadRef,
+  type TurnItemId,
+} from "@t3tools/contracts";
 import {
   EMPTY_THREAD_HISTORY_META,
   type EnvironmentThreadStatus,
@@ -19,18 +31,9 @@ import {
   parseThreadKey,
   threadKey,
 } from "@t3tools/client-runtime/state/entities";
-import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts";
-import type {
-  EnvironmentId,
-  OrchestrationV2ProjectedTurnItem,
-  OrchestrationV2RemoteTaskChild,
-  OrchestrationV2ThreadShell,
-  NodeId,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { Atom } from "effect/reactivity";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentProjects } from "./projects";
 import { environmentPresentations } from "./presentation";
@@ -55,6 +58,10 @@ const EMPTY_THREAD_REFS_ATOM = Atom.make(EMPTY_THREAD_REFS).pipe(
 const EMPTY_THREAD_SHELLS_ATOM = Atom.make<ReadonlyArray<EnvironmentThreadShell>>(
   Object.freeze([]),
 ).pipe(Atom.withLabel("web-thread-shells:empty"));
+const EMPTY_V2_THREAD_SHELLS: ReadonlyArray<OrchestrationV2ThreadShell> = Object.freeze([]);
+const EMPTY_V2_THREAD_SHELLS_ATOM = Atom.make(EMPTY_V2_THREAD_SHELLS).pipe(
+  Atom.withLabel("web-v2-thread-shells:empty"),
+);
 const EMPTY_THREAD_SHELL_ATOM = Atom.make<EnvironmentThreadShell | null>(null).pipe(
   Atom.withLabel("web-thread-shell:empty"),
 );
@@ -85,6 +92,25 @@ const EMPTY_UPDATED_AT_ATOM = Atom.make<DateTime.Utc | null>(null).pipe(
 const EMPTY_THREAD_HISTORY_ATOM = Atom.make<ThreadHistoryMeta>(EMPTY_THREAD_HISTORY_META).pipe(
   Atom.withLabel("web-thread-history:empty"),
 );
+
+function createQuietThreadShellsByIdsAtom(
+  environmentId: EnvironmentId,
+  idsKey: string,
+  ids: ReadonlyArray<ThreadId>,
+): Atom.Atom<ReadonlyArray<OrchestrationV2ThreadShell>> {
+  let previous: ReadonlyArray<OrchestrationV2ThreadShell> = EMPTY_V2_THREAD_SHELLS;
+  return Atom.make((get) => {
+    const next = ids.flatMap((threadId) => {
+      const shell = get(
+        environmentThreadShells.quietThreadShellAtom(scopeThreadRef(environmentId, threadId)),
+      );
+      return shell === null ? [] : [shell.source];
+    });
+    if (arrayElementsEqual(previous, next)) return previous;
+    previous = next;
+    return next;
+  }).pipe(Atom.withLabel(`web-v2-thread-shells-by-ids:${environmentId}:${idsKey}`));
+}
 
 export function useThreadRefs(enabled = true): ReadonlyArray<ScopedThreadRef> {
   return useAtomValue(enabled ? environmentThreadShells.threadRefsAtom : EMPTY_THREAD_REFS_ATOM);
@@ -171,6 +197,36 @@ export function useQuietThreadShell(ref: ScopedThreadRef | null): EnvironmentThr
 /** Every thread shell, held through streaming ticks; see quietThreadShellAtom. */
 export function useQuietThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
   return useAtomValue(environmentThreadShells.quietThreadShellsAtom);
+}
+
+const threadItemCounts = (shell: EnvironmentThreadShell | null) =>
+  `${shell?.source.itemCount ?? 0}:${shell?.source.visibleItemCount ?? 0}`;
+
+export function useThreadItemCounts(ref: ScopedThreadRef | null): string {
+  return useAtomValue(
+    ref === null ? EMPTY_THREAD_SHELL_ATOM : environmentThreadShells.threadShellAtom(ref),
+    threadItemCounts,
+  );
+}
+
+/**
+ * Reads only the requested thread shells. The component-local atom keeps the
+ * subscription narrow without adding an unbounded Atom.family entry per ID set.
+ */
+export function useQuietThreadShellsByIds(
+  environmentId: EnvironmentId,
+  threadIds: ReadonlyArray<ThreadId>,
+): ReadonlyArray<OrchestrationV2ThreadShell> {
+  const idsKey = [...new Set(threadIds)]
+    .sort((left, right) => left.localeCompare(right))
+    .join("\u0000");
+  // oxlint-disable-next-line t3code/no-manual-memo -- a component-local atom must keep identity across unrelated renders
+  const atom = useMemo(() => {
+    if (idsKey.length === 0) return EMPTY_V2_THREAD_SHELLS_ATOM;
+    const ids = idsKey.split("\u0000").map((threadId) => ThreadId.make(threadId));
+    return createQuietThreadShellsByIdsAtom(environmentId, idsKey, ids);
+  }, [environmentId, idsKey]);
+  return useAtomValue(atom);
 }
 
 export function useChildThreadInputs(ref: ScopedThreadRef | null) {

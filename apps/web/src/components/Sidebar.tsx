@@ -63,7 +63,10 @@ import {
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
-import { type OlderSettledScope } from "@t3tools/client-runtime/state/threads";
+import {
+  resolveListedAncestorThreadRef,
+  type OlderSettledScope,
+} from "@t3tools/client-runtime/state/threads";
 
 import {
   CheckIcon,
@@ -127,10 +130,6 @@ import {
   useAcknowledgeThreadWoke,
   useThreadActions,
 } from "../hooks/useThreadActions";
-import {
-  buildForkCascadeMessage,
-  resolveVisibleAncestorRef,
-} from "../custom/fork-visibility/forkTree";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { useProjectPin } from "../hooks/useProjectGroupUpdate";
@@ -185,7 +184,6 @@ import {
 } from "./threadActionMenu.logic";
 import {
   applySidebarThreadDrop,
-  buildBulkDeleteForkPlans,
   filterSidebarV2VisibleThreads,
   groupSidebarThreadsByProject,
   sidebarFolderExpansionKeys,
@@ -513,14 +511,6 @@ function useSidebarThreads(input: {
 
   const { pinnedThreads, activeThreads, workingThreads, snoozedThreads, settledThreads } =
     partition;
-  // Search still reaches forks the list hides, so they join the search corpus.
-  const displayedKeys = new Set(partition.visibleThreads.map(threadShellKey));
-  const searchOnlyForks = filterSidebarV2VisibleThreads(
-    threads,
-    scopedProjectKeys,
-    delegatedUnderParent,
-    { includeForks: true },
-  ).filter((thread) => !displayedKeys.has(threadShellKey(thread)));
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const olderSettledShelf = useOlderSettledShelf({
     scopes: olderSettledScopes([...serverConfigs.keys()], scopedProjectKeys),
@@ -602,7 +592,6 @@ function useSidebarThreads(input: {
       ...workingThreads,
       ...snoozedThreads,
       ...settledThreads,
-      ...searchOnlyForks,
     ],
     settledVisibleCount,
     settledCount,
@@ -957,6 +946,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const { isMobile, setOpenMobile } = useSidebar();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
+  const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
   const timestampFormat = useClientSettings((s) => s.timestampFormat);
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
   const {
@@ -974,8 +964,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     markThreadUnread,
     archiveThread,
     deleteThread,
-    confirmAndDeleteThread,
-    loadForkCascade,
   } = useThreadActions();
   const updateThreadMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
@@ -1153,27 +1141,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ? asLaunchingThread(thread)
             : thread,
         );
-  // A hidden fork has no row of its own, so the sidebar marks the nearest row it
-  // actually shows: its closest visible ancestor, across any number of fork hops.
-  const displayedThreadKeys = new Set(
-    filterSidebarV2VisibleThreads(threads, chosenScopeProjectKeys, delegatedUnderParent).map(
-      threadShellKey,
-    ),
-  );
-  const routeAncestorRef =
+  const routeRowThreadKey =
     routeThreadRef === null
       ? null
-      : resolveVisibleAncestorRef(
-          // Start at the route itself: a fork whose parent is out of scope is
-          // visible and should highlight its own row.
-          routeThreadRef,
-          threads,
-          (thread) => displayedThreadKeys.has(threadShellKey(thread)),
-        );
-  const routeRowThreadKey =
-    routeAncestorRef === null
-      ? null
-      : scopedThreadKey(scopeThreadRef(routeAncestorRef.environmentId, routeAncestorRef.threadId));
+      : scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads));
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
@@ -2607,53 +2578,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         return;
       }
       if (clicked.value !== "delete") return;
-      // Forks live under the threads being deleted, so the one dialog must name them too.
-      const cascades = await Promise.all(
-        selectedThreads.map((thread) =>
-          loadForkCascade(scopeThreadRef(thread.environmentId, thread.id), "delete"),
-        ),
-      );
-      if (cascades.some((cascade) => !cascade.ok)) {
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: gt("Could not load the full thread family"),
-            description: gt("Nothing was deleted. Try again in a moment."),
-          }),
-        );
-        return;
-      }
-      const confirmedForks = [
-        ...new Map(
-          cascades
-            .flatMap((cascade) => (cascade.ok ? cascade.forks : []))
-            .map(
-              (fork) =>
-                [scopedThreadKey(scopeThreadRef(fork.environmentId, fork.id)), fork] as const,
-            ),
-        ).values(),
-      ];
-      const forkPlans = buildBulkDeleteForkPlans({
-        roots: selectedThreads.map((thread) => ({
-          environmentId: thread.environmentId,
-          id: thread.id,
-        })),
-        cascades: cascades.map((cascade) => (cascade.ok ? cascade : null)),
-      });
-      if (confirmedForks.length > 0) {
-        const confirmed = await settlePromise(() =>
-          api.dialogs.confirm(
-            buildForkCascadeMessage({
-              action: "delete",
-              title: selectedThreads.length === 1 ? (selectedThreads[0]?.title ?? null) : null,
-              bulkCount: selectedThreads.length,
-              forks: confirmedForks,
-            }),
-            { variant: "destructive" },
-          ),
-        );
-        if (confirmed._tag === "Failure" || !confirmed.value) return;
-      } else if (confirmThreadDelete) {
+      if (confirmThreadDelete) {
         const confirmed = await settlePromise(() =>
           api.dialogs.confirm(
             [
@@ -2681,19 +2606,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         delete: async ({ threadKey }, deletedThreadKeys) => {
           const thread = threadByKeyRef.current.get(threadKey);
           if (!thread) return null;
-          // A previous root may already have deleted this thread as its fork.
-          if (deletedThreadKeys.has(threadKey)) return null;
           return deleteThread(scopeThreadRef(thread.environmentId, thread.id), {
             deletedThreadKeys,
-            skipForkConfirmation: true,
-            confirmedForkIds: forkPlans.get(threadKey) ?? new Set<string>(),
-            onDeletedThreadIds: (threadIds) => {
-              for (const threadId of threadIds) {
-                deletedThreadKeys.add(
-                  scopedThreadKey({ environmentId: thread.environmentId, threadId }),
-                );
-              }
-            },
           });
         },
       });
@@ -3020,6 +2934,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             copyThreadIdToClipboard(thread.id, { threadId: thread.id });
             return;
           case "archive": {
+            if (confirmThreadArchive) {
+              const confirmed = await settlePromise(() =>
+                api.dialogs.confirm(gt('Archive thread "{title}"?', { title: thread.title })),
+              );
+              if (confirmed._tag === "Failure" || !confirmed.value) return;
+            }
             let didArchive = false;
             const result = await archiveThread(threadRef, {
               onArchived: () => {
@@ -3042,7 +2962,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           }
           case "delete": {
-            const result = await confirmAndDeleteThread(threadRef);
+            if (confirmThreadDelete) {
+              const confirmed = await settlePromise(() =>
+                api.dialogs.confirm(
+                  [
+                    gt('Delete thread "{title}"?', { title: thread.title }),
+                    gt("This permanently clears conversation history for this thread."),
+                  ].join("\n"),
+                  { variant: "destructive" },
+                ),
+              );
+              if (confirmed._tag === "Failure" || !confirmed.value) return;
+            }
+            const result = await deleteThread(threadRef);
             if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
               const error = squashAtomCommandFailure(result);
               toastManager.add(

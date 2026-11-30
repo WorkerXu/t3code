@@ -54,6 +54,13 @@ vi.mock(import("../../state/environments"), async (original) => ({
   ...(await original()),
   useEnvironment: (() => ({ label: "Linked" })) as never,
 }));
+vi.mock(import("../../custom/thread-relationships/useThreadLaunchRelations"), () => ({
+  useThreadLaunchRelations: (() => ({
+    relations: [],
+    truncated: false,
+    refresh: () => {},
+  })) as never,
+}));
 vi.mock(import("../ui/toast"), async (original) => {
   const actual = await original();
   return { ...actual, toastManager: { ...actual.toastManager, add: toast } };

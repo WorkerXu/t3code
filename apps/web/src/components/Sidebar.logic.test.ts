@@ -8,9 +8,7 @@ import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import {
   ADD_PROJECT_SCOPE_ITEM_VALUE,
-  buildBulkDeleteForkPlans,
   filterSidebarProjectScopeItems,
-  filterSidebarV2VisibleThreads,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
   deleteSelectedThreadEntries,
@@ -1856,124 +1854,5 @@ describe("filterSidebarProjectScopeItems", () => {
 
     expect(filter("")).toEqual([ADD_PROJECT_SCOPE_ITEM_VALUE, "all", "p1"]);
     expect(filter("project")).toEqual(["p1"]);
-  });
-});
-
-describe("filterSidebarV2VisibleThreads forks", () => {
-  const root = makeThread({
-    id: ThreadId.make("fork-root"),
-    lineage: {
-      rootThreadId: ThreadId.make("fork-root"),
-      parentThreadId: null,
-      relationshipToParent: null,
-    },
-  });
-  const fork = makeThread({
-    id: ThreadId.make("fork-child"),
-    title: "Fork child",
-    lineage: {
-      rootThreadId: ThreadId.make("fork-root"),
-      parentThreadId: ThreadId.make("fork-root"),
-      relationshipToParent: "fork",
-    },
-  });
-  const nestedFork = makeThread({
-    id: ThreadId.make("fork-grandchild"),
-    lineage: {
-      rootThreadId: ThreadId.make("fork-root"),
-      parentThreadId: ThreadId.make("fork-child"),
-      relationshipToParent: "fork",
-    },
-  });
-
-  it("hides live fork chains from the list", () => {
-    expect(
-      filterSidebarV2VisibleThreads([root, fork, nestedFork], null, new Set()).map(
-        (thread) => thread.id,
-      ),
-    ).toEqual([ThreadId.make("fork-root")]);
-  });
-
-  it("keeps forks available to search", () => {
-    expect(
-      filterSidebarV2VisibleThreads([root, fork, nestedFork], null, new Set(), {
-        includeForks: true,
-      }).map((thread) => thread.id),
-    ).toEqual([
-      ThreadId.make("fork-root"),
-      ThreadId.make("fork-child"),
-      ThreadId.make("fork-grandchild"),
-    ]);
-  });
-
-  it("falls back to showing an orphaned fork", () => {
-    expect(
-      filterSidebarV2VisibleThreads([fork], null, new Set()).map((thread) => thread.id),
-    ).toEqual([ThreadId.make("fork-child")]);
-  });
-
-  it("falls back to showing forks when the parent is archived", () => {
-    const archivedRoot = { ...root, archivedAt: "2026-03-09T10:11:00.000Z" };
-    expect(
-      filterSidebarV2VisibleThreads([archivedRoot, fork], null, new Set()).map(
-        (thread) => thread.id,
-      ),
-    ).toEqual([ThreadId.make("fork-child")]);
-  });
-
-  it("still applies the project scope to visible roots", () => {
-    const keys = new Set([`${root.environmentId}:project-other`]);
-    expect(filterSidebarV2VisibleThreads([root, fork], keys, new Set())).toEqual([]);
-  });
-
-  it("shows a fork when its parent falls outside the current project scope", () => {
-    const rootInAnotherProject = { ...root, projectId: ProjectId.make("project-other") };
-    const forkProjectKey = `${fork.environmentId}:${fork.projectId}`;
-    expect(
-      filterSidebarV2VisibleThreads(
-        [rootInAnotherProject, fork],
-        new Set([forkProjectKey]),
-        new Set(),
-      ).map((thread) => thread.id),
-    ).toEqual([ThreadId.make("fork-child")]);
-  });
-
-  it("keeps the child of a visible orphan fork hidden under it", () => {
-    expect(
-      filterSidebarV2VisibleThreads([fork, nestedFork], null, new Set()).map((thread) => thread.id),
-    ).toEqual([ThreadId.make("fork-child")]);
-  });
-});
-
-describe("buildBulkDeleteForkPlans", () => {
-  it("gives each selected root only its own frozen fork set", () => {
-    const plans = buildBulkDeleteForkPlans({
-      roots: [
-        { environmentId: "env-a", id: "root-a" },
-        { environmentId: "env-b", id: "root-b" },
-      ],
-      cascades: [
-        { forks: [{ environmentId: "env-a", id: "fork-a" }] },
-        { forks: [{ environmentId: "env-b", id: "fork-b" }] },
-      ],
-    });
-
-    expect([...(plans.get("env-a:root-a") ?? [])]).toEqual(["env-a:fork-a"]);
-    expect([...(plans.get("env-b:root-b") ?? [])]).toEqual(["env-b:fork-b"]);
-    // Root B must never receive root A's forks, even if A failed.
-    expect(plans.get("env-b:root-b")?.has("env-a:fork-a")).toBe(false);
-    expect(plans.get("env-a:root-a")?.has("env-b:fork-b")).toBe(false);
-  });
-
-  it("keeps a root with no forks empty instead of inheriting another root's list", () => {
-    const plans = buildBulkDeleteForkPlans({
-      roots: [
-        { environmentId: "env-a", id: "root-a" },
-        { environmentId: "env-a", id: "root-b" },
-      ],
-      cascades: [{ forks: [{ environmentId: "env-a", id: "fork-a" }] }, { forks: [] }],
-    });
-
-    expect([...(plans.get("env-a:root-b") ?? [])]).toEqual([]);
   });
 });

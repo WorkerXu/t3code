@@ -47,6 +47,7 @@ import * as DateTime from "effect/DateTime";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   ArrowRightIcon,
+  ArrowUpRightIcon,
   BotIcon,
   ChevronDownIcon,
   CornerLeftUpIcon,
@@ -58,7 +59,7 @@ import {
   UnplugIcon,
 } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { MessageResolver } from "~/i18n/messages";
 
 import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
@@ -70,6 +71,8 @@ import {
   useQuietThreadProjection,
   useQuietThreadShell,
   useThreadRelationshipShells,
+  useQuietThreadShellsByIds,
+  useThreadItemCounts,
   useHiddenThreadKeys,
   useAnyEnvironmentHiding,
 } from "../../state/entities";
@@ -89,6 +92,11 @@ import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadR
 import { ThreadLineageWorkflowRow } from "./ThreadLineageWorkflowRow";
 import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import { openSideThread, resolveThreadOpenRoute } from "../../lib/sideChatPane";
+import {
+  buildThreadLaunchRows,
+  type ThreadLaunchRow,
+} from "../../custom/thread-relationships/launchRelations";
+import { useThreadLaunchRelations } from "../../custom/thread-relationships/useThreadLaunchRelations";
 
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -160,11 +168,16 @@ type RemoteSubagent = OrchestrationV2Subagent & {
   readonly remoteChild: OrchestrationV2RemoteTaskChild;
 };
 
+type LaunchLineageRow = { readonly launch: ThreadLaunchRow };
+
 /** A task delegated to a linked environment has no thread here, so it gets its own row kind. */
-type LineageRow = ThreadRelationshipWalkRow | { readonly remote: RemoteSubagent };
+type LineageRow =
+  | ThreadRelationshipWalkRow
+  | { readonly remote: RemoteSubagent }
+  | LaunchLineageRow;
 
 const lineageRowStatus = (row: LineageRow) =>
-  "remote" in row ? row.remote.status : row.edge.status;
+  "remote" in row ? row.remote.status : "launch" in row ? row.launch.status : row.edge.status;
 
 const isFinishedAgentStatus = (status: string | null | undefined) =>
   ["completed", "failed", "error", "cancelled", "interrupted", "idle"].includes(status ?? "");
@@ -505,10 +518,39 @@ export function ThreadRelationshipsPanel(props: {
   const archivedShells = archived.snapshots.find(
     (entry) => entry.environmentId === props.environmentId,
   )?.snapshot.threads;
+  const archivedShellsById = new Map(
+    (archivedShells ?? []).map((thread) => [thread.id, thread] as const),
+  );
   const currentThread =
     projection?.thread ??
     relationshipShells.find((thread) => thread.id === props.threadId) ??
     archivedShells?.find((thread) => thread.id === props.threadId);
+  const itemCounts = useThreadItemCounts(props.showLineage ? ref : null);
+  const dynamicToolItems = (projection?.turnItems ?? []).filter(
+    (item) => item.type === "dynamic_tool",
+  );
+  const terminalDynamicToolCount = dynamicToolItems.filter((item) =>
+    ["completed", "failed", "cancelled", "interrupted"].includes(item.status),
+  ).length;
+  const latestRun = projection?.runs.at(-1);
+  const launchRevisionKey = [
+    itemCounts,
+    dynamicToolItems.length,
+    terminalDynamicToolCount,
+    latestRun?.id ?? "",
+    isFinishedAgentStatus(latestRun?.status) || latestRun?.status === "rolled_back",
+  ].join(":");
+  const launchQuery = useThreadLaunchRelations({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+    showLineage: props.showLineage,
+    revisionKey: launchRevisionKey,
+  });
+  const launchNeighborIds = [
+    ...new Set(launchQuery.relations.map((relation) => relation.threadId)),
+  ];
+  const launchShells = useQuietThreadShellsByIds(props.environmentId, launchNeighborIds);
+  const launchLiveShellsById = new Map(launchShells.map((thread) => [thread.id, thread] as const));
   const parentThreadId =
     currentThread?.forkedFrom?.type === "run"
       ? currentThread.forkedFrom.threadId
@@ -590,12 +632,13 @@ export function ThreadRelationshipsPanel(props: {
   const currentProject = projects.find((project) => project.id === currentThread?.projectId);
   const latestMergeBackRun = projection === null ? null : resolveLatestMergeBackRun(projection);
   const mergeTargetThreadId = resolveMergeBackTargetThreadId(projection);
-  const relationshipRows = orderWebThreadLineageRows({
+  const orderedRelationshipRows = orderWebThreadLineageRows({
     graph,
     rows: immediateThreadRelationships(graph, props.threadId),
     currentThreadId: props.threadId,
     mergeTargetThreadId,
-  })
+  });
+  const relationshipRows = orderedRelationshipRows
     // The graph rebuilds missing parents from lineage, so filter the rows it returns.
     .filter((row) => !isHiddenRelation(row.threadId) && !isHiddenUnloadedRelation(row))
     .map((row) => {
@@ -608,14 +651,45 @@ export function ThreadRelationshipsPanel(props: {
         ? row
         : { ...row, edge: { ...row.edge, status: workflowGroup.workflow.status } };
     });
+  const existingNeighborIds = new Set(orderedRelationshipRows.map((row) => row.threadId));
+  for (const agent of projected) {
+    if (agent.childThreadId !== null) existingNeighborIds.add(agent.childThreadId);
+    if (agent.remoteChild) existingNeighborIds.add(agent.remoteChild.threadId);
+  }
+  for (const transfer of projection?.contextTransfers ?? []) {
+    existingNeighborIds.add(transfer.sourceThreadId);
+    existingNeighborIds.add(transfer.targetThreadId);
+  }
+  const buildLaunchRows = (resolvedTitles: Readonly<Record<string, string>>, settled: boolean) =>
+    buildThreadLaunchRows({
+      environmentId: props.environmentId,
+      currentThreadId: props.threadId,
+      relations: launchQuery.relations,
+      existingNeighborIds,
+      hiddenKeys,
+      hidingAnywhere,
+      liveShells: launchLiveShellsById,
+      archivedShells: archivedShellsById,
+      resolvedTitles,
+      titleLookupSettled: settled,
+    });
+  const launchPreviewRows = buildLaunchRows({}, false);
   const canMerge = mergeTargetThreadId !== null && latestMergeBackRun !== null;
-  const unlistedThreadIds = relationshipRows
+  const unlistedRelationshipThreadIds = relationshipRows
     .filter(
       ({ threadId, edge }) =>
         !relationshipShells.some((thread) => thread.id === threadId) &&
         (edge.kind !== "subagent" || !subagentsByThreadId.get(threadId)?.title),
     )
     .map(({ threadId }) => threadId);
+  const unlistedThreadIds = [
+    ...new Set([
+      ...unlistedRelationshipThreadIds,
+      ...launchPreviewRows
+        .filter((row) => !launchLiveShellsById.has(row.threadId))
+        .map((row) => row.threadId),
+    ]),
+  ];
   const threadTitles = useEnvironmentQuery(
     unlistedThreadIds.length === 0
       ? null
@@ -625,6 +699,8 @@ export function ThreadRelationshipsPanel(props: {
         }),
   );
   const resolvedThreadTitles = threadTitles.data ?? {};
+  const titleLookupSettled = threadTitles.isSuccess && !threadTitles.isPending;
+  const launchRows = buildLaunchRows(resolvedThreadTitles, titleLookupSettled);
   // Omitted and archived threads remain reachable; only a settled lookup proves one is gone.
   const visibleRelationships = relationshipRows.filter(
     ({ threadId, edge }) =>
@@ -635,6 +711,29 @@ export function ThreadRelationshipsPanel(props: {
       Object.hasOwn(resolvedThreadTitles, threadId),
   );
   const canDetach = projection ? canDetachThreadProviderSession(projection) : false;
+  const previousLiveTargets = useRef<{ scope: string; ids: ReadonlySet<ThreadId> } | null>(null);
+  const scope = threadKey(ref);
+  const refreshLaunches = launchQuery.refresh;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- asks the sidecar to drop a launch edge whose target disappeared
+  useEffect(() => {
+    const previous = previousLiveTargets.current;
+    previousLiveTargets.current = { scope, ids: new Set(launchLiveShellsById.keys()) };
+    if (
+      previous?.scope === scope &&
+      launchNeighborIds.some(
+        (id) =>
+          previous.ids.has(id) && !launchLiveShellsById.has(id) && !archivedShellsById.has(id),
+      )
+    )
+      refreshLaunches();
+  }, [
+    scope,
+    launchNeighborIds,
+    launchLiveShellsById,
+    archivedShellsById,
+    refreshLaunches,
+    previousLiveTargets,
+  ]);
 
   const {
     related = [],
@@ -648,6 +747,13 @@ export function ThreadRelationshipsPanel(props: {
     if (edge.kind !== "subagent" || isParent) return "related";
     return isFinishedAgentStatus(edge.status) ? "previous" : "active";
   });
+  const launchParentRows: LaunchLineageRow[] = launchRows
+    .filter((row) => row.direction === "parent")
+    .map((launch) => ({ launch }));
+  const launchChildRows: LaunchLineageRow[] = launchRows
+    .filter((row) => row.direction === "child")
+    .map((launch) => ({ launch }));
+  const relatedWithLaunch: LineageRow[] = [...launchParentRows, ...related, ...launchChildRows];
   const { remoteActive = [], remotePrevious = [] } = groupBy(
     (projection?.subagents ?? [])
       .filter((agent): agent is RemoteSubagent => agent.remoteChild !== undefined)
@@ -660,7 +766,7 @@ export function ThreadRelationshipsPanel(props: {
     rows: ReadonlyArray<LineageRow>;
     expanded: boolean;
   }> = [
-    { id: "related", label: null, rows: related, expanded: true },
+    { id: "related", label: null, rows: relatedWithLaunch, expanded: true },
     { id: "active", label: null, rows: [...active, ...remoteActive], expanded: true },
     {
       id: "previous",
@@ -672,14 +778,22 @@ export function ThreadRelationshipsPanel(props: {
   const runningCount =
     (projection?.subagents.filter(
       (agent) => agent.childThreadId === null && agent.status === "running",
-    ).length ?? 0) + active.filter(({ edge }) => edge.status === "running").length;
+    ).length ?? 0) +
+    active.filter(({ edge }) => edge.status === "running").length +
+    launchRows.filter(
+      (row) =>
+        row.direction === "child" &&
+        row.status === "running" &&
+        row.shell !== null &&
+        row.shell.archivedAt === null,
+    ).length;
 
   // A linked environment's agent may have delegated this thread from there.
   const delegatedFrom = currentThread?.delegatedFrom;
 
   const lineageVisible =
     props.showLineage &&
-    (related.length > 0 ||
+    (relatedWithLaunch.length > 0 ||
       active.length > 0 ||
       previous.length > 0 ||
       runningCount > 0 ||
@@ -696,16 +810,16 @@ export function ThreadRelationshipsPanel(props: {
   }
 
   // Idle children can be omitted from the shell; opening one loads its own detail.
-  const openThread = (threadId: ThreadId) => {
-    const routeRef = resolveThreadOpenRoute(
-      scopeThreadRef(props.environmentId, threadId),
-      graph.nodes.get(threadId)?.thread ?? null,
-    );
+  const openThreadWithShell = (threadId: ThreadId, thread: OrchestrationV2ThreadShell | null) => {
+    const routeRef = resolveThreadOpenRoute(scopeThreadRef(props.environmentId, threadId), thread);
     if (routeRef.threadId === ref.threadId) return;
     void navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(routeRef),
     });
+  };
+  const openThread = (threadId: ThreadId) => {
+    openThreadWithShell(threadId, graph.nodes.get(threadId)?.thread ?? null);
   };
 
   // A subagent or side chat of this thread opens beside it or in its place, as the click asks.
@@ -1058,6 +1172,54 @@ export function ThreadRelationshipsPanel(props: {
     );
   };
 
+  const renderLaunchRow = (row: ThreadLaunchRow) => {
+    const provider = providers?.find((entry) => entry.instanceId === row.shell?.providerInstanceId);
+    const RelationshipIcon = row.direction === "parent" ? CornerLeftUpIcon : ArrowUpRightIcon;
+    const failed = row.status === "failed" || row.status === "error";
+    const hint =
+      row.direction === "parent"
+        ? m(msg("Open parent thread in this chat"))
+        : m(msg("Open thread"));
+    return (
+      <li key={row.threadId} className="group relative flex h-8 items-center rounded-lg">
+        <Tooltip>
+          <TooltipTrigger
+            delay={200}
+            render={
+              <ThreadDetailsControl
+                size="sm"
+                variant="ghost"
+                part="row"
+                onClick={() => openThreadWithShell(row.threadId, row.shell)}
+              />
+            }
+          >
+            <ThreadRelationshipIcon
+              provider={provider}
+              providerEntries={providerEntries}
+              fallbackIcon={RelationshipIcon}
+              status={row.status}
+            />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-left text-sm font-medium leading-4 text-foreground/85">
+                {row.title}
+              </span>
+            </span>
+            <ArrowRightIcon className="size-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
+            <span
+              className={`shrink-0 text-2xs ${failed ? "text-destructive" : "text-muted-foreground"}`}
+            >
+              {threadRelationshipStatusLabel(row.status, m)}
+            </span>
+          </TooltipTrigger>
+          <TooltipPopup side="left">
+            <LineageTooltipContent title={row.title} hint={hint} />
+          </TooltipPopup>
+        </Tooltip>
+      </li>
+    );
+  };
+
   return (
     <>
       {lineageVisible ? (
@@ -1072,7 +1234,7 @@ export function ThreadRelationshipsPanel(props: {
           showHeading={
             runningCount > 0 ||
             canDetach ||
-            related.length > 0 ||
+            relatedWithLaunch.length > 0 ||
             active.length > 0 ||
             remoteActive.length > 0 ||
             delegatedFrom !== undefined
@@ -1128,6 +1290,8 @@ export function ThreadRelationshipsPanel(props: {
                         ?.find((entry) => entry.instanceId === row.remote.providerInstanceId)}
                       anyInstanceBadge={hasInstanceBadge(providerEntries)}
                     />
+                  ) : "launch" in row ? (
+                    renderLaunchRow(row.launch)
                   ) : (
                     renderRelationshipRow(row)
                   ),

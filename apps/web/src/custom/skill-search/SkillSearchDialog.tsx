@@ -86,7 +86,7 @@ export function SkillSearchDialog(props: {
   const [previewing, setPreviewing] = useState(false);
   const [conflict, setConflict] = useState<WorkbenchConflict | null>(null);
   const [pendingInstall, setPendingInstall] = useState<Readonly<SkillInstallPayload> | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busyInstall, setBusyInstall] = useState<Readonly<SkillInstallPayload> | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
   const previewRequests = useRef(new PreviewRequests());
   const targetsRequestSeqRef = useRef(0);
@@ -96,6 +96,12 @@ export function SkillSearchDialog(props: {
 
   const { environmentId, instanceId } = props;
   const cwd = props.cwd ?? null;
+  const busy =
+    busyInstall !== null &&
+    busyInstall.skillId === selected?.skillId &&
+    installPayloadMatchesContext(busyInstall, { environmentId, instanceId, cwd });
+  const finishInstall = (payload: Readonly<SkillInstallPayload>) =>
+    setBusyInstall((active) => (active === payload ? null : active));
   const actionContextRef = useRef({
     environmentId,
     instanceId,
@@ -128,7 +134,7 @@ export function SkillSearchDialog(props: {
 
   // A dialog closed mid-preview must not resolve into a later selection.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts an in-flight request when the dialog unmounts
-  useEffect(() => {
+  useLayoutEffect(() => {
     const requests = previewRequests.current;
     return () => {
       requests.cancel();
@@ -239,14 +245,13 @@ export function SkillSearchDialog(props: {
         skillId: item.skillId,
         signal: token.signal,
       });
-      if (!previewRequests.current.isCurrent(token.sequence)) return;
-      setPreview(value);
+      if (previewRequests.current.isCurrent(token.sequence)) setPreview(value);
     } catch (error) {
-      if (!previewRequests.current.isCurrent(token.sequence)) return;
-      setInstallError(describeError(error));
-    } finally {
-      if (previewRequests.current.isCurrent(token.sequence)) setPreviewing(false);
+      if (previewRequests.current.isCurrent(token.sequence)) {
+        setInstallError(describeError(error));
+      }
     }
+    if (previewRequests.current.isCurrent(token.sequence)) setPreviewing(false);
   };
 
   const runInstall = async (
@@ -263,8 +268,8 @@ export function SkillSearchDialog(props: {
       setInstallError(gt("当前智能体实例已切换，请重新选择 Skill 并安装。"));
       return;
     }
-    setBusy(true);
     setInstallError(null);
+    let resolvedConflict = false;
     try {
       const result = await installWorkbenchSkill({
         environmentId: payload.environmentId,
@@ -275,10 +280,12 @@ export function SkillSearchDialog(props: {
         commitSha: payload.commitSha,
         resolution,
       });
+      if (actionSeqRef.current !== seq) return;
       setConflict(null);
       setPendingInstall(null);
       props.onInstalled(result);
     } catch (error) {
+      if (actionSeqRef.current !== seq) return;
       if (error instanceof WorkbenchRequestError && error.code === "skill_conflict") {
         const controller = new AbortController();
         conflictRequestRef.current?.abort();
@@ -300,12 +307,10 @@ export function SkillSearchDialog(props: {
         ) {
           setConflict(checked);
           setPendingInstall(payload);
-          return;
+          resolvedConflict = true;
         }
       }
-      setInstallError(describeError(error));
-    } finally {
-      setBusy(false);
+      if (!resolvedConflict && actionSeqRef.current === seq) setInstallError(describeError(error));
     }
   };
 
@@ -327,7 +332,7 @@ export function SkillSearchDialog(props: {
     conflictRequestRef.current?.abort();
     conflictRequestRef.current = controller;
     setPendingInstall(payload);
-    setBusy(true);
+    setBusyInstall(payload);
     setInstallError(null);
     try {
       const checked = await checkWorkbenchConflict({
@@ -342,20 +347,21 @@ export function SkillSearchDialog(props: {
       if (conflictRequestRef.current === controller) conflictRequestRef.current = null;
       // The dialog may have moved to another instance, folder, or skill while
       // this check was in flight; its answer no longer belongs to the screen.
-      if (actionSeqRef.current !== seq) return;
-      if (!installPayloadMatchesContext(payload, actionContextRef.current)) return;
-      if (checked.conflict) {
-        setConflict(checked);
-        return;
+      if (
+        actionSeqRef.current === seq &&
+        installPayloadMatchesContext(payload, actionContextRef.current)
+      ) {
+        if (checked.conflict) {
+          setConflict(checked);
+        } else {
+          await runInstall(payload, "ask", seq);
+        }
       }
-      await runInstall(payload, "ask", seq);
     } catch (error) {
-      if (actionSeqRef.current !== seq) return;
-      setInstallError(describeError(error));
-    } finally {
-      if (conflictRequestRef.current === controller) conflictRequestRef.current = null;
-      setBusy(false);
+      if (actionSeqRef.current === seq) setInstallError(describeError(error));
     }
+    if (conflictRequestRef.current === controller) conflictRequestRef.current = null;
+    finishInstall(payload);
   };
 
   const handleConflictChoice = (choice: SkillConflictChoice) => {
@@ -364,7 +370,10 @@ export function SkillSearchDialog(props: {
       setPendingInstall(null);
       return;
     }
-    void runInstall(pendingInstall, choice, actionSeqRef.current);
+    setBusyInstall(pendingInstall);
+    void runInstall(pendingInstall, choice, actionSeqRef.current).finally(() =>
+      finishInstall(pendingInstall),
+    );
   };
 
   // A confirmation opened for one agent must never execute against another.

@@ -57,6 +57,43 @@ function buttonsWithText(text: string): HTMLButtonElement[] {
   );
 }
 
+it("does not apply an install that finishes after the dialog changes context", async () => {
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/synthetic/skills",
+    magpie: { available: false },
+  });
+  api.search.mockReset().mockResolvedValue({ query: "pdf", items });
+  api.preview.mockReset().mockResolvedValue(previewFor("Alpha", "a".repeat(40)));
+  api.conflict.mockReset().mockResolvedValue({ conflict: false });
+  const pending = deferred<unknown>();
+  api.install.mockReset().mockReturnValue(pending.promise);
+  const onInstalled = vi.fn();
+  const dialog = (cwd: string) => (
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="pdf"
+      cwd={cwd}
+      onClose={() => {}}
+      onInstalled={onInstalled}
+    />
+  );
+  await using screen = await render(dialog("/one"));
+  await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+  await act(async () => buttonsWithText("Alpha")[0]!.click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Alpha description"));
+  const install = () =>
+    buttonsWithText("安装").find((button) => button.textContent?.trim() === "安装")!;
+  await act(async () => install().click());
+  await vi.waitFor(() => expect(api.install).toHaveBeenCalledOnce());
+  await screen.rerender(dialog("/two"));
+  expect(install().disabled).toBe(false);
+  await act(async () => pending.resolve({ status: "installed", skillName: "Alpha" }));
+  expect(onInstalled).not.toHaveBeenCalled();
+});
+
 it("searches the $query it opened with and freezes the previewed skill on install", async () => {
   api.targets.mockReset().mockResolvedValue({
     isLocal: true,

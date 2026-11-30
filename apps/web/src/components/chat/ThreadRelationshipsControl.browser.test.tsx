@@ -12,6 +12,9 @@ const state = vi.hoisted(() => ({
   projection: null as unknown,
   commandSucceeds: false,
   relatedShells: [] as unknown[],
+  launchRelations: [] as unknown[],
+  launchShells: [] as unknown[],
+  refreshLaunches: vi.fn(),
   threadTitles: {} as Record<string, string>,
   archivedThreads: [] as unknown[],
 }));
@@ -31,12 +34,17 @@ vi.mock(import("@effect/atom-react"), async (original) => ({
 
 vi.mock(import("../../state/entities"), () => ({
   useQuietThreadShell: (() => null) as never,
+  useThreadItemCounts: () => "0:0",
   useQuietThreadProjection: ((ref: unknown) =>
     ref === null ? null : { projection: state.projection }) as never,
   useThreadRelationshipShells: (() =>
     state.projection === null
       ? []
       : [(state.projection as { thread: unknown }).thread, ...state.relatedShells]) as never,
+  useQuietThreadShellsByIds: ((_environmentId: unknown, ids: ReadonlyArray<unknown>) =>
+    (state.launchShells as Array<{ id: unknown }>).filter((thread) =>
+      ids.includes(thread.id),
+    )) as never,
   useProjects: (() => []) as never,
   useHiddenThreadKeys: (() => new Set()) as never,
   useAnyEnvironmentHiding: (() => false) as never,
@@ -53,7 +61,6 @@ vi.mock(import("../../state/peerLinks"), () => ({
   useLinkedEnvironments: (() => new Map()) as never,
 }));
 vi.mock(import("../../lib/archivedThreadsState"), () => ({
-  readArchivedThreadSnapshotsForEnvironment: () => null,
   useArchivedThreadSnapshots: (() => ({
     snapshots: [{ environmentId: "environment", snapshot: { threads: state.archivedThreads } }],
   })) as never,
@@ -63,6 +70,13 @@ vi.mock(import("../../state/use-atom-command"), () => ({
     state.commandSucceeds
       ? AsyncResult.success(undefined)
       : AsyncResult.failure(Cause.fail(new Error("Connection lost")))) as never,
+}));
+vi.mock(import("../../custom/thread-relationships/useThreadLaunchRelations"), () => ({
+  useThreadLaunchRelations: (() => ({
+    relations: state.launchRelations,
+    truncated: false,
+    refresh: state.refreshLaunches,
+  })) as never,
 }));
 
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -82,6 +96,9 @@ function setup() {
   useRightPanelStore.setState(useRightPanelStore.getInitialState());
   state.commandSucceeds = false;
   state.relatedShells = [];
+  state.launchRelations = [];
+  state.launchShells = [];
+  state.refreshLaunches.mockClear();
   state.threadTitles = { source: "Source" };
   state.archivedThreads = [];
   state.projection = {
@@ -99,6 +116,138 @@ function setup() {
     providerSessions: [{ id: "session", status: "ready" }],
   };
 }
+
+function launchShell(id: string, title: string) {
+  return {
+    id: ThreadId.make(id),
+    title,
+    status: "idle",
+    activityRunStatus: null,
+    providerInstanceId: "codex",
+    lineage: {
+      rootThreadId: ThreadId.make(id),
+      parentThreadId: null,
+      relationshipToParent: null,
+    },
+    forkedFrom: null,
+  };
+}
+
+it("shows a launched child and opens it from the relationship row", async () => {
+  setup();
+  state.launchRelations = [
+    {
+      direction: "parent",
+      threadId: ThreadId.make("source"),
+      launchedAt: "2026-11-27T12:00:00Z",
+      targetArchived: false,
+    },
+    {
+      direction: "child",
+      threadId: ThreadId.make("launched-child"),
+      launchedAt: "2026-11-28T12:00:00.000Z",
+      targetArchived: false,
+    },
+  ];
+  state.launchShells = [launchShell("launched-child", "Launched child")];
+  await using screen = await render(
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={threadId}
+      showLineage
+      showSideChats={false}
+    />,
+    { router: "/environment/fork" },
+  );
+
+  const row = screen.getByRole("button", { name: /Launched child/ });
+  await expect.element(row).toBeVisible();
+  await expect.element(screen.getByText("Source", { exact: true })).toBeVisible();
+  await row.click();
+  await vi.waitFor(() =>
+    expect(screen.router?.state.location.pathname).toBe("/environment/launched-child"),
+  );
+});
+
+it("refreshes a vanished live launch target even without a previous title lookup", async () => {
+  setup();
+  const projection = makeThreadProjectionFixture();
+  state.projection = projection;
+  const child = ThreadId.make("removed-child");
+  state.launchRelations = [
+    {
+      direction: "child",
+      threadId: child,
+      launchedAt: "2026-11-28T12:00:00Z",
+      targetArchived: false,
+    },
+  ];
+  state.launchShells = [launchShell(child, "Removed child")];
+  const panel = (showSideChats: boolean) => (
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={projection.thread.id}
+      showLineage
+      showSideChats={showSideChats}
+    />
+  );
+  await using screen = await render(panel(false));
+  await expect.element(screen.getByText("Removed child")).toBeVisible();
+  state.launchShells = [];
+  await screen.rerender(panel(true));
+  await expect.element(screen.getByText("Removed child")).not.toBeInTheDocument();
+  expect(state.refreshLaunches).toHaveBeenCalledOnce();
+  await screen.rerender(panel(false));
+  expect(state.refreshLaunches).toHaveBeenCalledOnce();
+});
+
+it("shows the launch parent from a top-level launched thread", async () => {
+  setup();
+  state.projection = {
+    ...(state.projection as Record<string, unknown>),
+    thread: {
+      ...(state.projection as { thread: Record<string, unknown> }).thread,
+      title: "Launched child",
+      lineage: {
+        rootThreadId: threadId,
+        parentThreadId: null,
+        relationshipToParent: null,
+      },
+    },
+  };
+  state.threadTitles = { "launch-parent": "Launch parent" };
+  state.launchRelations = [
+    {
+      direction: "parent",
+      threadId: ThreadId.make("launch-parent"),
+      launchedAt: "2026-11-28T12:00:00.000Z",
+      targetArchived: true,
+    },
+  ];
+  state.archivedThreads = [
+    {
+      ...launchShell("launch-parent", "Stale parent title"),
+      archivedAt: DateTime.makeUnsafe("2026-11-28T13:00:00Z"),
+    },
+  ];
+  await using screen = await render(
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={threadId}
+      showLineage
+      showSideChats={false}
+    />,
+    { router: "/environment/fork" },
+  );
+
+  const row = screen.getByRole("button", { name: /Launch parent/ });
+  await userEvent.hover(page.getByText("Launch parent", { exact: true }));
+  await expect.element(page.getByText("Open parent thread in this chat")).toBeVisible();
+  await row.click();
+  await vi.waitFor(() =>
+    expect(screen.router?.state.location.pathname).toBe("/environment/launch-parent"),
+  );
+});
 
 it.each([
   ["merge", "Could not merge back"],
@@ -339,6 +488,15 @@ it("shows a remote subagent's full title in its tooltip even when its environmen
   const longTitle = "Investigate a remote subagent issue across linked environments";
   const remoteEnvId = EnvironmentId.make("remote-env");
   const remoteThreadId = ThreadId.make("remote-thread");
+  state.launchRelations = [
+    {
+      direction: "child",
+      threadId: remoteThreadId,
+      launchedAt: "2026-11-28T12:00:00Z",
+      targetArchived: false,
+    },
+  ];
+  state.launchShells = [launchShell(remoteThreadId, "Duplicate launch")];
   const now = DateTime.makeUnsafe("2026-10-31T20:00:00.000Z");
   state.projection = {
     ...(state.projection as Record<string, unknown>),
@@ -384,6 +542,9 @@ it("shows a remote subagent's full title in its tooltip even when its environmen
   );
 
   // A finished remote task sits with the other finished agents, not in its own list.
+  await expect
+    .element(screen.getByText("Duplicate launch", { exact: true }))
+    .not.toBeInTheDocument();
   await expect
     .element(screen.getByRole("button", { name: new RegExp(longTitle) }))
     .not.toBeInTheDocument();

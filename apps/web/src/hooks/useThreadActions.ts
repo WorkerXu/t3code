@@ -18,7 +18,6 @@ import {
   sessionGrantsScope,
 } from "@t3tools/contracts";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
-import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
@@ -26,18 +25,6 @@ import { msg } from "gt-react";
 import { useRouter } from "@tanstack/react-router";
 
 import { getFallbackThreadIdAfterDelete, pinOrderKeyBetween } from "../components/Sidebar.logic";
-import {
-  buildForkCascadeMessage,
-  collectForkDescendants,
-  type ForkLineageLike,
-} from "../custom/fork-visibility/forkTree";
-import {
-  cascadeAllowsWorktreeRemoval,
-  dedupeThreadRefs,
-  runCascadeDelete,
-  runCascadeUndo,
-  threadRefKey,
-} from "../custom/fork-visibility/cascade";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { environmentSession, readEnvironmentScope } from "../state/session";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -48,11 +35,7 @@ import { projectEnvironment } from "../state/projects";
 import { threadEnvironment } from "../state/threads";
 import { vcsEnvironment } from "../state/vcs";
 import { useNewThreadHandler } from "./useHandleNewThread";
-import {
-  ensureArchivedThreadsLoaded,
-  readArchivedThreadSnapshotsForEnvironment,
-  refreshArchivedThreadsForEnvironment,
-} from "../lib/archivedThreadsState";
+import { refreshArchivedThreadsForEnvironment } from "../lib/archivedThreadsState";
 import { releaseComposerDraftUploads } from "../lib/composerDraftUploads";
 import { announce } from "../lib/announce";
 import { m } from "../i18n/messages";
@@ -207,58 +190,6 @@ export class ThreadActiveReorderUnsupportedError extends Schema.TaggedError<Thre
   }
 }
 
-export class ThreadFamilyUnavailableError extends Schema.TaggedError<ThreadFamilyUnavailableError>()(
-  "ThreadFamilyUnavailableError",
-  {
-    environmentId: EnvironmentId,
-    threadId: ThreadId,
-  },
-) {
-  override get message(): string {
-    return "无法读取完整的 fork 家族。为避免误删或误归档，操作已取消，请稍后重试。";
-  }
-}
-
-export class ThreadCascadeArchiveBlockedError extends Schema.TaggedError<ThreadCascadeArchiveBlockedError>()(
-  "ThreadCascadeArchiveBlockedError",
-  {
-    environmentId: EnvironmentId,
-    threadId: ThreadId,
-    blockedTitles: Schema.Array(Schema.String),
-  },
-) {
-  override get message(): string {
-    return `有 fork 对话仍在运行，无法安全归档：${this.blockedTitles.join("、")}`;
-  }
-}
-
-export class ThreadCascadeDeletePartialError extends Schema.TaggedError<ThreadCascadeDeletePartialError>()(
-  "ThreadCascadeDeletePartialError",
-  {
-    environmentId: EnvironmentId,
-    threadId: ThreadId,
-    deletedCount: Schema.Number,
-    failedTitles: Schema.Array(Schema.String),
-  },
-) {
-  override get message(): string {
-    return `已删除 ${String(this.deletedCount)} 个对话，但有 ${String(this.failedTitles.length)} 个 fork 删除失败（${this.failedTitles.join("、")}）；共享工作区没有被强制清理。`;
-  }
-}
-
-export class ThreadCascadeUndoError extends Schema.TaggedError<ThreadCascadeUndoError>()(
-  "ThreadCascadeUndoError",
-  {
-    environmentId: EnvironmentId,
-    threadId: ThreadId,
-    failedTitles: Schema.Array(Schema.String),
-  },
-) {
-  override get message(): string {
-    return `部分对话没能恢复：${this.failedTitles.join("、")}`;
-  }
-}
-
 async function requestThreadUnpinConfirmation(input: {
   enabled: boolean;
   title: string | null;
@@ -369,42 +300,6 @@ function threadOperationFailure(target: ScopedThreadRef) {
       );
 }
 
-type ShellThread = ReturnType<typeof readThreadShells>[number];
-
-interface CascadeForkRow {
-  readonly environmentId: EnvironmentId;
-  readonly id: ThreadId;
-  readonly title: string;
-  readonly archivedAt: string | null;
-  readonly lineage: ForkLineageLike;
-  readonly canArchive: boolean;
-}
-
-/** Family rows carry run status rather than the shell's runtime summary. */
-function familyRowCanArchive(row: {
-  readonly status?: string | undefined;
-  readonly activeRunId?: string | null | undefined;
-}): boolean {
-  if (row.status === "queued") return row.activeRunId == null;
-  return row.status !== "preparing" && row.status !== "starting" && row.status !== "running";
-}
-
-function cascadeRowForShell(shell: ShellThread): CascadeForkRow {
-  return {
-    environmentId: shell.environmentId,
-    id: shell.id,
-    title: shell.title,
-    archivedAt: shell.archivedAt ?? null,
-    lineage: shell.lineage,
-    canArchive: threadRuntimeCanArchive(shell.runtime),
-  };
-}
-
-function worktreePathComparisonKey(value: string | null | undefined): string | null {
-  const trimmed = value?.trim() ?? "";
-  return trimmed.length === 0 ? null : normalizeProjectPathForComparison(trimmed);
-}
-
 export function useThreadActions() {
   const archiveThreadMutation = useOrchestrationCommand(threadEnvironment.archive, {
     reportFailure: false,
@@ -474,7 +369,6 @@ export function useThreadActions() {
   });
   const sidebarThreadSortOrder = useClientSettings((settings) => settings.sidebarThreadSortOrder);
   const confirmThreadDelete = useClientSettings((settings) => settings.confirmThreadDelete);
-  const confirmThreadArchive = useClientSettings((settings) => settings.confirmThreadArchive);
   const confirmThreadUnpin = useClientSettings((settings) => settings.confirmThreadUnpin);
   const clearComposerDraftForThread = useComposerDraftStore((store) => store.clearDraftThread);
   const clearProjectDraftThreadById = useComposerDraftStore(
@@ -521,134 +415,10 @@ export function useThreadActions() {
     return result;
   };
 
-  /**
-   * Loads the authoritative family when the server supports it, then merges the
-   * rows we already hold. A failed family read fails the action closed: the UI
-   * must not promise a full cascade it could not see.
-   */
-  const loadCascadeRows = async (
-    threadRef: ScopedThreadRef,
-  ): Promise<
-    | { readonly ok: true; readonly rows: ReadonlyArray<CascadeForkRow> }
-    | { readonly ok: false; readonly error: ThreadFamilyUnavailableError }
-  > => {
-    const environmentId = threadRef.environmentId;
-    const rows = new Map<string, CascadeForkRow>();
-    for (const shell of readThreadShells()) {
-      if (shell.environmentId !== environmentId) continue;
-      rows.set(threadRefKey({ environmentId, threadId: shell.id }), cascadeRowForShell(shell));
-    }
-    // `threadFamily` only carries active threads. An archived middle fork can
-    // still have a live child, so the loaded archive page bridges that link.
-    // A cold cache must be fetched first, or an archived parent stays invisible
-    // and its live grandchild would be orphaned by a cascade.
-    if (readArchivedThreadSnapshotsForEnvironment(environmentId) === null) {
-      const loaded = await ensureArchivedThreadsLoaded(environmentId);
-      if (!loaded || readArchivedThreadSnapshotsForEnvironment(environmentId) === null) {
-        return {
-          ok: false,
-          error: new ThreadFamilyUnavailableError({
-            environmentId,
-            threadId: threadRef.threadId,
-          }),
-        };
-      }
-    }
-    const archived = readArchivedThreadSnapshotsForEnvironment(environmentId);
-    for (const thread of archived?.snapshot.threads ?? []) {
-      const key = threadRefKey({ environmentId, threadId: thread.id });
-      if (rows.has(key)) continue;
-      rows.set(key, {
-        environmentId,
-        id: thread.id,
-        title: thread.title,
-        archivedAt: typeof thread.archivedAt === "string" ? thread.archivedAt : null,
-        lineage: thread.lineage,
-        canArchive: false,
-      });
-    }
-    const environmentConfig = appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId);
-    if (environmentConfig?.shellThreadFamilies === true) {
-      const family = await loadThreadFamily({
-        environmentId,
-        input: { threadId: threadRef.threadId },
-      });
-      if (family._tag !== "Success") {
-        return {
-          ok: false,
-          error: new ThreadFamilyUnavailableError({
-            environmentId,
-            threadId: threadRef.threadId,
-          }),
-        };
-      }
-      for (const row of family.value.threads) {
-        const key = threadRefKey({ environmentId, threadId: row.id });
-        // The family RPC is authoritative for runtime and archive state; a
-        // stale local shell must not keep a now-running fork looking idle.
-        const known = rows.get(key);
-        rows.set(key, {
-          environmentId,
-          id: row.id,
-          title: row.title ?? known?.title ?? "",
-          archivedAt: typeof row.archivedAt === "string" ? row.archivedAt : null,
-          lineage: row.lineage,
-          canArchive: familyRowCanArchive(row),
-        });
-      }
-    }
-    return { ok: true, rows: [...rows.values()] };
-  };
-
-  const loadForkCascade = async (
-    threadRef: ScopedThreadRef,
-    action: "archive" | "delete",
-  ): Promise<
-    | {
-        readonly ok: true;
-        readonly rows: ReadonlyArray<CascadeForkRow>;
-        readonly forks: ReadonlyArray<CascadeForkRow>;
-        readonly blocked: ReadonlyArray<CascadeForkRow>;
-      }
-    | { readonly ok: false; readonly error: ThreadFamilyUnavailableError }
-  > => {
-    const rows = await loadCascadeRows(threadRef);
-    if (!rows.ok) return rows;
-    const forks = collectForkDescendants(rows.rows, threadRef, { action });
-    return {
-      ok: true,
-      rows: rows.rows,
-      forks,
-      blocked: action === "archive" ? forks.filter((fork) => !fork.canArchive) : [],
-    };
-  };
-
-  const confirmForkCascade = async (
-    action: "archive" | "delete",
-    title: string | null,
-    forks: ReadonlyArray<{ readonly title?: string | undefined }>,
-  ): Promise<boolean> => {
-    const api = readLocalApi();
-    if (api == null) return true;
-    const options = action === "delete" ? { variant: "destructive" as const } : {};
-    const confirmed = await settlePromise(() =>
-      api.dialogs.confirm(buildForkCascadeMessage({ action, title, forks }), options),
-    );
-    return confirmed._tag === "Success" && confirmed.value;
-  };
-
-  const archiveThread = async (
-    target: ScopedThreadRef,
-    opts: { onArchived?: () => void; skipConfirmation?: boolean } = {},
-  ) => {
+  const archiveThread = async (target: ScopedThreadRef, opts: { onArchived?: () => void } = {}) => {
     const resolved = resolveThreadTarget(target);
     if (!resolved) return AsyncResult.success(undefined);
     const { thread, threadRef } = resolved;
-    const requestingRouteHref = router.state.location.href;
-    const currentRouteThreadRef = getCurrentRouteThreadRef();
-    const shouldNavigateToDraft =
-      currentRouteThreadRef?.threadId === threadRef.threadId &&
-      currentRouteThreadRef.environmentId === threadRef.environmentId;
     if (!threadRuntimeCanArchive(thread.runtime)) {
       return AsyncResult.failure(
         Cause.fail(
@@ -660,83 +430,11 @@ export function useThreadActions() {
       );
     }
 
-    const cascade = await loadForkCascade(threadRef, "archive");
-    if (!cascade.ok) return AsyncResult.failure(Cause.fail(cascade.error));
-    // The root's runtime comes from the same authoritative merge as its forks:
-    // a stale idle shell must not archive a thread the family reports running,
-    // even when there are no forks and the confirmation is off.
-    const rootRow = cascade.rows.find((row) => row.id === threadRef.threadId);
-    if (rootRow !== undefined && !rootRow.canArchive) {
-      return AsyncResult.failure(
-        Cause.fail(
-          new ThreadArchiveBlockedError({
-            environmentId: threadRef.environmentId,
-            threadId: threadRef.threadId,
-          }),
-        ),
-      );
-    }
-    const forks = cascade.forks;
-    if (cascade.blocked.length > 0) {
-      return AsyncResult.failure(
-        Cause.fail(
-          new ThreadCascadeArchiveBlockedError({
-            environmentId: threadRef.environmentId,
-            threadId: threadRef.threadId,
-            blockedTitles: cascade.blocked.map((fork) => fork.title.trim() || "未命名对话"),
-          }),
-        ),
-      );
-    }
-    let waitedForConfirmation = false;
-    if (opts.skipConfirmation !== true) {
-      if (forks.length > 0) {
-        waitedForConfirmation = true;
-        const confirmed = await confirmForkCascade("archive", thread.title, forks);
-        if (!confirmed) return AsyncResult.success(undefined);
-      } else if (confirmThreadArchive) {
-        const api = readLocalApi();
-        if (api != null) {
-          waitedForConfirmation = true;
-          const confirmed = await settlePromise(() =>
-            api.dialogs.confirm(m(msg('Archive thread "{title}"?', { title: thread.title }))),
-          );
-          if (confirmed._tag === "Failure") return confirmed;
-          if (!confirmed.value) return AsyncResult.success(undefined);
-        }
-      }
-    }
-    // A fork may have started running while the dialog was open. Re-read the
-    // family before the first write and block instead of archiving live work.
-    if (waitedForConfirmation) {
-      const refreshed = await loadCascadeRows(threadRef);
-      if (!refreshed.ok) return AsyncResult.failure(Cause.fail(refreshed.error));
-      const rowsById = new Map(refreshed.rows.map((row) => [row.id, row]));
-      const currentTarget = rowsById.get(threadRef.threadId);
-      if (currentTarget !== undefined && !currentTarget.canArchive) {
-        return AsyncResult.failure(
-          Cause.fail(
-            new ThreadArchiveBlockedError({
-              environmentId: threadRef.environmentId,
-              threadId: threadRef.threadId,
-            }),
-          ),
-        );
-      }
-      const blockedNow = forks.filter((fork) => rowsById.get(fork.id)?.canArchive === false);
-      if (blockedNow.length > 0) {
-        return AsyncResult.failure(
-          Cause.fail(
-            new ThreadCascadeArchiveBlockedError({
-              environmentId: threadRef.environmentId,
-              threadId: threadRef.threadId,
-              blockedTitles: blockedNow.map((fork) => fork.title.trim() || "未命名对话"),
-            }),
-          ),
-        );
-      }
-    }
-
+    const requestingRouteHref = router.state.location.href;
+    const currentRouteThreadRef = getCurrentRouteThreadRef();
+    const shouldNavigateToDraft =
+      currentRouteThreadRef?.threadId === threadRef.threadId &&
+      currentRouteThreadRef.environmentId === threadRef.environmentId;
     const action = ThreadUndo.begin("archive", scopedThreadKey(threadRef));
     const archiveResult = await archiveThreadMutation({
       environmentId: threadRef.environmentId,
@@ -751,74 +449,12 @@ export function useThreadActions() {
     if (wokeAt !== null) {
       markThreadVisited(scopedThreadKey(threadRef), wokeAt);
     }
-    const archivedForks: ScopedThreadRef[] = [];
-    const failedForks: CascadeForkRow[] = [];
-    for (const fork of forks) {
-      const forkRef = scopeThreadRef(fork.environmentId, fork.id);
-      const forkResult = await archiveThreadMutation({
-        environmentId: forkRef.environmentId,
-        input: { threadId: forkRef.threadId },
-      });
-      if (forkResult._tag === "Success") {
-        archivedForks.push(forkRef);
-        expireThreadUndos(forkRef, LIST_PLACEMENT_UNDO_KINDS);
-      } else {
-        failedForks.push(fork);
-      }
-    }
-    if (failedForks.length > 0) {
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: m(msg("Some forks could not be archived")),
-          description: m(
-            msg("These threads are still listed: {titles}", {
-              titles: failedForks
-                .map((fork) => fork.title.trim() || m(msg("Untitled thread")))
-                .join(", "),
-            }),
-          ),
-        }),
-      );
-    }
     refreshArchivedThreadsForEnvironment(threadRef.environmentId);
     opts.onArchived?.();
-    const forkTitles = new Map(
-      forks.map((fork) => [
-        threadRefKey({ environmentId: fork.environmentId, threadId: fork.id }),
-        fork.title,
-      ]),
-    );
     showThreadUndoNotice({
       action: "Archived",
       claim: action,
-      undo: async () => {
-        const outcome = await runCascadeUndo({
-          refs: [threadRef, ...archivedForks],
-          unarchiveOne: async (ref) => {
-            const result = await unarchiveThread(ref, {
-              navigate: ref.threadId === threadRef.threadId && shouldNavigateToDraft,
-            });
-            return result._tag === "Success" ? "success" : "failure";
-          },
-        });
-        if (outcome.failed.length > 0) {
-          return AsyncResult.failure(
-            Cause.fail(
-              new ThreadCascadeUndoError({
-                environmentId: threadRef.environmentId,
-                threadId: threadRef.threadId,
-                failedTitles: outcome.failed.map((ref) =>
-                  ref.threadId === threadRef.threadId
-                    ? thread.title.trim() || "未命名对话"
-                    : forkTitles.get(threadRefKey(ref))?.trim() || "未命名对话",
-                ),
-              }),
-            ),
-          );
-        }
-        return AsyncResult.success(undefined);
-      },
+      undo: () => unarchiveThread(threadRef, { navigate: shouldNavigateToDraft }),
       failureTitle: m(msg("Failed to undo archive")),
     });
 
@@ -837,34 +473,59 @@ export function useThreadActions() {
 
   const deleteThread = async (
     target: ScopedThreadRef,
-    opts: {
-      deletedThreadKeys?: ReadonlySet<string>;
-      /** Exact forks the user already confirmed; nothing else may be deleted. */
-      confirmedForkIds?: ReadonlySet<string>;
-      skipForkConfirmation?: boolean;
-      /** Lets a bulk batch record the forks one root already removed. */
-      onDeletedThreadIds?: (threadIds: ReadonlySet<ThreadId>) => void;
-    } = {},
+    opts: { deletedThreadKeys?: ReadonlySet<string> } = {},
   ) => {
     const permissionFailure = threadOperationFailure(target);
     if (permissionFailure) return permissionFailure;
-    if (opts.deletedThreadKeys?.has(scopedThreadKey(target)) === true) {
-      return AsyncResult.success(undefined);
-    }
-    const routeThreadRefAtStart = getCurrentRouteThreadRef();
-    // The family is authoritative for forks the list has not loaded. Without
-    // it we cannot promise a complete cascade, so the action stops here.
-    const cascadeRows = await loadCascadeRows(target);
-    if (!cascadeRows.ok) return AsyncResult.failure(Cause.fail(cascadeRows.error));
     const resolved = resolveThreadTarget(target);
-    const threadRef = resolved?.threadRef ?? target;
-    const thread = resolved?.thread ?? null;
-    const forkTitles = new Map(
-      cascadeRows.rows.map((row) => [
-        threadRefKey({ environmentId: row.environmentId, threadId: row.id }),
-        row.title,
-      ]),
-    );
+    if (!resolved) {
+      let threads = readEnvironmentThreadRefs(target.environmentId).flatMap((ref) => {
+        const shell = readThreadShell(ref);
+        return shell === null ? [] : [{ id: shell.id, lineage: shell.lineage }];
+      });
+      if (
+        appAtomRegistry.get(environmentServerConfigsAtom).get(target.environmentId)
+          ?.shellThreadFamilies
+      ) {
+        const family = await loadThreadFamily({
+          environmentId: target.environmentId,
+          input: { threadId: target.threadId },
+        });
+        if (family._tag === "Success") threads = [...family.value.threads];
+      }
+      const result = await deleteThreadMutation({
+        environmentId: target.environmentId,
+        input: { threadId: target.threadId },
+      });
+      if (result._tag === "Success") {
+        for (const ref of [
+          target,
+          ...threads
+            .filter(
+              (entry) =>
+                entry.lineage.sideChat === true && entry.lineage.parentThreadId === target.threadId,
+            )
+            .map((entry) => scopeThreadRef(target.environmentId, entry.id)),
+        ]) {
+          releaseComposerDraftUploads(ref);
+          clearComposerDraftForThread(ref);
+        }
+        expireThreadUndos(target, [...LIST_PLACEMENT_UNDO_KINDS, "archive"]);
+        refreshArchivedThreadsForEnvironment(target.environmentId);
+        clearTerminalUiState(target);
+        clearDeletedThreadPanelState(target);
+      }
+      return result;
+    }
+    const { thread, threadRef } = resolved;
+    const threads = readEnvironmentThreadRefs(threadRef.environmentId).flatMap((ref) => {
+      const shell = readThreadShell(ref);
+      return shell === null ? [] : [shell];
+    });
+    const threadProject = readProject({
+      environmentId: threadRef.environmentId,
+      projectId: thread.projectId,
+    });
     const deletedIds =
       opts.deletedThreadKeys && opts.deletedThreadKeys.size > 0
         ? new Set<ThreadId>(
@@ -874,68 +535,92 @@ export function useThreadActions() {
             }),
           )
         : undefined;
-    // Freeze the confirmed list here. A fork that appears between the dialog
-    // and the deletes is not part of the operation and must survive.
-    // An explicitly empty set means "the user confirmed no forks", which is not
-    // the same as "no list was passed".
-    const forks =
-      opts.confirmedForkIds !== undefined
-        ? dedupeThreadRefs(
-            [...opts.confirmedForkIds].flatMap((threadKey) => {
-              const ref = parseScopedThreadKey(threadKey);
-              return ref && ref.environmentId === target.environmentId
-                ? [scopeThreadRef(ref.environmentId, ref.threadId)]
-                : [];
-            }),
-          ).filter((ref) => ref.threadId !== target.threadId)
-        : collectForkDescendants(cascadeRows.rows, target, { action: "delete" }).map((fork) =>
-            scopeThreadRef(fork.environmentId, fork.id),
-          );
-    const pendingForks = forks.filter((ref) => deletedIds?.has(ref.threadId) !== true);
-    if (pendingForks.length > 0 && opts.skipForkConfirmation !== true) {
-      const confirmed = await confirmForkCascade(
-        "delete",
-        thread?.title ?? null,
-        forks.map((ref) => ({ title: forkTitles.get(threadRefKey(ref)) })),
-      );
-      if (!confirmed) return AsyncResult.success(undefined);
-    }
-    const threads = readEnvironmentThreadRefs(threadRef.environmentId).flatMap((ref) => {
-      const shell = readThreadShell(ref);
-      return shell === null ? [] : [shell];
-    });
-    const threadProject =
-      thread === null
-        ? null
-        : readProject({
-            environmentId: threadRef.environmentId,
-            projectId: thread.projectId,
-          });
     // Deleting a thread also deletes its side chats, which share its worktree.
-    const sideChatIds = cascadeRows.rows
-      .filter(
-        (row) => row.lineage.sideChat === true && row.lineage.parentThreadId === threadRef.threadId,
-      )
-      .map((row) => row.id);
+    const removedIds = new Set<ThreadId>(deletedIds);
+    for (const entry of threads) {
+      if (entry.lineage.sideChat === true && entry.lineage.parentThreadId === threadRef.threadId) {
+        removedIds.add(entry.id);
+      }
+    }
+    const survivingThreads = threads.filter(
+      (entry) => entry.id === threadRef.threadId || !removedIds.has(entry.id),
+    );
     const environmentConfig = appAtomRegistry
       .get(environmentServerConfigsAtom)
       .get(threadRef.environmentId);
+    let orphanedWorktreePath = getOrphanedWorktreePathForThread(
+      survivingThreads,
+      threadRef.threadId,
+    );
+    // A shell that leaves idle subagent children out cannot prove nobody else uses the worktree,
+    // so the server's list decides. A failed read keeps the worktree.
+    if (orphanedWorktreePath !== null && environmentConfig?.shellThreadFamilies === true) {
+      const occupants = await loadWorktreeThreadIds({
+        environmentId: threadRef.environmentId,
+        input: { worktreePath: orphanedWorktreePath },
+      });
+      if (
+        occupants._tag !== "Success" ||
+        occupants.value.threadIds.some(
+          (threadId) => threadId !== threadRef.threadId && !removedIds.has(threadId),
+        )
+      ) {
+        orphanedWorktreePath = null;
+      }
+    }
+    const displayWorktreePath = orphanedWorktreePath
+      ? formatWorktreePathForDisplay(orphanedWorktreePath)
+      : null;
+    const localApi = readLocalApi();
+    let canDeleteWorktree = false;
+    if (
+      orphanedWorktreePath !== null &&
+      threadProject !== null &&
+      !isScratchProject(threadProject, environmentConfig?.scratchWorkspaceRoot) &&
+      localApi
+    ) {
+      const sessionResult = await loadSessionState(threadRef.environmentId);
+      const permissionFailure = threadOperationFailure(threadRef);
+      if (permissionFailure) return permissionFailure;
+      canDeleteWorktree =
+        sessionResult._tag === "Success" &&
+        sessionGrantsScope(sessionResult.value, AuthSourceControlWriteScope);
+    }
+    let shouldDeleteWorktree = false;
+    const environmentSettings = environmentConfig?.settings;
+    const automaticWorktreeCleanup = environmentSettings
+      ? resolveWorktreeCleanup(environmentSettings, thread.projectId).worktreeOnDelete
+      : false;
+    if (canDeleteWorktree && localApi && !automaticWorktreeCleanup) {
+      const confirmationResult = await settlePromise(() =>
+        localApi.dialogs.confirm(
+          [
+            m(msg("This thread is the only one linked to this worktree:")),
+            displayWorktreePath ?? orphanedWorktreePath,
+            "",
+            m(msg("Delete the worktree too?")),
+          ].join("\n"),
+          { variant: "destructive" },
+        ),
+      );
+      if (confirmationResult._tag === "Failure") {
+        return confirmationResult;
+      }
+      shouldDeleteWorktree = confirmationResult.value;
+    }
 
-    if (thread !== null && thread.runtime !== null) {
+    if (thread.runtime !== null) {
       await stopThreadSession({
         environmentId: threadRef.environmentId,
         input: { threadId: threadRef.threadId },
       });
     }
 
-    const deletedThreadIds = new Set<ThreadId>([
-      ...(deletedIds ?? []),
-      ...pendingForks.map((fork) => fork.threadId),
-      ...sideChatIds,
-    ]);
+    const deletedThreadIds = deletedIds ?? new Set<ThreadId>();
+    const currentRouteThreadRef = getCurrentRouteThreadRef();
     const shouldNavigateToFallback =
-      routeThreadRefAtStart?.threadId === threadRef.threadId &&
-      routeThreadRefAtStart.environmentId === threadRef.environmentId;
+      currentRouteThreadRef?.threadId === threadRef.threadId &&
+      currentRouteThreadRef.environmentId === threadRef.environmentId;
     const fallbackThreadId = getFallbackThreadIdAfterDelete({
       threads,
       deletedThreadId: threadRef.threadId,
@@ -950,60 +635,32 @@ export function useThreadActions() {
     const stopWatchingHistory = router.history.subscribe(({ action }) => {
       if (action.type !== "REPLACE") navigatedDuringDelete = true;
     });
-    let parentMutationResult: Awaited<ReturnType<typeof deleteThreadMutation>> | null = null;
-    let watchingHistory = true;
-    const cascadeDelete = await runCascadeDelete({
-      parent: scopeThreadRef(threadRef.environmentId, threadRef.threadId),
-      confirmedForks: pendingForks,
-      deleteOne: async (ref) => {
-        const result = await deleteThreadMutation({
-          environmentId: ref.environmentId,
-          input: { threadId: ref.threadId },
-        });
-        if (ref.threadId === threadRef.threadId) {
-          parentMutationResult = result;
-          watchingHistory = false;
-          stopWatchingHistory();
-        }
-        return result._tag === "Success" ? "success" : "failure";
-      },
-    });
-    if (watchingHistory) stopWatchingHistory();
-    if (!cascadeDelete.parentDeleted) {
-      return parentMutationResult ?? AsyncResult.success(undefined);
+    const deleteResult = await deleteThreadMutation({
+      environmentId: threadRef.environmentId,
+      input: { threadId: threadRef.threadId },
+    }).finally(stopWatchingHistory);
+    if (deleteResult._tag === "Failure") {
+      return deleteResult;
     }
-    opts.onDeletedThreadIds?.(
-      new Set<ThreadId>([
-        threadRef.threadId,
-        ...cascadeDelete.deletedForks.map((fork) => fork.threadId),
-        ...sideChatIds,
-      ]),
-    );
     expireThreadUndos(threadRef, [...LIST_PLACEMENT_UNDO_KINDS, "archive"]);
     refreshArchivedThreadsForEnvironment(threadRef.environmentId);
     releaseComposerDraftUploads(threadRef);
     clearComposerDraftForThread(threadRef);
     // The server deletes the thread's side chats with it.
-    for (const sideChatId of sideChatIds) {
-      const sideChatRef = scopeThreadRef(threadRef.environmentId, sideChatId);
+    for (const entry of threads) {
+      if (entry.lineage.sideChat !== true || entry.lineage.parentThreadId !== threadRef.threadId) {
+        continue;
+      }
+      const sideChatRef = scopeThreadRef(threadRef.environmentId, entry.id);
       releaseComposerDraftUploads(sideChatRef);
       clearComposerDraftForThread(sideChatRef);
     }
-    if (thread !== null) {
-      clearProjectDraftThreadById(
-        scopeProjectRef(threadRef.environmentId, thread.projectId),
-        threadRef,
-      );
-    }
+    clearProjectDraftThreadById(
+      scopeProjectRef(threadRef.environmentId, thread.projectId),
+      threadRef,
+    );
     clearTerminalUiState(threadRef);
     clearDeletedThreadPanelState(threadRef);
-    for (const forkRef of cascadeDelete.deletedForks) {
-      expireThreadUndos(forkRef, [...LIST_PLACEMENT_UNDO_KINDS, "archive"]);
-      releaseComposerDraftUploads(forkRef);
-      clearComposerDraftForThread(forkRef);
-      clearTerminalUiState(forkRef);
-      clearDeletedThreadPanelState(forkRef);
-    }
 
     if (shouldNavigateToFallback && !navigatedDuringDelete) {
       const fallbackThread = fallbackThreadId
@@ -1022,133 +679,8 @@ export function useThreadActions() {
       );
     }
 
-    // A fork that failed to delete still occupies the worktree, so nothing is
-    // force-removed. The partial failure is reported instead of hidden.
-    if (cascadeDelete.failedForks.length > 0) {
-      return AsyncResult.failure(
-        Cause.fail(
-          new ThreadCascadeDeletePartialError({
-            environmentId: threadRef.environmentId,
-            threadId: threadRef.threadId,
-            deletedCount: 1 + cascadeDelete.deletedForks.length,
-            failedTitles: cascadeDelete.failedForks.map(
-              (ref) => forkTitles.get(threadRefKey(ref))?.trim() || "未命名对话",
-            ),
-          }),
-        ),
-      );
-    }
-
-    // Worktree removal is decided from the state *after* every deletion, never
-    // from the pre-delete list. Bulk deletes leave this to a later pass.
-    if (
-      !cascadeAllowsWorktreeRemoval(cascadeDelete) ||
-      thread === null ||
-      threadProject === null ||
-      deletedThreadIds.size > 1
-    ) {
-      return parentMutationResult ?? AsyncResult.success(undefined);
-    }
-    const removedIds = new Set<ThreadId>([
-      threadRef.threadId,
-      ...sideChatIds,
-      ...cascadeDelete.deletedForks.map((ref) => ref.threadId),
-    ]);
-    const survivingThreads = readThreadShells()
-      .filter(
-        (shell) => shell.environmentId === threadRef.environmentId && !removedIds.has(shell.id),
-      )
-      .map((shell) => ({ id: shell.id, worktreePath: shell.worktreePath }));
-    let orphanedWorktreePath = getOrphanedWorktreePathForThread(
-      [...survivingThreads, { id: thread.id, worktreePath: thread.worktreePath }],
-      threadRef.threadId,
-    );
-    // A shell that leaves idle subagent children out cannot prove nobody else uses the worktree,
-    // so the server's list decides. A failed read keeps the worktree.
-    if (orphanedWorktreePath !== null && environmentConfig?.shellThreadFamilies === true) {
-      const occupants = await loadWorktreeThreadIds({
-        environmentId: threadRef.environmentId,
-        input: { worktreePath: orphanedWorktreePath },
-      });
-      if (
-        occupants._tag !== "Success" ||
-        occupants.value.threadIds.some((threadId) => !removedIds.has(threadId))
-      ) {
-        orphanedWorktreePath = null;
-      }
-    }
-    if (orphanedWorktreePath === null) {
-      return parentMutationResult ?? AsyncResult.success(undefined);
-    }
-    const displayWorktreePath = formatWorktreePathForDisplay(orphanedWorktreePath);
-    const localApi = readLocalApi();
-    if (
-      localApi == null ||
-      isScratchProject(threadProject, environmentConfig?.scratchWorkspaceRoot)
-    ) {
-      return parentMutationResult ?? AsyncResult.success(undefined);
-    }
-    const sessionResult = await loadSessionState(threadRef.environmentId);
-    const worktreePermissionFailure = threadOperationFailure(threadRef);
-    if (worktreePermissionFailure) return worktreePermissionFailure;
-    const canDeleteWorktree =
-      sessionResult._tag === "Success" &&
-      sessionGrantsScope(sessionResult.value, AuthSourceControlWriteScope);
-    if (!canDeleteWorktree) {
-      return parentMutationResult ?? AsyncResult.success(undefined);
-    }
-    const environmentSettings = environmentConfig?.settings;
-    const automaticWorktreeCleanup = environmentSettings
-      ? resolveWorktreeCleanup(environmentSettings, thread.projectId).worktreeOnDelete
-      : false;
-    let shouldDeleteWorktree = automaticWorktreeCleanup;
-    if (!automaticWorktreeCleanup) {
-      const confirmationResult = await settlePromise(() =>
-        localApi.dialogs.confirm(
-          [
-            m(msg("This thread is the only one linked to this worktree:")),
-            displayWorktreePath,
-            "",
-            m(msg("Delete the worktree too?")),
-          ].join("\n"),
-          { variant: "destructive" },
-        ),
-      );
-      if (confirmationResult._tag === "Failure") {
-        return confirmationResult;
-      }
-      shouldDeleteWorktree = confirmationResult.value;
-    }
-    if (!shouldDeleteWorktree) {
-      return parentMutationResult ?? AsyncResult.success(undefined);
-    }
-    // The dialog can stay open while another thread attaches to this worktree,
-    // so prove it is still empty immediately before a force removal.
-    const lateShells = readEnvironmentThreadRefs(threadRef.environmentId).flatMap((ref) => {
-      const shell = readThreadShell(ref);
-      return shell === null ? [] : [shell];
-    });
-    const orphanedWorktreeKey = worktreePathComparisonKey(orphanedWorktreePath);
-    if (
-      lateShells.some(
-        (shell) =>
-          worktreePathComparisonKey(shell.worktreePath) === orphanedWorktreeKey &&
-          !removedIds.has(shell.id),
-      )
-    ) {
-      return parentMutationResult ?? AsyncResult.success(undefined);
-    }
-    if (environmentConfig?.shellThreadFamilies === true) {
-      const occupants = await loadWorktreeThreadIds({
-        environmentId: threadRef.environmentId,
-        input: { worktreePath: orphanedWorktreePath },
-      });
-      if (
-        occupants._tag !== "Success" ||
-        occupants.value.threadIds.some((threadId) => !removedIds.has(threadId))
-      ) {
-        return parentMutationResult ?? AsyncResult.success(undefined);
-      }
+    if (!shouldDeleteWorktree || !orphanedWorktreePath || !threadProject) {
+      return deleteResult;
     }
 
     const removeResult = readEnvironmentScope(threadRef.environmentId, AuthSourceControlWriteScope)
@@ -1209,7 +741,7 @@ export function useThreadActions() {
       );
       // Cleanup has its own toast; reporting its failure would falsely imply deletion failed.
     }
-    return parentMutationResult ?? AsyncResult.success(undefined);
+    return deleteResult;
   };
 
   const unsettleThread = async (target: ScopedThreadRef, restoreUnsettledAt?: string | null) => {
@@ -1507,14 +1039,6 @@ export function useThreadActions() {
     const localApi = readLocalApi();
     const resolved = resolveThreadTarget(target);
 
-    // Ask once, with the full family in view, instead of a simple prompt that
-    // the cascade would immediately follow with a second one.
-    const cascade = await loadForkCascade(target, "delete");
-    if (!cascade.ok) return AsyncResult.failure(Cause.fail(cascade.error));
-    if (cascade.forks.length > 0) {
-      return deleteThread(target);
-    }
-
     if (confirmThreadDelete && localApi) {
       const title = resolved?.thread.title ?? knownTitle ?? null;
       const confirmationResult = await settlePromise(() =>
@@ -1540,7 +1064,6 @@ export function useThreadActions() {
   };
 
   return {
-    loadForkCascade,
     archiveThread,
     unarchiveThread,
     deleteThread,
