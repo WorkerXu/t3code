@@ -1,0 +1,643 @@
+import { SidecarError } from "../errors.ts";
+import type { Logger } from "../shared/logger.ts";
+import type { DingTalkDwsClient } from "./dws/client.ts";
+import type { DingTalkDwsInstaller } from "./dws/install.ts";
+import { DingTalkLiveStore } from "./liveStore.ts";
+import { parseMessageBody, previewOfMessage } from "./parse.ts";
+import type {
+  DingTalkAuthStatus,
+  DingTalkConversation,
+  DingTalkDispatchMark,
+  DingTalkDwsStatus,
+  DingTalkMessage,
+  DwsEventRecord,
+} from "./types.ts";
+import { DINGTALK_LIVE_MAX_BYTES } from "./types.ts";
+
+const UNREAD_LIMIT = 50;
+const UNREAD_WINDOW_MS = 48 * 60 * 60_000;
+const SEARCH_WINDOW_DAYS = 30;
+const SEARCH_CACHE_MS = 60_000;
+const SEARCH_CACHE_BYTES = 512 * 1024;
+const SEARCH_JOB_LIMIT = 8;
+const MAX_SEARCH_CONVERSATIONS = 20;
+
+interface MessageState {
+  loading: boolean;
+  error: string | null;
+}
+
+export interface DingTalkSearchResult {
+  available: boolean;
+  conversations: DingTalkConversation[];
+  contacts: { name: string; conversationId: string }[];
+  groups: DingTalkConversation[];
+  messages: (DingTalkMessage & { conversationTitle?: string })[];
+  errorCode: string | null;
+  pending: false;
+}
+
+interface SearchJob {
+  startedAt: number;
+  result?: DingTalkSearchResult;
+  bytes: number;
+}
+
+function previewOf(row: DingTalkMessage): string {
+  return previewOfMessage(row);
+}
+
+async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  run: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      results[index] = await run(items[index] as T);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+export class DingTalkService {
+  readonly #logger: Logger;
+  readonly #client: DingTalkDwsClient;
+  readonly #installer: DingTalkDwsInstaller;
+  readonly #now: () => number;
+  readonly #live = new DingTalkLiveStore({
+    maxBytes: DINGTALK_LIVE_MAX_BYTES - SEARCH_CACHE_BYTES,
+  });
+  readonly #active = new Set<string>();
+  readonly #messageStates = new Map<string, MessageState>();
+  readonly #inflight = new Map<string, Promise<unknown>>();
+  readonly #searches = new Map<string, SearchJob>();
+  readonly #seenEvents = new Set<string>();
+  readonly #prefetchQueue: string[] = [];
+  readonly #prefetchQueued = new Set<string>();
+  #prefetchActive = 0;
+  #listState: MessageState = { loading: false, error: null };
+  #lastAuth: DingTalkAuthStatus | null = null;
+  #eventsStarted = false;
+  #disposed = false;
+
+  constructor(options: {
+    readonly logger: Logger;
+    readonly client: DingTalkDwsClient;
+    readonly installer: DingTalkDwsInstaller;
+    readonly now?: () => number;
+  }) {
+    this.#logger = options.logger;
+    this.#client = options.client;
+    this.#installer = options.installer;
+    this.#now = options.now ?? Date.now;
+  }
+
+  async status(refreshAuth = false): Promise<{
+    dws: DingTalkDwsStatus;
+    auth: DingTalkAuthStatus;
+    login: ReturnType<DingTalkDwsClient["loginState"]>;
+    events: { running: boolean; pid: number | null; restarts: number };
+    live: ReturnType<DingTalkLiveStore["stats"]>;
+    list: { cachedAt: number | null; loading: boolean; error: string | null };
+  }> {
+    const dws = await this.#installer.status();
+    let auth = await this.#client.authStatus(refreshAuth);
+    if (dws.installed && auth.errorCode === "not_installed") {
+      auth = await this.#client.authStatus(true);
+    }
+    this.#lastAuth = auth;
+    if (auth.installed && !auth.authenticated) this.#live.clear();
+    if (auth.authenticated) void this.#startEventsQuietly();
+    return {
+      dws,
+      auth,
+      login: this.#client.loginState(),
+      events: this.#client.eventsStatus(),
+      live: this.#live.stats(),
+      list: { cachedAt: this.#live.listAt(), ...this.#listState },
+    };
+  }
+
+  async startEvents(): Promise<void> {
+    if (this.#disposed || this.#eventsStarted) return;
+    const auth = await this.#client.authStatus();
+    if (this.#disposed || this.#eventsStarted || !auth.authenticated) return;
+    this.#eventsStarted = true;
+    const started = await this.#client.startEvents((event) => this.#onEvent(event));
+    if (!started) this.#eventsStarted = false;
+  }
+
+  async restartEvents(): Promise<void> {
+    this.#eventsStarted = false;
+    await this.#client.stopEvents();
+    await this.startEvents();
+  }
+
+  async conversations(): Promise<{
+    available: boolean;
+    conversations: DingTalkConversation[];
+    cachedAt: number | null;
+    refreshing: boolean;
+    pending: boolean;
+    errorCode: string | null;
+  }> {
+    void this.#startEventsQuietly();
+    if (this.#live.hasList()) {
+      void this.#reconcileConversations();
+      return {
+        available: true,
+        conversations: this.#cachedConversations(),
+        cachedAt: this.#live.listAt(),
+        refreshing: true,
+        pending: false,
+        errorCode: null,
+      };
+    }
+    void this.#reconcileConversations();
+    return {
+      available: true,
+      conversations: [],
+      cachedAt: null,
+      refreshing: true,
+      pending: this.#listState.loading,
+      errorCode: this.#listState.error,
+    };
+  }
+
+  async messages(input: {
+    conversationId: string;
+    limit?: number | undefined;
+    before?: number | undefined;
+    includeConversation?: boolean | undefined;
+  }): Promise<{
+    available: boolean;
+    conversation: DingTalkConversation | null;
+    messages: DingTalkMessage[];
+    hasMore: boolean;
+    nextCursor: number | null;
+    cachedAt: number | null;
+    refreshing: boolean;
+    pending: boolean;
+    errorCode: string | null;
+  }> {
+    const conversationId = input.conversationId;
+    const limit = Math.max(1, Math.min(input.limit ?? 40, 100));
+    void this.#startEventsQuietly();
+    if (input.before === undefined) {
+      const snapshot = this.#live.messages(conversationId, limit, this.#now());
+      if (snapshot) {
+        void this.#reconcileMessages(conversationId, 50);
+        return {
+          available: true,
+          conversation: input.includeConversation === false ? null : this.#live.row(conversationId),
+          messages: snapshot.messages,
+          hasMore: snapshot.hasMore,
+          nextCursor: snapshot.nextCursor,
+          cachedAt: snapshot.cachedAt,
+          refreshing: true,
+          pending: false,
+          errorCode: null,
+        };
+      }
+      const state = this.#messageStates.get(conversationId);
+      void this.#reconcileMessages(conversationId, 50);
+      return {
+        available: true,
+        conversation: input.includeConversation === false ? null : this.#live.row(conversationId),
+        messages: [],
+        hasMore: false,
+        nextCursor: null,
+        cachedAt: null,
+        refreshing: true,
+        pending: state?.loading !== false,
+        errorCode: state?.error ?? null,
+      };
+    }
+    const page = await this.#client.messages({
+      conversationId,
+      limit,
+      before: input.before,
+      direction: "older",
+    });
+    return {
+      available: page.errorCode === null,
+      conversation:
+        input.includeConversation === false
+          ? null
+          : (this.#live.row(conversationId) ??
+            (await this.#client.conversationInfo(conversationId).catch(() => null))),
+      messages: page.messages,
+      hasMore: page.hasMore,
+      nextCursor: page.nextCursor,
+      cachedAt: page.errorCode === null ? this.#now() : null,
+      refreshing: false,
+      pending: false,
+      errorCode: page.errorCode,
+    };
+  }
+
+  async message(conversationId: string, messageId: string): Promise<DingTalkMessage | null> {
+    const stored = this.#live.message(conversationId, messageId);
+    if (stored) return stored;
+    const page = await this.#client.messages({ conversationId, limit: 50 }).catch(() => null);
+    const found = page?.messages.find((message) => message.messageId === messageId);
+    if (found) {
+      if (page?.errorCode === null) this.#storeMessages(conversationId, page);
+      return found;
+    }
+    const scrollback = await this.#client
+      .messages({ conversationId, limit: 100, pageAll: true, maxItems: 300 })
+      .catch(() => null);
+    return scrollback?.messages.find((message) => message.messageId === messageId) ?? null;
+  }
+
+  async conversation(conversationId: string): Promise<DingTalkConversation | null> {
+    const stored = this.#live.row(conversationId);
+    if (stored) return stored;
+    return await this.#client.conversationInfo(conversationId).catch(() => null);
+  }
+
+  async markViewed(
+    conversationId: string,
+    lastMessageAt: number,
+    active: boolean,
+  ): Promise<Record<string, never>> {
+    this.#live.markViewed(conversationId, lastMessageAt, this.#now());
+    if (active) {
+      this.#active.add(conversationId);
+      if (this.#active.size > UNREAD_LIMIT) {
+        const oldest = this.#active.values().next().value;
+        if (oldest !== undefined) this.#active.delete(oldest);
+      }
+    } else {
+      this.#active.delete(conversationId);
+    }
+    return {};
+  }
+
+  async search(
+    query: string,
+  ): Promise<{ pending: true; startedAt: number } | (DingTalkSearchResult & { pending: false })> {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      return {
+        available: true,
+        conversations: [],
+        contacts: [],
+        groups: [],
+        messages: [],
+        errorCode: null,
+        pending: false,
+      };
+    }
+    const now = this.#now();
+    for (const [key, job] of this.#searches) {
+      if (job.result && now - job.startedAt >= SEARCH_CACHE_MS) this.#searches.delete(key);
+    }
+    const existing = this.#searches.get(trimmed);
+    if (existing) {
+      this.#searches.delete(trimmed);
+      this.#searches.set(trimmed, existing);
+      return existing.result ?? { pending: true, startedAt: existing.startedAt };
+    }
+    const failed = (errorCode: string): DingTalkSearchResult => ({
+      available: false,
+      conversations: [],
+      contacts: [],
+      groups: [],
+      messages: [],
+      errorCode,
+      pending: false,
+    });
+    if (this.#searches.size >= SEARCH_JOB_LIMIT) {
+      const oldest = [...this.#searches].find(([, job]) => job.result);
+      if (!oldest) return failed("search_busy");
+      this.#searches.delete(oldest[0]);
+    }
+    const job: SearchJob = { startedAt: now, bytes: 0 };
+    this.#searches.set(trimmed, job);
+    const finish = (result: DingTalkSearchResult): void => {
+      if (this.#searches.get(trimmed) !== job) return;
+      const bytes = Buffer.byteLength(JSON.stringify(result));
+      job.result = bytes <= SEARCH_CACHE_BYTES ? result : failed("search_result_too_large");
+      job.bytes =
+        bytes <= SEARCH_CACHE_BYTES ? bytes : Buffer.byteLength(JSON.stringify(job.result));
+      let total = [...this.#searches.values()].reduce((sum, entry) => sum + entry.bytes, 0);
+      for (const [key, entry] of this.#searches) {
+        if (total <= SEARCH_CACHE_BYTES) break;
+        if (entry === job || !entry.result) continue;
+        total -= entry.bytes;
+        this.#searches.delete(key);
+      }
+    };
+    void this.#runSearch(trimmed).then(finish, (error: unknown) =>
+      finish(failed(error instanceof SidecarError ? error.code : "search_failed")),
+    );
+    return { pending: true, startedAt: job.startedAt };
+  }
+
+  async #runSearch(query: string): Promise<DingTalkSearchResult> {
+    const [list, groups, people, messages] = await Promise.all([
+      this.conversations().catch(() => null),
+      this.#client
+        .searchGroups(query)
+        .catch(() => ({ conversations: [], errorCode: "cli_failed" })),
+      this.#client.searchPeople(query).catch(() => ({ people: [], errorCode: "cli_failed" })),
+      this.#client.searchMessages({ query, days: SEARCH_WINDOW_DAYS, limit: 30 }).catch(() => ({
+        messages: [],
+        errorCode: "cli_failed",
+      })),
+    ]);
+    const needle = query.toLocaleLowerCase();
+    const local = (list?.conversations ?? []).filter(
+      (row) =>
+        row.title.toLocaleLowerCase().includes(needle) ||
+        (row.preview ?? "").toLocaleLowerCase().includes(needle),
+    );
+    const personConversations = await mapLimit(people.people.slice(0, 6), 3, async (person) => {
+      const info = await this.#client.conversationInfoForUser(person.openDingTalkId);
+      return info
+        ? {
+            ...info,
+            title: info.title || person.name,
+            singleChat: true,
+            memberCount: info.memberCount ?? 2,
+          }
+        : null;
+    });
+    const messageConversationIds = [
+      ...new Set(messages.messages.map(({ conversationId }) => conversationId)),
+    ];
+    const messageConversations = await mapLimit(
+      messageConversationIds.slice(0, 8),
+      3,
+      (conversationId) => this.#client.conversationInfo(conversationId),
+    );
+    const conversations: DingTalkConversation[] = [];
+    const seen = new Set<string>();
+    const push = (row: DingTalkConversation | null): void => {
+      if (
+        !row ||
+        seen.has(row.conversationId) ||
+        conversations.length >= MAX_SEARCH_CONVERSATIONS
+      ) {
+        return;
+      }
+      seen.add(row.conversationId);
+      conversations.push(row);
+    };
+    for (const row of local.filter((row) => row.singleChat)) push(row);
+    for (const row of personConversations) push(row);
+    for (const row of local.filter((row) => !row.singleChat)) push(row);
+    for (const row of groups.conversations) push(row);
+    for (const row of messageConversations) push(row);
+    const titles = new Map(conversations.map((row) => [row.conversationId, row.title]));
+    return {
+      available:
+        local.length > 0 ||
+        groups.errorCode === null ||
+        people.errorCode === null ||
+        messages.errorCode === null,
+      conversations,
+      contacts: people.people.slice(0, 20).map((person, index) => ({
+        name: person.name,
+        conversationId: personConversations[index]?.conversationId ?? "",
+      })),
+      groups: groups.conversations.slice(0, 20),
+      messages: messages.messages.slice(0, 50).map((message) => {
+        const title = titles.get(message.conversationId);
+        return {
+          ...message,
+          ...(title ? { conversationTitle: title } : {}),
+        };
+      }),
+      errorCode: groups.errorCode ?? people.errorCode ?? messages.errorCode,
+      pending: false,
+    };
+  }
+
+  async members(conversationId: string): Promise<{
+    available: boolean;
+    members: { openDingTalkId: string; name: string }[];
+    errorCode: string | null;
+  }> {
+    const cached = this.#live.members(conversationId, this.#now());
+    if (cached) {
+      return { available: true, members: cached.members, errorCode: null };
+    }
+    const live = await this.#client.members(conversationId);
+    if (live.errorCode === null) {
+      this.#live.applyMembers(conversationId, live.members, this.#now());
+    }
+    return {
+      available: live.errorCode === null,
+      members: live.members,
+      errorCode: live.errorCode,
+    };
+  }
+
+  prefetch(conversationIds: readonly string[]): { started: number } {
+    let started = 0;
+    for (const conversationId of [...new Set(conversationIds)].slice(0, 20)) {
+      if (
+        !conversationId ||
+        this.#prefetchQueued.has(conversationId) ||
+        this.#inflight.has(`live:messages:${conversationId}`)
+      ) {
+        continue;
+      }
+      this.#prefetchQueued.add(conversationId);
+      this.#prefetchQueue.push(conversationId);
+      started += 1;
+    }
+    this.#drainPrefetch();
+    return { started };
+  }
+
+  #drainPrefetch(): void {
+    while (!this.#disposed && this.#prefetchActive < 2 && this.#prefetchQueue.length > 0) {
+      const conversationId = this.#prefetchQueue.shift();
+      if (!conversationId) break;
+      this.#prefetchActive += 1;
+      void this.#reconcileMessages(conversationId, 20).finally(() => {
+        this.#prefetchActive -= 1;
+        this.#prefetchQueued.delete(conversationId);
+        this.#drainPrefetch();
+      });
+    }
+  }
+
+  recordDispatch(message: DingTalkMessage, mark: DingTalkDispatchMark): void {
+    if (this.#disposed) return;
+    this.#live.recordDispatch(message, mark, this.#now());
+  }
+
+  async dispose(): Promise<void> {
+    this.#disposed = true;
+    this.#live.clear();
+    this.#searches.clear();
+    await this.#client.stopEvents();
+  }
+
+  async #startEventsQuietly(): Promise<void> {
+    try {
+      await this.startEvents();
+    } catch (error) {
+      await this.#logger.warn("dingtalk_events_start_failed", {
+        error: error instanceof Error ? error.message : "unknown",
+      });
+    }
+  }
+
+  #cachedConversations(): DingTalkConversation[] {
+    const cutoff = this.#now() - UNREAD_WINDOW_MS;
+    const rows: DingTalkConversation[] = [];
+    for (const row of this.#live.rows()) {
+      const active = this.#active.has(row.conversationId);
+      const lastMessageAt = row.lastMessageAt ?? 0;
+      const viewedAt = this.#live.viewedAt(row.conversationId);
+      if (lastMessageAt < cutoff) continue;
+      if (!active && !(row.unreadCount > 0 && lastMessageAt > viewedAt)) continue;
+      rows.push({
+        ...row,
+        atMe: row.atMe === true && !active && lastMessageAt > viewedAt,
+        ...(active ? { unreadCount: 0 } : {}),
+      });
+      if (rows.length >= UNREAD_LIMIT) break;
+    }
+    return rows;
+  }
+
+  #reconcileConversations(): Promise<void> {
+    return this.#dedupe("live:unread", async () => {
+      this.#listState = { loading: true, error: null };
+      const eventMark = this.#live.eventMark();
+      const unread = await this.#client
+        .unreadConversations(UNREAD_LIMIT)
+        .catch(() => ({ conversations: [], errorCode: "dws_failed" }));
+      if (unread.errorCode !== null) {
+        this.#noteLiveError(unread.errorCode);
+        this.#listState = { loading: false, error: unread.errorCode };
+        return;
+      }
+      this.#live.applyConversations(unread.conversations, {
+        now: this.#now(),
+        keep: [...this.#active],
+        eventsAfter: eventMark,
+      });
+      this.#listState = { loading: false, error: null };
+    }).catch(() => {
+      this.#listState = { loading: false, error: "dws_failed" };
+    });
+  }
+
+  #reconcileMessages(conversationId: string, limit: number): Promise<void> {
+    return this.#dedupe(`live:messages:${conversationId}`, async () => {
+      this.#messageStates.delete(conversationId);
+      if (this.#messageStates.size >= UNREAD_LIMIT * 4) {
+        const oldest = this.#messageStates.keys().next().value;
+        if (oldest !== undefined) this.#messageStates.delete(oldest);
+      }
+      this.#messageStates.set(conversationId, { loading: true, error: null });
+      const existing = this.#live.row(conversationId);
+      const [page, info] = await Promise.all([
+        this.#client.messages({ conversationId, limit }).catch(() => null),
+        existing && existing.memberCount !== undefined && existing.groupType !== undefined
+          ? Promise.resolve(null)
+          : this.#client.conversationInfo(conversationId).catch(() => null),
+      ]);
+      if (!page || page.errorCode !== null) {
+        const errorCode = page?.errorCode ?? "dws_failed";
+        this.#noteLiveError(errorCode);
+        this.#messageStates.set(conversationId, { loading: false, error: errorCode });
+        return;
+      }
+      if (info) this.#live.applyDetails([info]);
+      this.#storeMessages(conversationId, page);
+      this.#messageStates.set(conversationId, { loading: false, error: null });
+    }).catch(() => {
+      this.#messageStates.set(conversationId, { loading: false, error: "dws_failed" });
+    });
+  }
+
+  #storeMessages(
+    conversationId: string,
+    page: Awaited<ReturnType<DingTalkDwsClient["messages"]>>,
+  ): boolean {
+    const newest = page.messages[0];
+    return this.#live.applyMessages({
+      conversationId,
+      messages: page.messages,
+      hasMore: page.hasMore,
+      nextCursor: page.nextCursor,
+      preview: newest ? previewOf(newest) : null,
+      now: this.#now(),
+    });
+  }
+
+  #noteLiveError(errorCode: string | null): void {
+    if (!errorCode) return;
+    if (/not[_ -]?logged|unauthenticated|unauthorized|login[_ -]?required|auth/iu.test(errorCode)) {
+      this.#live.clear();
+    }
+  }
+
+  #onEvent(record: DwsEventRecord): void {
+    if (this.#disposed) return;
+    const key = JSON.stringify([record.conversationId, record.messageId]);
+    if (this.#seenEvents.has(key)) return;
+    this.#seenEvents.add(key);
+    if (this.#seenEvents.size > 4_000) {
+      const oldest = this.#seenEvents.values().next().value;
+      if (oldest !== undefined) this.#seenEvents.delete(oldest);
+    }
+    const selfName = this.#lastAuth?.userName?.trim();
+    const atMe =
+      record.atMe ||
+      (record.kind === "group" &&
+        Boolean(selfName) &&
+        new RegExp(
+          `@${selfName?.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?=[\\s（(：:,，。！？!?]|$)`,
+          "u",
+        ).test(record.text));
+    const body = parseMessageBody(record.text);
+    const message: DingTalkMessage = {
+      messageId: record.messageId,
+      conversationId: record.conversationId,
+      senderName: record.senderName || "未知成员",
+      ...(record.senderId ? { senderId: record.senderId } : {}),
+      createdAt: record.createdAt > 0 ? record.createdAt : this.#now(),
+      text: body.text,
+      unsupported: body.text.length === 0,
+      mine: record.mine === true,
+      ...(record.bot ? { bot: true } : {}),
+      ...(body.cardTitle ? { cardTitle: body.cardTitle } : {}),
+      ...(body.format === "markdown" ? { format: "markdown" as const } : {}),
+    };
+    this.#live.applyEvent({
+      message,
+      preview: previewOf(message),
+      title: record.conversationTitle ?? (record.kind === "direct" ? record.senderName : ""),
+      singleChat: record.kind === "direct",
+      atMe,
+      now: this.#now(),
+    });
+  }
+
+  #dedupe<T>(key: string, run: () => Promise<T>): Promise<T> {
+    const active = this.#inflight.get(key) as Promise<T> | undefined;
+    if (active) return active;
+    const promise = run().finally(() => {
+      if (this.#inflight.get(key) === promise) this.#inflight.delete(key);
+    });
+    this.#inflight.set(key, promise);
+    return promise;
+  }
+}

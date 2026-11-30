@@ -1,8 +1,24 @@
+import path from "node:path";
+
 import { LocalEnvironmentResolver, SessionAuthenticator } from "./auth.ts";
 import { readConfig } from "./config.ts";
+import { DingTalkAgentCatalog, DingTalkAgentSettingsStore } from "./dingtalk/agents.ts";
+import { DingTalkDispatcher } from "./dingtalk/dispatch.ts";
+import { DingTalkDwsClient } from "./dingtalk/dws/client.ts";
+import { DingTalkDwsInstaller } from "./dingtalk/dws/install.ts";
+import { DingTalkMentionService } from "./dingtalk/mentions.ts";
+import { DingTalkService } from "./dingtalk/service.ts";
+import type { DingTalkSettingsView } from "./dingtalk/types.ts";
+import { JarvisMentionService } from "./jarvis/mentions.ts";
+import { JarvisPickerStore } from "./jarvis/pickerStore.ts";
+import { JarvisService } from "./jarvis/service.ts";
 import { MagpieClient, SerialQueue, readMagpieWebKey } from "./magpie.ts";
 import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
 import { createServer } from "./server.ts";
+import { Logger } from "./shared/logger.ts";
+import { ModelService } from "./shared/modelService.ts";
+import { SecretStore } from "./shared/secrets.ts";
+import { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
 import { Installer } from "./skills/installer.ts";
 import { SkillsShService } from "./skills/skills-sh.ts";
 import { ReadOnlyRelationWorker, serveReadOnlyWorker } from "./state/readOnlyWorker.ts";
@@ -100,6 +116,76 @@ const installer = new Installer({
   resolveTarget: resolveTargets,
 });
 const threadLaunchRelations = new ReadOnlyRelationWorker(config.t3DatabasePath);
+const logger = new Logger(config.workbenchDataDir);
+const secrets = new SecretStore(config.workbenchDataDir);
+const settingsStore = new WorkbenchSettingsStore(config.workbenchDataDir);
+const modelService = new ModelService({
+  secrets,
+  logger,
+  getSettings: () => settingsStore.read(),
+  ...(config.geminiTestOrigin ? { getTestOrigin: async () => config.geminiTestOrigin } : {}),
+});
+const jarvisService = new JarvisService({
+  dataDir: config.workbenchDataDir,
+  logger,
+  modelService,
+  getSettings: () => settingsStore.read(),
+});
+const jarvisMentions = new JarvisMentionService({
+  cli: jarvisService.cli,
+  service: jarvisService,
+});
+const jarvisPickerStore = new JarvisPickerStore(config.workbenchDataDir);
+
+const readDingTalkSettings = async (): Promise<DingTalkSettingsView> => {
+  const s = await settingsStore.read();
+  return {
+    dwsVersion: s.dingtalkDwsVersion,
+    dwsDownloadUrl: s.dingtalkDwsDownloadUrl,
+    dwsSha256: s.dingtalkDwsSha256,
+    dwsChecksumsUrl: s.dingtalkDwsChecksumsUrl,
+    dwsExecutable: s.dingtalkDwsExecutable,
+    home: s.dingtalkHome ?? config.homeDir,
+    codexHome: s.dingtalkCodexHome ?? process.env.CODEX_HOME ?? path.join(config.homeDir, ".codex"),
+  };
+};
+const dingtalkInstaller = new DingTalkDwsInstaller({
+  dataDir: config.workbenchDataDir,
+  logger,
+  getSettings: readDingTalkSettings,
+});
+const dingtalkClient = new DingTalkDwsClient({
+  dataDir: config.workbenchDataDir,
+  logger,
+  getSettings: readDingTalkSettings,
+  installer: dingtalkInstaller,
+});
+const dingtalkService = new DingTalkService({
+  logger,
+  client: dingtalkClient,
+  installer: dingtalkInstaller,
+});
+const dingtalkAgentSettings = new DingTalkAgentSettingsStore(config.workbenchDataDir);
+const dingtalkAgentCatalog = new DingTalkAgentCatalog({
+  getSettings: readDingTalkSettings,
+  magpie,
+  logger,
+});
+const dingtalkDispatcher = new DingTalkDispatcher({
+  service: dingtalkService,
+  settings: dingtalkAgentSettings,
+  agents: dingtalkAgentCatalog,
+  model: modelService,
+  client: dingtalkClient,
+  progressReader: threadLaunchRelations,
+  logger,
+  getWebPublicUrl: async () => (await settingsStore.read()).webPublicUrl,
+});
+const dingtalkMentions = new DingTalkMentionService({
+  service: dingtalkService,
+  client: dingtalkClient,
+  getDwsCommand: async () => (await dingtalkClient.executable()) ?? "dws",
+});
 
 const server = createServer({
   config,
@@ -109,6 +195,22 @@ const server = createServer({
   localEnvironment,
   resolveTargets,
   threadLaunchRelations,
+  settingsStore,
+  modelService,
+  jarvis: {
+    service: jarvisService,
+    mentions: jarvisMentions,
+    pickerStore: jarvisPickerStore,
+  },
+  dingtalk: {
+    installer: dingtalkInstaller,
+    client: dingtalkClient,
+    service: dingtalkService,
+    agentSettings: dingtalkAgentSettings,
+    agentCatalog: dingtalkAgentCatalog,
+    dispatcher: dingtalkDispatcher,
+    mentions: dingtalkMentions,
+  },
 });
 
 server.listen(config.port, config.host, () => {
@@ -119,8 +221,17 @@ server.listen(config.port, config.host, () => {
 
 const shutdown = (signal: NodeJS.Signals) => {
   process.stdout.write(`workbench-sidecar stopping (${signal})\n`);
+  jarvisMentions.dispose();
+  jarvisService.dispose();
+  dingtalkMentions.dispose();
+  dingtalkDispatcher.dispose();
   server.close(async () => {
-    await threadLaunchRelations.close();
+    await Promise.all([
+      dingtalkService.dispose(),
+      dingtalkClient.dispose(),
+      threadLaunchRelations.close(),
+      logger.close(),
+    ]);
     process.exit(0);
   });
   setTimeout(() => process.exit(1), 5000).unref();

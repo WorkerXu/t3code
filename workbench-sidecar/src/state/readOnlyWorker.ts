@@ -6,20 +6,48 @@ import {
   type ThreadLaunchRelationReader,
   type ThreadLaunchRelationsResult,
 } from "./ThreadLaunchRelations.ts";
+import {
+  ThreadProgressReader,
+  type ThreadProgressReaderLike,
+  type ThreadProgressSnapshot,
+} from "./ThreadProgressReader.ts";
 
-type Request = Parameters<ThreadLaunchRelationReader["listForThread"]>[0] & { id: number };
-type Reply = { id: number } & ({ result: ThreadLaunchRelationsResult } | { error: string });
+type LaunchRequest = Parameters<ThreadLaunchRelationReader["listForThread"]>[0] & {
+  id: number;
+  kind?: "thread_launches";
+};
+type ProgressRequest = {
+  id: number;
+  kind: "thread_progress";
+  threadId: string;
+  runId?: string | null;
+};
+type Request = LaunchRequest | ProgressRequest;
+type Reply =
+  | { id: number; result: ThreadLaunchRelationsResult | ThreadProgressSnapshot }
+  | { id: number; error: string };
 
 function unavailable(code = "state_unavailable") {
   return new SidecarError(code, "The local thread relationship index is unavailable.", 503);
 }
 
 export function serveReadOnlyWorker(databasePath: string) {
-  const reader = new ThreadLaunchRelations({ databasePath });
+  const relationsReader = new ThreadLaunchRelations({ databasePath });
+  const progressReader = new ThreadProgressReader(databasePath);
   process.on("message", async (request: Request) => {
     let reply: Reply;
     try {
-      reply = { id: request.id, result: await reader.listForThread(request) };
+      if (request.kind === "thread_progress") {
+        reply = {
+          id: request.id,
+          result: await progressReader.readThreadProgress({
+            threadId: request.threadId,
+            runId: request.runId ?? null,
+          }),
+        };
+      } else {
+        reply = { id: request.id, result: await relationsReader.listForThread(request) };
+      }
     } catch (error) {
       reply = {
         id: request.id,
@@ -30,17 +58,19 @@ export function serveReadOnlyWorker(databasePath: string) {
   });
   return new Promise<void>((resolve) =>
     process.once("disconnect", () => {
-      reader.close();
+      relationsReader.close();
       resolve();
     }),
   );
 }
 
-export class ReadOnlyRelationWorker implements ThreadLaunchRelationReader {
+export class ReadOnlyRelationWorker
+  implements ThreadLaunchRelationReader, ThreadProgressReaderLike
+{
   readonly #databasePath: string;
   readonly #pending = new Map<
     number,
-    { resolve: (result: ThreadLaunchRelationsResult) => void; reject: (error: Error) => void }
+    { resolve: (result: unknown) => void; reject: (error: Error) => void }
   >();
   #child: ChildProcess | null = null;
   #nextId = 0;
@@ -50,13 +80,30 @@ export class ReadOnlyRelationWorker implements ThreadLaunchRelationReader {
     this.#databasePath = databasePath;
   }
 
-  async listForThread(input: Omit<Request, "id">): Promise<ThreadLaunchRelationsResult> {
-    if (this.#closed) throw unavailable();
+  async listForThread(
+    input: Parameters<ThreadLaunchRelationReader["listForThread"]>[0],
+  ): Promise<ThreadLaunchRelationsResult> {
+    return (await this.#call({ ...input, kind: "thread_launches" })) as ThreadLaunchRelationsResult;
+  }
+
+  async readThreadProgress(input: {
+    readonly threadId: string;
+    readonly runId?: string | null;
+  }): Promise<ThreadProgressSnapshot> {
+    return (await this.#call({
+      kind: "thread_progress",
+      threadId: input.threadId,
+      runId: input.runId ?? null,
+    })) as ThreadProgressSnapshot;
+  }
+
+  #call(payload: Omit<LaunchRequest, "id"> | Omit<ProgressRequest, "id">): Promise<unknown> {
+    if (this.#closed) return Promise.reject(unavailable());
     const child = this.#child ?? this.#start();
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
       this.#pending.set(id, { resolve, reject });
-      child.send({ ...input, id }, (error) => {
+      child.send({ ...payload, id }, (error) => {
         if (error && this.#pending.delete(id)) reject(unavailable());
       });
     });

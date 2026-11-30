@@ -38,6 +38,7 @@ function makeConfig(overrides: Partial<SidecarConfig>): SidecarConfig {
     t3ServerOrigin: "http://127.0.0.1:5733",
     t3StateDir: "/nonexistent",
     t3DatabasePath: "/nonexistent/statev2.sqlite",
+    workbenchDataDir: "/nonexistent-workbench",
     homeDir: "/home/tester",
     magpieBaseUrl: "http://127.0.0.1:3881",
     magpieWebKey: null,
@@ -46,6 +47,7 @@ function makeConfig(overrides: Partial<SidecarConfig>): SidecarConfig {
     allowedOrigins: [],
     trustedProxyProto: false,
     githubToken: null,
+    geminiTestOrigin: null,
     fetchTimeoutMs: 5000,
     ...overrides,
   };

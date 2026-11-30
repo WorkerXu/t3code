@@ -7,6 +7,13 @@ import type { Installer, InstallResolution, TargetMode } from "./skills/installe
 import type { SkillsShService } from "./skills/skills-sh.ts";
 import { requireCommitSha } from "./skills/skills-sh.ts";
 import { describeTargets, type TargetDescription } from "./skills/targets.ts";
+import type { DingTalkRouteDeps } from "./dingtalk/routes.ts";
+import { handleDingTalkRoute } from "./dingtalk/routes.ts";
+import type { JarvisRouteDeps } from "./jarvis/routes.ts";
+import { handleJarvisRoute } from "./jarvis/routes.ts";
+import { MentionExpandController, handleMentionRoute } from "./shared/mentionRoutes.ts";
+import type { ModelService } from "./shared/modelService.ts";
+import type { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
 import type { ThreadLaunchRelationReader } from "./state/ThreadLaunchRelations.ts";
 import { isRecord, readCookieHeader, readJsonBody, readString, sendJson } from "./util.ts";
 
@@ -17,6 +24,10 @@ export interface ServerDependencies {
   readonly auth: SessionAuthenticator;
   readonly localEnvironment: LocalEnvironmentResolver;
   readonly threadLaunchRelations: ThreadLaunchRelationReader;
+  readonly settingsStore?: WorkbenchSettingsStore;
+  readonly modelService?: ModelService;
+  readonly jarvis?: JarvisRouteDeps;
+  readonly dingtalk?: DingTalkRouteDeps;
   /** Shared with the installer so both see the same live Magpie state. */
   readonly resolveTargets?: (
     environmentId: string,
@@ -29,6 +40,11 @@ export interface ServerDependencies {
 
 const HEALTH_PATH = "/api/workbench/health";
 const THREAD_LAUNCHES_PATH = "/api/workbench/thread-launches";
+const SETTINGS_PATH = "/api/workbench/settings";
+const MODEL_SERVICE_PREFIX = "/api/workbench/model-service/";
+const JARVIS_PREFIX = "/api/workbench/jarvis/";
+const DINGTALK_PREFIX = "/api/workbench/dingtalk/";
+const MENTIONS_PREFIX = "/api/workbench/mentions/";
 const SKILLS_PREFIX = "/api/workbench/skills/";
 const SAFE_DETAIL_KEYS: ReadonlySet<string> = new Set([
   "conflict",
@@ -270,6 +286,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
   const now = dependencies.now ?? Date.now;
   const startedAt = dependencies.startedAt ?? now();
   const pid = dependencies.pid ?? process.pid;
+  const mentionController = new MentionExpandController();
 
   const targetsFor = async (environmentId: string, instanceId: string) => {
     const localEnvironmentId = await localEnvironment.get();
@@ -323,22 +340,27 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       return;
     }
 
-    if (pathname === THREAD_LAUNCHES_PATH) {
-      if (request.method !== "GET") {
-        throw new SidecarError("method_not_allowed", "Use GET for thread launches.", 405);
-      }
+    const requireSessionScope = async (scope: "orchestration:read" | "orchestration:operate") => {
       const origin = requireSameOrigin(request, config);
       const cookie = readCookieHeader(request);
       if (cookie === null) throw unauthorized();
       const session = await auth.readSessionAccess(cookie, { origin });
       if (!session?.authenticated) throw unauthorized();
-      if (session.permissions !== null && !session.permissions.has("orchestration:read")) {
+      if (session.permissions !== null && !session.permissions.has(scope)) {
         throw new SidecarError(
           "forbidden",
-          "This session cannot read local thread relationships.",
+          `This session lacks the required ${scope} permission.`,
           403,
         );
       }
+      return origin;
+    };
+
+    if (pathname === THREAD_LAUNCHES_PATH) {
+      if (request.method !== "GET") {
+        throw new SidecarError("method_not_allowed", "Use GET for thread launches.", 405);
+      }
+      await requireSessionScope("orchestration:read");
       const environmentId = requireQueryString(url, "environmentId");
       const threadId = requireQueryString(url, "threadId");
       const localEnvironmentId = await localEnvironment.get();
@@ -347,6 +369,175 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         response,
         200,
         await threadLaunchRelations.listForThread({ threadId, localEnvironmentId }),
+      );
+      return;
+    }
+
+    if (pathname === SETTINGS_PATH) {
+      if (!dependencies.settingsStore) {
+        throw new SidecarError(
+          "service_unavailable",
+          "Workbench settings are not configured.",
+          503,
+        );
+      }
+      if (request.method === "GET") {
+        await requireSessionScope("orchestration:read");
+        const environmentId = requireQueryString(url, "environmentId");
+        requireLocalEnvironment(environmentId, await localEnvironment.get());
+        sendJson(response, 200, { settings: await dependencies.settingsStore.read() });
+        return;
+      }
+      if (request.method === "PUT") {
+        await requireSessionScope("orchestration:operate");
+        requireJsonContentType(request);
+        const body = await readJsonBody(request);
+        const environmentId = requireString(body, "environmentId");
+        requireLocalEnvironment(environmentId, await localEnvironment.get());
+        if (!isRecord(body.settings)) {
+          throw new SidecarError("invalid_request", '"settings" must be a JSON object.', 400);
+        }
+        sendJson(response, 200, {
+          settings: await dependencies.settingsStore.update(body.settings),
+        });
+        return;
+      }
+      throw new SidecarError("method_not_allowed", "Use GET or PUT for workbench settings.", 405);
+    }
+
+    if (pathname.startsWith(MODEL_SERVICE_PREFIX)) {
+      if (!dependencies.modelService) {
+        throw new SidecarError("service_unavailable", "Model service is not configured.", 503);
+      }
+      const action = pathname.slice(MODEL_SERVICE_PREFIX.length);
+      switch (action) {
+        case "status": {
+          if (request.method !== "GET") {
+            throw new SidecarError("method_not_allowed", "Use GET for model service status.", 405);
+          }
+          await requireSessionScope("orchestration:read");
+          const environmentId = requireQueryString(url, "environmentId");
+          requireLocalEnvironment(environmentId, await localEnvironment.get());
+          sendJson(response, 200, await dependencies.modelService.status());
+          return;
+        }
+        case "key": {
+          if (request.method === "POST") {
+            await requireSessionScope("orchestration:operate");
+            requireJsonContentType(request);
+            const body = await readJsonBody(request);
+            const environmentId = requireString(body, "environmentId");
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+            sendJson(response, 200, await dependencies.modelService.setKey(body.key));
+            return;
+          }
+          if (request.method === "DELETE") {
+            await requireSessionScope("orchestration:operate");
+            const environmentId = requireQueryString(url, "environmentId");
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+            sendJson(response, 200, await dependencies.modelService.clearKey());
+            return;
+          }
+          throw new SidecarError(
+            "method_not_allowed",
+            "Use POST or DELETE for model service key.",
+            405,
+          );
+        }
+        case "test/start": {
+          if (request.method !== "POST") {
+            throw new SidecarError(
+              "method_not_allowed",
+              "Use POST for model service test/start.",
+              405,
+            );
+          }
+          await requireSessionScope("orchestration:operate");
+          requireJsonContentType(request);
+          const body = await readJsonBody(request);
+          const environmentId = requireString(body, "environmentId");
+          requireLocalEnvironment(environmentId, await localEnvironment.get());
+          sendJson(response, 200, dependencies.modelService.testStart());
+          return;
+        }
+        case "test/status": {
+          if (request.method !== "GET") {
+            throw new SidecarError(
+              "method_not_allowed",
+              "Use GET for model service test/status.",
+              405,
+            );
+          }
+          await requireSessionScope("orchestration:read");
+          const environmentId = requireQueryString(url, "environmentId");
+          requireLocalEnvironment(environmentId, await localEnvironment.get());
+          sendJson(response, 200, dependencies.modelService.testStatus());
+          return;
+        }
+        default:
+          throw new SidecarError("not_found", "Unknown model service route.", 404);
+      }
+    }
+
+    if (pathname.startsWith(JARVIS_PREFIX)) {
+      if (!dependencies.jarvis) {
+        throw new SidecarError("service_unavailable", "Jarvis module is not configured.", 503);
+      }
+      await handleJarvisRoute(
+        pathname.slice(JARVIS_PREFIX.length),
+        request,
+        response,
+        url,
+        dependencies.jarvis,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
+      );
+      return;
+    }
+
+    if (pathname.startsWith(DINGTALK_PREFIX)) {
+      if (!dependencies.dingtalk) {
+        throw new SidecarError("service_unavailable", "DingTalk module is not configured.", 503);
+      }
+      await handleDingTalkRoute(
+        pathname.slice(DINGTALK_PREFIX.length),
+        request,
+        response,
+        url,
+        dependencies.dingtalk,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
+      );
+      return;
+    }
+
+    if (pathname.startsWith(MENTIONS_PREFIX)) {
+      await handleMentionRoute(
+        pathname.slice(MENTIONS_PREFIX.length),
+        request,
+        response,
+        {
+          ...(dependencies.dingtalk ? { dingtalk: dependencies.dingtalk.mentions } : {}),
+          ...(dependencies.jarvis ? { jarvis: dependencies.jarvis.mentions } : {}),
+        },
+        mentionController,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
       );
       return;
     }

@@ -9,6 +9,7 @@ export interface SidecarConfig {
   readonly t3ServerOrigin: string;
   readonly t3StateDir: string;
   readonly t3DatabasePath: string;
+  readonly workbenchDataDir: string;
   readonly homeDir: string;
   readonly magpieBaseUrl: string;
   readonly magpieWebKey: string | null;
@@ -26,6 +27,7 @@ export interface SidecarConfig {
    */
   readonly trustedProxyProto: boolean;
   readonly githubToken: string | null;
+  readonly geminiTestOrigin: string | null;
   readonly fetchTimeoutMs: number;
 }
 
@@ -55,12 +57,39 @@ function readPort(raw: string | undefined, fallback: number): number {
   return port;
 }
 
+function readGeminiTestOrigin(env: NodeJS.ProcessEnv): string | null {
+  if (env.WORKBENCH_TEST_ENDPOINTS !== "1") return null;
+  const raw = env.WORKBENCH_GEMINI_TEST_ORIGIN?.trim();
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new SidecarError("invalid_config", "WORKBENCH_GEMINI_TEST_ORIGIN must be a URL.", 500);
+  }
+  const host = url.hostname.toLowerCase();
+  if (
+    url.protocol !== "http:" ||
+    (host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]")
+  ) {
+    throw new SidecarError(
+      "invalid_config",
+      "WORKBENCH_GEMINI_TEST_ORIGIN must be a loopback HTTP origin.",
+      500,
+    );
+  }
+  return url.origin;
+}
+
 export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig {
   const homeDir = (env.HOME?.trim() || os.homedir()).replace(/\/+$/u, "");
   const t3StateDir = (env.T3_STATE_DIR?.trim() || path.join(homeDir, ".t3", "userdata")).replace(
     /\/+$/u,
     "",
   );
+  const workbenchDataDir = (
+    env.WORKBENCH_DATA_DIR?.trim() || path.join(homeDir, ".config", "t3code-workbench")
+  ).replace(/\/+$/u, "");
   const magpieConfigDir = (
     env.MAGPIE_CONFIG_DIR?.trim() || path.join(homeDir, ".config", "magpie")
   ).replace(/\/+$/u, "");
@@ -81,6 +110,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     t3ServerOrigin: readOrigin(env.T3_SERVER_ORIGIN, "http://127.0.0.1:5733"),
     t3StateDir,
     t3DatabasePath: path.join(t3StateDir, "statev2.sqlite"),
+    workbenchDataDir,
     homeDir,
     magpieBaseUrl: readOrigin(env.MAGPIE_URL, "http://127.0.0.1:3881"),
     magpieWebKey: env.MAGPIE_WEB_KEY?.trim() || null,
@@ -89,6 +119,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     allowedOrigins,
     trustedProxyProto,
     githubToken: env.GITHUB_TOKEN?.trim() || null,
+    geminiTestOrigin: readGeminiTestOrigin(env),
     fetchTimeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 15000,
   };
 }
