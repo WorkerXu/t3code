@@ -8,6 +8,7 @@ export interface SidecarConfig {
   readonly port: number;
   readonly t3ServerOrigin: string;
   readonly t3StateDir: string;
+  readonly t3DatabasePath: string;
   readonly homeDir: string;
   readonly magpieBaseUrl: string;
   readonly magpieWebKey: string | null;
@@ -79,6 +80,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     port: readPort(env.PORT, 3880),
     t3ServerOrigin: readOrigin(env.T3_SERVER_ORIGIN, "http://127.0.0.1:5733"),
     t3StateDir,
+    t3DatabasePath: path.join(t3StateDir, "statev2.sqlite"),
     homeDir,
     magpieBaseUrl: readOrigin(env.MAGPIE_URL, "http://127.0.0.1:3881"),
     magpieWebKey: env.MAGPIE_WEB_KEY?.trim() || null,

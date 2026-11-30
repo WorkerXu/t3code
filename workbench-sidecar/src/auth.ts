@@ -11,6 +11,12 @@ export interface AuthOptions {
   readonly cacheTtlMs?: number;
 }
 
+interface SessionAccess {
+  readonly authenticated: boolean;
+  /** Null means this older server reported no permission lists at all. */
+  readonly permissions: ReadonlySet<string> | null;
+}
+
 export class LocalEnvironmentResolver {
   readonly #origin: string;
   readonly #fetch: FetchLike;
@@ -90,15 +96,11 @@ export class SessionAuthenticator {
     this.#timeoutMs = options.timeoutMs ?? 5000;
   }
 
-  /**
-   * T3 answers unauthenticated requests with HTTP 200 and
-   * `{ authenticated: false }`, so only the decoded flag counts.
-   */
-  async isAuthenticated(
+  async readSessionAccess(
     cookie: string | null,
     options: { readonly origin?: string | null } = {},
-  ): Promise<boolean> {
-    if (cookie === null) return false;
+  ): Promise<SessionAccess | null> {
+    if (cookie === null) return null;
     let response: Response;
     try {
       response = await this.#fetch(new URL("/api/auth/session", this.#origin), {
@@ -116,10 +118,45 @@ export class SessionAuthenticator {
     }
     if (response.status !== 200) {
       await response.body?.cancel().catch(() => undefined);
-      return false;
+      return { authenticated: false, permissions: null };
     }
     const body: unknown = await response.json().catch(() => null);
-    return isRecord(body) && body.authenticated === true;
+    if (!isRecord(body)) return { authenticated: false, permissions: null };
+    const rawPermissions = Object.hasOwn(body, "permissions") ? body.permissions : body.scopes;
+    return {
+      authenticated: body.authenticated === true,
+      permissions:
+        rawPermissions === undefined
+          ? null
+          : new Set(
+              Array.isArray(rawPermissions)
+                ? rawPermissions.filter((entry): entry is string => typeof entry === "string")
+                : [],
+            ),
+    };
+  }
+
+  /**
+   * T3 answers unauthenticated requests with HTTP 200 and
+   * `{ authenticated: false }`, so only the decoded flag counts.
+   */
+  async isAuthenticated(
+    cookie: string | null,
+    options: { readonly origin?: string | null } = {},
+  ): Promise<boolean> {
+    return (await this.readSessionAccess(cookie, options))?.authenticated === true;
+  }
+
+  async hasPermission(
+    cookie: string | null,
+    permission: string,
+    options: { readonly origin?: string | null } = {},
+  ): Promise<boolean> {
+    const session = await this.readSessionAccess(cookie, options);
+    if (session === null || !session.authenticated) return false;
+    // Older servers did not expose scopes in the session response. Their
+    // authenticated browser sessions predate the read/write scope split.
+    return session.permissions === null || session.permissions.has(permission);
   }
 }
 

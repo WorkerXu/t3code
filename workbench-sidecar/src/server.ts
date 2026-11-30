@@ -7,6 +7,7 @@ import type { Installer, InstallResolution, TargetMode } from "./skills/installe
 import type { SkillsShService } from "./skills/skills-sh.ts";
 import { requireCommitSha } from "./skills/skills-sh.ts";
 import { describeTargets, type TargetDescription } from "./skills/targets.ts";
+import type { ThreadLaunchRelationReader } from "./state/ThreadLaunchRelations.ts";
 import { isRecord, readCookieHeader, readJsonBody, readString, sendJson } from "./util.ts";
 
 export interface ServerDependencies {
@@ -15,6 +16,7 @@ export interface ServerDependencies {
   readonly installer: Installer;
   readonly auth: SessionAuthenticator;
   readonly localEnvironment: LocalEnvironmentResolver;
+  readonly threadLaunchRelations: ThreadLaunchRelationReader;
   /** Shared with the installer so both see the same live Magpie state. */
   readonly resolveTargets?: (
     environmentId: string,
@@ -26,6 +28,7 @@ export interface ServerDependencies {
 }
 
 const HEALTH_PATH = "/api/workbench/health";
+const THREAD_LAUNCHES_PATH = "/api/workbench/thread-launches";
 const SKILLS_PREFIX = "/api/workbench/skills/";
 const SAFE_DETAIL_KEYS: ReadonlySet<string> = new Set([
   "conflict",
@@ -45,6 +48,14 @@ const SAFE_DETAIL_KEYS: ReadonlySet<string> = new Set([
 function requireString(source: Readonly<Record<string, unknown>>, key: string): string {
   const value = readString(source, key);
   if (value === null) {
+    throw new SidecarError("invalid_request", `"${key}" is required.`, 400);
+  }
+  return value;
+}
+
+function requireQueryString(url: URL, key: string): string {
+  const value = url.searchParams.get(key) ?? "";
+  if (value.trim() === "" || value.length > 512 || /[\u0000-\u001f\u007f]/u.test(value)) {
     throw new SidecarError("invalid_request", `"${key}" is required.`, 400);
   }
   return value;
@@ -255,7 +266,7 @@ function sanitizeDetails(
 }
 
 export function createServer(dependencies: ServerDependencies): http.Server {
-  const { config, skills, installer, auth, localEnvironment } = dependencies;
+  const { config, skills, installer, auth, localEnvironment, threadLaunchRelations } = dependencies;
   const now = dependencies.now ?? Date.now;
   const startedAt = dependencies.startedAt ?? now();
   const pid = dependencies.pid ?? process.pid;
@@ -309,6 +320,34 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         uptimeMs: Math.max(0, now() - startedAt),
         localEnvironmentId,
       });
+      return;
+    }
+
+    if (pathname === THREAD_LAUNCHES_PATH) {
+      if (request.method !== "GET") {
+        throw new SidecarError("method_not_allowed", "Use GET for thread launches.", 405);
+      }
+      const origin = requireSameOrigin(request, config);
+      const cookie = readCookieHeader(request);
+      if (cookie === null) throw unauthorized();
+      const session = await auth.readSessionAccess(cookie, { origin });
+      if (!session?.authenticated) throw unauthorized();
+      if (session.permissions !== null && !session.permissions.has("orchestration:read")) {
+        throw new SidecarError(
+          "forbidden",
+          "This session cannot read local thread relationships.",
+          403,
+        );
+      }
+      const environmentId = requireQueryString(url, "environmentId");
+      const threadId = requireQueryString(url, "threadId");
+      const localEnvironmentId = await localEnvironment.get();
+      requireLocalEnvironment(environmentId, localEnvironmentId);
+      sendJson(
+        response,
+        200,
+        await threadLaunchRelations.listForThread({ threadId, localEnvironmentId }),
+      );
       return;
     }
 

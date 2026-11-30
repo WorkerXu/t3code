@@ -11,6 +11,7 @@ import { SidecarError } from "../src/errors.ts";
 import { createServer } from "../src/server.ts";
 import type { Installer } from "../src/skills/installer.ts";
 import type { SkillsShService } from "../src/skills/skills-sh.ts";
+import type { ThreadLaunchRelationReader } from "../src/state/ThreadLaunchRelations.ts";
 import { jsonResponse, recordingFetch } from "./helpers.ts";
 
 const SHA = "c".repeat(40);
@@ -22,9 +23,11 @@ interface HarnessOptions {
   readonly magpieLibraryDir?: string;
   readonly environmentId?: string;
   readonly authenticated?: boolean;
+  readonly permissions?: ReadonlyArray<string> | null;
   readonly environmentFails?: boolean;
   readonly skills?: Partial<SkillsShService>;
   readonly installer?: Partial<Installer>;
+  readonly threadLaunchRelations?: Partial<ThreadLaunchRelationReader>;
   readonly config?: Partial<SidecarConfig>;
 }
 
@@ -34,6 +37,7 @@ function makeConfig(overrides: Partial<SidecarConfig>): SidecarConfig {
     port: 0,
     t3ServerOrigin: "http://127.0.0.1:5733",
     t3StateDir: "/nonexistent",
+    t3DatabasePath: "/nonexistent/statev2.sqlite",
     homeDir: "/home/tester",
     magpieBaseUrl: "http://127.0.0.1:3881",
     magpieWebKey: null,
@@ -57,6 +61,7 @@ async function withServer(
   const magpieConfigDir = options.magpieConfigDir ?? path.join(stateDir, "magpie");
   const config = makeConfig({
     t3StateDir: stateDir,
+    t3DatabasePath: path.join(stateDir, "statev2.sqlite"),
     homeDir,
     magpieConfigDir,
     magpieLibraryDir: options.magpieLibraryDir ?? path.join(magpieConfigDir, "library"),
@@ -68,7 +73,12 @@ async function withServer(
     return jsonResponse({ environmentId });
   });
   const authFetch = recordingFetch(() =>
-    jsonResponse({ authenticated: options.authenticated !== false }),
+    jsonResponse({
+      authenticated: options.authenticated !== false,
+      ...(options.permissions === null
+        ? {}
+        : { permissions: options.permissions ?? ["orchestration:read"] }),
+    }),
   );
   const localEnvironment = new LocalEnvironmentResolver({
     origin: config.t3ServerOrigin,
@@ -108,6 +118,14 @@ async function withServer(
     }),
     ...options.installer,
   } as unknown as Installer;
+  const threadLaunchRelations = {
+    listForThread: async (input: { readonly threadId: string }) => ({
+      threadId: input.threadId,
+      relations: [],
+      truncated: false,
+    }),
+    ...options.threadLaunchRelations,
+  } as ThreadLaunchRelationReader;
 
   const server: Server = createServer({
     config,
@@ -115,6 +133,7 @@ async function withServer(
     installer,
     auth,
     localEnvironment,
+    threadLaunchRelations,
     startedAt: 1000,
     now: () => 1500,
     pid: 4242,
@@ -201,6 +220,119 @@ test("health reports 503 when the local T3 server is unreachable", async () => {
     assert.equal(body.ok, false);
     assert.equal(body.localEnvironmentId, null);
   });
+});
+
+test("thread launch relations require a cookie and orchestration:read", async () => {
+  await withServer({}, async (baseUrl) => {
+    const noCookie = await fetch(
+      `${baseUrl}/api/workbench/thread-launches?environmentId=env-local&threadId=parent`,
+    );
+    assert.equal(noCookie.status, 401);
+    const origin = await fetch(
+      `${baseUrl}/api/workbench/thread-launches?environmentId=env-local&threadId=parent`,
+      withCookie({ headers: { origin: "https://other.invalid" } }),
+    );
+    assert.equal(origin.status, 403);
+  });
+  await withServer({ authenticated: false }, async (baseUrl) => {
+    const response = await fetch(
+      `${baseUrl}/api/workbench/thread-launches?environmentId=env-local&threadId=parent`,
+      withCookie({}),
+    );
+    assert.equal(response.status, 401);
+  });
+  await withServer({ permissions: ["orchestration:operate"] }, async (baseUrl) => {
+    const denied = await fetch(
+      `${baseUrl}/api/workbench/thread-launches?environmentId=env-local&threadId=parent`,
+      withCookie({}),
+    );
+    assert.equal(denied.status, 403);
+    assert.equal(((await denied.json()) as { error: { code: string } }).error.code, "forbidden");
+  });
+});
+
+test("thread launch relations validate the local environment and method", async () => {
+  await withServer({}, async (baseUrl) => {
+    const remote = await fetch(
+      `${baseUrl}/api/workbench/thread-launches?environmentId=env-remote&threadId=parent`,
+      withCookie({}),
+    );
+    assert.equal(remote.status, 400);
+    assert.equal(
+      ((await remote.json()) as { error: { code: string } }).error.code,
+      "not_local_environment",
+    );
+
+    const wrongMethod = await fetch(
+      `${baseUrl}/api/workbench/thread-launches?environmentId=env-local&threadId=parent`,
+      withCookie({ method: "POST" }),
+    );
+    assert.equal(wrongMethod.status, 405);
+
+    const missingThread = await fetch(
+      `${baseUrl}/api/workbench/thread-launches?environmentId=env-local`,
+      withCookie({}),
+    );
+    assert.equal(missingThread.status, 400);
+    assert.equal(
+      ((await missingThread.json()) as { error: { code: string } }).error.code,
+      "invalid_request",
+    );
+  });
+});
+
+test("thread launch relations return minimal metadata from the local reader", async () => {
+  const calls: Array<{ readonly threadId: string; readonly localEnvironmentId: string }> = [];
+  await withServer(
+    {
+      threadLaunchRelations: {
+        listForThread: async (input) => {
+          calls.push(input);
+          return {
+            threadId: input.threadId,
+            relations: [
+              {
+                source: "t3_thread_launch",
+                direction: "child",
+                parentThreadId: "parent",
+                childThreadId: "child",
+                launchedAt: "2026-11-28T12:34:56.789Z",
+                targetArchived: false,
+              },
+            ],
+            truncated: true,
+          };
+        },
+      },
+    },
+    async (baseUrl) => {
+      const response = await fetch(
+        `${baseUrl}/api/workbench/thread-launches?environmentId=env-local&threadId=parent`,
+        withCookie({}),
+      );
+      assert.equal(response.status, 200);
+      const body = (await response.json()) as Record<string, unknown>;
+      assert.deepEqual(body, {
+        threadId: "parent",
+        relations: [
+          {
+            source: "t3_thread_launch",
+            direction: "child",
+            parentThreadId: "parent",
+            childThreadId: "child",
+            launchedAt: "2026-11-28T12:34:56.789Z",
+            targetArchived: false,
+          },
+        ],
+        truncated: true,
+      });
+      assert.deepEqual(calls, [{ threadId: "parent", localEnvironmentId: "env-local" }]);
+      const serialized = JSON.stringify(body);
+      for (const forbidden of ["text", "input", "output", "toolName", "title", "path"]) {
+        assert.equal(serialized.includes(`"${forbidden}"`), false, forbidden);
+      }
+    },
+  );
 });
 
 test("skill endpoints require an authenticated session", async () => {

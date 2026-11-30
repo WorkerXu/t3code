@@ -5,12 +5,19 @@ import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
 import { createServer } from "./server.ts";
 import { Installer } from "./skills/installer.ts";
 import { SkillsShService } from "./skills/skills-sh.ts";
+import { ReadOnlyRelationWorker, serveReadOnlyWorker } from "./state/readOnlyWorker.ts";
 import {
   describeTargets,
   readMagpieLibrarySnapshot,
   type MagpieLibrarySnapshot,
 } from "./skills/targets.ts";
 import { isRecord } from "./util.ts";
+
+if (process.argv[2] === "--read-thread-launches") {
+  if (!process.send || !process.argv[3]) process.exit(1);
+  await serveReadOnlyWorker(process.argv[3]);
+  process.exit(0);
+}
 
 const config = readConfig();
 const localEnvironment = new LocalEnvironmentResolver({
@@ -92,6 +99,7 @@ const installer = new Installer({
   readLibrary: readLibrarySnapshot,
   resolveTarget: resolveTargets,
 });
+const threadLaunchRelations = new ReadOnlyRelationWorker(config.t3DatabasePath);
 
 const server = createServer({
   config,
@@ -100,6 +108,7 @@ const server = createServer({
   auth,
   localEnvironment,
   resolveTargets,
+  threadLaunchRelations,
 });
 
 server.listen(config.port, config.host, () => {
@@ -110,7 +119,10 @@ server.listen(config.port, config.host, () => {
 
 const shutdown = (signal: NodeJS.Signals) => {
   process.stdout.write(`workbench-sidecar stopping (${signal})\n`);
-  server.close(() => process.exit(0));
+  server.close(async () => {
+    await threadLaunchRelations.close();
+    process.exit(0);
+  });
   setTimeout(() => process.exit(1), 5000).unref();
 };
 
