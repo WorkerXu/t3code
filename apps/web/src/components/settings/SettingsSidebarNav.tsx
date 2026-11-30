@@ -7,10 +7,12 @@ import {
   type ComponentType,
   type KeyboardEvent,
 } from "react";
+import { useAtomValue } from "@effect/atom-react";
 import {
   ArchiveIcon,
   FlaskConicalIcon,
   BotIcon,
+  CpuIcon,
   createLucideIcon,
   CalendarClockIcon,
   FileDiffIcon,
@@ -66,6 +68,7 @@ import {
 } from "./useAvailableSettingsSearchItems";
 import { handleSettingsSectionKeyDown } from "./settingsSectionNavigation";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 
 const SnapShotIcon = createLucideIcon("snap-shot", [
   [
@@ -124,6 +127,10 @@ const SETTINGS_DETAIL_PAGE_PARENTS: Readonly<Record<string, SettingsPath>> = {
   "/settings/open-source-licenses": "/settings/about",
 };
 
+const WORKBENCH_SETTINGS_HEADING = "工作台";
+const WORKBENCH_MODEL_SERVICE_LABEL = "模型服务";
+const WORKBENCH_JARVIS_LABEL = "Jarvis";
+
 // Attached only to the highlighted result, so it runs whenever the highlight lands on a row.
 function scrollResultIntoView(row: HTMLElement | null) {
   row?.scrollIntoView({ block: "nearest" });
@@ -149,6 +156,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const searchableItems = useAvailableSettingsSearchItems();
   const navGroups = settingsNavGroups(useHasSecretProvidersEnvironment());
+  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const results = searchSettings(query, searchableItems, m);
   const isSearching = query.trim().length > 0;
   const hasResults = results.length > 0;
@@ -439,6 +447,66 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                       </div>
                     </div>
                   ))}
+                  {localEnvironmentId !== null ? (
+                    <div className="flex flex-col gap-1 border-t border-sidebar-border pt-3">
+                      <span
+                        className={cn(
+                          "px-2 text-xs font-medium text-sidebar-muted-foreground/80",
+                          !compactSearchOpen && "max-md:sr-only",
+                        )}
+                      >
+                        {WORKBENCH_SETTINGS_HEADING}
+                      </span>
+                      <SidebarMenu>
+                        <SidebarMenuItem>
+                          <SidebarMenuButton
+                            data-settings-section="/settings/model-service"
+                            aria-current={
+                              activePath === "/settings/model-service" ? "page" : undefined
+                            }
+                            isActive={activePath === "/settings/model-service"}
+                            onClick={() =>
+                              void navigate({
+                                to: "/settings/model-service",
+                                hash: "",
+                                replace: true,
+                                hashScrollIntoView: false,
+                              })
+                            }
+                          >
+                            <CpuIcon />
+                            <span
+                              className={cn("truncate", !compactSearchOpen && "max-md:sr-only")}
+                            >
+                              {WORKBENCH_MODEL_SERVICE_LABEL}
+                            </span>
+                          </SidebarMenuButton>
+                        </SidebarMenuItem>
+                        <SidebarMenuItem>
+                          <SidebarMenuButton
+                            data-settings-section="/settings/jarvis"
+                            aria-current={activePath === "/settings/jarvis" ? "page" : undefined}
+                            isActive={activePath === "/settings/jarvis"}
+                            onClick={() =>
+                              void navigate({
+                                to: "/settings/jarvis",
+                                hash: "",
+                                replace: true,
+                                hashScrollIntoView: false,
+                              })
+                            }
+                          >
+                            <WrenchIcon />
+                            <span
+                              className={cn("truncate", !compactSearchOpen && "max-md:sr-only")}
+                            >
+                              {WORKBENCH_JARVIS_LABEL}
+                            </span>
+                          </SidebarMenuButton>
+                        </SidebarMenuItem>
+                      </SidebarMenu>
+                    </div>
+                  ) : null}
                 </div>
               </div>
             )}

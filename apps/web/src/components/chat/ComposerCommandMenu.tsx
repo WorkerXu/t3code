@@ -17,7 +17,9 @@ import {
 } from "@t3tools/contracts";
 import {
   BlocksIcon,
+  BugIcon,
   FolderIcon,
+  MessageSquareDotIcon,
   MessagesSquareIcon,
   PackageIcon,
   SettingsIcon,
@@ -75,6 +77,13 @@ export type ComposerCommandItem =
   | {
       id: string;
       type: "skill-search";
+      label: string;
+      description: string;
+    }
+  | {
+      id: string;
+      type: "workbench-mention";
+      source: "dingtalk" | "jarvis";
       label: string;
       description: string;
     }
@@ -292,6 +301,16 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
       ) : null}
       {props.item.type === "skill-search" ? (
         <SearchIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
+      ) : null}
+      {props.item.type === "workbench-mention" ? (
+        props.item.source === "dingtalk" ? (
+          <MessageSquareDotIcon
+            aria-hidden="true"
+            className="size-4 shrink-0 text-secondary-label"
+          />
+        ) : (
+          <BugIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
+        )
       ) : null}
       {pullRequestPresentation ? (
         <pullRequestPresentation.Icon

@@ -1,4 +1,10 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  ChartNoAxesColumnIcon,
+  MessageSquareDotIcon,
+  SettingsIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -13,6 +19,7 @@ import {
   type HistoryDirection,
 } from "../../navigationHistory";
 import { primaryServerKeybindingsAtom } from "../../state/server";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { cn } from "../../lib/utils";
 import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
 import { T3Wordmark } from "../T3Wordmark";
@@ -224,6 +231,8 @@ function SidebarUtilityItem({
   );
 }
 
+const DINGTALK_UTILITY_LABEL = "钉钉";
+
 const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   const navigate = useNavigate();
   const navigateToMainApp = useNavigateToMainApp();
@@ -234,6 +243,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   });
   const pullRequestsSupported = usePullRequestsSupported();
   const issuesSupported = useIssuesSupported();
+  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const closeMobileSidebar = () => {
     if (isMobile) {
       setOpenMobile(false);
@@ -260,6 +270,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
       setOpenMobile(false);
     }
     void navigate({ to: "/usage" });
+  };
+
+  const handleDingTalkClick = () => {
+    closeMobileSidebar();
+    void navigate({ to: "/dingtalk" });
   };
 
   const handleBackClick = () => {
@@ -304,6 +319,13 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             label={gt("Usage")}
             onClick={handleUsageClick}
           />
+          {localEnvironmentId !== null ? (
+            <SidebarUtilityItem
+              icon={<MessageSquareDotIcon />}
+              label={DINGTALK_UTILITY_LABEL}
+              onClick={handleDingTalkClick}
+            />
+          ) : null}
         </>
       )}
       <SidebarThreadUndoNotice />

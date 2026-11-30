@@ -57,6 +57,7 @@ import {
   slashCommandItemsForPromptPosition,
 } from "./composerSlashCommandSearch";
 import { useWorkbenchLocalEnvironment } from "../../custom/skill-search/useSkillSearchInstall";
+import { matchWorkbenchMentionMenuItems } from "../../custom/workbench-mentions/mentionItems";
 import { NO_PROVIDER_MODEL_SELECTION } from "../../providerInstances";
 
 const COMPOSER_PULL_REQUEST_LIST_LIMIT = 99;
@@ -117,7 +118,7 @@ export function useComposerMenuItems({
   // composer mounted, and fetchWorkbenchHealth keeps its own short TTL.
   const workbenchLocal = useWorkbenchLocalEnvironment(
     environmentId,
-    composerTrigger?.kind === "skill",
+    composerTrigger?.kind === "skill" || composerTrigger?.kind === "path",
   );
   const hasRealInstance =
     selectedInstanceId !== null && selectedInstanceId !== NO_PROVIDER_MODEL_SELECTION.instanceId;
@@ -252,6 +253,9 @@ export function useComposerMenuItems({
           modelOptionsByInstance: modelMentions.modelOptionsByInstance,
           query: composerTrigger.query,
         }),
+        ...(questionAttachmentTarget === null && workbenchLocal
+          ? matchWorkbenchMentionMenuItems(composerTrigger.query)
+          : []),
         ...workspaceEntries.entries.map((entry) => ({
           id: `path:${entry.kind}:${entry.path}`,
           type: "path" as const,

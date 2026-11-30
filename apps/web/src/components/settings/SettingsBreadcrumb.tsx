@@ -15,9 +15,17 @@ const SETTINGS_BREADCRUMB_LABELS: Readonly<Record<string, string>> = {
   "/settings/open-source-licenses": msg("Open source licenses"),
 };
 
-function settingsBreadcrumbLabel(pathname: string): string | null {
+const WORKBENCH_BREADCRUMB_LABELS: Readonly<Record<string, string>> = {
+  "/settings/model-service": "模型服务",
+  "/settings/jarvis": "Jarvis",
+};
+
+function settingsBreadcrumbLabel(pathname: string): { text: string; raw: boolean } | null {
   const normalizedPathname = pathname.replace(/\/+$/, "") || "/";
-  return SETTINGS_BREADCRUMB_LABELS[normalizedPathname] ?? null;
+  const workbenchLabel = WORKBENCH_BREADCRUMB_LABELS[normalizedPathname];
+  if (workbenchLabel) return { text: workbenchLabel, raw: true };
+  const label = SETTINGS_BREADCRUMB_LABELS[normalizedPathname];
+  return label ? { text: label, raw: false } : null;
 }
 
 export function SettingsBreadcrumb({ pathname }: { pathname: string }) {
@@ -34,7 +42,11 @@ export function SettingsBreadcrumb({ pathname }: { pathname: string }) {
         </>
       ) : null}
       <WorkspaceBreadcrumbItem current className="truncate">
-        {m(sectionLabel ?? SETTINGS_LABEL)}
+        {sectionLabel
+          ? sectionLabel.raw
+            ? sectionLabel.text
+            : m(sectionLabel.text)
+          : m(SETTINGS_LABEL)}
       </WorkspaceBreadcrumbItem>
     </WorkspaceBreadcrumb>
   );

@@ -1,0 +1,909 @@
+/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench mention picker */
+import { useNavigate } from "@tanstack/react-router";
+import {
+  ArrowLeftIcon,
+  BugIcon,
+  CheckIcon,
+  MessageSquareDotIcon,
+  SearchIcon,
+  XIcon,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+
+import { Button } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
+import {
+  WorkbenchApiError,
+  cancelJarvisBugSearch,
+  fetchDingTalkConversations,
+  fetchDingTalkMessages,
+  fetchJarvisBugSearchStatus,
+  fetchJarvisLastProject,
+  fetchJarvisProjects,
+  fetchJarvisStatus,
+  previewJarvisBugs,
+  primeDingTalkMentionMessages,
+  primeJarvisBugDetail,
+  rememberJarvisProject,
+  searchDingTalk,
+  startJarvisBugSearch,
+  type DingTalkConversationData,
+  type DingTalkMessageData,
+  type JarvisBugData,
+  type JarvisConditionData,
+  type JarvisProjectData,
+} from "../workbench/api";
+import {
+  encodeDingTalkConversationItemId,
+  encodeDingTalkMessagesItemId,
+  encodeJarvisBugItemId,
+} from "./mentionItems";
+import type { WorkbenchMentionChip } from "./workbenchMentionStore";
+
+export interface WorkbenchMentionPickerProps {
+  readonly source: "dingtalk" | "jarvis";
+  readonly environmentId: string;
+  readonly onSelect: (chips: readonly WorkbenchMentionChip[]) => void;
+  readonly onClose: () => void;
+}
+
+let requestSeq = 0;
+
+function makeRequestId(): string {
+  requestSeq += 1;
+  return `req-${Date.now()}-${requestSeq}`;
+}
+
+export function WorkbenchMentionPicker({
+  source,
+  environmentId,
+  onSelect,
+  onClose,
+}: WorkbenchMentionPickerProps) {
+  if (source === "dingtalk") {
+    return (
+      <DingTalkMentionPicker environmentId={environmentId} onSelect={onSelect} onClose={onClose} />
+    );
+  }
+  return (
+    <JarvisMentionPicker environmentId={environmentId} onSelect={onSelect} onClose={onClose} />
+  );
+}
+
+function DingTalkMentionPicker({
+  environmentId,
+  onSelect,
+  onClose,
+}: {
+  readonly environmentId: string;
+  readonly onSelect: (chips: readonly WorkbenchMentionChip[]) => void;
+  readonly onClose: () => void;
+}) {
+  const [step, setStep] = useState<"conversations" | "messages">("conversations");
+  const [query, setQuery] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [conversations, setConversations] = useState<readonly DingTalkConversationData[]>([]);
+  const [activeIndex, setActiveIndex] = useState(0);
+
+  const [selectedConv, setSelectedConv] = useState<DingTalkConversationData | null>(null);
+  const [messages, setMessages] = useState<readonly DingTalkMessageData[]>([]);
+  const [pickedMessageIds, setPickedMessageIds] = useState<readonly string[]>([]);
+
+  const loadInitialConversations = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetchDingTalkConversations(environmentId);
+      setConversations(res.conversations);
+      setActiveIndex(0);
+    } catch (err) {
+      setError(err instanceof WorkbenchApiError ? err.message : "读取钉钉会话失败。");
+    }
+    setLoading(false);
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads initial DingTalk conversations from the local sidecar when the picker opens
+  useEffect(() => {
+    let active = true;
+    void fetchDingTalkConversations(environmentId)
+      .then((res) => {
+        if (!active) return;
+        setConversations(res.conversations);
+        setActiveIndex(0);
+        setLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setError(err instanceof WorkbenchApiError ? err.message : "读取钉钉会话失败。");
+        setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [environmentId]);
+
+  const handleSearch = async () => {
+    const q = query.trim();
+    if (!q) {
+      await loadInitialConversations();
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const res = await searchDingTalk(environmentId, q);
+        if (!res.pending) {
+          setConversations(res.conversations);
+          setActiveIndex(0);
+          setLoading(false);
+          return;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 350));
+      }
+      setError("搜索超时，请重试。");
+    } catch (err) {
+      setError(err instanceof WorkbenchApiError ? err.message : "搜索钉钉会话失败。");
+    }
+    setLoading(false);
+  };
+
+  const openConversationMessages = async (conv: DingTalkConversationData) => {
+    setSelectedConv(conv);
+    setStep("messages");
+    setMessages([]);
+    setPickedMessageIds([]);
+    setActiveIndex(0);
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetchDingTalkMessages(environmentId, conv.conversationId, { limit: 40 });
+      setMessages(res.messages);
+    } catch (err) {
+      setError(err instanceof WorkbenchApiError ? err.message : "读取钉钉消息失败。");
+    }
+    setLoading(false);
+  };
+
+  const insertConversation = (conv: DingTalkConversationData) => {
+    onSelect([
+      {
+        sourceId: "dingtalk",
+        itemId: encodeDingTalkConversationItemId(conv.conversationId),
+        label: `钉钉：${conv.title || (conv.singleChat ? "私聊" : "会话")}`,
+      },
+    ]);
+    onClose();
+  };
+
+  const toggleMessage = (messageId: string) => {
+    setPickedMessageIds((prev) =>
+      prev.includes(messageId) ? prev.filter((id) => id !== messageId) : [...prev, messageId],
+    );
+  };
+
+  const insertPickedMessages = () => {
+    if (!selectedConv || pickedMessageIds.length === 0) return;
+    void primeDingTalkMentionMessages(environmentId, {
+      conversationId: selectedConv.conversationId,
+      messageIds: pickedMessageIds,
+      conversation: selectedConv,
+      messages,
+    }).catch(() => undefined);
+    onSelect([
+      {
+        sourceId: "dingtalk",
+        itemId: encodeDingTalkMessagesItemId(selectedConv.conversationId, pickedMessageIds),
+        label: `钉钉：${selectedConv.title || "会话"}（${pickedMessageIds.length} 条消息）`,
+      },
+    ]);
+    onClose();
+  };
+
+  const handleKeyDown = (event: React.KeyboardEvent) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (step === "messages") {
+        setStep("conversations");
+        setSelectedConv(null);
+        setActiveIndex(0);
+      } else {
+        onClose();
+      }
+      return;
+    }
+    const listLen = step === "conversations" ? conversations.length : messages.length;
+    if (listLen === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setActiveIndex((prev) => (prev + 1) % listLen);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActiveIndex((prev) => (prev - 1 + listLen) % listLen);
+    } else if (event.key === " " && step === "messages") {
+      event.preventDefault();
+      const target = messages[activeIndex];
+      if (target) toggleMessage(target.messageId);
+    } else if (event.key === "Enter" && event.target instanceof HTMLInputElement === false) {
+      event.preventDefault();
+      if (step === "conversations") {
+        const conv = conversations[activeIndex];
+        if (conv) void openConversationMessages(conv);
+      } else if (pickedMessageIds.length > 0) {
+        insertPickedMessages();
+      } else {
+        const target = messages[activeIndex];
+        if (target && selectedConv) {
+          void primeDingTalkMentionMessages(environmentId, {
+            conversationId: selectedConv.conversationId,
+            messageIds: [target.messageId],
+            conversation: selectedConv,
+            messages,
+          }).catch(() => undefined);
+          onSelect([
+            {
+              sourceId: "dingtalk",
+              itemId: encodeDingTalkMessagesItemId(selectedConv.conversationId, [target.messageId]),
+              label: `钉钉：${selectedConv.title || "会话"}（1 条消息）`,
+            },
+          ]);
+          onClose();
+        }
+      }
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-label="选择钉钉会话或消息"
+      tabIndex={-1}
+      onKeyDown={handleKeyDown}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-background/70 p-4 backdrop-blur-xs"
+    >
+      <div className="flex max-h-[75vh] w-full max-w-xl flex-col rounded-xl border border-border bg-card shadow-xl">
+        <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            {step === "messages" ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  setStep("conversations");
+                  setSelectedConv(null);
+                  setActiveIndex(0);
+                }}
+              >
+                <ArrowLeftIcon className="size-3.5" />
+              </Button>
+            ) : (
+              <MessageSquareDotIcon className="size-4 text-primary" />
+            )}
+            <span className="text-sm font-semibold">
+              {step === "conversations"
+                ? "引用钉钉会话或消息"
+                : `选择消息 · ${selectedConv?.title || "钉钉会话"}`}
+            </span>
+          </div>
+          <Button size="xs" variant="ghost" onClick={onClose}>
+            <XIcon className="size-4" />
+          </Button>
+        </div>
+
+        {step === "conversations" ? (
+          <>
+            <div className="flex items-center gap-1.5 border-b border-border px-4 py-2">
+              <Input
+                autoFocus
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    void handleSearch();
+                  }
+                }}
+                placeholder="输入群名或联系人回车搜索…"
+                size="sm"
+              />
+              <Button size="xs" variant="outline" onClick={() => void handleSearch()}>
+                <SearchIcon className="size-3.5" />
+              </Button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-2">
+              {loading ? (
+                <div className="p-4 text-center text-xs text-muted-foreground">
+                  正在加载钉钉会话…
+                </div>
+              ) : error ? (
+                <div className="flex flex-col items-center gap-2 p-4 text-xs text-destructive">
+                  <span>{error}</span>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => void loadInitialConversations()}
+                  >
+                    重试
+                  </Button>
+                </div>
+              ) : conversations.length === 0 ? (
+                <div className="p-4 text-center text-xs text-muted-foreground">
+                  暂无会话，请在上方输入关键字搜索
+                </div>
+              ) : (
+                conversations.map((conv, index) => (
+                  <div
+                    key={conv.conversationId}
+                    className={`flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs ${
+                      index === activeIndex
+                        ? "bg-accent text-accent-foreground"
+                        : "hover:bg-accent/50"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      className="min-w-0 flex-1 text-left"
+                      onClick={() => void openConversationMessages(conv)}
+                    >
+                      <div className="truncate font-medium">
+                        {conv.title || (conv.singleChat ? "私聊" : "未命名群聊")}
+                      </div>
+                      <div className="truncate text-muted-foreground">
+                        {conv.preview ?? (conv.singleChat ? "单聊" : "群聊")}
+                      </div>
+                    </button>
+                    <Button size="xs" variant="outline" onClick={() => insertConversation(conv)}>
+                      引用整段会话
+                    </Button>
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex-1 overflow-y-auto p-2">
+              {loading ? (
+                <div className="p-4 text-center text-xs text-muted-foreground">正在加载消息…</div>
+              ) : error ? (
+                <div className="p-4 text-center text-xs text-destructive">{error}</div>
+              ) : messages.length === 0 ? (
+                <div className="p-4 text-center text-xs text-muted-foreground">该会话暂无消息</div>
+              ) : (
+                messages.map((msg, index) => {
+                  const checked = pickedMessageIds.includes(msg.messageId);
+                  return (
+                    <button
+                      key={msg.messageId}
+                      type="button"
+                      className={`flex w-full items-start gap-2 rounded-lg px-3 py-2 text-left text-xs ${
+                        index === activeIndex
+                          ? "bg-accent text-accent-foreground"
+                          : "hover:bg-accent/50"
+                      }`}
+                      onClick={() => toggleMessage(msg.messageId)}
+                    >
+                      <span
+                        className={`mt-0.5 flex size-4 shrink-0 items-center justify-center rounded border ${
+                          checked
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : "border-border bg-background"
+                        }`}
+                      >
+                        {checked ? <CheckIcon className="size-3" /> : null}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium">{msg.senderName}</div>
+                        <div className="line-clamp-2 text-muted-foreground">
+                          {msg.text || "[非文本消息]"}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+            <div className="flex items-center justify-between border-t border-border px-4 py-2.5 text-xs">
+              <span className="text-muted-foreground">
+                已选 {pickedMessageIds.length} 条（Space 多选，Esc 返回）
+              </span>
+              <Button
+                size="xs"
+                disabled={pickedMessageIds.length === 0}
+                onClick={insertPickedMessages}
+              >
+                插入引用
+              </Button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function JarvisMentionPicker({
+  environmentId,
+  onSelect,
+  onClose,
+}: {
+  readonly environmentId: string;
+  readonly onSelect: (chips: readonly WorkbenchMentionChip[]) => void;
+  readonly onClose: () => void;
+}) {
+  const navigate = useNavigate();
+  const [step, setStep] = useState<"projects" | "bugs">("projects");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [userId, setUserId] = useState<number | null>(null);
+  const [projects, setProjects] = useState<readonly JarvisProjectData[]>([]);
+  const [projectFilter, setProjectFilter] = useState("");
+  const [lastProject, setLastProject] = useState<JarvisProjectData | null>(null);
+  const [activeIndex, setActiveIndex] = useState(0);
+
+  const [selectedProject, setSelectedProject] = useState<JarvisProjectData | null>(null);
+  const [bugQuery, setBugQuery] = useState("");
+  const [conditions, setConditions] = useState<readonly JarvisConditionData[]>([]);
+  const [omittedKeys, setOmittedKeys] = useState<readonly string[]>([]);
+  const [bugs, setBugs] = useState<readonly JarvisBugData[]>([]);
+  const [pickedBugIds, setPickedBugIds] = useState<readonly number[]>([]);
+  const [searchingBugs, setSearchingBugs] = useState(false);
+
+  const activeRequestIdRef = useRef<string | null>(null);
+
+  const cancelActiveSearch = () => {
+    const reqId = activeRequestIdRef.current;
+    if (!reqId) return;
+    activeRequestIdRef.current = null;
+    void cancelJarvisBugSearch(environmentId, reqId).catch(() => undefined);
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels any in-flight sidecar Jarvis search when the picker unmounts
+  useEffect(() => {
+    return () => {
+      const reqId = activeRequestIdRef.current;
+      if (!reqId) return;
+      activeRequestIdRef.current = null;
+      void cancelJarvisBugSearch(environmentId, reqId).catch(() => undefined);
+    };
+  }, [environmentId]);
+
+  const loadProjects = async () => {
+    setLoading(true);
+    setError(null);
+    setNeedsSetup(false);
+    try {
+      const status = await fetchJarvisStatus(environmentId);
+      if (!status.installed || !status.authenticated) {
+        setNeedsSetup(true);
+        setLoading(false);
+        return;
+      }
+      const list = await fetchJarvisProjects(environmentId);
+      if (!list.available) {
+        setError(`读取 Jarvis 项目失败（${list.errorCode ?? "cli_failed"}）。`);
+        setLoading(false);
+        return;
+      }
+      setUserId(list.userId);
+      setProjects(list.projects);
+      if (list.userId) {
+        const remembered = await fetchJarvisLastProject(environmentId, list.userId).catch(() => ({
+          project: null,
+        }));
+        setLastProject(remembered.project);
+      }
+    } catch (err) {
+      setError(err instanceof WorkbenchApiError ? err.message : "读取 Jarvis 状态失败。");
+    }
+    setLoading(false);
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads initial Jarvis status and project list from the local sidecar on mount
+  useEffect(() => {
+    let active = true;
+    const init = async () => {
+      try {
+        const status = await fetchJarvisStatus(environmentId);
+        if (!active) return;
+        if (!status.installed || !status.authenticated) {
+          setNeedsSetup(true);
+          setLoading(false);
+          return;
+        }
+        const list = await fetchJarvisProjects(environmentId);
+        if (!active) return;
+        if (!list.available) {
+          setError(`读取 Jarvis 项目失败（${list.errorCode ?? "cli_failed"}）。`);
+          setLoading(false);
+          return;
+        }
+        setUserId(list.userId);
+        setProjects(list.projects);
+        if (list.userId) {
+          const remembered = await fetchJarvisLastProject(environmentId, list.userId).catch(() => ({
+            project: null,
+          }));
+          if (active) setLastProject(remembered.project);
+        }
+      } catch (err) {
+        if (!active) return;
+        setError(err instanceof WorkbenchApiError ? err.message : "读取 Jarvis 状态失败。");
+      }
+      if (active) setLoading(false);
+    };
+    void init();
+    return () => {
+      active = false;
+    };
+  }, [environmentId]);
+
+  const enterProject = async (project: JarvisProjectData) => {
+    setSelectedProject(project);
+    setStep("bugs");
+    setBugQuery("");
+    setConditions([]);
+    setOmittedKeys([]);
+    setPickedBugIds([]);
+    setActiveIndex(0);
+    setSearchingBugs(true);
+    setError(null);
+    if (userId) {
+      void rememberJarvisProject(environmentId, userId, project).catch(() => undefined);
+    }
+    try {
+      const preview = await previewJarvisBugs(environmentId, project.id, "");
+      if (preview.available) {
+        setBugs(preview.bugs);
+      } else {
+        setError(`读取 Bug 列表失败（${preview.errorCode ?? "cli_failed"}）。`);
+      }
+    } catch (err) {
+      setError(err instanceof WorkbenchApiError ? err.message : "读取 Bug 列表失败。");
+    }
+    setSearchingBugs(false);
+  };
+
+  const runConditionSearch = async (
+    project: JarvisProjectData,
+    queryText: string,
+    omit: readonly string[],
+  ) => {
+    cancelActiveSearch();
+    const trimmed = queryText.trim();
+    if (!trimmed) return;
+    const reqId = makeRequestId();
+    activeRequestIdRef.current = reqId;
+    setSearchingBugs(true);
+    setError(null);
+    try {
+      await startJarvisBugSearch(environmentId, {
+        projectId: project.id,
+        query: trimmed,
+        requestId: reqId,
+        ...(omit.length > 0 ? { omit } : {}),
+      });
+      for (;;) {
+        if (activeRequestIdRef.current !== reqId) return;
+        const job = await fetchJarvisBugSearchStatus(environmentId, reqId);
+        if (activeRequestIdRef.current !== reqId) return;
+        if (job.state === "done" && job.result) {
+          activeRequestIdRef.current = null;
+          if (!job.result.available) {
+            setError(`条件检索失败（${job.result.errorCode ?? "search_failed"}）。`);
+            setBugs([]);
+            setConditions([]);
+          } else {
+            setBugs(job.result.bugs);
+            setConditions(job.result.conditions);
+          }
+          setSearchingBugs(false);
+          return;
+        }
+        if (job.state === "unknown") {
+          activeRequestIdRef.current = null;
+          setSearchingBugs(false);
+          return;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 400));
+      }
+    } catch (err) {
+      if (activeRequestIdRef.current === reqId) {
+        activeRequestIdRef.current = null;
+        setError(err instanceof WorkbenchApiError ? err.message : "条件检索失败。");
+        setSearchingBugs(false);
+      }
+    }
+  };
+
+  const toggleBug = (bugId: number) => {
+    setPickedBugIds((prev) =>
+      prev.includes(bugId) ? prev.filter((id) => id !== bugId) : [...prev, bugId],
+    );
+  };
+
+  const insertPickedBugs = () => {
+    if (!selectedProject || pickedBugIds.length === 0) return;
+    const picked = bugs.filter((b) => pickedBugIds.includes(b.id));
+    for (const bug of picked) {
+      void primeJarvisBugDetail(environmentId, bug.projectId, bug.id).catch(() => undefined);
+    }
+    onSelect(
+      picked.map((bug) => ({
+        sourceId: "jarvis" as const,
+        itemId: encodeJarvisBugItemId(bug.projectId, bug.id),
+        label: `Jarvis #${bug.id} ${bug.title}`.slice(0, 80),
+      })),
+    );
+    onClose();
+  };
+
+  const filteredProjects = projects.filter(
+    (p) =>
+      !projectFilter.trim() ||
+      p.name.toLocaleLowerCase().includes(projectFilter.trim().toLocaleLowerCase()),
+  );
+
+  const handleKeyDown = (event: React.KeyboardEvent) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cancelActiveSearch();
+      if (step === "bugs") {
+        setStep("projects");
+        setSelectedProject(null);
+        setActiveIndex(0);
+      } else {
+        onClose();
+      }
+      return;
+    }
+    const listLen = step === "projects" ? filteredProjects.length : bugs.length;
+    if (listLen === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setActiveIndex((prev) => (prev + 1) % listLen);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActiveIndex((prev) => (prev - 1 + listLen) % listLen);
+    } else if (
+      event.key === " " &&
+      step === "bugs" &&
+      !(event.target instanceof HTMLInputElement)
+    ) {
+      event.preventDefault();
+      const target = bugs[activeIndex];
+      if (target) toggleBug(target.id);
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-label="选择 Jarvis Bug"
+      tabIndex={-1}
+      onKeyDown={handleKeyDown}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-background/70 p-4 backdrop-blur-xs"
+    >
+      <div className="flex max-h-[75vh] w-full max-w-xl flex-col rounded-xl border border-border bg-card shadow-xl">
+        <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            {step === "bugs" ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  cancelActiveSearch();
+                  setStep("projects");
+                  setSelectedProject(null);
+                }}
+              >
+                <ArrowLeftIcon className="size-3.5" />
+              </Button>
+            ) : (
+              <BugIcon className="size-4 text-primary" />
+            )}
+            <span className="text-sm font-semibold">
+              {step === "projects"
+                ? "引用 Jarvis Bug · 选择项目"
+                : `检索 Bug · ${selectedProject?.name ?? ""}`}
+            </span>
+          </div>
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={() => {
+              cancelActiveSearch();
+              onClose();
+            }}
+          >
+            <XIcon className="size-4" />
+          </Button>
+        </div>
+
+        {needsSetup ? (
+          <div className="flex flex-col items-center gap-3 p-6 text-center text-sm">
+            <p className="text-muted-foreground">
+              本机尚未安装或未登录 Jarvis CLI，请先前往设置页完成安装与登录。
+            </p>
+            <Button
+              size="sm"
+              onClick={() => {
+                onClose();
+                void navigate({ to: "/settings/jarvis" });
+              }}
+            >
+              前往 Jarvis 设置
+            </Button>
+          </div>
+        ) : step === "projects" ? (
+          <>
+            <div className="flex items-center gap-1.5 border-b border-border px-4 py-2">
+              <Input
+                autoFocus
+                value={projectFilter}
+                onChange={(event) => {
+                  setProjectFilter(event.target.value);
+                  setActiveIndex(0);
+                }}
+                placeholder="筛选项目名称…"
+                size="sm"
+              />
+              {lastProject ? (
+                <Button size="xs" variant="outline" onClick={() => void enterProject(lastProject)}>
+                  上次：{lastProject.name}
+                </Button>
+              ) : null}
+            </div>
+            <div className="flex-1 overflow-y-auto p-2">
+              {loading ? (
+                <div className="p-4 text-center text-xs text-muted-foreground">
+                  正在加载项目列表…
+                </div>
+              ) : error ? (
+                <div className="flex flex-col items-center gap-2 p-4 text-xs text-destructive">
+                  <span>{error}</span>
+                  <Button size="xs" variant="outline" onClick={() => void loadProjects()}>
+                    重试
+                  </Button>
+                </div>
+              ) : filteredProjects.length === 0 ? (
+                <div className="p-4 text-center text-xs text-muted-foreground">没有匹配的项目</div>
+              ) : (
+                filteredProjects.map((project, index) => (
+                  <button
+                    key={project.id}
+                    type="button"
+                    className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs ${
+                      index === activeIndex
+                        ? "bg-accent text-accent-foreground"
+                        : "hover:bg-accent/50"
+                    }`}
+                    onClick={() => void enterProject(project)}
+                  >
+                    <span className="truncate font-medium">{project.name}</span>
+                    <span className="text-muted-foreground">#{project.id}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex flex-col gap-2 border-b border-border px-4 py-2">
+              <div className="flex items-center gap-1.5">
+                <Input
+                  autoFocus
+                  value={bugQuery}
+                  onChange={(event) => {
+                    cancelActiveSearch();
+                    setBugQuery(event.target.value);
+                    setOmittedKeys([]);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && selectedProject) {
+                      event.preventDefault();
+                      void runConditionSearch(selectedProject, bugQuery, []);
+                    }
+                  }}
+                  placeholder="输入自然语言条件回车检索（如：我还没处理的发货超时 bug）…"
+                  size="sm"
+                />
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={!bugQuery.trim() || !selectedProject}
+                  onClick={() => {
+                    if (selectedProject) void runConditionSearch(selectedProject, bugQuery, []);
+                  }}
+                >
+                  <SearchIcon className="size-3.5" />
+                </Button>
+              </div>
+              {conditions.length > 0 ? (
+                <div className="flex flex-wrap gap-1">
+                  {conditions.map((cond) => (
+                    <span
+                      key={cond.key}
+                      className="inline-flex items-center gap-1 rounded bg-secondary px-1.5 py-0.5 text-2xs text-foreground"
+                    >
+                      {cond.label}
+                      <button
+                        type="button"
+                        aria-label={`移除条件 ${cond.label}`}
+                        onClick={() => {
+                          if (!selectedProject) return;
+                          const nextOmit = [...omittedKeys, cond.key];
+                          setOmittedKeys(nextOmit);
+                          void runConditionSearch(selectedProject, bugQuery, nextOmit);
+                        }}
+                      >
+                        <XIcon className="size-3 text-muted-foreground hover:text-foreground" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+            <div className="flex-1 overflow-y-auto p-2">
+              {searchingBugs ? (
+                <div className="p-4 text-center text-xs text-muted-foreground">
+                  正在解析条件并检索 Bug…
+                </div>
+              ) : error ? (
+                <div className="p-4 text-center text-xs text-destructive">{error}</div>
+              ) : bugs.length === 0 ? (
+                <div className="p-4 text-center text-xs text-muted-foreground">
+                  没有符合条件的 Bug
+                </div>
+              ) : (
+                bugs.map((bug, index) => {
+                  const checked = pickedBugIds.includes(bug.id);
+                  return (
+                    <button
+                      key={bug.id}
+                      type="button"
+                      className={`flex w-full items-start gap-2 rounded-lg px-3 py-2 text-left text-xs ${
+                        index === activeIndex
+                          ? "bg-accent text-accent-foreground"
+                          : "hover:bg-accent/50"
+                      }`}
+                      onClick={() => toggleBug(bug.id)}
+                    >
+                      <span
+                        className={`mt-0.5 flex size-4 shrink-0 items-center justify-center rounded border ${
+                          checked
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : "border-border bg-background"
+                        }`}
+                      >
+                        {checked ? <CheckIcon className="size-3" /> : null}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium">
+                          #{bug.id} {bug.title}
+                        </div>
+                        <div className="text-2xs text-muted-foreground">
+                          更新：{bug.updatedAt ?? bug.createdAt ?? "-"}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+            <div className="flex items-center justify-between border-t border-border px-4 py-2.5 text-xs">
+              <span className="text-muted-foreground">
+                已选 {pickedBugIds.length} 个 Bug（Esc 返回项目列表）
+              </span>
+              <Button size="xs" disabled={pickedBugIds.length === 0} onClick={insertPickedBugs}>
+                插入引用
+              </Button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

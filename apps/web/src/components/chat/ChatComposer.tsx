@@ -264,6 +264,9 @@ import { assistantCitationNavigation } from "../../lib/assistantCitationNavigati
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import { SkillSearchDialog } from "../../custom/skill-search/SkillSearchDialog";
+import { WorkbenchMentionChips } from "../../custom/workbench-mentions/WorkbenchMentionChips";
+import { WorkbenchMentionPicker } from "../../custom/workbench-mentions/WorkbenchMentionPicker";
+import { useWorkbenchMentionStore } from "../../custom/workbench-mentions/workbenchMentionStore";
 import {
   useSkillSearchInstall,
   type SkillSearchRequest,
@@ -1124,6 +1127,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     readonly request: SkillSearchRequest;
     readonly query: string;
   } | null>(null);
+  const [workbenchMentionPicker, setWorkbenchMentionPicker] = useState<
+    "dingtalk" | "jarvis" | null
+  >(null);
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
   const promptHistoryPositionRef = useRef<{
@@ -2124,6 +2130,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
       dismissComposerTrigger(trigger);
       setComposerHighlightedItemId(null);
+      return;
+    }
+    if (item.type === "workbench-mention") {
+      if (trigger.kind !== "path") return;
+      applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
+        expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
+      });
+      dismissComposerTrigger(trigger);
+      setComposerHighlightedItemId(null);
+      setWorkbenchMentionPicker(item.source);
       return;
     }
     if (item.type === "path") {
@@ -3824,6 +3840,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               composerProviderState.composerSurfaceClassName,
             )}
           >
+            <WorkbenchMentionChips draftKey={composerDraftTargetKey} />
             {showCollapsedMobilePromptRow ? (
               <div className="flex items-center justify-between gap-2 px-3 py-2">
                 <button
@@ -4303,6 +4320,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             const request = skillSearch.request;
             setSkillSearch(null);
             void skillSearchInstall.beginInstall(result, request);
+          }}
+        />
+      )}
+      {workbenchMentionPicker === null ? null : (
+        <WorkbenchMentionPicker
+          source={workbenchMentionPicker}
+          environmentId={environmentId}
+          onClose={() => setWorkbenchMentionPicker(null)}
+          onSelect={(chips) => {
+            const store = useWorkbenchMentionStore.getState();
+            for (const chip of chips) {
+              store.addMention(composerDraftTargetKey, chip);
+            }
           }}
         />
       )}

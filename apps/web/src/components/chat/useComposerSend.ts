@@ -1,3 +1,5 @@
+import { expandWorkbenchMentionsForSend } from "../../custom/workbench-mentions/expandWorkbenchMentionsForSend";
+import { useWorkbenchMentionStore } from "../../custom/workbench-mentions/workbenchMentionStore";
 import * as Equal from "effect/Equal";
 import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -1403,6 +1405,32 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
     }
+    const workbenchDraftKey = composerTargetKey(composerDraftTarget);
+    const workbenchMentionsSnapshot = useWorkbenchMentionStore
+      .getState()
+      .getMentions(workbenchDraftKey);
+    let expandedWorkbenchAttachments: readonly ComposerFileAttachment[] = [];
+    if (workbenchMentionsSnapshot.length > 0) {
+      const expanded = await expandWorkbenchMentionsForSend({
+        environmentId,
+        mentions: workbenchMentionsSnapshot,
+        usesAttachmentUploads: turnUsesAttachmentUploads,
+      });
+      if (!expanded.ok) {
+        sendInFlightRef.current = false;
+        setThreadError(threadIdForSend, expanded.message);
+        setDockedDraftHeroThreadKey((currentThreadKey) =>
+          currentThreadKey === activeThreadKey ? null : currentThreadKey,
+        );
+        return;
+      }
+      expandedWorkbenchAttachments = expanded.attachments;
+    }
+    const effectiveAttachmentsSnapshot =
+      expandedWorkbenchAttachments.length > 0
+        ? [...composerAttachmentsSnapshot, ...expandedWorkbenchAttachments]
+        : composerAttachmentsSnapshot;
+
     if (sendQueuesBehindSetup) {
       setSetupQueueSendThreadKey(activeThreadKey);
     } else if (isCurrentRouteThread()) {
@@ -1422,7 +1450,7 @@ export function useComposerSend(input: ComposerSendInput) {
 
     const turnAttachmentsPromise = prepareTurnAttachments({
       environmentId,
-      attachments: composerAttachmentsSnapshot,
+      attachments: effectiveAttachmentsSnapshot,
       usesAttachmentUploads: turnUsesAttachmentUploads,
       draftTarget: composerDraftTarget,
     });
@@ -1444,7 +1472,7 @@ export function useComposerSend(input: ComposerSendInput) {
       });
       return;
     }
-    const optimisticAttachments = optimisticMessageAttachments(composerAttachmentsSnapshot);
+    const optimisticAttachments = optimisticMessageAttachments(effectiveAttachmentsSnapshot);
     if (!shouldQueueBehindActiveRun) {
       anchorNewTurn(
         scopedThreadKey(scopeThreadRef(activeThread.environmentId, threadIdForSend)),
@@ -1495,6 +1523,9 @@ export function useComposerSend(input: ComposerSendInput) {
     // Keep new-thread flows from reusing this draft while attachments and worktree setup settle.
     if (sentDraftThreadRef) markPromotedDraftThreadByRef(sentDraftThreadRef);
     clearComposerDraftContent(composerDraftTarget);
+    if (workbenchMentionsSnapshot.length > 0) {
+      useWorkbenchMentionStore.getState().clearMentions(workbenchDraftKey);
+    }
     // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
     if (currentRouteThreadKeyRef.current === routeThreadKey) {
       promptRef.current = "";
