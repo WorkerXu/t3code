@@ -106,6 +106,11 @@ async function readError(response: Response): Promise<WorkbenchRequestError> {
   } catch {
     // Keep the status-based fallback message.
   }
+  if (code === "unauthorized") {
+    message = "T3 登录鉴权失败，请刷新页面或重新登录后重试。";
+  } else if (code === "forbidden") {
+    message = "当前会话缺少操作权限，无法访问本机技能服务。";
+  }
   return new WorkbenchRequestError(code, message, response.status);
 }
 

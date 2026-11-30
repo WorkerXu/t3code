@@ -285,7 +285,7 @@ export function JarvisSettingsPanel() {
 
   return (
     <SettingsPageContainer>
-      <div className="flex flex-col gap-1">
+      <div className="flex flex-col gap-1 px-3 sm:px-4">
         <div className="flex items-center justify-between gap-2">
           <h1 className="text-lg font-semibold text-foreground">Jarvis</h1>
           {resolvedEnvId ? (

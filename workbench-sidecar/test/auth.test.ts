@@ -23,11 +23,20 @@ test("session auth accepts authenticated:true and forwards the cookie", async ()
   assert.equal(requests[0]?.headers.cookie, "t3=abc");
 });
 
-test("session auth forwards the browser origin to T3's own check", async () => {
+test("session auth forwards the browser origin and forwarded host/proto to T3's own check", async () => {
   const { fetch, requests } = recordingFetch(() => jsonResponse({ authenticated: true }));
   const auth = new SessionAuthenticator({ origin: "http://127.0.0.1:5733", fetchImpl: fetch });
-  assert.equal(await auth.isAuthenticated("t3=abc", { origin: "http://127.0.0.1:5733" }), true);
-  assert.equal(requests[0]?.headers.origin, "http://127.0.0.1:5733");
+  assert.equal(
+    await auth.isAuthenticated("t3=abc", {
+      origin: "https://t3.example.com",
+      forwardedHost: "t3.example.com",
+      forwardedProto: "https",
+    }),
+    true,
+  );
+  assert.equal(requests[0]?.headers.origin, "https://t3.example.com");
+  assert.equal(requests[0]?.headers["x-forwarded-host"], "t3.example.com");
+  assert.equal(requests[0]?.headers["x-forwarded-proto"], "https");
 });
 
 test("session auth omits Origin when the caller has none", async () => {

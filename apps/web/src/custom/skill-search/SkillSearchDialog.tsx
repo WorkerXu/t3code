@@ -9,6 +9,7 @@ import {
   DialogDescription,
   DialogFooter,
   DialogHeader,
+  DialogPanel,
   DialogPopup,
   DialogTitle,
 } from "../../components/ui/dialog";
@@ -408,7 +409,7 @@ export function SkillSearchDialog(props: {
               {gt("只在这台机器生效。安装完成后会刷新当前智能体的技能清单，再插入 Skill 芯片。")}
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-4">
+          <DialogPanel>
             <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -422,7 +423,9 @@ export function SkillSearchDialog(props: {
                 <span className="truncate font-mono text-foreground">
                   {instanceId === null
                     ? gt("当前没有可用的本机智能体")
-                    : (targetDirectory ?? gt("正在读取…"))}
+                    : targetsError !== null
+                      ? gt("读取失败")
+                      : (targetDirectory ?? gt("正在读取…"))}
                 </span>
               </p>
               {targetsError === null ? null : <p className="text-destructive">{targetsError}</p>}
@@ -522,7 +525,7 @@ export function SkillSearchDialog(props: {
             {installError === null ? null : (
               <p className="text-sm text-destructive">{installError}</p>
             )}
-          </div>
+          </DialogPanel>
           <DialogFooter>
             <Button variant="ghost" size="sm" disabled={busy} onClick={props.onClose}>
               {gt("关闭")}

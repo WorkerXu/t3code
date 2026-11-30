@@ -263,7 +263,7 @@ export function ModelServiceSettingsPanel() {
 
   return (
     <SettingsPageContainer>
-      <div className="mb-2">
+      <div className="mb-2 px-3 sm:px-4">
         <h2 className="text-lg font-semibold text-foreground">模型服务</h2>
         <p className="mt-1 text-xs text-muted-foreground">
           供钉钉智能体打分（Gemini Decisions）与 Jarvis 两步条件解析共用的本机 Gemini 配置。
@@ -447,7 +447,11 @@ export function ModelServiceSettingsPanel() {
                   : testResult
                     ? testResult.ok
                       ? `连接正常（耗时 ${testResult.latencyMs} 毫秒）。`
-                      : `测试失败：${describeWorkbenchError(testResult.errorCode ?? "provider_failed")}`
+                      : `测试失败：${
+                          testResult.errorCode === "unauthorized"
+                            ? "Gemini API 密钥无效或无权限，请检查密钥。"
+                            : describeWorkbenchError(testResult.errorCode ?? "provider_failed")
+                        }`
                     : testError
                       ? `测试失败：${testError}`
                       : "验证当前密钥与网络链路是否畅通。"

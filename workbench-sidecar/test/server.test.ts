@@ -29,6 +29,7 @@ interface HarnessOptions {
   readonly installer?: Partial<Installer>;
   readonly threadLaunchRelations?: Partial<ThreadLaunchRelationReader>;
   readonly config?: Partial<SidecarConfig>;
+  readonly onAuthCheck?: (headers: Readonly<Record<string, string>>) => Response | undefined;
 }
 
 function makeConfig(overrides: Partial<SidecarConfig>): SidecarConfig {
@@ -74,14 +75,16 @@ async function withServer(
     if (options.environmentFails === true) throw new Error("offline");
     return jsonResponse({ environmentId });
   });
-  const authFetch = recordingFetch(() =>
-    jsonResponse({
+  const authFetch = recordingFetch((request) => {
+    const custom = options.onAuthCheck?.(request.headers);
+    if (custom !== undefined) return custom;
+    return jsonResponse({
       authenticated: options.authenticated !== false,
       ...(options.permissions === null
         ? {}
         : { permissions: options.permissions ?? ["orchestration:read"] }),
-    }),
-  );
+    });
+  });
   const localEnvironment = new LocalEnvironmentResolver({
     origin: config.t3ServerOrigin,
     fetchImpl: environmentFetch.fetch,
@@ -1112,4 +1115,52 @@ test("targets hydrates a built-in default instance missing from settings", async
     assert.equal(body.driver, "claudeAgent");
     assert.equal(body.agentSkillsDir, path.join(stateDir, ".claude", "skills"));
   });
+});
+
+test("reverse-proxy POST forwards x-forwarded-host and x-forwarded-proto to T3 session check", async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-server-proxy-auth-"));
+  await fs.writeFile(path.join(stateDir, "settings.json"), JSON.stringify({}), "utf8");
+  const seenHeaders: Array<Readonly<Record<string, string>>> = [];
+  await withServer(
+    {
+      stateDir,
+      config: {
+        t3ServerOrigin: "http://127.0.0.1:3773",
+        allowedOrigins: ["https://t3.example.com"],
+        trustedProxyProto: true,
+      },
+      onAuthCheck: (headers) => {
+        seenHeaders.push(headers);
+        // Mirror T3 server's isBrowserOriginAllowed check for reverse-proxied origins.
+        const origin = headers.origin;
+        const forwardedHost = headers["x-forwarded-host"];
+        const originHost = origin ? new URL(origin).host.toLowerCase() : null;
+        const allowed = originHost === null || originHost === forwardedHost?.toLowerCase();
+        return jsonResponse({
+          authenticated: allowed,
+          permissions: ["orchestration:read", "orchestration:operate"],
+        });
+      },
+    },
+    async (baseUrl) => {
+      const response = await requestWithHost(baseUrl, "/api/workbench/skills/targets", {
+        method: "POST",
+        headers: {
+          host: "t3.example.com",
+          origin: "https://t3.example.com",
+          "x-forwarded-host": "t3.example.com",
+          "x-forwarded-proto": "https",
+          "sec-fetch-site": "same-origin",
+          cookie: "t3_session_3773=good",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ environmentId: "env-local", instanceId: "claudeAgent" }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal(seenHeaders.length, 1);
+      assert.equal(seenHeaders[0]?.origin, "https://t3.example.com");
+      assert.equal(seenHeaders[0]?.["x-forwarded-host"], "t3.example.com");
+      assert.equal(seenHeaders[0]?.["x-forwarded-proto"], "https");
+    },
+  );
 });

@@ -85,6 +85,12 @@ export class LocalEnvironmentResolver {
   }
 }
 
+export interface SessionCheckOptions {
+  readonly origin?: string | null;
+  readonly forwardedHost?: string | null;
+  readonly forwardedProto?: string | null;
+}
+
 export class SessionAuthenticator {
   readonly #origin: string;
   readonly #fetch: FetchLike;
@@ -98,18 +104,22 @@ export class SessionAuthenticator {
 
   async readSessionAccess(
     cookie: string | null,
-    options: { readonly origin?: string | null } = {},
+    options: SessionCheckOptions = {},
   ): Promise<SessionAccess | null> {
     if (cookie === null) return null;
     let response: Response;
     try {
       response = await this.#fetch(new URL("/api/auth/session", this.#origin), {
-        // The browser origin travels with the check so T3's own same-origin
-        // guard sees the same request a browser would have made.
+        // The browser origin and forwarded host/proto travel with the check so
+        // T3's own same-origin guard sees the same request behind reverse proxies.
         headers: {
           accept: "application/json",
           cookie,
           ...(options.origin == null ? {} : { origin: options.origin }),
+          ...(options.forwardedHost == null ? {} : { "x-forwarded-host": options.forwardedHost }),
+          ...(options.forwardedProto == null
+            ? {}
+            : { "x-forwarded-proto": options.forwardedProto }),
         },
         signal: AbortSignal.timeout(this.#timeoutMs),
       });
@@ -142,7 +152,7 @@ export class SessionAuthenticator {
    */
   async isAuthenticated(
     cookie: string | null,
-    options: { readonly origin?: string | null } = {},
+    options: SessionCheckOptions = {},
   ): Promise<boolean> {
     return (await this.readSessionAccess(cookie, options))?.authenticated === true;
   }
@@ -150,7 +160,7 @@ export class SessionAuthenticator {
   async hasPermission(
     cookie: string | null,
     permission: string,
-    options: { readonly origin?: string | null } = {},
+    options: SessionCheckOptions = {},
   ): Promise<boolean> {
     const session = await this.readSessionAccess(cookie, options);
     if (session === null || !session.authenticated) return false;

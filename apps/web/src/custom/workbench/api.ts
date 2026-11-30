@@ -59,7 +59,7 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
     case "missing_key":
       return "请先保存 Gemini API 密钥。";
     case "unauthorized":
-      return "鉴权失败：请检查登录状态或 Gemini API 密钥是否有效。";
+      return "T3 登录鉴权失败：请刷新页面或重新登录后重试。";
     case "forbidden":
       return "当前会话缺少操作权限，无法修改本机工作台配置。";
     case "quota_exhausted":

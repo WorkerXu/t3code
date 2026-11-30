@@ -1,7 +1,12 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 
 import type { SidecarConfig } from "./config.ts";
-import { LocalEnvironmentResolver, SessionAuthenticator, requireLocalEnvironment } from "./auth.ts";
+import {
+  LocalEnvironmentResolver,
+  SessionAuthenticator,
+  requireLocalEnvironment,
+  type SessionCheckOptions,
+} from "./auth.ts";
 import { SidecarError, unauthorized } from "./errors.ts";
 import type { Installer, InstallResolution, TargetMode } from "./skills/installer.ts";
 import type { SkillsShService } from "./skills/skills-sh.ts";
@@ -247,6 +252,17 @@ function requireSameOrigin(request: IncomingMessage, config: SidecarConfig): str
   return origin;
 }
 
+function forwardedRequestOptions(origin: string | null): SessionCheckOptions {
+  if (origin === null) return { origin: null };
+  const parsed = normalizeOriginUrl(origin);
+  if (parsed === null) return { origin };
+  return {
+    origin,
+    forwardedHost: parsed.host,
+    forwardedProto: parsed.protocol === "https:" ? "https" : "http",
+  };
+}
+
 function requireJsonContentType(request: IncomingMessage): void {
   const header = request.headers["content-type"];
   const value = typeof header === "string" ? header.split(";")[0]?.trim().toLowerCase() : "";
@@ -344,7 +360,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       const origin = requireSameOrigin(request, config);
       const cookie = readCookieHeader(request);
       if (cookie === null) throw unauthorized();
-      const session = await auth.readSessionAccess(cookie, { origin });
+      const session = await auth.readSessionAccess(cookie, forwardedRequestOptions(origin));
       if (!session?.authenticated) throw unauthorized();
       if (session.permissions !== null && !session.permissions.has(scope)) {
         throw new SidecarError(
@@ -550,7 +566,10 @@ export function createServer(dependencies: ServerDependencies): http.Server {
     // workbench page itself.
     const origin = requireSameOrigin(request, config);
     if (request.method === "POST") requireJsonContentType(request);
-    const authenticated = await auth.isAuthenticated(readCookieHeader(request), { origin });
+    const authenticated = await auth.isAuthenticated(
+      readCookieHeader(request),
+      forwardedRequestOptions(origin),
+    );
     if (!authenticated) throw unauthorized();
 
     const action = pathname.slice(SKILLS_PREFIX.length);

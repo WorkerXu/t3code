@@ -6,6 +6,7 @@ import {
   DialogDescription,
   DialogFooter,
   DialogHeader,
+  DialogPanel,
   DialogPopup,
   DialogTitle,
 } from "../../components/ui/dialog";
@@ -44,7 +45,7 @@ export function SkillConflictDialog(props: {
             })}
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-3">
+        <DialogPanel>
           <div className="rounded-lg border border-border bg-muted/40 p-3 text-sm leading-relaxed">
             <p className="font-medium">{gt("复用本地")}</p>
             <p className="text-muted-foreground">
@@ -60,7 +61,7 @@ export function SkillConflictDialog(props: {
               <p className="mt-1 text-destructive">{conflict.overwriteBlockedReason}</p>
             )}
           </div>
-        </div>
+        </DialogPanel>
         <DialogFooter>
           <Button
             variant="ghost"
