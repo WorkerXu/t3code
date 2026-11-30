@@ -773,7 +773,7 @@ export function DingTalkPage() {
   };
 
   return (
-    <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
+    <SidebarInset className="h-full max-h-dvh min-h-0 overflow-hidden overscroll-y-none">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground">
         {notice ? (
           <div
@@ -1076,16 +1076,16 @@ export function DingTalkPage() {
                   <div
                     ref={messagesContainerRef}
                     onScroll={handleMessagesScroll}
-                    className="scrollbar-gutter-both flex-1 overflow-x-hidden overflow-y-auto bg-muted/20 px-6 py-5 dark:bg-background"
+                    className="flex-1 overflow-x-hidden overflow-y-auto bg-muted/20 px-5 py-4 dark:bg-background"
                   >
-                    <div className="mx-auto flex w-full max-w-4xl flex-col">
+                    <div className="flex w-full min-w-0 flex-col">
                       {loadingOlder ? (
-                        <div className="mb-4 flex items-center justify-center gap-2 text-xs text-muted-foreground">
+                        <div className="mb-3 flex items-center justify-center gap-2 text-xs text-muted-foreground">
                           <Spinner size="xs" aria-hidden="true" />
                           <span>正在加载更早消息…</span>
                         </div>
                       ) : !hasMore && orderedMessages.length > 0 ? (
-                        <div className="mb-4 text-center text-xs text-muted-foreground/75">
+                        <div className="mb-3 text-center text-xs text-muted-foreground/75">
                           已加载全部历史消息
                         </div>
                       ) : null}
@@ -1115,11 +1115,17 @@ export function DingTalkPage() {
                             prev !== null &&
                             Math.abs((msg.createdAt || 0) - (prev.createdAt || 0)) <=
                               GROUP_WINDOW_MS;
+                          const resources = msg.resources ?? [];
+                          const hasVisibleContent =
+                            Boolean(msg.text) ||
+                            Boolean(msg.cardTitle) ||
+                            Boolean(msg.quotedMessage) ||
+                            resources.length > 0;
 
                           return (
                             <div key={msg.messageId} className="min-w-0">
                               {showDateDivider ? (
-                                <div className="my-5 flex justify-center">
+                                <div className="my-4 flex justify-center">
                                   <span className="rounded-full bg-muted/80 px-3 py-0.5 text-xs text-muted-foreground">
                                     {formatDateDivider(msg.createdAt)}
                                   </span>
@@ -1134,7 +1140,7 @@ export function DingTalkPage() {
                                     ? ""
                                     : withinGroupWindow
                                       ? "mt-2"
-                                      : "mt-5"
+                                      : "mt-4"
                                 }`}
                               >
                                 {withinGroupWindow ? (
@@ -1150,69 +1156,81 @@ export function DingTalkPage() {
                                 )}
 
                                 <div
-                                  className={`flex min-w-0 max-w-[82%] flex-col ${
+                                  className={`flex min-w-0 max-w-[min(78%,44rem)] flex-col ${
                                     msg.mine ? "items-end" : "items-start"
                                   }`}
                                 >
-                                  {!withinGroupWindow ? (
-                                    <div
-                                      className={`mb-1 flex items-center gap-2 text-xs text-muted-foreground ${
-                                        msg.mine ? "flex-row-reverse" : ""
-                                      }`}
-                                    >
+                                  <div
+                                    className={`mb-1 flex items-center gap-2 text-xs text-muted-foreground ${
+                                      msg.mine ? "flex-row-reverse" : ""
+                                    }`}
+                                  >
+                                    {!withinGroupWindow ? (
                                       <span className="font-medium text-foreground/80">
                                         {msg.senderName}
                                       </span>
-                                      <span>{formatMessageTime(msg.createdAt)}</span>
-                                    </div>
-                                  ) : null}
-
-                                  <div className="relative min-w-0 max-w-full">
-                                    <div
-                                      className={`min-w-0 max-w-full rounded-xl px-3.5 py-2.5 text-sm leading-6 ${
-                                        msg.mine
-                                          ? "rounded-tr-sm border border-primary/25 bg-primary/12 text-foreground"
-                                          : "rounded-tl-sm border border-border/60 bg-card text-foreground shadow-2xs"
-                                      }`}
+                                    ) : null}
+                                    <span>{formatMessageTime(msg.createdAt)}</span>
+                                    <button
+                                      type="button"
+                                      className="inline-flex items-center gap-1 rounded px-1.5 py-0 text-xs text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-primary focus-visible:opacity-100 group-hover:opacity-100"
+                                      onClick={() => void handleOpenDispatch(msg)}
                                     >
-                                      {msg.quotedMessage ? (
-                                        <div className="mb-2 min-w-0 rounded-lg border-l-2 border-primary/50 bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground">
-                                          <div className="font-medium text-foreground/80">
-                                            {msg.quotedMessage.senderName}：
-                                          </div>
-                                          <div className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                                            {msg.quotedMessage.text}
-                                          </div>
+                                      <SendIcon className="size-3" />
+                                      派发智能体
+                                    </button>
+                                  </div>
+
+                                  <div
+                                    className={`min-w-0 max-w-full rounded-xl px-3.5 py-2.5 text-sm leading-6 ${
+                                      msg.mine
+                                        ? "rounded-tr-sm border border-primary/25 bg-primary/12 text-foreground"
+                                        : "rounded-tl-sm border border-border/60 bg-card text-foreground shadow-2xs"
+                                    }`}
+                                  >
+                                    {msg.quotedMessage ? (
+                                      <div className="mb-2 min-w-0 rounded-lg border-l-2 border-primary/50 bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground">
+                                        <div className="font-medium text-foreground/80">
+                                          {msg.quotedMessage.senderName}：
                                         </div>
-                                      ) : null}
-                                      {msg.cardTitle ? (
-                                        <div className="mb-1 text-xs font-semibold text-primary">
-                                          {msg.cardTitle}
+                                        <div className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                                          {msg.quotedMessage.text}
                                         </div>
-                                      ) : null}
-                                      <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                                        {msg.text
-                                          ? renderMessageText(msg.text)
-                                          : msg.unsupported
-                                            ? "[非文本消息，请在钉钉客户端查看]"
-                                            : ""}
                                       </div>
-                                    </div>
-
-                                    <div
-                                      className={`pointer-events-none absolute -top-3 z-10 rounded-md bg-card opacity-0 shadow-xs transition-opacity focus-within:pointer-events-auto focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 ${
-                                        msg.mine ? "left-2" : "right-2"
-                                      }`}
-                                    >
-                                      <Button
-                                        size="xs"
-                                        variant="outline"
-                                        onClick={() => void handleOpenDispatch(msg)}
+                                    ) : null}
+                                    {msg.cardTitle ? (
+                                      <div className="mb-1 text-xs font-semibold text-primary">
+                                        {msg.cardTitle}
+                                      </div>
+                                    ) : null}
+                                    {msg.text ? (
+                                      <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                                        {renderMessageText(msg.text)}
+                                      </div>
+                                    ) : null}
+                                    {resources.length > 0 ? (
+                                      <div
+                                        className={`flex flex-wrap gap-1.5 ${
+                                          msg.text ? "mt-2" : ""
+                                        }`}
                                       >
-                                        <SendIcon className="mr-1 size-3" />
-                                        派发智能体
-                                      </Button>
-                                    </div>
+                                        {resources.map((resource) => (
+                                          <span
+                                            key={`${resource.kind}-${resource.resourceId}`}
+                                            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/50 px-2 py-0.5 text-xs text-muted-foreground"
+                                          >
+                                            {resource.kind === "image"
+                                              ? `[图片${resource.name ? `：${resource.name}` : ""}]`
+                                              : `[文件${resource.name ? `：${resource.name}` : ""}]`}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    ) : null}
+                                    {!hasVisibleContent ? (
+                                      <div className="text-xs text-muted-foreground">
+                                        [非文本消息，请在钉钉客户端查看]
+                                      </div>
+                                    ) : null}
                                   </div>
 
                                   {(msg.reactions && msg.reactions.length > 0) ||

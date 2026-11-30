@@ -547,6 +547,13 @@ export interface DingTalkMessageData {
   readonly mine: boolean;
   readonly quotedMessage?: { readonly senderName: string; readonly text: string };
   readonly reactions?: readonly { readonly emoji: string; readonly count: number }[];
+  readonly resources?: readonly {
+    readonly kind: "image" | "file";
+    readonly name?: string;
+    readonly sizeBytes?: number;
+    readonly resourceId: string;
+    readonly resourceIdType: string;
+  }[];
   readonly dispatchedAgents?: readonly DingTalkDispatchMarkData[];
   readonly cardTitle?: string | null;
 }
