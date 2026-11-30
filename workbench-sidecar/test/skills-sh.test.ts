@@ -94,7 +94,7 @@ test("proxies skills.sh search", async () => {
   const url = new URL(requests[0]?.url ?? "");
   assert.equal(url.origin + url.pathname, "https://www.skills.sh/api/search");
   assert.equal(url.searchParams.get("q"), "pdf");
-  assert.equal(url.searchParams.get("limit"), "50");
+  assert.equal(url.searchParams.get("limit"), "200");
 });
 
 test("rejects an empty search query", async () => {

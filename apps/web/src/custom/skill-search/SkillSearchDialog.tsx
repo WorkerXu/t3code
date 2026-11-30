@@ -1,7 +1,7 @@
 import type { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { DownloadIcon, FileTextIcon } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type UIEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import {
@@ -42,6 +42,9 @@ import {
 
 const SEARCH_DEBOUNCE_MS = 320;
 const MIN_QUERY_LENGTH = 2;
+const SEARCH_LIMIT_STEPS = [20, 50, 100, 200] as const;
+const MAX_SEARCH_LIMIT = 200;
+const SCROLL_LOAD_THRESHOLD_PX = 48;
 
 type SearchState =
   | {
@@ -49,6 +52,10 @@ type SearchState =
       readonly attempt: number;
       readonly kind: "ready";
       readonly items: ReadonlyArray<WorkbenchSearchItem>;
+      readonly loadedLimit: number;
+      readonly loadMoreAttempt: number;
+      readonly hasMore: boolean;
+      readonly loadMoreError: string | null;
     }
   | {
       readonly query: string;
@@ -56,6 +63,21 @@ type SearchState =
       readonly kind: "error";
       readonly message: string;
     };
+
+function mergeSearchItems(
+  previous: ReadonlyArray<WorkbenchSearchItem>,
+  incoming: ReadonlyArray<WorkbenchSearchItem>,
+): ReadonlyArray<WorkbenchSearchItem> {
+  if (previous.length === 0) return incoming;
+  const seen = new Set(previous.map((item) => item.id));
+  const appended: WorkbenchSearchItem[] = [];
+  for (const item of incoming) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    appended.push(item);
+  }
+  return appended.length === 0 ? previous : [...previous, ...appended];
+}
 
 function describeError(error: unknown): string {
   if (error instanceof WorkbenchRequestError) return error.message;
@@ -76,6 +98,11 @@ export function SkillSearchDialog(props: {
   const [query, setQuery] = useState(props.initialQuery ?? "");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [searchAttempt, setSearchAttempt] = useState(0);
+  const [loadMoreAttempt, setLoadMoreAttempt] = useState(0);
+  const [limitForQuery, setLimitForQuery] = useState<{
+    readonly query: string;
+    readonly limit: number;
+  }>({ query: "", limit: SEARCH_LIMIT_STEPS[0] });
   const [searchState, setSearchState] = useState<SearchState | null>(null);
   const [targetsEntry, setTargetsEntry] = useState<{
     readonly environmentId: EnvironmentId;
@@ -210,33 +237,71 @@ export function SkillSearchDialog(props: {
     conflictRequestRef.current = null;
   }, [cwd, environmentId, instanceId, selected]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- searches skills.sh whenever the debounced query settles or user retries
+  const requestedLimit =
+    limitForQuery.query === debouncedQuery ? limitForQuery.limit : SEARCH_LIMIT_STEPS[0];
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- searches skills.sh whenever the debounced query settles, expands, or user retries
   useEffect(() => {
     if (debouncedQuery.length < MIN_QUERY_LENGTH) return;
     const controller = new AbortController();
-    void searchWorkbenchSkills({ query: debouncedQuery, limit: 20, signal: controller.signal })
+    void searchWorkbenchSkills({
+      query: debouncedQuery,
+      limit: requestedLimit,
+      signal: controller.signal,
+    })
       .then((value) => {
-        if (!controller.signal.aborted) {
-          setSearchState({
+        if (controller.signal.aborted) return;
+        setSearchState((previous) => {
+          const expandingFrom =
+            previous !== null &&
+            previous.kind === "ready" &&
+            previous.query === debouncedQuery &&
+            previous.attempt === searchAttempt &&
+            requestedLimit > previous.loadedLimit
+              ? previous
+              : null;
+          const items =
+            expandingFrom !== null
+              ? mergeSearchItems(expandingFrom.items, value.items)
+              : value.items;
+          const grew = expandingFrom === null || items.length > expandingFrom.items.length;
+          const hasMore =
+            requestedLimit < MAX_SEARCH_LIMIT && value.items.length >= requestedLimit && grew;
+          return {
             query: debouncedQuery,
             attempt: searchAttempt,
             kind: "ready",
-            items: value.items,
-          });
-        }
+            items,
+            loadedLimit: requestedLimit,
+            loadMoreAttempt,
+            hasMore,
+            loadMoreError: null,
+          };
+        });
       })
       .catch((error: unknown) => {
-        if (!controller.signal.aborted) {
-          setSearchState({
+        if (controller.signal.aborted) return;
+        const message = describeError(error);
+        setSearchState((previous) => {
+          if (
+            previous !== null &&
+            previous.kind === "ready" &&
+            previous.query === debouncedQuery &&
+            previous.attempt === searchAttempt &&
+            requestedLimit > previous.loadedLimit
+          ) {
+            return { ...previous, loadMoreAttempt, loadMoreError: message };
+          }
+          return {
             query: debouncedQuery,
             attempt: searchAttempt,
             kind: "error",
-            message: describeError(error),
-          });
-        }
+            message,
+          };
+        });
       });
     return () => controller.abort();
-  }, [debouncedQuery, searchAttempt]);
+  }, [debouncedQuery, searchAttempt, requestedLimit, loadMoreAttempt]);
 
   const activeQuery = query.trim();
   const searchSettled =
@@ -245,10 +310,30 @@ export function SkillSearchDialog(props: {
     searchState.attempt === searchAttempt;
   const searchActive = activeQuery.length >= MIN_QUERY_LENGTH;
   const searching = searchActive && (activeQuery !== debouncedQuery || !searchSettled);
-  const results =
-    searchActive && searchSettled && searchState?.kind === "ready" ? searchState.items : [];
+  const readyState =
+    searchActive && searchSettled && searchState?.kind === "ready" ? searchState : null;
+  const results = readyState?.items ?? [];
+  const hasMore = readyState?.hasMore ?? false;
+  const loadMoreError = readyState?.loadMoreError ?? null;
+  const loadingMore =
+    readyState !== null && readyState.loadedLimit < requestedLimit && loadMoreError === null;
   const searchError =
     searchActive && searchSettled && searchState?.kind === "error" ? searchState.message : null;
+
+  const loadNextPage = () => {
+    if (!hasMore || loadingMore || searching) return;
+    const nextLimit = SEARCH_LIMIT_STEPS.find((step) => step > requestedLimit);
+    if (nextLimit === undefined) return;
+    setLimitForQuery({ query: debouncedQuery, limit: nextLimit });
+  };
+
+  const handleResultsScroll = (event: UIEvent<HTMLDivElement>) => {
+    if (!hasMore || loadingMore || searching || loadMoreError !== null) return;
+    const target = event.currentTarget;
+    if (target.scrollHeight - target.scrollTop - target.clientHeight <= SCROLL_LOAD_THRESHOLD_PX) {
+      loadNextPage();
+    }
+  };
 
   const magpie = targets?.magpie ?? null;
   const canUseMagpie = magpie?.available === true && magpie.sharedMode !== true;
@@ -522,7 +607,10 @@ export function SkillSearchDialog(props: {
             </div>
 
             {!searchActive ? null : (
-              <div className="max-h-56 overflow-y-auto rounded-lg border border-border">
+              <div
+                className="max-h-56 overflow-y-auto rounded-lg border border-border"
+                onScroll={handleResultsScroll}
+              >
                 {searching ? (
                   <div className="flex items-center gap-2 p-4 text-sm text-muted-foreground">
                     <Spinner size="sm" aria-hidden="true" />
@@ -543,29 +631,72 @@ export function SkillSearchDialog(props: {
                 ) : results.length === 0 ? (
                   <p className="p-4 text-sm text-muted-foreground">{gt("没有匹配的 Skill。")}</p>
                 ) : (
-                  <ul className="divide-y divide-border">
-                    {results.map((item) => (
-                      <li key={item.id}>
-                        <button
-                          type="button"
-                          className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-accent ${
-                            selected?.id === item.id ? "bg-accent" : ""
-                          }`}
-                          onClick={() => void choose(item)}
-                        >
-                          <span className="min-w-0">
-                            <span className="block truncate text-sm font-medium">{item.name}</span>
-                            <span className="block truncate text-xs text-muted-foreground">
-                              {item.source}
+                  <>
+                    <ul className="divide-y divide-border">
+                      {results.map((item) => (
+                        <li key={item.id}>
+                          <button
+                            type="button"
+                            className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-accent ${
+                              selected?.id === item.id ? "bg-accent" : ""
+                            }`}
+                            onClick={() => void choose(item)}
+                          >
+                            <span className="min-w-0">
+                              <span className="block truncate text-sm font-medium">
+                                {item.name}
+                              </span>
+                              <span className="block truncate text-xs text-muted-foreground">
+                                {item.source}
+                              </span>
                             </span>
-                          </span>
-                          <span className="shrink-0 text-xs text-muted-foreground">
-                            {gt("{count} 次安装", { count: item.installs.toLocaleString() })}
-                          </span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
+                            <span className="shrink-0 text-xs text-muted-foreground">
+                              {gt("{count} 次安装", { count: item.installs.toLocaleString() })}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                    {loadingMore ? (
+                      <div className="flex items-center justify-center gap-2 border-t border-border px-4 py-2.5 text-xs text-muted-foreground">
+                        <Spinner size="xs" aria-hidden="true" />
+                        {gt("正在加载更多…")}
+                      </div>
+                    ) : loadMoreError !== null ? (
+                      <div className="flex items-center justify-between gap-3 border-t border-border px-4 py-2 text-xs text-destructive">
+                        <span className="truncate">{loadMoreError}</span>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() => {
+                            setSearchState((previous) =>
+                              previous !== null && previous.kind === "ready"
+                                ? { ...previous, loadMoreError: null }
+                                : previous,
+                            );
+                            setLoadMoreAttempt((n) => n + 1);
+                          }}
+                        >
+                          {gt("重试")}
+                        </Button>
+                      </div>
+                    ) : hasMore ? (
+                      <button
+                        type="button"
+                        className="flex w-full items-center justify-center border-t border-border px-4 py-2 text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        onClick={loadNextPage}
+                      >
+                        {gt("下滑或点击加载更多（已显示 {count} 条）", {
+                          count: results.length,
+                        })}
+                      </button>
+                    ) : (
+                      <p className="border-t border-border px-4 py-2 text-center text-xs text-muted-foreground">
+                        {gt("已加载全部 {count} 条结果", { count: results.length })}
+                      </p>
+                    )}
+                  </>
                 )}
               </div>
             )}

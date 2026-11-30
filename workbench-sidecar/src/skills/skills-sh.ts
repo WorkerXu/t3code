@@ -276,7 +276,9 @@ export class SkillsShService {
     if (trimmed.length > 200) {
       throw new SidecarError("invalid_query", "Search query is too long.", 400);
     }
-    const boundedLimit = Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 50) : 20;
+    const boundedLimit = Number.isFinite(limit)
+      ? Math.min(Math.max(Math.trunc(limit), 1), 200)
+      : 20;
     const url = new URL(SKILLS_SH_SEARCH_URL);
     url.searchParams.set("q", trimmed);
     url.searchParams.set("limit", String(boundedLimit));

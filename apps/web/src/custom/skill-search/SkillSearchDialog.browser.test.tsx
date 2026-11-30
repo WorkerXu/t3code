@@ -583,3 +583,52 @@ it("waits for the newest targets request after a Codex → Claude → Codex roun
   );
   expect(installButton()?.disabled).toBe(false);
 });
+
+it("auto-loads more search results on scroll until exhausted", async () => {
+  const firstBatch = Array.from({ length: 20 }, (_, index) => ({
+    id: `skill-${index + 1}`,
+    source: "acme/skills",
+    skillId: `skill-${index + 1}`,
+    name: `Skill ${index + 1}`,
+    installs: 100 - index,
+  }));
+  const expandedBatch = [
+    ...firstBatch,
+    { id: "skill-21", source: "acme/skills", skillId: "skill-21", name: "Skill 21", installs: 10 },
+    { id: "skill-22", source: "acme/skills", skillId: "skill-22", name: "Skill 22", installs: 9 },
+  ];
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/home/tester/.codex/skills",
+    magpie: { available: false },
+  });
+  api.search.mockReset().mockImplementation(async ({ limit }: { limit: number }) => ({
+    query: "pdf",
+    items: limit <= 20 ? firstBatch : expandedBatch,
+  }));
+
+  await using _screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+
+  await vi.waitFor(() => expect(buttonsWithText("Skill 20")).toHaveLength(1));
+  expect(api.search).toHaveBeenCalledWith(expect.objectContaining({ query: "pdf", limit: 20 }));
+
+  const scrollBox = document.querySelector<HTMLDivElement>(".max-h-56.overflow-y-auto");
+  expect(scrollBox).not.toBeNull();
+  await act(async () => {
+    scrollBox!.scrollTop = scrollBox!.scrollHeight;
+    scrollBox!.dispatchEvent(new Event("scroll"));
+  });
+
+  await vi.waitFor(() => expect(buttonsWithText("Skill 22")).toHaveLength(1));
+  expect(api.search).toHaveBeenCalledWith(expect.objectContaining({ query: "pdf", limit: 50 }));
+  expect(document.body.textContent).toContain("已加载全部 22 条结果");
+});
