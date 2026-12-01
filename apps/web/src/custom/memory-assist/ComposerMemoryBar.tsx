@@ -59,8 +59,13 @@ export function ComposerMemoryBar({
   const abortRef = useRef<AbortController | null>(null);
 
   const trimmedPrompt = prompt.trim();
+  const isShowingOptimizedPrompt =
+    undoState !== null && trimmedPrompt === undoState.optimizedPrompt.trim();
   const canRecall =
-    enabled && trimmedPrompt.length >= MIN_RECALL_QUERY_CHARS && !trimmedPrompt.startsWith("/");
+    enabled &&
+    !isShowingOptimizedPrompt &&
+    trimmedPrompt.length >= MIN_RECALL_QUERY_CHARS &&
+    !trimmedPrompt.startsWith("/");
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounces local Magpie memory recall against the current composer input and cancels stale requests
   useEffect(() => {
@@ -118,6 +123,7 @@ export function ComposerMemoryBar({
       });
       setUndo(draftKey, {
         originalPrompt,
+        optimizedPrompt: result.optimizedPrompt,
         restoredMemories,
         notes: result.notes,
       });
@@ -166,6 +172,8 @@ export function ComposerMemoryBar({
           {selectedMemories.map((memory) => (
             <SharedTooltipTrigger
               key={memory.id}
+              side="bottom"
+              sideOffset={6}
               render={
                 <span className="inline-flex max-w-64 items-center gap-1 rounded-md border border-primary/35 bg-primary/10 px-2 py-0.5 text-xs text-foreground" />
               }
@@ -282,6 +290,8 @@ export function ComposerMemoryBar({
             return (
               <SharedTooltipTrigger
                 key={memory.id}
+                side="bottom"
+                sideOffset={6}
                 render={
                   <button
                     type="button"

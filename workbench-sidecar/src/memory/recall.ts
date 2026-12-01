@@ -369,6 +369,12 @@ const TIER_WEIGHT: Record<MemoryScopeTier, number> = {
   other: 1,
 };
 
+const TIER_SCORE_BONUS: Record<MemoryScopeTier, number> = {
+  project: 1.5,
+  global: 0.6,
+  other: 0,
+};
+
 function effectiveQueryChars(query: string): number {
   const ascii = [...query.matchAll(/[a-z0-9]/giu)].length;
   const cjk = [...query.matchAll(/[\u3400-\u9fff]/gu)].length;
@@ -456,16 +462,19 @@ export function combineMemoryRecall(input: {
     const leftKw = left.keywordScore > 0 ? 1 : 0;
     const rightKw = right.keywordScore > 0 ? 1 : 0;
     if (leftKw !== rightKw) return rightKw - leftKw;
-    // Project > Global > Other
+    // Combine keyword relevance with scope/pin boost so a strong cross-project hit
+    // (e.g. matching "cron" + "进度") is not buried under a weak global match.
+    const leftTotal =
+      left.keywordScore + TIER_SCORE_BONUS[left.scopeTier] + (left.memory.pinned ? 0.4 : 0);
+    const rightTotal =
+      right.keywordScore + TIER_SCORE_BONUS[right.scopeTier] + (right.memory.pinned ? 0.4 : 0);
+    if (Math.abs(rightTotal - leftTotal) > 0.25) {
+      return rightTotal - leftTotal;
+    }
+    // Tiebreak by scope tier (Project > Global > Other), then pinned, then semantic rank
     const tierDiff = TIER_WEIGHT[right.scopeTier] - TIER_WEIGHT[left.scopeTier];
     if (tierDiff !== 0) return tierDiff;
-    // Pinned first within same scope tier
     if (left.memory.pinned !== right.memory.pinned) return left.memory.pinned ? -1 : 1;
-    // Higher keyword score first
-    if (Math.abs(right.keywordScore - left.keywordScore) > 0.25) {
-      return right.keywordScore - left.keywordScore;
-    }
-    // Better semantic rank as tiebreaker
     if (left.bestSemanticRank !== right.bestSemanticRank) {
       return left.bestSemanticRank - right.bestSemanticRank;
     }

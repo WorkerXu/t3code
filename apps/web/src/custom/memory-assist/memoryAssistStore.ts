@@ -37,6 +37,7 @@ export const MEMORY_ORIGIN_LABELS: Readonly<Record<MagpieMemoryOrigin, string>> 
 
 export interface MemoryPromptUndoState {
   readonly originalPrompt: string;
+  readonly optimizedPrompt: string;
   readonly restoredMemories: readonly MagpieMemoryItemData[];
   readonly notes: string | null;
 }

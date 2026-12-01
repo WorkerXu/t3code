@@ -1,6 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench remember-memory dialog */
 import { BookmarkPlusIcon, CheckIcon, Wand2Icon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
@@ -144,7 +145,7 @@ export function RememberMemoryDialog({
     }
   };
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
       onMouseDown={(event) => {
@@ -424,6 +425,7 @@ export function RememberMemoryDialog({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

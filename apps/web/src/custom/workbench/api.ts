@@ -117,11 +117,21 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
         }
       }
     } catch {
-      // Keep status fallback.
+      if (response.status >= 500) {
+        message = `服务暂时不可用（HTTP ${response.status}），请确认本机服务正常运行后重试。`;
+      }
     }
     throw new WorkbenchApiError(code, describeWorkbenchError(code, message), response.status);
   }
-  return (await response.json()) as T;
+  try {
+    return (await response.json()) as T;
+  } catch {
+    throw new WorkbenchApiError(
+      "invalid_response",
+      "服务返回了非预期格式的数据，请刷新后重试。",
+      response.status,
+    );
+  }
 }
 
 export async function resolveWorkbenchLocalEnvironment(

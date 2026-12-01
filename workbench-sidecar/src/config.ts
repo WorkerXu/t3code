@@ -112,7 +112,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     t3DatabasePath: path.join(t3StateDir, "statev2.sqlite"),
     workbenchDataDir,
     homeDir,
-    magpieBaseUrl: readOrigin(env.MAGPIE_URL, "http://127.0.0.1:3881"),
+    magpieBaseUrl: readOrigin(env.MAGPIE_URL, "http://127.0.0.1:3430"),
     magpieWebKey: env.MAGPIE_WEB_KEY?.trim() || null,
     magpieConfigDir,
     magpieLibraryDir,
