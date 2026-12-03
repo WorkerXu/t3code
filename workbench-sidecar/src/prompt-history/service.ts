@@ -15,6 +15,8 @@ export interface PromptHistoryServiceOptions {
   readonly databasePath: string;
   readonly maxFullEntries?: number;
   readonly maxClauseEntries?: number;
+  readonly maxStoredEntries?: number;
+  readonly pruneTargetEntries?: number;
   readonly maxProjectIdsPerEntry?: number;
   readonly scanChunkSize?: number;
   readonly now?: () => number;
@@ -46,6 +48,8 @@ interface MessageRow {
 
 const DEFAULT_MAX_FULL_ENTRIES = 2_000;
 const DEFAULT_MAX_CLAUSE_ENTRIES = 3_000;
+const DEFAULT_MAX_STORED_ENTRIES = 40_000;
+const DEFAULT_PRUNE_TARGET_ENTRIES = 30_000;
 const DEFAULT_MAX_PROJECT_IDS = 10;
 const DEFAULT_SCAN_CHUNK_SIZE = 5_000;
 const FRECENCY_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
@@ -131,6 +135,8 @@ export class PromptHistoryService implements PromptHistoryServiceLike {
   readonly #databasePath: string;
   readonly #maxFullEntries: number;
   readonly #maxClauseEntries: number;
+  readonly #maxStoredEntries: number;
+  readonly #pruneTargetEntries: number;
   readonly #maxProjectIds: number;
   readonly #scanChunkSize: number;
   readonly #now: () => number;
@@ -154,6 +160,19 @@ export class PromptHistoryService implements PromptHistoryServiceLike {
       1,
       Math.trunc(options.maxClauseEntries ?? DEFAULT_MAX_CLAUSE_ENTRIES),
     );
+    this.#maxStoredEntries = Math.max(
+      2,
+      Math.trunc(options.maxStoredEntries ?? DEFAULT_MAX_STORED_ENTRIES),
+    );
+    const defaultPruneTarget = Math.min(
+      DEFAULT_PRUNE_TARGET_ENTRIES,
+      Math.floor(this.#maxStoredEntries * 0.75),
+    );
+    const requestedPruneTarget = Math.trunc(options.pruneTargetEntries ?? defaultPruneTarget);
+    this.#pruneTargetEntries = Math.max(
+      1,
+      Math.min(this.#maxStoredEntries - 1, requestedPruneTarget),
+    );
     this.#maxProjectIds = Math.max(
       1,
       Math.trunc(options.maxProjectIdsPerEntry ?? DEFAULT_MAX_PROJECT_IDS),
@@ -174,6 +193,10 @@ export class PromptHistoryService implements PromptHistoryServiceLike {
       });
     this.#refreshInflight = pending;
     return pending;
+  }
+
+  get storedEntryCount(): number {
+    return this.#entriesByKey.size;
   }
 
   close(): void {
@@ -348,11 +371,18 @@ export class PromptHistoryService implements PromptHistoryServiceLike {
     let mutated = false;
 
     if (extracted.full !== null) {
-      this.#upsertEntry(extracted.full, "full", timestamp.iso, timestamp.ms, row.project_id);
+      this.#upsertEntry(
+        extracted.full,
+        "full",
+        timestamp.iso,
+        timestamp.ms,
+        row.project_id,
+        fallbackMs,
+      );
       mutated = true;
     }
     for (const clause of extracted.clauses) {
-      this.#upsertEntry(clause, "clause", timestamp.iso, timestamp.ms, row.project_id);
+      this.#upsertEntry(clause, "clause", timestamp.iso, timestamp.ms, row.project_id, fallbackMs);
       mutated = true;
     }
 
@@ -365,6 +395,7 @@ export class PromptHistoryService implements PromptHistoryServiceLike {
     timestampIso: string,
     timestampMs: number,
     projectId: string | null,
+    nowMs: number,
   ): void {
     const key = text.toLowerCase();
     const existing = this.#entriesByKey.get(key);
@@ -399,6 +430,34 @@ export class PromptHistoryService implements PromptHistoryServiceLike {
       lastUsedMs: timestampMs,
       projectIds: projectId !== null ? [projectId] : [],
     });
+
+    if (this.#entriesByKey.size > this.#maxStoredEntries) {
+      this.#pruneEntries(nowMs);
+    }
+  }
+
+  #pruneEntries(nowMs: number): void {
+    const ranked: Array<{
+      readonly key: string;
+      readonly entry: MutableEntry;
+      readonly score: number;
+    }> = [];
+    for (const [key, entry] of this.#entriesByKey.entries()) {
+      ranked.push({
+        key,
+        entry,
+        score: computeFrecency(entry.count, entry.lastUsedMs, nowMs),
+      });
+    }
+    ranked.sort(
+      (left, right) =>
+        right.score - left.score ||
+        right.entry.lastUsedMs - left.entry.lastUsedMs ||
+        left.entry.text.localeCompare(right.entry.text),
+    );
+    for (let i = this.#pruneTargetEntries; i < ranked.length; i += 1) {
+      this.#entriesByKey.delete(ranked[i]!.key);
+    }
   }
 
   #buildSnapshot(): PromptHistoryIndexData {

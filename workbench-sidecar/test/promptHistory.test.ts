@@ -537,4 +537,85 @@ describe("GET /api/workbench/prompt-history/index HTTP route", () => {
       await tmp.cleanup();
     }
   });
+
+  it("prunes internal stored entries with hysteresis when exceeding maxStoredEntries", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const dbPath = path.join(tmp.path, "statev2.sqlite");
+      const nowMs = Date.parse("2026-12-03T12:00:00.000Z");
+      const db = createTempDb(dbPath);
+      try {
+        // 3 old single-use entries
+        insertMessage(db, {
+          messageId: "old-1",
+          threadId: "t1",
+          createdAt: "2026-09-01T00:00:00.000Z",
+          payload: { text: "旧的一次性提示词一", createdBy: "user", creationSource: "web" },
+        });
+        insertMessage(db, {
+          messageId: "old-2",
+          threadId: "t1",
+          createdAt: "2026-09-02T00:00:00.000Z",
+          payload: { text: "旧的一次性提示词二", createdBy: "user", creationSource: "web" },
+        });
+        insertMessage(db, {
+          messageId: "old-3",
+          threadId: "t1",
+          createdAt: "2026-09-03T00:00:00.000Z",
+          payload: { text: "旧的一次性提示词三", createdBy: "user", creationSource: "web" },
+        });
+        // 1 old but high-frequency entry (4 times)
+        for (let i = 0; i < 4; i += 1) {
+          insertMessage(db, {
+            messageId: `freq-${i}`,
+            threadId: "t1",
+            createdAt: "2026-10-01T00:00:00.000Z",
+            payload: { text: "高频复用历史提示词", createdBy: "user", creationSource: "web" },
+          });
+        }
+        // 3 recent entries -> total 7 distinct entries > maxStoredEntries (6) -> prunes to 4
+        insertMessage(db, {
+          messageId: "new-1",
+          threadId: "t1",
+          createdAt: "2026-12-03T09:00:00.000Z",
+          payload: { text: "最近常用提示词一", createdBy: "user", creationSource: "web" },
+        });
+        insertMessage(db, {
+          messageId: "new-2",
+          threadId: "t1",
+          createdAt: "2026-12-03T10:00:00.000Z",
+          payload: { text: "最近常用提示词二", createdBy: "user", creationSource: "web" },
+        });
+        insertMessage(db, {
+          messageId: "new-3",
+          threadId: "t1",
+          createdAt: "2026-12-03T11:00:00.000Z",
+          payload: { text: "最近常用提示词三", createdBy: "user", creationSource: "web" },
+        });
+      } finally {
+        db.close();
+      }
+
+      const service = new PromptHistoryService({
+        databasePath: dbPath,
+        maxStoredEntries: 6,
+        pruneTargetEntries: 4,
+        now: () => nowMs,
+      });
+
+      const snapshot = await service.getIndex();
+      assert.equal(service.storedEntryCount, 4);
+      const texts = snapshot.entries.map((e) => e.text);
+      assert.ok(texts.includes("最近常用提示词一"));
+      assert.ok(texts.includes("最近常用提示词二"));
+      assert.ok(texts.includes("最近常用提示词三"));
+      assert.ok(texts.includes("高频复用历史提示词"));
+      assert.ok(!texts.includes("旧的一次性提示词一"));
+      assert.ok(!texts.includes("旧的一次性提示词二"));
+      assert.ok(!texts.includes("旧的一次性提示词三"));
+      service.close();
+    } finally {
+      await tmp.cleanup();
+    }
+  });
 });
