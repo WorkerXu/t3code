@@ -7,10 +7,7 @@ import { describe, it } from "node:test";
 
 import type { SidecarConfig } from "../src/config.ts";
 import { HindsightClient } from "../src/memory/hindsightClient.ts";
-import {
-  buildHindsightMemoryInjection,
-  buildPluginReflectQuery,
-} from "../src/memory/reflectPrompt.ts";
+import { buildHindsightMemoryInjection } from "../src/memory/memoryPrompt.ts";
 import { encodeHindsightMentionItem, MemoryService } from "../src/memory/service.ts";
 import { createServer } from "../src/server.ts";
 import { Logger } from "../src/shared/logger.ts";
@@ -60,23 +57,6 @@ async function readBodyJson(req: http.IncomingMessage): Promise<unknown> {
 }
 
 describe("Hindsight prompt replication", () => {
-  it("builds the verbatim Hindsight coding-agent plugin reflect query", () => {
-    const query = buildPluginReflectQuery("fix websocket reconnect backoff");
-    assert.ok(
-      query.startsWith(
-        "A developer is starting a coding session in this repository with this goal:",
-      ),
-    );
-    assert.ok(query.includes("<goal>\nfix websocket reconnect backoff\n</goal>"));
-    assert.ok(query.includes("Declarative, past-tense, attributed facts only"));
-    assert.ok(
-      query.includes("You are a historian reporting the record, not a planner assigning work."),
-    );
-    assert.ok(
-      query.includes("Report DECISIONS and their rationale, never the current implementation"),
-    );
-  });
-
   it("wraps selected memory content in <hindsight_memory> without prohibiting further memory search", () => {
     const wrapped = buildHindsightMemoryInjection(
       "1. [观察 · coding-agent::t3-scratch]\nUse pnpm.",
@@ -90,10 +70,9 @@ describe("Hindsight prompt replication", () => {
 });
 
 describe("Hindsight memory service & sidecar routes", () => {
-  it("lists banks, reads bank config, forwards customizable recall & reflect params, expands >8 mixed mentions, and optimizes prompt", async () => {
+  it("lists banks, reads bank config, forwards customizable recall params, rejects removed reflect route, expands >8 mentions, and optimizes prompt", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "t3-hindsight-test-"));
     const recorded: RecordedRequest[] = [];
-    let forceReflectError = false;
 
     const fakeHindsight = http.createServer(async (req, res) => {
       const url = req.url ?? "/";
@@ -176,66 +155,6 @@ describe("Hindsight memory service & sidecar routes", () => {
       }
 
       if (
-        req.method === "POST" &&
-        url === "/v1/default/banks/coding-agent%3A%3At3-scratch/reflect"
-      ) {
-        if (forceReflectError) {
-          res.writeHead(503, { "content-type": "application/json" });
-          res.end(JSON.stringify({ detail: "upstream overloaded" }));
-          return;
-        }
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            text: "历史决策确认：直接对接 Hindsight recall 与 reflect，不保留 Magpie 检索。",
-            based_on: {
-              memories: [
-                {
-                  id: "ref-mem-1",
-                  type: "observation",
-                  text: "用户确认彻底下线旧 Magpie 记忆检索与本机 BGE-M3 索引。",
-                  context: "设计决策",
-                  tags: ["decision"],
-                  mentioned_at: "2026-12-02T08:17:00Z",
-                },
-              ],
-              mental_models: [
-                {
-                  id: "mm-1",
-                  text: "架构总览：Sidecar 托管工作台能力。",
-                  context: "Architecture",
-                },
-              ],
-              directives: [
-                {
-                  id: "dir-1",
-                  name: "回复风格",
-                  content: "保持简洁直接，避免反引号。",
-                },
-              ],
-            },
-            trace: {
-              tool_calls: [
-                {
-                  tool: "search_observations",
-                  input: { query: "Hindsight recall reflect" },
-                  output: { count: 1 },
-                  duration_ms: 420,
-                  iteration: 1,
-                },
-              ],
-            },
-            usage: {
-              input_tokens: 1200,
-              output_tokens: 180,
-              total_tokens: 1380,
-            },
-          }),
-        );
-        return;
-      }
-
-      if (
         req.method === "GET" &&
         url === "/v1/default/banks/coding-agent%3A%3At3-scratch/memories/uncached-mem-99"
       ) {
@@ -284,7 +203,7 @@ describe("Hindsight memory service & sidecar routes", () => {
                   {
                     text: JSON.stringify({
                       optimizedPrompt: "结合历史决策重构匹配记忆模块，直接对接 Hindsight。",
-                      notes: "已融合 11 条记忆与 Reflect 结论",
+                      notes: "已融合 11 条记忆",
                     }),
                   },
                 ],
@@ -300,7 +219,6 @@ describe("Hindsight memory service & sidecar routes", () => {
       configPath,
       homeDir: tmpDir,
       recallTimeoutMs: 5_000,
-      reflectTimeoutMs: 5_000,
     });
     const memoryService = new MemoryService({
       hindsight: hindsightClient,
@@ -452,84 +370,19 @@ describe("Hindsight memory service & sidecar routes", () => {
         tags_match: "all",
       });
 
-      // 4. Reflect with plugin prompt replication (default) AND raw mode
-      const reflectPluginRes = await fetch(`${base}/api/workbench/memory/reflect`, {
+      // 4. Reflect route is removed and returns 404
+      const removedReflectRes = await fetch(`${base}/api/workbench/memory/reflect`, {
         method: "POST",
         headers,
         body: JSON.stringify({
           environmentId: "env-local",
           bankId: "coding-agent::t3-scratch",
           query: "重构匹配记忆接入 Hindsight",
-          usePluginPrompt: true,
-          budget: "low",
-          maxTokens: 4096,
-          factTypes: ["observation", "world"],
-          includeFacts: true,
-          includeToolCalls: true,
-          excludeMentalModels: false,
-          excludeMentalModelIds: ["mm-skip"],
         }),
       });
-      assert.equal(reflectPluginRes.status, 200);
-      const reflectJson = (await reflectPluginRes.json()) as {
-        reflectId: string;
-        usedPluginPrompt: boolean;
-        text: string;
-        basedOn: { memories: unknown[]; mentalModels: unknown[]; directives: unknown[] };
-        toolCalls: unknown[];
-        usage: { totalTokens: number } | null;
-      };
-      assert.equal(reflectJson.usedPluginPrompt, true);
-      assert.equal(reflectJson.basedOn.memories.length, 1);
-      assert.equal(reflectJson.basedOn.mentalModels.length, 1);
-      assert.equal(reflectJson.basedOn.directives.length, 1);
-      assert.equal(reflectJson.toolCalls.length, 1);
-      assert.equal(reflectJson.usage?.totalTokens, 1380);
+      assert.equal(removedReflectRes.status, 404);
 
-      const upstreamReflectPlugin = recorded.find((r) => r.url.endsWith("/reflect"));
-      assert.ok(upstreamReflectPlugin);
-      const upstreamReflectBody = upstreamReflectPlugin.body as {
-        query: string;
-        include: unknown;
-      };
-      assert.equal(
-        upstreamReflectBody.query,
-        buildPluginReflectQuery("重构匹配记忆接入 Hindsight"),
-      );
-      assert.deepEqual(upstreamReflectBody.include, { facts: {}, tool_calls: {} });
-
-      // Reflect raw mode (usePluginPrompt: false)
-      const reflectRawRes = await fetch(`${base}/api/workbench/memory/reflect`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          environmentId: "env-local",
-          bankId: "coding-agent::t3-scratch",
-          query: "直接提问原句",
-          usePluginPrompt: false,
-          budget: "mid",
-        }),
-      });
-      assert.equal(reflectRawRes.status, 200);
-      const reflectCalls = recorded.filter((r) => r.url.endsWith("/reflect"));
-      assert.ok(reflectCalls[1]);
-      assert.equal((reflectCalls[1].body as { query: string }).query, "直接提问原句");
-
-      // Reflect upstream error fails loudly without silent fallback
-      forceReflectError = true;
-      const reflectErrRes = await fetch(`${base}/api/workbench/memory/reflect`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          environmentId: "env-local",
-          bankId: "coding-agent::t3-scratch",
-          query: "触发失败",
-        }),
-      });
-      assert.equal(reflectErrRes.status, 502);
-      forceReflectError = false;
-
-      // 5. Expand mentions with >8 items (10 recalled memories + 1 uncached live memory + 1 reflect + 1 mental model + 1 directive)
+      // 5. Expand mentions with >8 items (10 recalled memories + 1 uncached live memory)
       const mentionRefs = [
         ...Array.from({ length: 10 }, (_, idx) => ({
           kind: "memory" as const,
@@ -537,13 +390,6 @@ describe("Hindsight memory service & sidecar routes", () => {
           id: `mem-${idx + 1}`,
         })),
         { kind: "memory" as const, bankId: "coding-agent::t3-scratch", id: "uncached-mem-99" },
-        {
-          kind: "reflect" as const,
-          bankId: "coding-agent::t3-scratch",
-          reflectId: reflectJson.reflectId,
-        },
-        { kind: "mental_model" as const, bankId: "coding-agent::t3-scratch", id: "mm-1" },
-        { kind: "directive" as const, bankId: "coding-agent::t3-scratch", id: "dir-1" },
       ];
       const expandRes = await fetch(`${base}/api/workbench/mentions/expand`, {
         method: "POST",
@@ -567,12 +413,9 @@ describe("Hindsight memory service & sidecar routes", () => {
       assert.ok(expandedText.endsWith("</hindsight_memory>"));
       assert.ok(expandedText.includes("记忆条目 #10"));
       assert.ok(expandedText.includes("未命中本地缓存时从 Hindsight 拉回的记忆"));
-      assert.ok(expandedText.includes("Reflect 反思"));
-      assert.ok(expandedText.includes("架构总览"));
-      assert.ok(expandedText.includes("保持简洁直接"));
       assert.ok(!expandedText.includes("不要再调用记忆搜索工具"));
 
-      // 6. Optimize prompt with >8 items + reflect conclusion; verify no "don't search memory" instruction
+      // 6. Optimize prompt with >8 items; verify no "don't search memory" instruction
       const optimizeRes = await fetch(`${base}/api/workbench/memory/optimize`, {
         method: "POST",
         headers,
@@ -591,7 +434,6 @@ describe("Hindsight memory service & sidecar routes", () => {
       assert.equal(modelCalls.length, 1);
       assert.ok(!modelCalls[0]!.systemInstruction.includes("无需再调用记忆工具"));
       assert.ok(modelCalls[0]!.prompt.includes("记忆条目 #10"));
-      assert.ok(modelCalls[0]!.prompt.includes("Reflect 反思"));
     } finally {
       await sidecar.close();
       await hindsightListener.close();

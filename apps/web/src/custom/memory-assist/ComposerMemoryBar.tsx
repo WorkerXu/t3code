@@ -1,26 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench Hindsight memory assist bar */
-import {
-  BrainIcon,
-  CheckIcon,
-  LightbulbIcon,
-  Maximize2Icon,
-  PlusIcon,
-  RotateCcwIcon,
-  SearchIcon,
-  Wand2Icon,
-  XIcon,
-} from "lucide-react";
+import { BrainIcon, PlusIcon, RotateCcwIcon, Wand2Icon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import ChatMarkdown from "../../components/ChatMarkdown";
-import { SharedTooltipTrigger } from "../../components/ui/shared-tooltip";
 import { Spinner } from "../../components/ui/spinner";
 import { WorkbenchApiError, optimizePromptWithMemories } from "../workbench/api";
 import {
   MemoryDetailDialog,
   detailFromRecallMemory,
-  detailFromReflectAnswer,
-  detailFromReflectMemory,
   detailFromSelectedItem,
   type MemoryDetailRecord,
 } from "./MemoryDetailDialog";
@@ -28,8 +14,6 @@ import {
   MIN_RECALL_TRIGGER_CHARS,
   formatMemorySummary,
   selectItemFromRecallMemory,
-  selectItemFromReflectAnswer,
-  selectItemFromReflectMemory,
   useDraftMemoryMatch,
   useDraftMemoryUndo,
   useDraftSelectedMemories,
@@ -107,10 +91,7 @@ export function ComposerMemoryBar({
   const totalSelectedChars = selectedItems.reduce((sum, item) => sum + item.text.length, 0);
 
   const recallEntries =
-    hasActiveMatch &&
-    matchState.status === "done" &&
-    matchState.mode === "recall" &&
-    matchState.recallResult
+    hasActiveMatch && matchState.status === "done" && matchState.recallResult
       ? matchState.recallResult.results.map((raw) => ({
           raw,
           item: selectItemFromRecallMemory(raw),
@@ -120,35 +101,12 @@ export function ComposerMemoryBar({
     (entry) => !selectedKeys.has(entry.item.key),
   );
 
-  const reflectResult =
-    hasActiveMatch && matchState.status === "done" && matchState.mode === "reflect"
-      ? matchState.reflectResult
-      : null;
-  const reflectAnswerItem = reflectResult ? selectItemFromReflectAnswer(reflectResult) : null;
-  const reflectAnswerSelected = reflectAnswerItem ? selectedKeys.has(reflectAnswerItem.key) : false;
-  const reflectSourceEntries = reflectResult
-    ? reflectResult.basedOn.memories.map((raw) => ({
-        raw,
-        item: selectItemFromReflectMemory(raw),
-      }))
-    : [];
-  const unselectedReflectSources = reflectSourceEntries.filter(
-    (entry) => !selectedKeys.has(entry.item.key),
-  );
-  const reflectTotalSources = reflectResult
-    ? reflectResult.basedOn.memories.length +
-      reflectResult.basedOn.mentalModels.length +
-      reflectResult.basedOn.directives.length
-    : 0;
-
   const showMatchRow =
     hasActiveMatch &&
     (matchState.status === "loading" ||
       matchState.status === "error" ||
       (matchState.status === "done" &&
-        (matchState.mode === "reflect"
-          ? reflectResult !== null
-          : unselectedRecallEntries.length > 0 || recallEntries.length === 0)));
+        (unselectedRecallEntries.length > 0 || recallEntries.length === 0)));
 
   const handleOptimize = async () => {
     if (optimizing || selectedItems.length === 0 || !trimmedPrompt) return;
@@ -317,7 +275,7 @@ export function ComposerMemoryBar({
           <div className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
             <span className="inline-flex items-center gap-1.5 tabular-nums">
               <Spinner className="size-3" />
-              {matchState.mode === "reflect" ? "反思中" : "召回中"} {String(elapsedSeconds)}s
+              召回中 {String(elapsedSeconds)}s
               {elapsedSeconds >= 25 ? (
                 <span className="text-warning-foreground">· 较慢</span>
               ) : null}
@@ -335,35 +293,19 @@ export function ComposerMemoryBar({
             <span className="truncate">{matchState.error}</span>
             <div className="flex shrink-0 items-center gap-1">
               {canMatchPrompt ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void triggerMatch(draftKey, {
-                        environmentId,
-                        prompt,
-                        projectCwd,
-                      })
-                    }
-                    className="rounded px-1.5 py-0.5 font-medium underline-offset-2 hover:underline"
-                  >
-                    重试
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void triggerMatch(draftKey, {
-                        environmentId,
-                        prompt,
-                        projectCwd,
-                        modeOverride: matchState.mode === "reflect" ? "recall" : "reflect",
-                      })
-                    }
-                    className="rounded px-1.5 py-0.5 font-medium underline-offset-2 hover:underline"
-                  >
-                    {matchState.mode === "reflect" ? "切换召回" : "切换反思"}
-                  </button>
-                </>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void triggerMatch(draftKey, {
+                      environmentId,
+                      prompt,
+                      projectCwd,
+                    })
+                  }
+                  className="rounded px-1.5 py-0.5 font-medium underline-offset-2 hover:underline"
+                >
+                  重试
+                </button>
               ) : null}
               <button
                 type="button"
@@ -375,145 +317,6 @@ export function ComposerMemoryBar({
               </button>
             </div>
           </div>
-        ) : matchState.mode === "reflect" && reflectResult ? (
-          <div className="rounded-lg border border-border/80 bg-secondary/25 px-2.5 py-2">
-            <div className="flex flex-wrap items-center justify-between gap-1.5">
-              <div className="flex items-center gap-1.5 text-2xs">
-                <LightbulbIcon className="size-3 text-primary" />
-                <span className="font-medium text-foreground">反思</span>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                {reflectAnswerItem && reflectResult.text ? (
-                  <button
-                    type="button"
-                    onClick={() => toggleItem(draftKey, reflectAnswerItem)}
-                    className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-2xs font-medium transition-colors ${
-                      reflectAnswerSelected
-                        ? "border-primary/45 bg-primary/12 text-primary"
-                        : "border-border bg-background text-foreground hover:bg-accent"
-                    }`}
-                  >
-                    {reflectAnswerSelected ? (
-                      <>
-                        <CheckIcon className="size-3" />
-                        已选结论
-                      </>
-                    ) : (
-                      <>
-                        <PlusIcon className="size-3" />
-                        选用结论
-                      </>
-                    )}
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={onOpenPicker}
-                  className="h-6 rounded-md border border-border/70 bg-background/80 px-2 text-2xs text-foreground transition-colors hover:bg-accent"
-                >
-                  {reflectTotalSources > 0 ? `来源 ${String(reflectTotalSources)}` : "全部"}
-                </button>
-                {canMatchPrompt ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void triggerMatch(draftKey, {
-                        environmentId,
-                        prompt,
-                        projectCwd,
-                        modeOverride: "recall",
-                      })
-                    }
-                    className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-2xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  >
-                    <SearchIcon className="size-3" />
-                    召回
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  aria-label="收起反思结果"
-                  onClick={() => dismissMatch(draftKey)}
-                  className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                >
-                  <XIcon className="size-3.5" />
-                </button>
-              </div>
-            </div>
-
-            {reflectResult.text ? (
-              <div
-                role="button"
-                tabIndex={0}
-                aria-label="查看反思结论详情"
-                onClick={() => setDetailTarget(detailFromReflectAnswer(reflectResult))}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    setDetailTarget(detailFromReflectAnswer(reflectResult));
-                  }
-                }}
-                className="group relative mt-1.5 max-h-[4.75rem] cursor-pointer overflow-hidden rounded-md pr-6 text-xs leading-relaxed text-foreground transition-colors hover:bg-accent/35"
-              >
-                <ChatMarkdown
-                  text={reflectResult.text}
-                  cwd={projectCwd ?? undefined}
-                  className="text-xs leading-relaxed"
-                />
-                {reflectResult.text.length > 140 || reflectResult.text.includes("\n") ? (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-x-0 bottom-0 h-5 bg-gradient-to-t from-secondary/90 to-transparent"
-                  />
-                ) : null}
-                <SharedTooltipTrigger
-                  side="top"
-                  sideOffset={4}
-                  render={
-                    <span
-                      aria-hidden="true"
-                      className="absolute right-1 top-0.5 rounded p-0.5 text-muted-foreground/70 transition-colors group-hover:text-foreground"
-                    />
-                  }
-                  label="查看完整结论"
-                >
-                  <Maximize2Icon className="size-3" />
-                </SharedTooltipTrigger>
-              </div>
-            ) : (
-              <p className="mt-1.5 text-2xs text-muted-foreground">未返回反思结论。</p>
-            )}
-
-            {unselectedReflectSources.length > 0 ? (
-              <div className="mt-2 flex max-h-24 flex-wrap items-center gap-1.5 overflow-y-auto border-t border-border/50 pt-1.5">
-                {unselectedReflectSources.map(({ raw, item }) => (
-                  <span
-                    key={item.key}
-                    className="inline-flex max-w-60 items-center overflow-hidden rounded-md border border-border/80 bg-background/80 text-2xs text-foreground transition-colors hover:border-primary/40"
-                  >
-                    <button
-                      type="button"
-                      aria-label={`选用 ${item.title}`}
-                      onClick={() => toggleItem(draftKey, item)}
-                      className="flex shrink-0 items-center justify-center border-r border-border/50 px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-primary/15 hover:text-primary"
-                    >
-                      <PlusIcon className="size-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDetailTarget(detailFromReflectMemory(raw))}
-                      className="flex min-w-0 items-center gap-1 px-1.5 py-0.5 text-left transition-colors hover:bg-accent"
-                    >
-                      <span className="shrink-0 rounded bg-secondary px-1 text-3xs text-muted-foreground">
-                        {item.badge}
-                      </span>
-                      <span className="truncate">{formatMemorySummary(item.text, 24)}</span>
-                    </button>
-                  </span>
-                ))}
-              </div>
-            ) : null}
-          </div>
         ) : recallEntries.length === 0 ? (
           <div className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
             <span className="inline-flex items-center gap-1.5">
@@ -521,22 +324,6 @@ export function ComposerMemoryBar({
               未找到相关记忆
             </span>
             <div className="flex shrink-0 items-center gap-1">
-              {canMatchPrompt ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void triggerMatch(draftKey, {
-                      environmentId,
-                      prompt,
-                      projectCwd,
-                      modeOverride: "reflect",
-                    })
-                  }
-                  className="rounded px-1.5 py-0.5 text-foreground transition-colors hover:bg-accent"
-                >
-                  反思
-                </button>
-              ) : null}
               <button
                 type="button"
                 onClick={onOpenPicker}
@@ -602,23 +389,6 @@ export function ComposerMemoryBar({
                   全选
                 </button>
               ) : null}
-              {canMatchPrompt ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void triggerMatch(draftKey, {
-                      environmentId,
-                      prompt,
-                      projectCwd,
-                      modeOverride: "reflect",
-                    })
-                  }
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-2xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                >
-                  <LightbulbIcon className="size-3" />
-                  反思
-                </button>
-              ) : null}
               <button
                 type="button"
                 onClick={onOpenPicker}
@@ -644,7 +414,6 @@ export function ComposerMemoryBar({
           key={detailTarget.selectedItem.key}
           draftKey={draftKey}
           detail={detailTarget}
-          projectCwd={projectCwd}
           onClose={() => setDetailTarget(null)}
         />
       ) : null}

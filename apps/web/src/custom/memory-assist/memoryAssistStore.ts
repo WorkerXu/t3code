@@ -6,24 +6,17 @@ import {
   fetchMemoryBankConfig,
   fetchMemoryBanks,
   recallHindsightMemories,
-  reflectHindsightMemories,
   type HindsightBankInfoData,
   type HindsightBudget,
   type HindsightFactType,
   type HindsightRecallItemData,
   type HindsightRecallResponseData,
-  type HindsightReflectBasedOnDirectiveData,
-  type HindsightReflectBasedOnMemoryData,
-  type HindsightReflectBasedOnMentalModelData,
-  type HindsightReflectResponseData,
   type HindsightSelectedItemRefData,
   type HindsightTagsMatch,
 } from "../workbench/api";
 
 export const MIN_RECALL_TRIGGER_CHARS = 2;
 export const MEMORY_PREFS_STORAGE_KEY = "t3code:workbench:hindsight-memory-prefs-v1";
-
-export type HindsightMatchMode = "recall" | "reflect";
 
 export interface HindsightRecallParams {
   readonly types: readonly HindsightFactType[];
@@ -39,24 +32,9 @@ export interface HindsightRecallParams {
   readonly windowEnd: string;
 }
 
-export interface HindsightReflectParams {
-  readonly budget: HindsightBudget;
-  readonly factTypes: readonly HindsightFactType[];
-  readonly usePluginPrompt: boolean;
-  readonly maxTokens: number;
-  readonly includeFacts: boolean;
-  readonly includeToolCalls: boolean;
-  readonly tags: string;
-  readonly tagsMatch: HindsightTagsMatch;
-  readonly excludeMentalModels: boolean;
-  readonly excludeMentalModelIds: string;
-}
-
 export interface HindsightMemoryPrefs {
-  readonly mode: HindsightMatchMode;
   readonly bankId: string | null;
   readonly recall: HindsightRecallParams;
-  readonly reflect: HindsightReflectParams;
 }
 
 const DEFAULT_RECALL_PARAMS: HindsightRecallParams = {
@@ -73,24 +51,9 @@ const DEFAULT_RECALL_PARAMS: HindsightRecallParams = {
   windowEnd: "",
 };
 
-const DEFAULT_REFLECT_PARAMS: HindsightReflectParams = {
-  budget: "low",
-  factTypes: [],
-  usePluginPrompt: true,
-  maxTokens: 4096,
-  includeFacts: true,
-  includeToolCalls: true,
-  tags: "",
-  tagsMatch: "any",
-  excludeMentalModels: false,
-  excludeMentalModelIds: "",
-};
-
 export const DEFAULT_MEMORY_PREFS: HindsightMemoryPrefs = {
-  mode: "recall",
   bankId: null,
   recall: DEFAULT_RECALL_PARAMS,
-  reflect: DEFAULT_REFLECT_PARAMS,
 };
 
 export const HINDSIGHT_FACT_TYPE_LABELS: Readonly<Record<string, string>> = {
@@ -164,28 +127,12 @@ export function countActiveRecallOptions(
   ].filter(Boolean).length;
 }
 
-export function countActiveReflectOptions(params: HindsightReflectParams): number {
-  return [
-    params.factTypes.length > 0,
-    params.usePluginPrompt !== DEFAULT_REFLECT_PARAMS.usePluginPrompt,
-    params.maxTokens !== DEFAULT_REFLECT_PARAMS.maxTokens,
-    params.includeFacts !== DEFAULT_REFLECT_PARAMS.includeFacts,
-    params.includeToolCalls !== DEFAULT_REFLECT_PARAMS.includeToolCalls,
-    Boolean(params.tags.trim()),
-    params.excludeMentalModels !== DEFAULT_REFLECT_PARAMS.excludeMentalModels,
-    Boolean(params.excludeMentalModelIds.trim()),
-  ].filter(Boolean).length;
-}
-
 export function hasCustomMemoryPrefs(
   prefs: HindsightMemoryPrefs,
   bankPreferObservations: boolean | null,
 ): boolean {
-  if (prefs.mode !== DEFAULT_MEMORY_PREFS.mode) return true;
   if (prefs.recall.budget !== DEFAULT_RECALL_PARAMS.budget) return true;
-  if (countActiveRecallOptions(prefs.recall, bankPreferObservations) > 0) return true;
-  if (prefs.reflect.budget !== DEFAULT_REFLECT_PARAMS.budget) return true;
-  return countActiveReflectOptions(prefs.reflect) > 0;
+  return countActiveRecallOptions(prefs.recall, bankPreferObservations) > 0;
 }
 
 function isFactType(value: unknown): value is HindsightFactType {
@@ -213,7 +160,6 @@ function readStoredPrefs(): HindsightMemoryPrefs {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object") return DEFAULT_MEMORY_PREFS;
 
-    const mode: HindsightMatchMode = parsed.mode === "reflect" ? "reflect" : "recall";
     const bankId =
       typeof parsed.bankId === "string" && parsed.bankId.trim() ? parsed.bankId.trim() : null;
 
@@ -252,49 +198,7 @@ function readStoredPrefs(): HindsightMemoryPrefs {
       windowEnd: typeof rawRecall.windowEnd === "string" ? rawRecall.windowEnd : "",
     };
 
-    const rawReflect =
-      parsed.reflect && typeof parsed.reflect === "object"
-        ? (parsed.reflect as Record<string, unknown>)
-        : {};
-    const reflectFactTypes = Array.isArray(rawReflect.factTypes)
-      ? rawReflect.factTypes.filter(isFactType)
-      : [];
-    const reflect: HindsightReflectParams = {
-      budget: isBudget(rawReflect.budget) ? rawReflect.budget : DEFAULT_REFLECT_PARAMS.budget,
-      factTypes: reflectFactTypes,
-      usePluginPrompt:
-        typeof rawReflect.usePluginPrompt === "boolean"
-          ? rawReflect.usePluginPrompt
-          : DEFAULT_REFLECT_PARAMS.usePluginPrompt,
-      maxTokens:
-        typeof rawReflect.maxTokens === "number" &&
-        Number.isInteger(rawReflect.maxTokens) &&
-        rawReflect.maxTokens >= 1
-          ? rawReflect.maxTokens
-          : DEFAULT_REFLECT_PARAMS.maxTokens,
-      includeFacts:
-        typeof rawReflect.includeFacts === "boolean"
-          ? rawReflect.includeFacts
-          : DEFAULT_REFLECT_PARAMS.includeFacts,
-      includeToolCalls:
-        typeof rawReflect.includeToolCalls === "boolean"
-          ? rawReflect.includeToolCalls
-          : DEFAULT_REFLECT_PARAMS.includeToolCalls,
-      tags: typeof rawReflect.tags === "string" ? rawReflect.tags : "",
-      tagsMatch: isTagsMatch(rawReflect.tagsMatch)
-        ? rawReflect.tagsMatch
-        : DEFAULT_REFLECT_PARAMS.tagsMatch,
-      excludeMentalModels:
-        typeof rawReflect.excludeMentalModels === "boolean"
-          ? rawReflect.excludeMentalModels
-          : DEFAULT_REFLECT_PARAMS.excludeMentalModels,
-      excludeMentalModelIds:
-        typeof rawReflect.excludeMentalModelIds === "string"
-          ? rawReflect.excludeMentalModelIds
-          : "",
-    };
-
-    return { mode, bankId, recall, reflect };
+    return { bankId, recall };
   } catch {
     return DEFAULT_MEMORY_PREFS;
   }
@@ -319,7 +223,6 @@ export interface SelectedMemoryItem {
 }
 
 function selectionKeyForRef(ref: HindsightSelectedItemRefData): string {
-  if (ref.kind === "reflect") return `r:${ref.bankId}:${ref.reflectId}`;
   return `${ref.kind}:${ref.bankId}:${ref.id}`;
 }
 
@@ -440,80 +343,6 @@ export function selectItemFromRecallMemory(item: HindsightRecallItemData): Selec
   };
 }
 
-export function selectItemFromReflectAnswer(res: HindsightReflectResponseData): SelectedMemoryItem {
-  const ref: HindsightSelectedItemRefData = {
-    kind: "reflect",
-    bankId: res.bankId,
-    reflectId: res.reflectId,
-  };
-  return {
-    key: selectionKeyForRef(ref),
-    ref,
-    badge: "反思结论",
-    bankId: res.bankId,
-    title: formatMemorySummary(res.text || res.query, 28),
-    text: res.text,
-    context: `查询：${formatMemorySummary(res.query, 60)}`,
-  };
-}
-
-export function selectItemFromReflectMemory(
-  item: HindsightReflectBasedOnMemoryData,
-): SelectedMemoryItem {
-  const ref: HindsightSelectedItemRefData = {
-    kind: "memory",
-    bankId: item.bankId,
-    id: item.id,
-  };
-  return {
-    key: selectionKeyForRef(ref),
-    ref,
-    badge: HINDSIGHT_FACT_TYPE_LABELS[item.type] ?? item.type,
-    bankId: item.bankId,
-    title: formatMemorySummary(item.text, 28),
-    text: item.text,
-    context: item.context,
-  };
-}
-
-export function selectItemFromMentalModel(
-  item: HindsightReflectBasedOnMentalModelData,
-): SelectedMemoryItem {
-  const ref: HindsightSelectedItemRefData = {
-    kind: "mental_model",
-    bankId: item.bankId,
-    id: item.id,
-  };
-  return {
-    key: selectionKeyForRef(ref),
-    ref,
-    badge: "心智模型",
-    bankId: item.bankId,
-    title: formatMemorySummary(item.context || item.text, 28),
-    text: item.text,
-    context: item.context,
-  };
-}
-
-export function selectItemFromDirective(
-  item: HindsightReflectBasedOnDirectiveData,
-): SelectedMemoryItem {
-  const ref: HindsightSelectedItemRefData = {
-    kind: "directive",
-    bankId: item.bankId,
-    id: item.id,
-  };
-  return {
-    key: selectionKeyForRef(ref),
-    ref,
-    badge: "指令",
-    bankId: item.bankId,
-    title: formatMemorySummary(item.name || item.content, 28),
-    text: item.content,
-    context: item.name,
-  };
-}
-
 function toBase64Url(text: string): string {
   const bytes = new TextEncoder().encode(text);
   let binary = "";
@@ -522,11 +351,7 @@ function toBase64Url(text: string): string {
 }
 
 export function encodeHindsightMentionItemId(ref: HindsightSelectedItemRefData): string {
-  if (ref.kind === "reflect") {
-    return `hm:${toBase64Url(JSON.stringify({ t: "r", b: ref.bankId, id: ref.reflectId }))}`;
-  }
-  const t = ref.kind === "memory" ? "m" : ref.kind === "mental_model" ? "mm" : "d";
-  return `hm:${toBase64Url(JSON.stringify({ t, b: ref.bankId, id: ref.id }))}`;
+  return `hm:${toBase64Url(JSON.stringify({ t: "m", b: ref.bankId, id: ref.id }))}`;
 }
 
 export interface MemoryPromptUndoState {
@@ -538,12 +363,10 @@ export interface MemoryPromptUndoState {
 
 export interface MemoryDraftMatchState {
   readonly status: "idle" | "loading" | "done" | "error";
-  readonly mode: HindsightMatchMode;
   readonly query: string;
   readonly bankId: string | null;
   readonly startedAt: number | null;
   readonly recallResult: HindsightRecallResponseData | null;
-  readonly reflectResult: HindsightReflectResponseData | null;
   readonly error: string | null;
 }
 
@@ -558,12 +381,9 @@ interface MemoryAssistState {
   readonly undoByDraft: Readonly<Record<string, MemoryPromptUndoState>>;
   readonly matchByDraft: Readonly<Record<string, MemoryDraftMatchState>>;
 
-  setMode: (mode: HindsightMatchMode) => void;
   setBankId: (bankId: string | null) => void;
   updateRecallParams: (patch: Partial<HindsightRecallParams>) => void;
-  updateReflectParams: (patch: Partial<HindsightReflectParams>) => void;
   resetRecallParams: () => void;
-  resetReflectParams: () => void;
 
   ensureBanks: (
     environmentId: string,
@@ -590,7 +410,6 @@ interface MemoryAssistState {
       readonly environmentId: string;
       readonly prompt: string;
       readonly projectCwd?: string | null;
-      readonly modeOverride?: HindsightMatchMode;
       readonly bankIdOverride?: string | null;
       readonly allowShortQuery?: boolean;
     },
@@ -602,12 +421,10 @@ interface MemoryAssistState {
 const EMPTY_SELECTED: readonly SelectedMemoryItem[] = [];
 const IDLE_MATCH: MemoryDraftMatchState = {
   status: "idle",
-  mode: "recall",
   query: "",
   bankId: null,
   startedAt: null,
   recallResult: null,
-  reflectResult: null,
   error: null,
 };
 
@@ -647,12 +464,6 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
   undoByDraft: {},
   matchByDraft: {},
 
-  setMode: (mode) => {
-    const next = { ...get().prefs, mode };
-    writeStoredPrefs(next);
-    set({ prefs: next });
-  },
-
   setBankId: (bankId) => {
     const trimmed = bankId?.trim() || null;
     const next = {
@@ -674,31 +485,11 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
     set({ prefs: next });
   },
 
-  updateReflectParams: (patch) => {
-    const current = get().prefs;
-    const next: HindsightMemoryPrefs = {
-      ...current,
-      reflect: { ...current.reflect, ...patch },
-    };
-    writeStoredPrefs(next);
-    set({ prefs: next });
-  },
-
   resetRecallParams: () => {
     const current = get().prefs;
     const next: HindsightMemoryPrefs = {
       ...current,
       recall: DEFAULT_RECALL_PARAMS,
-    };
-    writeStoredPrefs(next);
-    set({ prefs: next });
-  },
-
-  resetReflectParams: () => {
-    const current = get().prefs;
-    const next: HindsightMemoryPrefs = {
-      ...current,
-      reflect: DEFAULT_REFLECT_PARAMS,
     };
     writeStoredPrefs(next);
     set({ prefs: next });
@@ -917,27 +708,20 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
     const controller = new AbortController();
     matchControllers.set(draftKey, controller);
 
-    if (input.modeOverride && input.modeOverride !== get().prefs.mode) {
-      get().setMode(input.modeOverride);
-    }
-    const mode = get().prefs.mode;
     const initialBankId = input.bankIdOverride ?? get().prefs.bankId;
     const startedAt = Date.now();
     const prevMatch = get().matchByDraft[draftKey];
     const keptRecall = prevMatch?.recallResult ?? null;
-    const keptReflect = prevMatch?.reflectResult ?? null;
 
     set((state) => ({
       matchByDraft: {
         ...state.matchByDraft,
         [draftKey]: {
           status: "loading",
-          mode,
           query,
           bankId: initialBankId,
           startedAt,
           recallResult: keptRecall,
-          reflectResult: keptReflect,
           error: null,
         },
       },
@@ -958,12 +742,10 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
           ...state.matchByDraft,
           [draftKey]: {
             status: "error",
-            mode,
             query,
             bankId: null,
             startedAt: null,
             recallResult: keptRecall,
-            reflectResult: keptReflect,
             error: get().banksError ?? "暂无可用记忆库，请检查服务或刷新重试。",
           },
         },
@@ -976,131 +758,78 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
         ...state.matchByDraft,
         [draftKey]: {
           status: "loading",
-          mode,
           query,
           bankId: resolvedBankId,
           startedAt,
           recallResult: keptRecall,
-          reflectResult: keptReflect,
           error: null,
         },
       },
     }));
 
     try {
-      if (mode === "recall") {
-        const params = get().prefs.recall;
-        const temporal = resolveTemporalWindow(params.windowStart, params.windowEnd);
-        if (temporal.reversed) {
-          throw new WorkbenchApiError("invalid_temporal_window", "结束时间不能早于开始时间。", 400);
-        }
-        if (params.types.length === 0) {
-          throw new WorkbenchApiError("invalid_types", "请至少选择一种记忆类型。", 400);
-        }
-        const tags = parseCommaList(params.tags);
-        const bankPref = get().bankPreferObservationsById[resolvedBankId];
-        const preferObservations =
-          params.preferObservations !== null
-            ? params.preferObservations
-            : bankPref === undefined
-              ? undefined
-              : bankPref;
-
-        const recallResult = await recallHindsightMemories(
-          input.environmentId,
-          {
-            bankId: resolvedBankId,
-            query,
-            types: params.types,
-            budget: params.budget,
-            maxTokens: params.maxTokens,
-            ...(params.queryTimestamp.trim()
-              ? { queryTimestamp: params.queryTimestamp.trim() }
-              : {}),
-            includeChunks: params.includeChunks,
-            includeEntities: params.includeEntities,
-            ...(preferObservations !== undefined ? { preferObservations } : {}),
-            ...(tags.length > 0 ? { tags, tagsMatch: params.tagsMatch } : {}),
-            ...(temporal.value ? { temporalWindow: temporal.value } : {}),
-          },
-          controller.signal,
-        );
-        if (controller.signal.aborted) return;
-        matchControllers.delete(draftKey);
-        set((state) => ({
-          matchByDraft: {
-            ...state.matchByDraft,
-            [draftKey]: {
-              status: "done",
-              mode: "recall",
-              query,
-              bankId: resolvedBankId,
-              startedAt: null,
-              recallResult,
-              reflectResult: keptReflect,
-              error: null,
-            },
-          },
-        }));
-      } else {
-        const params = get().prefs.reflect;
-        const tags = parseCommaList(params.tags);
-        const excludeIds = parseCommaList(params.excludeMentalModelIds);
-        const reflectResult = await reflectHindsightMemories(
-          input.environmentId,
-          {
-            bankId: resolvedBankId,
-            query,
-            usePluginPrompt: params.usePluginPrompt,
-            budget: params.budget,
-            maxTokens: params.maxTokens,
-            ...(params.factTypes.length > 0 ? { factTypes: params.factTypes } : {}),
-            includeFacts: params.includeFacts,
-            includeToolCalls: params.includeToolCalls,
-            ...(tags.length > 0 ? { tags, tagsMatch: params.tagsMatch } : {}),
-            excludeMentalModels: params.excludeMentalModels,
-            ...(excludeIds.length > 0 ? { excludeMentalModelIds: excludeIds } : {}),
-          },
-          controller.signal,
-        );
-        if (controller.signal.aborted) return;
-        matchControllers.delete(draftKey);
-        set((state) => ({
-          matchByDraft: {
-            ...state.matchByDraft,
-            [draftKey]: {
-              status: "done",
-              mode: "reflect",
-              query,
-              bankId: resolvedBankId,
-              startedAt: null,
-              recallResult: keptRecall,
-              reflectResult,
-              error: null,
-            },
-          },
-        }));
+      const params = get().prefs.recall;
+      const temporal = resolveTemporalWindow(params.windowStart, params.windowEnd);
+      if (temporal.reversed) {
+        throw new WorkbenchApiError("invalid_temporal_window", "结束时间不能早于开始时间。", 400);
       }
+      if (params.types.length === 0) {
+        throw new WorkbenchApiError("invalid_types", "请至少选择一种记忆类型。", 400);
+      }
+      const tags = parseCommaList(params.tags);
+      const bankPref = get().bankPreferObservationsById[resolvedBankId];
+      const preferObservations =
+        params.preferObservations !== null
+          ? params.preferObservations
+          : bankPref === undefined
+            ? undefined
+            : bankPref;
+
+      const recallResult = await recallHindsightMemories(
+        input.environmentId,
+        {
+          bankId: resolvedBankId,
+          query,
+          types: params.types,
+          budget: params.budget,
+          maxTokens: params.maxTokens,
+          ...(params.queryTimestamp.trim() ? { queryTimestamp: params.queryTimestamp.trim() } : {}),
+          includeChunks: params.includeChunks,
+          includeEntities: params.includeEntities,
+          ...(preferObservations !== undefined ? { preferObservations } : {}),
+          ...(tags.length > 0 ? { tags, tagsMatch: params.tagsMatch } : {}),
+          ...(temporal.value ? { temporalWindow: temporal.value } : {}),
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      matchControllers.delete(draftKey);
+      set((state) => ({
+        matchByDraft: {
+          ...state.matchByDraft,
+          [draftKey]: {
+            status: "done",
+            query,
+            bankId: resolvedBankId,
+            startedAt: null,
+            recallResult,
+            error: null,
+          },
+        },
+      }));
     } catch (error) {
       if (controller.signal.aborted) return;
       matchControllers.delete(draftKey);
-      const message =
-        error instanceof WorkbenchApiError
-          ? error.message
-          : mode === "reflect"
-            ? "反思失败，请重试或切换召回。"
-            : "召回失败，请重试。";
+      const message = error instanceof WorkbenchApiError ? error.message : "召回失败，请重试。";
       set((state) => ({
         matchByDraft: {
           ...state.matchByDraft,
           [draftKey]: {
             status: "error",
-            mode,
             query,
             bankId: resolvedBankId,
             startedAt: null,
             recallResult: keptRecall,
-            reflectResult: keptReflect,
             error: message,
           },
         },
@@ -1113,12 +842,7 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
     set((state) => {
       const current = state.matchByDraft[draftKey];
       if (!current) return state;
-      const hasExistingResult =
-        (current.mode === "recall" && current.recallResult !== null) ||
-        (current.mode === "reflect" && current.reflectResult !== null) ||
-        current.recallResult !== null ||
-        current.reflectResult !== null;
-      if (hasExistingResult) {
+      if (current.recallResult !== null) {
         return {
           matchByDraft: {
             ...state.matchByDraft,

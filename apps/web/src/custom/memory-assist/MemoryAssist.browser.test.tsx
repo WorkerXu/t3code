@@ -12,7 +12,6 @@ import {
   DEFAULT_MEMORY_PREFS,
   MEMORY_PREFS_STORAGE_KEY,
   countActiveRecallOptions,
-  countActiveReflectOptions,
   formatMemorySummary,
   parseMemoryText,
   splitMemoryTags,
@@ -107,60 +106,6 @@ const SAMPLE_RECALL_RESULTS = Array.from({ length: 10 }, (_, idx) => ({
   chunkText: idx === 0 ? "原始分块：用户偏好回复简洁直接，像 Telegram 风格一样。" : null,
 }));
 
-const SAMPLE_REFLECT_RESPONSE = {
-  reflectId: "ref-run-1",
-  bankId: "coding-agent::t3-scratch",
-  query: "重构匹配记忆接入 Hindsight",
-  usedPluginPrompt: true,
-  budget: "low" as const,
-  text: "## 关键决策\n\n- 彻底下线 **Magpie** 与 BGE-M3\n- 直接调用 Hindsight recall 与 reflect",
-  basedOn: {
-    memories: [
-      {
-        id: "ref-src-1",
-        bankId: "coding-agent::t3-scratch",
-        type: "observation",
-        text: "REF-ID: conversation:abc123 Reflect 复刻插件 buildReflectQuery 提示词模板。 | When: 2026-12-02 | Involving: Hindsight",
-        context: "conversation between the user and you (the coding agent)",
-        tags: ["decision", "gitlog-head:deadbeef12345678"],
-        occurredStart: null,
-        occurredEnd: null,
-        mentionedAt: "2026-12-02T08:17:00Z",
-      },
-    ],
-    mentalModels: [
-      {
-        id: "mm-1",
-        bankId: "coding-agent::t3-scratch",
-        text: "### Sidecar 架构\n\n工作台 Sidecar 架构心智模型。",
-        context: "Architecture",
-      },
-    ],
-    directives: [
-      {
-        id: "dir-1",
-        bankId: "coding-agent::t3-scratch",
-        name: "语言风格",
-        content: "使用简体中文，先给结论。",
-      },
-    ],
-  },
-  toolCalls: [
-    {
-      tool: "search_observations",
-      input: { query: "Hindsight" },
-      output: { count: 1 },
-      durationMs: 320,
-      iteration: 1,
-    },
-  ],
-  usage: {
-    inputTokens: 900,
-    outputTokens: 120,
-    totalTokens: 1020,
-  },
-};
-
 function ComposerHarness({
   initialPrompt,
   onApply,
@@ -230,14 +175,6 @@ describe("Hindsight Memory assist UI", () => {
     expect(
       countActiveRecallOptions({ ...DEFAULT_MEMORY_PREFS.recall, types: ["observation"] }, false),
     ).toBe(1);
-    expect(countActiveReflectOptions(DEFAULT_MEMORY_PREFS.reflect)).toBe(0);
-    expect(
-      countActiveReflectOptions({
-        ...DEFAULT_MEMORY_PREFS.reflect,
-        factTypes: ["world"],
-        usePluginPrompt: false,
-      }),
-    ).toBe(2);
 
     const mentionItems = matchWorkbenchMentionMenuItems("hindsight");
     expect(mentionItems.some((item) => item.label === "Hindsight 记忆")).toBe(true);
@@ -412,10 +349,8 @@ describe("Hindsight Memory assist UI", () => {
     await expect.element(page.getByText("已选 10")).not.toBeInTheDocument();
   });
 
-  it("renders Reflect Markdown cleanly, opens detail cards for synthesis/sources/mental model/directive, and toggles tool trace", async () => {
+  it("exposes Recall-only UI without Reflect controls in trigger, bar, and picker", async () => {
     using env = stubEnvironment();
-    const reflectBodies: Array<Record<string, unknown>> = [];
-
     env.fetchMock.mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.includes("/api/workbench/memory/banks")) {
@@ -430,149 +365,37 @@ describe("Hindsight Memory assist UI", () => {
           recallPreferObservations: false,
         });
       }
-      if (url.includes("/api/workbench/memory/reflect")) {
+      if (url.includes("/api/workbench/memory/recall")) {
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        reflectBodies.push(body);
-        return jsonResponse(SAMPLE_REFLECT_RESPONSE);
-      }
-      return jsonResponse({}, 404);
-    });
-
-    let closedCount = 0;
-    await using _screen = await render(
-      <SharedTooltipProvider>
-        <MemoryPickerDialog
-          draftKey="draft-reflect"
-          environmentId="env-local"
-          projectCwd="/home/ubuntu/t3code"
-          composerPrompt="重构匹配记忆接入 Hindsight"
-          onClose={() => {
-            closedCount += 1;
-          }}
-        />
-      </SharedTooltipProvider>,
-    );
-
-    const pickerDialog = page.getByRole("dialog", { name: "记忆面板" });
-    // Top bar mode tab uses pure Chinese "反思"
-    await pickerDialog.getByRole("tab", { name: "反思" }).click();
-
-    // Check advanced badge counts plugin prompt toggle
-    await pickerDialog.getByRole("button", { name: /高级/ }).click();
-    await pickerDialog.getByRole("switch", { name: "使用插件首轮模板" }).click();
-    await expect.element(pickerDialog.getByRole("button", { name: /高级\s*1/ })).toBeVisible();
-    await pickerDialog.getByRole("button", { name: "恢复默认" }).click();
-    await expect
-      .element(pickerDialog.getByRole("button", { name: /高级\s*1/ }))
-      .not.toBeInTheDocument();
-
-    await pickerDialog.getByRole("button", { name: "反思", exact: true }).click();
-
-    await vi.waitFor(() => {
-      expect(reflectBodies).toHaveLength(1);
-    });
-    expect(reflectBodies[0]).toMatchObject({
-      bankId: "coding-agent::t3-scratch",
-      query: "重构匹配记忆接入 Hindsight",
-      usePluginPrompt: true,
-      budget: "low",
-      maxTokens: 4096,
-      includeFacts: true,
-      includeToolCalls: true,
-    });
-
-    // Reflect synthesis renders Markdown with simplified title "反思结论" and strips REF-ID
-    await expect.element(pickerDialog.getByText("反思结论")).toBeVisible();
-    await expect.element(pickerDialog.getByText("关键决策")).toBeVisible();
-    await expect.element(pickerDialog.getByText("3 条")).toBeVisible();
-    await expect
-      .element(pickerDialog.getByText(/Reflect 复刻插件 buildReflectQuery/))
-      .toBeVisible();
-    await expect
-      .element(pickerDialog.getByText(/REF-ID: conversation:abc123/))
-      .not.toBeInTheDocument();
-
-    // Clicking synthesis card body opens detail card with Markdown + tokens + select action (auto-closes on select)
-    await pickerDialog.getByRole("button", { name: "查看反思结论详情" }).click();
-    const synthesisDetail = page.getByRole("dialog", { name: "记忆详情" });
-    await expect.element(synthesisDetail).toBeVisible();
-    await expect.element(synthesisDetail.getByText("1020 tokens")).toBeVisible();
-    await synthesisDetail.getByRole("button", { name: "选用", exact: true }).click();
-    await expect.element(synthesisDetail).not.toBeInTheDocument();
-    await expect.element(pickerDialog).toBeVisible();
-
-    // Clicking source memory body opens detail card (does not auto-select); selecting auto-closes
-    await pickerDialog.getByRole("button", { name: /Reflect 复刻插件 buildReflectQuery/ }).click();
-    const srcDetail = page.getByRole("dialog", { name: "记忆详情" });
-    await expect.element(srcDetail).toBeVisible();
-    await srcDetail.getByRole("button", { name: "原始信息" }).click();
-    await expect.element(srcDetail.getByText(/REF-ID: conversation:abc123/)).toBeVisible();
-    await srcDetail.getByRole("button", { name: "选用", exact: true }).click();
-    await expect.element(srcDetail).not.toBeInTheDocument();
-    await expect.element(pickerDialog).toBeVisible();
-
-    // Clicking mental model card body opens detail card with Markdown
-    await pickerDialog.getByRole("button", { name: /Sidecar 架构/ }).click();
-    const mmDetail = page.getByRole("dialog", { name: "记忆详情" });
-    await expect.element(mmDetail).toBeVisible();
-    await expect.element(mmDetail.getByText("Architecture")).toBeVisible();
-    await mmDetail.getByRole("button", { name: "关闭详情" }).click();
-
-    // Clicking directive card body opens detail card showing directive title & content
-    await pickerDialog.getByRole("button", { name: /使用简体中文，先给结论/ }).click();
-    const dirDetail = page.getByRole("dialog", { name: "记忆详情" });
-    await expect.element(dirDetail).toBeVisible();
-    await expect.element(dirDetail.getByText("语言风格")).toBeVisible();
-    await dirDetail.getByRole("button", { name: "关闭详情" }).click();
-
-    // Toggle tool trace view
-    await pickerDialog.getByRole("button", { name: /工具轨迹 1/ }).click();
-    await expect.element(pickerDialog.getByText(/search_observations/)).toBeVisible();
-
-    await pickerDialog.getByRole("button", { name: "完成" }).click();
-    expect(closedCount).toBe(1);
-    const saved = useMemoryAssistStore.getState().getSelectedItems("draft-reflect");
-    expect(saved).toHaveLength(2);
-    expect(saved.map((item) => item.ref.kind).sort()).toEqual(["memory", "reflect"]);
-  });
-
-  it("opens Reflect synthesis and source detail cards directly from ComposerMemoryBar", async () => {
-    using env = stubEnvironment();
-    env.fetchMock.mockImplementation(async (input) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (url.includes("/api/workbench/memory/banks")) {
         return jsonResponse({
-          banks: SAMPLE_BANKS,
-          suggestedBankId: "coding-agent::t3-scratch",
+          bankId: String(body.bankId),
+          query: String(body.query),
+          results: [],
+          entitiesCount: 0,
+          chunksCount: 0,
         });
       }
-      if (url.includes("/api/workbench/memory/reflect")) {
-        return jsonResponse(SAMPLE_REFLECT_RESPONSE);
-      }
       return jsonResponse({}, 404);
     });
 
-    useMemoryAssistStore.setState((state) => ({
-      ...state,
-      prefs: { ...state.prefs, mode: "reflect" },
-    }));
-
     await using _screen = await render(
-      <ComposerHarness initialPrompt="重构匹配记忆接入 Hindsight" onApply={() => {}} />,
+      <ComposerHarness initialPrompt="检查 Hindsight 召回界面" onApply={() => {}} />,
     );
 
-    await page.getByRole("button", { name: "反思记忆" }).click();
-    await expect.element(page.getByText("关键决策")).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "来源 3" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "召回记忆" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "反思记忆" })).not.toBeInTheDocument();
 
-    // Clicking synthesis body opens detail dialog
-    await page.getByRole("button", { name: "查看反思结论详情" }).click();
-    await expect.element(page.getByRole("dialog", { name: "记忆详情" })).toBeVisible();
-    await userEvent.keyboard("{Escape}");
-    await expect.element(page.getByRole("dialog", { name: "记忆详情" })).not.toBeInTheDocument();
+    await page.getByRole("button", { name: "召回记忆" }).click();
+    await expect.element(page.getByText("未找到相关记忆")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "反思" })).not.toBeInTheDocument();
 
-    // Clicking "+" on source chip selects it
-    await page.getByRole("button", { name: /选用 Reflect 复刻插件/ }).click();
-    await expect.element(page.getByText("已选 1")).toBeVisible();
+    await page.getByRole("button", { name: "打开记忆面板" }).click();
+    const pickerDialog = page.getByRole("dialog", { name: "记忆面板" });
+    await expect.element(pickerDialog).toBeVisible();
+    await expect.element(pickerDialog.getByRole("tab", { name: "反思" })).not.toBeInTheDocument();
+    await expect
+      .element(pickerDialog.getByRole("button", { name: "召回", exact: true }))
+      .toBeVisible();
+    await pickerDialog.getByRole("button", { name: "完成" }).click();
   });
 });

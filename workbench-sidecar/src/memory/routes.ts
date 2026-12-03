@@ -90,20 +90,12 @@ function readSelectedItems(body: Record<string, unknown>): HindsightSelectedItem
     if (!bankId) {
       throw new SidecarError("invalid_request", 'Each selected item requires "bankId".', 400);
     }
-    if (kind === "reflect") {
-      const reflectId = readString(entry, "reflectId");
-      if (!reflectId) {
-        throw new SidecarError("invalid_request", 'Reflect item requires "reflectId".', 400);
-      }
-      items.push({ kind: "reflect", bankId, reflectId });
-      continue;
-    }
-    if (kind === "memory" || kind === "mental_model" || kind === "directive") {
+    if (kind === "memory") {
       const id = readString(entry, "id");
       if (!id) {
-        throw new SidecarError("invalid_request", `Selected ${kind} item requires "id".`, 400);
+        throw new SidecarError("invalid_request", 'Selected memory item requires "id".', 400);
       }
-      items.push({ kind, bankId, id });
+      items.push({ kind: "memory", bankId, id });
       continue;
     }
     throw new SidecarError(
@@ -224,48 +216,6 @@ export async function handleMemoryRoute(
             ...(tags !== undefined ? { tags } : {}),
             ...(rawTagsMatch !== undefined ? { tagsMatch: rawTagsMatch } : {}),
             temporalWindow,
-          },
-          disconnect.signal,
-        );
-        sendJson(response, 200, result);
-        return;
-      }
-      case "reflect": {
-        const bankId = readString(body, "bankId") ?? "";
-        const query = readString(body, "query") ?? "";
-        const usePluginPrompt =
-          typeof body.usePluginPrompt === "boolean" ? body.usePluginPrompt : true;
-        const rawBudget = body.budget;
-        if (rawBudget !== undefined && !isValidBudget(rawBudget)) {
-          throw new SidecarError("invalid_request", 'Invalid "budget".', 400);
-        }
-        const maxTokens = readPositiveInt(body, "maxTokens");
-        const factTypes = readFactTypes(body, "factTypes");
-        const includeFacts = typeof body.includeFacts === "boolean" ? body.includeFacts : true;
-        const includeToolCalls =
-          typeof body.includeToolCalls === "boolean" ? body.includeToolCalls : true;
-        const tags = readStringArray(body, "tags");
-        const rawTagsMatch = body.tagsMatch;
-        if (rawTagsMatch !== undefined && !isValidTagsMatch(rawTagsMatch)) {
-          throw new SidecarError("invalid_request", 'Invalid "tagsMatch".', 400);
-        }
-        const excludeMentalModels =
-          typeof body.excludeMentalModels === "boolean" ? body.excludeMentalModels : false;
-        const excludeMentalModelIds = readStringArray(body, "excludeMentalModelIds");
-        const result = await memoryService.reflect(
-          {
-            bankId,
-            query,
-            usePluginPrompt,
-            ...(rawBudget !== undefined ? { budget: rawBudget } : {}),
-            ...(maxTokens !== undefined ? { maxTokens } : {}),
-            ...(factTypes !== undefined ? { factTypes } : {}),
-            includeFacts,
-            includeToolCalls,
-            ...(tags !== undefined ? { tags } : {}),
-            ...(rawTagsMatch !== undefined ? { tagsMatch: rawTagsMatch } : {}),
-            excludeMentalModels,
-            ...(excludeMentalModelIds !== undefined ? { excludeMentalModelIds } : {}),
           },
           disconnect.signal,
         );

@@ -10,19 +10,12 @@ import type {
   HindsightMentalModelItem,
   HindsightRecallItem,
   HindsightRecallRequest,
-  HindsightReflectBasedOnDirective,
-  HindsightReflectBasedOnMemory,
-  HindsightReflectBasedOnMentalModel,
-  HindsightReflectRequest,
-  HindsightReflectToolCall,
-  HindsightReflectUsage,
 } from "./types.ts";
 
 const DEFAULT_API_URL = "http://127.0.0.1:8888";
 const DEFAULT_BANK_TEMPLATE = "coding-agent::{gitProject}";
 const DEFAULT_FAST_TIMEOUT_MS = 15_000;
 const DEFAULT_RECALL_TIMEOUT_MS = 45_000;
-const DEFAULT_REFLECT_TIMEOUT_MS = 120_000;
 const DEFAULT_RETAIN_TIMEOUT_MS = 60_000;
 const DEFAULT_OPERATION_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_OPERATION_POLL_MS = 3_000;
@@ -74,7 +67,6 @@ export interface HindsightClientOptions {
   readonly homeDir?: string;
   readonly fetchImpl?: typeof fetch;
   readonly recallTimeoutMs?: number;
-  readonly reflectTimeoutMs?: number;
 }
 
 function readOptionalString(value: unknown): string | null {
@@ -258,7 +250,6 @@ export class HindsightClient {
   readonly #homeDir: string;
   readonly #fetchImpl: typeof fetch;
   readonly #recallTimeoutMs: number;
-  readonly #reflectTimeoutMs: number;
 
   constructor(options: HindsightClientOptions = {}) {
     this.#homeDir = options.homeDir ?? os.homedir();
@@ -268,7 +259,6 @@ export class HindsightClient {
     this.#overrideApiToken = options.apiToken?.trim() ? options.apiToken.trim() : null;
     this.#fetchImpl = options.fetchImpl ?? fetch;
     this.#recallTimeoutMs = options.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS;
-    this.#reflectTimeoutMs = options.reflectTimeoutMs ?? DEFAULT_REFLECT_TIMEOUT_MS;
   }
 
   #resolveConnection(): {
@@ -625,143 +615,6 @@ export class HindsightClient {
     };
   }
 
-  async reflect(
-    input: HindsightReflectRequest & { readonly effectiveQuery: string },
-    signal?: AbortSignal,
-  ): Promise<{
-    readonly text: string;
-    readonly basedOn: {
-      readonly memories: readonly HindsightReflectBasedOnMemory[];
-      readonly mentalModels: readonly HindsightReflectBasedOnMentalModel[];
-      readonly directives: readonly HindsightReflectBasedOnDirective[];
-    };
-    readonly toolCalls: readonly HindsightReflectToolCall[];
-    readonly usage: HindsightReflectUsage | null;
-  }> {
-    const includeFacts = input.includeFacts !== false;
-    const includeToolCalls = input.includeToolCalls !== false;
-    const body: Record<string, unknown> = {
-      query: input.effectiveQuery,
-      budget: input.budget ?? "low",
-      max_tokens: input.maxTokens ?? 4096,
-      include: {
-        facts: includeFacts ? {} : null,
-        tool_calls: includeToolCalls ? {} : null,
-      },
-    };
-    if (input.factTypes && input.factTypes.length > 0) {
-      body.fact_types = [...input.factTypes];
-    }
-    if (input.tags && input.tags.length > 0) {
-      body.tags = [...input.tags];
-      body.tags_match = input.tagsMatch ?? "any";
-    }
-    if (input.excludeMentalModels) {
-      body.exclude_mental_models = true;
-    }
-    if (input.excludeMentalModelIds && input.excludeMentalModelIds.length > 0) {
-      body.exclude_mental_model_ids = [...input.excludeMentalModelIds];
-    }
-
-    const raw = await this.#requestJson<unknown>(
-      "POST",
-      `/v1/default/banks/${encodeURIComponent(input.bankId)}/reflect`,
-      {
-        body,
-        timeoutMs: this.#reflectTimeoutMs,
-        signal,
-      },
-    );
-
-    const text = isRecord(raw) && typeof raw.text === "string" ? raw.text.trim() : "";
-
-    const memories: HindsightReflectBasedOnMemory[] = [];
-    const mentalModels: HindsightReflectBasedOnMentalModel[] = [];
-    const directives: HindsightReflectBasedOnDirective[] = [];
-
-    if (isRecord(raw) && isRecord(raw.based_on)) {
-      if (Array.isArray(raw.based_on.memories)) {
-        for (const item of raw.based_on.memories) {
-          if (!isRecord(item) || typeof item.text !== "string") continue;
-          const id = readOptionalString(item.id);
-          if (!id) continue;
-          memories.push({
-            id,
-            bankId: input.bankId,
-            type: readOptionalString(item.type) ?? "world",
-            text: item.text,
-            context: readOptionalString(item.context),
-            tags: readStringArray(item.tags),
-            occurredStart: readOptionalString(item.occurred_start),
-            occurredEnd: readOptionalString(item.occurred_end),
-            mentionedAt: readOptionalString(item.mentioned_at),
-          });
-        }
-      }
-      if (Array.isArray(raw.based_on.mental_models)) {
-        for (const item of raw.based_on.mental_models) {
-          if (!isRecord(item) || typeof item.id !== "string" || typeof item.text !== "string") {
-            continue;
-          }
-          mentalModels.push({
-            id: item.id,
-            bankId: input.bankId,
-            text: item.text,
-            context: readOptionalString(item.context),
-          });
-        }
-      }
-      if (Array.isArray(raw.based_on.directives)) {
-        for (const item of raw.based_on.directives) {
-          if (
-            !isRecord(item) ||
-            typeof item.id !== "string" ||
-            typeof item.name !== "string" ||
-            typeof item.content !== "string"
-          ) {
-            continue;
-          }
-          directives.push({
-            id: item.id,
-            bankId: input.bankId,
-            name: item.name,
-            content: item.content,
-          });
-        }
-      }
-    }
-
-    const toolCalls: HindsightReflectToolCall[] = [];
-    if (isRecord(raw) && isRecord(raw.trace) && Array.isArray(raw.trace.tool_calls)) {
-      for (const tc of raw.trace.tool_calls) {
-        if (!isRecord(tc) || typeof tc.tool !== "string") continue;
-        toolCalls.push({
-          tool: tc.tool,
-          input: tc.input ?? {},
-          ...(tc.output !== undefined && tc.output !== null ? { output: tc.output } : {}),
-          durationMs: readNumber(tc.duration_ms, 0),
-          iteration: readNumber(tc.iteration, 0),
-        });
-      }
-    }
-
-    let usage: HindsightReflectUsage | null = null;
-    if (isRecord(raw) && isRecord(raw.usage)) {
-      usage = {
-        inputTokens: readNumber(raw.usage.input_tokens, 0),
-        outputTokens: readNumber(raw.usage.output_tokens, 0),
-        totalTokens: readNumber(raw.usage.total_tokens, 0),
-      };
-    }
-
-    return {
-      text,
-      basedOn: { memories, mentalModels, directives },
-      toolCalls,
-      usage,
-    };
-  }
-
   async getMemory(
     bankId: string,
     memoryId: string,
@@ -827,49 +680,6 @@ export class HindsightClient {
       });
     }
     return items;
-  }
-
-  async getMentalModel(
-    bankId: string,
-    modelId: string,
-    signal?: AbortSignal,
-  ): Promise<{ readonly id: string; readonly name: string; readonly content: string } | null> {
-    const raw = await this.#requestJson<unknown>(
-      "GET",
-      `/v1/default/banks/${encodeURIComponent(bankId)}/mental-models/${encodeURIComponent(modelId)}?detail=content`,
-      { signal, allow404: true },
-    );
-    if (!isRecord(raw)) return null;
-    const content =
-      typeof raw.content === "string"
-        ? raw.content
-        : typeof raw.text === "string"
-          ? raw.text
-          : null;
-    if (!content) return null;
-    return {
-      id: typeof raw.id === "string" ? raw.id : modelId,
-      name: readOptionalString(raw.name) ?? modelId,
-      content,
-    };
-  }
-
-  async getDirective(
-    bankId: string,
-    directiveId: string,
-    signal?: AbortSignal,
-  ): Promise<{ readonly id: string; readonly name: string; readonly content: string } | null> {
-    const raw = await this.#requestJson<unknown>(
-      "GET",
-      `/v1/default/banks/${encodeURIComponent(bankId)}/directives/${encodeURIComponent(directiveId)}`,
-      { signal, allow404: true },
-    );
-    if (!isRecord(raw) || typeof raw.content !== "string") return null;
-    return {
-      id: typeof raw.id === "string" ? raw.id : directiveId,
-      name: readOptionalString(raw.name) ?? directiveId,
-      content: raw.content,
-    };
   }
 
   async getDocumentTags(

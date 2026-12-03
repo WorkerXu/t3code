@@ -1138,67 +1138,11 @@ export interface HindsightRecallResponseData {
   readonly chunksCount: number;
 }
 
-export interface HindsightReflectBasedOnMemoryData {
+export interface HindsightSelectedItemRefData {
+  readonly kind: "memory";
+  readonly bankId: string;
   readonly id: string;
-  readonly bankId: string;
-  readonly type: string;
-  readonly text: string;
-  readonly context: string | null;
-  readonly tags: readonly string[];
-  readonly occurredStart: string | null;
-  readonly occurredEnd: string | null;
-  readonly mentionedAt: string | null;
 }
-
-export interface HindsightReflectBasedOnMentalModelData {
-  readonly id: string;
-  readonly bankId: string;
-  readonly text: string;
-  readonly context: string | null;
-}
-
-export interface HindsightReflectBasedOnDirectiveData {
-  readonly id: string;
-  readonly bankId: string;
-  readonly name: string;
-  readonly content: string;
-}
-
-export interface HindsightReflectToolCallData {
-  readonly tool: string;
-  readonly input: unknown;
-  readonly output?: unknown;
-  readonly durationMs: number;
-  readonly iteration: number;
-}
-
-export interface HindsightReflectUsageData {
-  readonly inputTokens: number;
-  readonly outputTokens: number;
-  readonly totalTokens: number;
-}
-
-export interface HindsightReflectResponseData {
-  readonly reflectId: string;
-  readonly bankId: string;
-  readonly query: string;
-  readonly usedPluginPrompt: boolean;
-  readonly budget: HindsightBudget;
-  readonly text: string;
-  readonly basedOn: {
-    readonly memories: readonly HindsightReflectBasedOnMemoryData[];
-    readonly mentalModels: readonly HindsightReflectBasedOnMentalModelData[];
-    readonly directives: readonly HindsightReflectBasedOnDirectiveData[];
-  };
-  readonly toolCalls: readonly HindsightReflectToolCallData[];
-  readonly usage: HindsightReflectUsageData | null;
-}
-
-export type HindsightSelectedItemRefData =
-  | { readonly kind: "memory"; readonly bankId: string; readonly id: string }
-  | { readonly kind: "reflect"; readonly bankId: string; readonly reflectId: string }
-  | { readonly kind: "mental_model"; readonly bankId: string; readonly id: string }
-  | { readonly kind: "directive"; readonly bankId: string; readonly id: string };
 
 export interface MemoryOptimizeResponseData {
   readonly optimizedPrompt: string;
@@ -1267,48 +1211,6 @@ export async function recallHindsightMemories(
         ? { tags: [...input.tags], tagsMatch: input.tagsMatch ?? "any" }
         : {}),
       ...(input.temporalWindow ? { temporalWindow: input.temporalWindow } : {}),
-    }),
-    ...(signal ? { signal } : {}),
-  });
-}
-
-export async function reflectHindsightMemories(
-  environmentId: string,
-  input: {
-    readonly bankId: string;
-    readonly query: string;
-    readonly usePluginPrompt?: boolean;
-    readonly budget?: HindsightBudget;
-    readonly maxTokens?: number;
-    readonly factTypes?: readonly HindsightFactType[];
-    readonly includeFacts?: boolean;
-    readonly includeToolCalls?: boolean;
-    readonly tags?: readonly string[];
-    readonly tagsMatch?: HindsightTagsMatch;
-    readonly excludeMentalModels?: boolean;
-    readonly excludeMentalModelIds?: readonly string[];
-  },
-  signal?: AbortSignal,
-): Promise<HindsightReflectResponseData> {
-  return requestJson("/memory/reflect", {
-    method: "POST",
-    body: JSON.stringify({
-      environmentId,
-      bankId: input.bankId,
-      query: input.query,
-      ...(input.usePluginPrompt !== undefined ? { usePluginPrompt: input.usePluginPrompt } : {}),
-      ...(input.budget ? { budget: input.budget } : {}),
-      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
-      ...(input.factTypes && input.factTypes.length > 0 ? { factTypes: [...input.factTypes] } : {}),
-      ...(input.includeFacts !== undefined ? { includeFacts: input.includeFacts } : {}),
-      ...(input.includeToolCalls !== undefined ? { includeToolCalls: input.includeToolCalls } : {}),
-      ...(input.tags && input.tags.length > 0
-        ? { tags: [...input.tags], tagsMatch: input.tagsMatch ?? "any" }
-        : {}),
-      ...(input.excludeMentalModels ? { excludeMentalModels: true } : {}),
-      ...(input.excludeMentalModelIds && input.excludeMentalModelIds.length > 0
-        ? { excludeMentalModelIds: [...input.excludeMentalModelIds] }
-        : {}),
     }),
     ...(signal ? { signal } : {}),
   });

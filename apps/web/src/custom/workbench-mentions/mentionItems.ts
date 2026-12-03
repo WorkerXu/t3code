@@ -32,7 +32,7 @@ export type WorkbenchMentionCommandItem = Extract<
 
 const DINGTALK_KEYWORDS = ["钉钉", "dingtalk", "dt", "群", "消息"];
 const JARVIS_KEYWORDS = ["jarvis", "bug", "jv", "缺陷", "问题"];
-const MEMORY_KEYWORDS = ["记忆", "memory", "hindsight", "hs", "recall", "reflect", "做法", "经验"];
+const MEMORY_KEYWORDS = ["记忆", "memory", "hindsight", "hs", "recall", "做法", "经验"];
 
 export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionCommandItem[] {
   const needle = query.trim().toLocaleLowerCase();

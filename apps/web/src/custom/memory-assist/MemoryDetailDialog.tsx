@@ -3,28 +3,14 @@ import { CheckIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon, XIcon } from "luci
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import ChatMarkdown from "../../components/ChatMarkdown";
 import { Button } from "../../components/ui/button";
-import type {
-  HindsightBudget,
-  HindsightRecallItemData,
-  HindsightReflectBasedOnDirectiveData,
-  HindsightReflectBasedOnMemoryData,
-  HindsightReflectBasedOnMentalModelData,
-  HindsightReflectResponseData,
-  HindsightReflectUsageData,
-} from "../workbench/api";
+import type { HindsightRecallItemData } from "../workbench/api";
 import {
-  HINDSIGHT_BUDGET_LABELS,
   HINDSIGHT_FACT_TYPE_LABELS,
   formatMemoryTimestamp,
   isNoisyMemoryContext,
   parseMemoryText,
-  selectItemFromDirective,
-  selectItemFromMentalModel,
   selectItemFromRecallMemory,
-  selectItemFromReflectAnswer,
-  selectItemFromReflectMemory,
   splitMemoryTags,
   type MemoryDraftMatchState,
   type SelectedMemoryItem,
@@ -32,19 +18,10 @@ import {
   useMemoryAssistStore,
 } from "./memoryAssistStore";
 
-export interface MemoryDetailReflectMeta {
-  readonly query: string;
-  readonly budget: HindsightBudget;
-  readonly usedPluginPrompt: boolean;
-  readonly usage: HindsightReflectUsageData | null;
-}
-
 export interface MemoryDetailRecord {
   readonly selectedItem: SelectedMemoryItem;
   readonly badge: string;
-  readonly title: string | null;
   readonly body: string;
-  readonly renderMarkdown: boolean;
   readonly timestamp: string;
   readonly context: string | null;
   readonly noisyContext: string | null;
@@ -58,7 +35,6 @@ export interface MemoryDetailRecord {
   readonly documentId: string | null;
   readonly chunkId: string | null;
   readonly chunkText: string | null;
-  readonly reflectMeta: MemoryDetailReflectMeta | null;
 }
 
 export function detailFromRecallMemory(raw: HindsightRecallItemData): MemoryDetailRecord {
@@ -68,9 +44,7 @@ export function detailFromRecallMemory(raw: HindsightRecallItemData): MemoryDeta
   return {
     selectedItem: selectItemFromRecallMemory(raw),
     badge: HINDSIGHT_FACT_TYPE_LABELS[raw.type] ?? raw.type,
-    title: null,
     body: parsed.body,
-    renderMarkdown: false,
     timestamp: formatMemoryTimestamp(raw.mentionedAt || raw.occurredStart),
     context: !noisy && raw.context?.trim() ? raw.context.trim() : null,
     noisyContext: noisy && raw.context?.trim() ? raw.context.trim() : null,
@@ -84,117 +58,6 @@ export function detailFromRecallMemory(raw: HindsightRecallItemData): MemoryDeta
     documentId: raw.documentId,
     chunkId: raw.chunkId,
     chunkText: raw.chunkText,
-    reflectMeta: null,
-  };
-}
-
-export function detailFromReflectAnswer(res: HindsightReflectResponseData): MemoryDetailRecord {
-  return {
-    selectedItem: selectItemFromReflectAnswer(res),
-    badge: "反思结论",
-    title: null,
-    body: res.text,
-    renderMarkdown: true,
-    timestamp: "",
-    context: null,
-    noisyContext: null,
-    entities: [],
-    displayTags: [],
-    technicalTags: [],
-    refId: null,
-    metadata: [],
-    bankId: res.bankId,
-    itemId: res.reflectId,
-    documentId: null,
-    chunkId: null,
-    chunkText: null,
-    reflectMeta: {
-      query: res.query,
-      budget: res.budget,
-      usedPluginPrompt: res.usedPluginPrompt,
-      usage: res.usage,
-    },
-  };
-}
-
-export function detailFromReflectMemory(
-  raw: HindsightReflectBasedOnMemoryData,
-): MemoryDetailRecord {
-  const parsed = parseMemoryText(raw.text);
-  const { displayTags, technicalTags } = splitMemoryTags(raw.tags);
-  const noisy = isNoisyMemoryContext(raw.context);
-  return {
-    selectedItem: selectItemFromReflectMemory(raw),
-    badge: HINDSIGHT_FACT_TYPE_LABELS[raw.type] ?? raw.type,
-    title: null,
-    body: parsed.body,
-    renderMarkdown: false,
-    timestamp: formatMemoryTimestamp(raw.mentionedAt || raw.occurredStart),
-    context: !noisy && raw.context?.trim() ? raw.context.trim() : null,
-    noisyContext: noisy && raw.context?.trim() ? raw.context.trim() : null,
-    entities: [],
-    displayTags,
-    technicalTags,
-    refId: parsed.refId,
-    metadata: parsed.metadata,
-    bankId: raw.bankId,
-    itemId: raw.id,
-    documentId: null,
-    chunkId: null,
-    chunkText: null,
-    reflectMeta: null,
-  };
-}
-
-export function detailFromMentalModel(
-  raw: HindsightReflectBasedOnMentalModelData,
-): MemoryDetailRecord {
-  const noisy = isNoisyMemoryContext(raw.context);
-  return {
-    selectedItem: selectItemFromMentalModel(raw),
-    badge: "心智模型",
-    title: !noisy && raw.context?.trim() ? raw.context.trim() : null,
-    body: raw.text,
-    renderMarkdown: true,
-    timestamp: "",
-    context: null,
-    noisyContext: noisy && raw.context?.trim() ? raw.context.trim() : null,
-    entities: [],
-    displayTags: [],
-    technicalTags: [],
-    refId: null,
-    metadata: [],
-    bankId: raw.bankId,
-    itemId: raw.id,
-    documentId: null,
-    chunkId: null,
-    chunkText: null,
-    reflectMeta: null,
-  };
-}
-
-export function detailFromDirective(raw: HindsightReflectBasedOnDirectiveData): MemoryDetailRecord {
-  const parsed = parseMemoryText(raw.content);
-  return {
-    selectedItem: selectItemFromDirective(raw),
-    badge: "指令",
-    title: raw.name.trim() || null,
-    body: parsed.body,
-    renderMarkdown: false,
-    timestamp: "",
-    context: null,
-    noisyContext: null,
-    entities: [],
-    displayTags: [],
-    technicalTags: [],
-    refId: parsed.refId,
-    metadata: parsed.metadata,
-    bankId: raw.bankId,
-    itemId: raw.id,
-    documentId: null,
-    chunkId: null,
-    chunkText: null,
-    reflectMeta: null,
   };
 }
 
@@ -208,43 +71,18 @@ export function detailFromSelectedItem(
     );
     if (recallMatch) return detailFromRecallMemory(recallMatch);
   }
-  if (matchState?.reflectResult) {
-    const reflectRes = matchState.reflectResult;
-    if (selectItemFromReflectAnswer(reflectRes).key === item.key) {
-      return detailFromReflectAnswer(reflectRes);
-    }
-    const reflectMem = reflectRes.basedOn.memories.find(
-      (raw) => selectItemFromReflectMemory(raw).key === item.key,
-    );
-    if (reflectMem) return detailFromReflectMemory(reflectMem);
-    const mentalModel = reflectRes.basedOn.mentalModels.find(
-      (raw) => selectItemFromMentalModel(raw).key === item.key,
-    );
-    if (mentalModel) return detailFromMentalModel(mentalModel);
-    const directive = reflectRes.basedOn.directives.find(
-      (raw) => selectItemFromDirective(raw).key === item.key,
-    );
-    if (directive) return detailFromDirective(directive);
-  }
 
-  const isMarkdown = item.ref.kind === "reflect" || item.ref.kind === "mental_model";
-  const parsed = isMarkdown
-    ? { body: item.text, refId: null, metadata: [] as readonly string[] }
-    : parseMemoryText(item.text);
+  const parsed = parseMemoryText(item.text);
   const noisy = isNoisyMemoryContext(item.context);
   const cleanContext = !noisy && item.context?.trim() ? item.context.trim() : null;
   const noisyContext = noisy && item.context?.trim() ? item.context.trim() : null;
-  const title =
-    item.ref.kind === "directive" || item.ref.kind === "mental_model" ? cleanContext : null;
 
   return {
     selectedItem: item,
-    badge: item.ref.kind === "reflect" ? "反思结论" : item.badge,
-    title,
+    badge: item.badge,
     body: parsed.body,
-    renderMarkdown: isMarkdown,
     timestamp: "",
-    context: item.ref.kind === "memory" ? cleanContext : null,
+    context: cleanContext,
     noisyContext,
     entities: [],
     displayTags: [],
@@ -252,27 +90,20 @@ export function detailFromSelectedItem(
     refId: parsed.refId,
     metadata: parsed.metadata,
     bankId: item.bankId,
-    itemId: item.ref.kind === "reflect" ? item.ref.reflectId : item.ref.id,
+    itemId: item.ref.id,
     documentId: null,
     chunkId: null,
     chunkText: null,
-    reflectMeta: null,
   };
 }
 
 export interface MemoryDetailDialogProps {
   readonly draftKey: string;
   readonly detail: MemoryDetailRecord;
-  readonly projectCwd: string | null;
   readonly onClose: () => void;
 }
 
-export function MemoryDetailDialog({
-  draftKey,
-  detail,
-  projectCwd,
-  onClose,
-}: MemoryDetailDialogProps) {
+export function MemoryDetailDialog({ draftKey, detail, onClose }: MemoryDetailDialogProps) {
   const selectedItems = useDraftSelectedMemories(draftKey);
   const toggleItem = useMemoryAssistStore((state) => state.toggleItem);
   const [rawOpen, setRawOpen] = useState(false);
@@ -308,9 +139,8 @@ export function MemoryDetailDialog({
   const isSelected = selectedItems.some((entry) => entry.key === detail.selectedItem.key);
 
   const handleCopy = async () => {
-    const textToCopy = detail.title ? `${detail.title}\n\n${detail.body}` : detail.body;
     try {
-      await navigator.clipboard.writeText(textToCopy);
+      await navigator.clipboard.writeText(detail.body);
       setCopied(true);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
@@ -324,8 +154,7 @@ export function MemoryDetailDialog({
     }
   };
 
-  const hasPills =
-    detail.entities.length > 0 || detail.displayTags.length > 0 || detail.reflectMeta !== null;
+  const hasPills = detail.entities.length > 0 || detail.displayTags.length > 0;
 
   const hasRawInfo =
     Boolean(detail.bankId) ||
@@ -336,8 +165,7 @@ export function MemoryDetailDialog({
     detail.metadata.length > 0 ||
     Boolean(detail.noisyContext) ||
     detail.technicalTags.length > 0 ||
-    Boolean(detail.chunkText) ||
-    detail.reflectMeta !== null;
+    Boolean(detail.chunkText);
 
   return createPortal(
     <div
@@ -386,24 +214,10 @@ export function MemoryDetailDialog({
         </div>
 
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3.5">
-          {detail.title ? (
-            <h3 className="text-sm font-semibold text-foreground">{detail.title}</h3>
-          ) : null}
-
           {detail.body ? (
-            detail.renderMarkdown ? (
-              <div className="text-sm leading-relaxed text-foreground">
-                <ChatMarkdown
-                  text={detail.body}
-                  cwd={projectCwd ?? undefined}
-                  className="text-sm leading-relaxed"
-                />
-              </div>
-            ) : (
-              <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
-                {detail.body}
-              </p>
-            )
+            <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
+              {detail.body}
+            </p>
           ) : (
             <p className="text-xs text-muted-foreground">暂无正文内容</p>
           )}
@@ -414,21 +228,6 @@ export function MemoryDetailDialog({
 
           {hasPills ? (
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-2xs">
-              {detail.reflectMeta ? (
-                <>
-                  <span className="rounded bg-secondary/70 px-1.5 py-0.5 text-muted-foreground">
-                    {detail.bankId}
-                  </span>
-                  <span className="rounded bg-secondary/70 px-1.5 py-0.5 text-muted-foreground">
-                    预算 {HINDSIGHT_BUDGET_LABELS[detail.reflectMeta.budget]}
-                  </span>
-                  {detail.reflectMeta.usage ? (
-                    <span className="rounded bg-secondary/70 px-1.5 py-0.5 tabular-nums text-muted-foreground">
-                      {detail.reflectMeta.usage.totalTokens} tokens
-                    </span>
-                  ) : null}
-                </>
-              ) : null}
               {detail.entities.map((entity) => (
                 <span
                   key={entity}
@@ -489,19 +288,6 @@ export function MemoryDetailDialog({
                     </div>
                   ) : null}
                   {detail.refId ? <div className="font-mono">REF-ID: {detail.refId}</div> : null}
-                  {detail.reflectMeta ? (
-                    <>
-                      <div>查询：{detail.reflectMeta.query}</div>
-                      {detail.reflectMeta.usedPluginPrompt ? <div>模板：插件首轮模板</div> : null}
-                      {detail.reflectMeta.usage ? (
-                        <div className="tabular-nums">
-                          Token：输入 {detail.reflectMeta.usage.inputTokens} / 输出{" "}
-                          {detail.reflectMeta.usage.outputTokens} / 共{" "}
-                          {detail.reflectMeta.usage.totalTokens}
-                        </div>
-                      ) : null}
-                    </>
-                  ) : null}
                   {detail.metadata.map((line) => (
                     <div key={line}>{line}</div>
                   ))}

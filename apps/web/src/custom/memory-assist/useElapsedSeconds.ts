@@ -7,7 +7,7 @@ import { useEffect, useState } from "react";
 export function useElapsedSeconds(startedAt: number | null): number {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- drives the live elapsed timer while a recall/reflect request is in flight
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- drives the live elapsed timer while a recall request is in flight
   useEffect(() => {
     if (startedAt === null) return;
     const timer = window.setInterval(() => {

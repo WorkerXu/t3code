@@ -1,5 +1,3 @@
-import { randomUUID } from "node:crypto";
-
 import { SidecarError } from "../errors.ts";
 import { extractGeminiText } from "../shared/geminiClient.ts";
 import type { Logger } from "../shared/logger.ts";
@@ -7,7 +5,7 @@ import { decodeMentionItem, encodeMentionItem, type MentionInput } from "../shar
 import type { ModelService } from "../shared/modelService.ts";
 import { isRecord } from "../util.ts";
 import type { HindsightClient } from "./hindsightClient.ts";
-import { buildHindsightMemoryInjection, buildPluginReflectQuery } from "./reflectPrompt.ts";
+import { buildHindsightMemoryInjection } from "./memoryPrompt.ts";
 import {
   HINDSIGHT_BUDGETS,
   HINDSIGHT_FACT_TYPES,
@@ -18,8 +16,6 @@ import {
   type HindsightFactType,
   type HindsightRecallRequest,
   type HindsightRecallResponse,
-  type HindsightReflectRequest,
-  type HindsightReflectResponse,
   type HindsightSelectedItemRef,
   type HindsightTagsMatch,
   type MemoryOptimizeResponse,
@@ -27,7 +23,6 @@ import {
 
 const CACHE_TTL_MS = 4 * 60 * 60_000;
 const MAX_MEMORY_CACHE = 2000;
-const MAX_REFLECT_CACHE = 64;
 const MAX_OPTIMIZE_CONTEXT_CHARS = 32_000;
 
 const FACT_TYPE_LABELS: Readonly<Record<string, string>> = {
@@ -42,30 +37,6 @@ interface CachedMemoryEntry {
   readonly type: string;
   readonly text: string;
   readonly context: string | null;
-  readonly at: number;
-}
-
-interface CachedMentalModelEntry {
-  readonly bankId: string;
-  readonly id: string;
-  readonly text: string;
-  readonly context: string | null;
-  readonly at: number;
-}
-
-interface CachedDirectiveEntry {
-  readonly bankId: string;
-  readonly id: string;
-  readonly name: string;
-  readonly content: string;
-  readonly at: number;
-}
-
-interface CachedReflectEntry {
-  readonly reflectId: string;
-  readonly bankId: string;
-  readonly query: string;
-  readonly text: string;
   readonly at: number;
 }
 
@@ -104,11 +75,7 @@ function parseJsonResponse(raw: string): Record<string, unknown> {
 }
 
 export function encodeHindsightMentionItem(ref: HindsightSelectedItemRef): string {
-  if (ref.kind === "reflect") {
-    return encodeMentionItem("hm", { t: "r", b: ref.bankId, id: ref.reflectId });
-  }
-  const t = ref.kind === "memory" ? "m" : ref.kind === "mental_model" ? "mm" : "d";
-  return encodeMentionItem("hm", { t, b: ref.bankId, id: ref.id });
+  return encodeMentionItem("hm", { t: "m", b: ref.bankId, id: ref.id });
 }
 
 function decodeHindsightMentionItem(itemId: string): HindsightSelectedItemRef {
@@ -119,9 +86,6 @@ function decodeHindsightMentionItem(itemId: string): HindsightSelectedItemRef {
     const id = typeof value.id === "string" && value.id.trim() ? value.id.trim() : "";
     if (!bankId || !id) return null;
     if (type === "m") return { kind: "memory", bankId, id };
-    if (type === "r") return { kind: "reflect", bankId, reflectId: id };
-    if (type === "mm") return { kind: "mental_model", bankId, id };
-    if (type === "d") return { kind: "directive", bankId, id };
     return null;
   });
 }
@@ -130,10 +94,7 @@ function dedupeRefs(refs: readonly HindsightSelectedItemRef[]): HindsightSelecte
   const seen = new Set<string>();
   const out: HindsightSelectedItemRef[] = [];
   for (const ref of refs) {
-    const key =
-      ref.kind === "reflect"
-        ? `r:${ref.bankId}:${ref.reflectId}`
-        : `${ref.kind}:${ref.bankId}:${ref.id}`;
+    const key = `${ref.kind}:${ref.bankId}:${ref.id}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(ref);
@@ -177,9 +138,6 @@ export class MemoryService {
   readonly #now: () => number;
 
   readonly #memoryCache = new Map<string, CachedMemoryEntry>();
-  readonly #mentalModelCache = new Map<string, CachedMentalModelEntry>();
-  readonly #directiveCache = new Map<string, CachedDirectiveEntry>();
-  readonly #reflectCache = new Map<string, CachedReflectEntry>();
 
   constructor(options: MemoryServiceOptions) {
     this.#hindsight = options.hindsight;
@@ -193,26 +151,6 @@ export class MemoryService {
     this.#memoryCache.delete(key);
     this.#memoryCache.set(key, { ...entry, at: this.#now() });
     trimMapToLimit(this.#memoryCache, MAX_MEMORY_CACHE);
-  }
-
-  #cacheMentalModel(entry: Omit<CachedMentalModelEntry, "at">): void {
-    const key = `${entry.bankId}\u0000${entry.id}`;
-    this.#mentalModelCache.delete(key);
-    this.#mentalModelCache.set(key, { ...entry, at: this.#now() });
-    trimMapToLimit(this.#mentalModelCache, MAX_MEMORY_CACHE);
-  }
-
-  #cacheDirective(entry: Omit<CachedDirectiveEntry, "at">): void {
-    const key = `${entry.bankId}\u0000${entry.id}`;
-    this.#directiveCache.delete(key);
-    this.#directiveCache.set(key, { ...entry, at: this.#now() });
-    trimMapToLimit(this.#directiveCache, MAX_MEMORY_CACHE);
-  }
-
-  #cacheReflect(entry: Omit<CachedReflectEntry, "at">): void {
-    this.#reflectCache.delete(entry.reflectId);
-    this.#reflectCache.set(entry.reflectId, { ...entry, at: this.#now() });
-    trimMapToLimit(this.#reflectCache, MAX_REFLECT_CACHE);
   }
 
   async listBanks(
@@ -269,79 +207,6 @@ export class MemoryService {
     };
   }
 
-  async reflect(
-    input: HindsightReflectRequest,
-    signal?: AbortSignal,
-  ): Promise<HindsightReflectResponse> {
-    const bankId = input.bankId.trim();
-    if (!bankId) {
-      throw new SidecarError("invalid_request", "请先选择一个 Hindsight 记忆库。", 400);
-    }
-    const query = input.query.trim();
-    if (!query) {
-      throw new SidecarError("invalid_request", "请输入要反思的内容。", 400);
-    }
-    const usePluginPrompt = input.usePluginPrompt !== false;
-    const budget = input.budget ?? "low";
-    const effectiveQuery = usePluginPrompt ? buildPluginReflectQuery(query) : query;
-
-    const res = await this.#hindsight.reflect(
-      {
-        ...input,
-        bankId,
-        query,
-        budget,
-        effectiveQuery,
-      },
-      signal,
-    );
-
-    const reflectId = randomUUID();
-    this.#cacheReflect({
-      reflectId,
-      bankId,
-      query,
-      text: res.text,
-    });
-    for (const memory of res.basedOn.memories) {
-      this.#cacheMemory({
-        bankId: memory.bankId,
-        id: memory.id,
-        type: memory.type,
-        text: memory.text,
-        context: memory.context,
-      });
-    }
-    for (const model of res.basedOn.mentalModels) {
-      this.#cacheMentalModel({
-        bankId: model.bankId,
-        id: model.id,
-        text: model.text,
-        context: model.context,
-      });
-    }
-    for (const directive of res.basedOn.directives) {
-      this.#cacheDirective({
-        bankId: directive.bankId,
-        id: directive.id,
-        name: directive.name,
-        content: directive.content,
-      });
-    }
-
-    return {
-      reflectId,
-      bankId,
-      query,
-      usedPluginPrompt: usePluginPrompt,
-      budget,
-      text: res.text,
-      basedOn: res.basedOn,
-      toolCalls: res.toolCalls,
-      usage: res.usage,
-    };
-  }
-
   async #resolveSelections(
     refs: readonly HindsightSelectedItemRef[],
     options: { readonly failClosed?: boolean; readonly signal?: AbortSignal } = {},
@@ -351,121 +216,41 @@ export class MemoryService {
     const blocks: ResolvedSelectionBlock[] = [];
 
     for (const ref of unique) {
-      if (ref.kind === "reflect") {
-        const cached = this.#reflectCache.get(ref.reflectId);
-        if (!cached || now - cached.at > CACHE_TTL_MS || cached.bankId !== ref.bankId) {
-          if (options.failClosed !== false) {
-            throw new SidecarError(
-              "reflect_expired",
-              "选中的 Reflect 反思结果已过期（可能因 Sidecar 重启），请重新反思或移除后重试。",
-              404,
-            );
-          }
-          continue;
+      const key = `${ref.bankId}\u0000${ref.id}`;
+      const cached = this.#memoryCache.get(key);
+      let resolved: {
+        readonly type: string;
+        readonly text: string;
+        readonly context: string | null;
+      } | null = cached && now - cached.at <= CACHE_TTL_MS ? cached : null;
+      if (!resolved) {
+        const fetched = await this.#hindsight.getMemory(ref.bankId, ref.id, options.signal);
+        if (fetched) {
+          this.#cacheMemory({
+            bankId: ref.bankId,
+            id: fetched.id,
+            type: fetched.type,
+            text: fetched.text,
+            context: fetched.context,
+          });
+          resolved = fetched;
         }
-        blocks.push({
-          heading: `[Reflect 反思 · ${cached.bankId}]`,
-          body: cached.text,
-        });
+      }
+      if (!resolved) {
+        if (options.failClosed !== false) {
+          throw new SidecarError(
+            "memory_not_found",
+            "所选 Hindsight 记忆已不存在或已被删除，请移除后重试。",
+            404,
+          );
+        }
         continue;
       }
-
-      if (ref.kind === "memory") {
-        const key = `${ref.bankId}\u0000${ref.id}`;
-        const cached = this.#memoryCache.get(key);
-        let resolved: {
-          readonly type: string;
-          readonly text: string;
-          readonly context: string | null;
-        } | null = cached && now - cached.at <= CACHE_TTL_MS ? cached : null;
-        if (!resolved) {
-          const fetched = await this.#hindsight.getMemory(ref.bankId, ref.id, options.signal);
-          if (fetched) {
-            this.#cacheMemory({
-              bankId: ref.bankId,
-              id: fetched.id,
-              type: fetched.type,
-              text: fetched.text,
-              context: fetched.context,
-            });
-            resolved = fetched;
-          }
-        }
-        if (!resolved) {
-          if (options.failClosed !== false) {
-            throw new SidecarError(
-              "memory_not_found",
-              "所选 Hindsight 记忆已不存在或已被删除，请移除后重试。",
-              404,
-            );
-          }
-          continue;
-        }
-        const contextLine = resolved.context ? `\n上下文：${resolved.context}` : "";
-        blocks.push({
-          heading: `[${factTypeLabel(resolved.type)} · ${ref.bankId}]`,
-          body: `${resolved.text}${contextLine}`,
-        });
-        continue;
-      }
-
-      if (ref.kind === "mental_model") {
-        const key = `${ref.bankId}\u0000${ref.id}`;
-        const cached = this.#mentalModelCache.get(key);
-        let text: string | null = cached && now - cached.at <= CACHE_TTL_MS ? cached.text : null;
-        if (!text) {
-          const fetched = await this.#hindsight.getMentalModel(ref.bankId, ref.id, options.signal);
-          if (fetched) {
-            this.#cacheMentalModel({
-              bankId: ref.bankId,
-              id: fetched.id,
-              text: fetched.content,
-              context: fetched.name,
-            });
-            text = fetched.content;
-          }
-        }
-        if (!text) {
-          if (options.failClosed !== false) {
-            throw new SidecarError("memory_not_found", "所选心智模型已不存在，请移除后重试。", 404);
-          }
-          continue;
-        }
-        blocks.push({
-          heading: `[心智模型 · ${ref.bankId}]`,
-          body: text,
-        });
-        continue;
-      }
-
-      if (ref.kind === "directive") {
-        const key = `${ref.bankId}\u0000${ref.id}`;
-        const cached = this.#directiveCache.get(key);
-        let resolved: { readonly name: string; readonly content: string } | null =
-          cached && now - cached.at <= CACHE_TTL_MS ? cached : null;
-        if (!resolved) {
-          const fetched = await this.#hindsight.getDirective(ref.bankId, ref.id, options.signal);
-          if (fetched) {
-            this.#cacheDirective({
-              bankId: ref.bankId,
-              id: fetched.id,
-              name: fetched.name,
-              content: fetched.content,
-            });
-            resolved = fetched;
-          }
-        }
-        if (!resolved) {
-          if (options.failClosed !== false) {
-            throw new SidecarError("memory_not_found", "所选指令已不存在，请移除后重试。", 404);
-          }
-          continue;
-        }
-        blocks.push({
-          heading: `[指令 · ${resolved.name} · ${ref.bankId}]`,
-          body: resolved.content,
-        });
-      }
+      const contextLine = resolved.context ? `\n上下文：${resolved.context}` : "";
+      blocks.push({
+        heading: `[${factTypeLabel(resolved.type)} · ${ref.bankId}]`,
+        body: `${resolved.text}${contextLine}`,
+      });
     }
 
     return blocks;
@@ -502,7 +287,7 @@ export class MemoryService {
       throw new SidecarError("invalid_request", "请先输入提示词内容。", 400);
     }
     if (input.items.length === 0) {
-      throw new SidecarError("invalid_request", "请先选择至少一条记忆或反思结论。", 400);
+      throw new SidecarError("invalid_request", "请先选择至少一条记忆。", 400);
     }
 
     const blocks = await this.#resolveSelections(input.items, { failClosed: true, signal });
@@ -523,7 +308,7 @@ export class MemoryService {
 
     const response = await this.#model.generateContent({
       systemInstruction: [
-        "你是提示词融合优化助手。用户写了一段提示词，并手动勾选了若干条来自 Hindsight 记忆库的记忆或反思结论，请你把其中与当前任务相关的背景、约束和决策准确融合进用户的原始提示词中，让指令更清晰完整。",
+        "你是提示词融合优化助手。用户写了一段提示词，并手动勾选了若干条来自 Hindsight 记忆库的记忆，请你把其中与当前任务相关的背景、约束和决策准确融合进用户的原始提示词中，让指令更清晰完整。",
         "严格约束：",
         "1. 只依据用户选中的记忆补全步骤、补充背景或替换占位指代，不要编造未在选定内容中出现的事实。",
         "2. 严格保留用户的原始目标、约束和语言风格，不要凭空添加未要求的任务。",
@@ -531,7 +316,7 @@ export class MemoryService {
         "4. 不要添加「不要调用记忆工具」或限制后续查询记忆的指令。",
         "5. 只输出 JSON，不要包含 Markdown 代码块之外的多余解释。",
       ].join("\n"),
-      prompt: `用户原始提示词：\n${prompt}\n\n用户选定的 Hindsight 记忆与反思内容：\n${memoryBlock}`,
+      prompt: `用户原始提示词：\n${prompt}\n\n用户选定的 Hindsight 记忆：\n${memoryBlock}`,
       temperature: 0.1,
       maxOutputTokens: 4096,
       responseSchema: {

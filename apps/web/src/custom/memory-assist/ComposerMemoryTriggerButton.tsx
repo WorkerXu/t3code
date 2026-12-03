@@ -1,5 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench Hindsight memory trigger */
-import { BrainIcon, ChevronDownIcon, LightbulbIcon } from "lucide-react";
+import { BrainIcon, ChevronDownIcon } from "lucide-react";
 
 import { Button } from "../../components/ui/button";
 import { SharedTooltipTrigger } from "../../components/ui/shared-tooltip";
@@ -60,12 +60,11 @@ export function ComposerMemoryTriggerButton({
   const customized = hasCustomMemoryPrefs(prefs, bankPref);
 
   const bankHint = prefs.bankId ? ` · ${prefs.bankId}` : "";
-  const isReflect = prefs.mode === "reflect";
-  const actionLabel = isReflect ? "反思记忆" : "召回记忆";
-  const loadingLabel = isReflect ? "反思中…" : "召回中…";
+  const actionLabel = "召回记忆";
+  const loadingLabel = "召回中…";
 
   const matchTooltip = !canMatchPrompt
-    ? `输入至少 ${String(MIN_RECALL_TRIGGER_CHARS)} 字${isReflect ? "反思" : "召回"}记忆${bankHint}`
+    ? `输入至少 ${String(MIN_RECALL_TRIGGER_CHARS)} 字召回记忆${bankHint}`
     : `按当前输入${actionLabel}${bankHint}`;
 
   return (
@@ -93,12 +92,6 @@ export function ComposerMemoryTriggerButton({
       >
         {isLoading ? (
           <Spinner className="size-3.5" />
-        ) : isReflect ? (
-          <LightbulbIcon
-            className={
-              hasMatchedCurrent || selectedItems.length > 0 ? "size-3.5 text-primary" : "size-3.5"
-            }
-          />
         ) : (
           <BrainIcon
             className={
