@@ -578,11 +578,218 @@ describe("jarvis mentions, picker store & HTTP routes", () => {
           },
         );
         assert.equal(remote.status, 400);
+
+        // /projects supports optional refresh=1 query parameter
+        const projectsInitial = await fetch(
+          `${bound.origin}/api/workbench/jarvis/projects?environmentId=env-local`,
+          { headers: { cookie: "readonly=1" } },
+        );
+        assert.equal(projectsInitial.status, 200);
+        const projectsRefresh = await fetch(
+          `${bound.origin}/api/workbench/jarvis/projects?environmentId=env-local&refresh=1`,
+          { headers: { cookie: "readonly=1" } },
+        );
+        assert.equal(projectsRefresh.status, 200);
+        const projectsBody = (await projectsRefresh.json()) as {
+          available: boolean;
+          projects: Array<{ id: number; name: string }>;
+        };
+        assert.equal(projectsBody.available, true);
+        assert.equal(projectsBody.projects.length, 2);
       } finally {
         jarvisMentions.dispose();
         jarvisService.dispose();
         await bound.close();
         await fakeT3.close();
+      }
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+});
+
+function createDeferred<T>(): {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+} {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+describe("JarvisService caching, SWR, invalidation, and warmUpProjects", () => {
+  it("caches auth & unfiltered projects, supports SWR and refresh bypass, and invalidates on auth/login/install changes", async () => {
+    const tmp = await makeTempDir();
+    try {
+      let nowMs = 1_000_000;
+      let onSwrCacheWrite: (() => void) | null = null;
+      let authCalls = 0;
+      let projectListCalls = 0;
+      let currentProjects = [{ id: 101, name: "安心买" }];
+      let authState: { user: { id: number; name: string } | null; errorCode: string | null } = {
+        user: { id: 42, name: "测试同学" },
+        errorCode: null,
+      };
+      let deferredProjectList: {
+        readonly promise: Promise<{
+          projects: Array<{ id: number; name: string }>;
+          complete: boolean;
+          errorCode: string | null;
+        }>;
+        readonly resolve: (value: {
+          projects: Array<{ id: number; name: string }>;
+          complete: boolean;
+          errorCode: string | null;
+        }) => void;
+      } | null = null;
+      let lastAbortedSignal: AbortSignal | undefined;
+
+      const fakeCli = {
+        environment: process.env,
+        resolveExecutable: async () => "/bin/true",
+        version: async () => ({ version: "0.26.0", platform: "linux-arm64", errorCode: null }),
+        auth: async () => {
+          authCalls += 1;
+          return authState;
+        },
+        projectList: async (_query?: string, signal?: AbortSignal) => {
+          projectListCalls += 1;
+          lastAbortedSignal = signal;
+          if (deferredProjectList) {
+            return await deferredProjectList.promise;
+          }
+          return { projects: currentProjects, complete: true, errorCode: null };
+        },
+        bugDetail: async () => ({ data: null, errorCode: "not_logged_in" }),
+      } as unknown as JarvisCli;
+
+      let completeCalls = 0;
+      let cancelCalls = 0;
+      const fakeLogin = {
+        start: async () => {
+          throw new Error("unused");
+        },
+        complete: async () => {
+          completeCalls += 1;
+        },
+        cancel: () => {
+          cancelCalls += 1;
+        },
+        session: () => null,
+      };
+
+      const service = new JarvisService({
+        dataDir: tmp.path,
+        cli: fakeCli,
+        login: fakeLogin as never,
+        getSettings: async () => new WorkbenchSettingsStore(tmp.path).read(),
+        modelService: { generateContent: async () => ({}) },
+        now: () => {
+          if (onSwrCacheWrite && projectListCalls === 2 && deferredProjectList === null) {
+            const notify = onSwrCacheWrite;
+            onSwrCacheWrite = null;
+            notify();
+          }
+          return nowMs;
+        },
+      });
+
+      try {
+        // Warmup deduplicates concurrent calls and shares in-flight promise with listProjects
+        deferredProjectList = createDeferred();
+        service.warmUpProjects();
+        service.warmUpProjects();
+        const joinedPromise = service.listProjects();
+        assert.equal(projectListCalls, 1);
+        assert.equal(authCalls, 1);
+        deferredProjectList.resolve({
+          projects: currentProjects,
+          complete: true,
+          errorCode: null,
+        });
+        deferredProjectList = null;
+
+        const first = await joinedPromise;
+        assert.equal(first.available, true);
+        assert.deepEqual(first.projects, [{ id: 101, name: "安心买" }]);
+
+        // Within fresh TTL (5 min): served directly from memory without spawning CLI
+        nowMs += 30_000;
+        const fresh = await service.listProjects();
+        assert.equal(projectListCalls, 1);
+        assert.equal(authCalls, 1);
+        assert.deepEqual(fresh.projects, [{ id: 101, name: "安心买" }]);
+
+        // Within stale-while-revalidate window (5 min .. 60 min): returns cached immediately, refreshes in background
+        nowMs += 6 * 60_000;
+        currentProjects = [
+          { id: 101, name: "安心买" },
+          { id: 102, name: "结算中心" },
+        ];
+        deferredProjectList = createDeferred();
+        const swrCacheWritten = createDeferred<void>();
+        onSwrCacheWrite = () => swrCacheWritten.resolve();
+        const stale = await service.listProjects();
+        assert.deepEqual(stale.projects, [{ id: 101, name: "安心买" }]);
+        assert.equal(projectListCalls, 2);
+        const resolveBg = deferredProjectList.resolve;
+        deferredProjectList = null;
+        resolveBg({
+          projects: currentProjects,
+          complete: true,
+          errorCode: null,
+        });
+        await swrCacheWritten.promise;
+        await Promise.resolve();
+
+        const afterSwr = await service.listProjects();
+        assert.equal(projectListCalls, 2);
+        assert.deepEqual(afterSwr.projects, [
+          { id: 101, name: "安心买" },
+          { id: 102, name: "结算中心" },
+        ]);
+
+        // Explicit refresh=true bypasses fresh cache and awaits new result
+        currentProjects = [{ id: 103, name: "风控中心" }];
+        const refreshed = await service.listProjects(undefined, { refresh: true });
+        assert.equal(projectListCalls, 3);
+        assert.equal(authCalls, 3);
+        assert.deepEqual(refreshed.projects, [{ id: 103, name: "风控中心" }]);
+
+        // completeLogin invalidates caches
+        await service.completeLogin("http://127.0.0.1:43210/cb?code=1");
+        assert.equal(completeCalls, 1);
+        await service.listProjects();
+        assert.equal(projectListCalls, 4);
+
+        // cancelLogin invalidates caches
+        service.cancelLogin();
+        assert.equal(cancelCalls, 1);
+        await service.listProjects();
+        assert.equal(projectListCalls, 5);
+
+        // Any CLI call reporting not_logged_in invalidates caches
+        const detailErr = await service.bugDetail(101, 201);
+        assert.equal(detailErr.available, false);
+        assert.equal(detailErr.errorCode, "not_logged_in");
+        authState = { user: null, errorCode: "not_logged_in" };
+        const unauthList = await service.listProjects();
+        assert.equal(unauthList.available, false);
+        assert.equal(unauthList.errorCode, "not_logged_in");
+        assert.equal(projectListCalls, 6);
+
+        // dispose aborts lifetime signal for in-flight warmUpProjects
+        authState = { user: { id: 42, name: "测试同学" }, errorCode: null };
+        deferredProjectList = createDeferred();
+        service.warmUpProjects();
+        assert.equal(lastAbortedSignal?.aborted, false);
+        service.dispose();
+        assert.equal(lastAbortedSignal?.aborted, true);
+        deferredProjectList.resolve({ projects: [], complete: true, errorCode: "cancelled" });
+      } finally {
+        service.dispose();
       }
     } finally {
       await tmp.cleanup();

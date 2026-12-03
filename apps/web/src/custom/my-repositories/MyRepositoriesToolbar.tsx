@@ -11,6 +11,7 @@ export interface MyRepositoriesToolbarProps {
   readonly data: RepositorySearchResultData | null;
   readonly isLoading: boolean;
   readonly isRefreshing: boolean;
+  readonly isSearchingRemote?: boolean;
   readonly error: string | null;
   readonly onRefresh: () => void;
   readonly onOpenGitLabConfig: () => void;
@@ -31,6 +32,7 @@ export function MyRepositoriesToolbar({
   data,
   isLoading,
   isRefreshing,
+  isSearchingRemote = false,
   error,
   onRefresh,
   onOpenGitLabConfig,
@@ -99,6 +101,15 @@ export function MyRepositoriesToolbar({
         </div>
 
         <div className="flex items-center gap-1">
+          {isSearchingRemote ? (
+            <span
+              role="status"
+              className="inline-flex items-center gap-1 px-1.5 text-2xs text-muted-foreground"
+            >
+              <Spinner className="size-3" />
+              <span>远端搜索中</span>
+            </span>
+          ) : null}
           <Button
             type="button"
             size="xs"

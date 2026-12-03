@@ -164,7 +164,12 @@ export async function handleJarvisRoute(
       if (rawQuery.length > 56) {
         throw new SidecarError("invalid_request", '"query" must be at most 56 characters.', 400);
       }
-      sendJson(response, 200, await deps.service.listProjects(rawQuery.trim() || undefined));
+      const refresh = url.searchParams.get("refresh") === "1";
+      sendJson(
+        response,
+        200,
+        await deps.service.listProjects(rawQuery.trim() || undefined, { refresh }),
+      );
       return;
     }
     case "last-project": {

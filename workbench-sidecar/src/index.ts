@@ -291,6 +291,7 @@ server.listen(config.port, config.host, () => {
   );
   void dingtalkService.warmUp();
   void dingtalkDispatcher.recover();
+  jarvisService.warmUpProjects();
 });
 
 const shutdown = (signal: NodeJS.Signals) => {

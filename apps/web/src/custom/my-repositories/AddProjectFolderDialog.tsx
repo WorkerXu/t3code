@@ -83,6 +83,7 @@ import {
   type RepositoryVisibility,
 } from "./api";
 import { CloneProgressBar, INITIAL_GITLAB_CLONE_PROGRESS } from "./CloneProgressBar";
+import { getDistinctRepoDisplayName } from "./fuzzy";
 import { GitLabConfigPanel } from "./GitLabConfigPanel";
 import { MacFilePicker } from "../mac-picker/MacFilePicker";
 import { MacFilePickerDialog } from "../mac-picker/MacFilePickerDialog";
@@ -756,6 +757,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                       data={myReposSearch.data}
                       isLoading={myReposSearch.isLoading}
                       isRefreshing={myReposSearch.isRefreshing}
+                      isSearchingRemote={myReposSearch.isSearchingRemote}
                       error={myReposSearch.error}
                       onRefresh={() => setMyRepoRefreshNonce((n) => n + 1)}
                       onOpenGitLabConfig={() => setShowingGitLabConfig(true)}
@@ -767,13 +769,21 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                           <span>加载仓库列表中…</span>
                         </div>
                       ) : (myReposSearch.data?.items.length ?? 0) === 0 ? (
-                        <p className="py-8 text-center text-xs text-muted-foreground">
-                          {myRepoQuery.trim().length > 0 ? "没有匹配的仓库" : "暂无可用仓库"}
-                        </p>
+                        myReposSearch.isSearchingRemote ? (
+                          <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
+                            <Spinner className="size-3.5" />
+                            <span>远端搜索中…</span>
+                          </div>
+                        ) : (
+                          <p className="py-8 text-center text-xs text-muted-foreground">
+                            {myRepoQuery.trim().length > 0 ? "没有匹配的仓库" : "暂无可用仓库"}
+                          </p>
+                        )
                       ) : (
                         <div className="flex flex-col gap-0.5">
                           {myReposSearch.data!.items.slice(0, 80).map((repo) => {
                             const isSelected = selectedMyRepo?.id === repo.id;
+                            const distinctDisplayName = getDistinctRepoDisplayName(repo);
                             return (
                               <button
                                 key={repo.id}
@@ -792,11 +802,16 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                                 }
                               >
                                 <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1.5">
+                                  <div className="flex min-w-0 items-center gap-1.5">
                                     {isSelected ? (
                                       <CheckIcon className="size-3.5 shrink-0 text-primary" />
                                     ) : null}
                                     <span className="truncate font-medium">{repo.fullName}</span>
+                                    {distinctDisplayName ? (
+                                      <span className="shrink-0 truncate text-xs text-muted-foreground">
+                                        {distinctDisplayName}
+                                      </span>
+                                    ) : null}
                                   </div>
                                   {repo.description ? (
                                     <p className="mt-0.5 truncate text-xs text-muted-foreground">

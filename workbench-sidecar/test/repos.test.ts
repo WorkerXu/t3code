@@ -25,9 +25,11 @@ import {
   GitLabRepositoryProvider,
   buildCurlConfigStdin,
   buildMacSshWrapperScript,
+  mapGitLabRepository,
   parseGitLabWelcomeUser,
   parseMintedPersonalAccessToken,
   resolveCloneDestination,
+  resolveSshControlSocketPath,
   validateGitLabSshUrl,
 } from "../src/repos/gitlab.ts";
 import { RepositoryService } from "../src/repos/service.ts";
@@ -147,6 +149,25 @@ describe("repos fuzzy search", () => {
     assert.equal(rankRepositories(sample, "saas java").items[0]?.name, "service.wallet.java");
     assert.equal(rankRepositories(sample, "网关").items[0]?.name, "saas-bff");
     assert.equal(scoreRepositoryMatch(sample[0]!, "nonexistent-xyz"), null);
+  });
+
+  it("matches Chinese displayName on GitLab repos on par with name", () => {
+    const androidRepo = makeRepo({
+      id: "gitlab:android-1",
+      source: "gitlab",
+      fullName: "mobile/android-client",
+      name: "android-client",
+      displayName: "安卓主工程",
+      description: "移动端 App",
+      updatedAt: "2026-12-01T10:00:00Z",
+    });
+    const ranked = rankRepositories([...sample, androidRepo], "安卓");
+    assert.equal(ranked.items.length, 1);
+    assert.equal(ranked.items[0]?.id, "gitlab:android-1");
+
+    const multiToken = rankRepositories([...sample, androidRepo], "mobile 安卓");
+    assert.equal(multiToken.items.length, 1);
+    assert.equal(multiToken.items[0]?.id, "gitlab:android-1");
   });
 });
 
@@ -379,13 +400,42 @@ describe("RepositoryService & HTTP routes", () => {
         assert.ok(!call.args.join(" ").includes("glpat-synthetic-test-token-001"));
       }
 
-      // Search merges GitHub + GitLab cached + GitLab remote search!
-      const walletSearch = await service.search({ query: "wallet" });
+      // Default search does NOT block on remote GitLab SSH search when catalog is cached.
+      const localOnlyWallet = await service.search({ query: "wallet" });
+      assert.equal(localOnlyWallet.items.length, 0);
+      assert.equal(
+        calls.some(
+          (call) => call.command === "ssh" && (call.stdin ?? "").includes("search=wallet"),
+        ),
+        false,
+      );
+
+      // Explicit includeRemote=true runs GitLab remote search and merges results!
+      const walletSearch = await service.search({ query: "wallet", includeRemote: true });
       assert.equal(walletSearch.items.length, 1);
       assert.equal(walletSearch.items[0]?.fullName, "SaaS/service.wallet.java");
       assert.equal(walletSearch.items[0]?.cloneTransport, "mac-ssh");
       assert.equal(walletSearch.sources.gitlab.status, "ready");
       assert.equal(walletSearch.sources.gitlab.account, "tao.xu");
+      assert.equal(
+        calls.some(
+          (call) => call.command === "ssh" && (call.stdin ?? "").includes("search=wallet"),
+        ),
+        true,
+      );
+
+      // Verify SSH API calls use ControlMaster multiplexing with short ControlPath (< 90 bytes).
+      const sshApiCall = calls.find(
+        (call) => call.command === "ssh" && (call.stdin ?? "").includes("/api/v4/"),
+      );
+      assert.ok(sshApiCall);
+      assert.ok(sshApiCall.args.includes("ControlMaster=auto"));
+      assert.ok(sshApiCall.args.includes("ControlPersist=300"));
+      const controlPathArg = sshApiCall.args.find((arg) => arg.startsWith("ControlPath="));
+      assert.ok(controlPathArg);
+      const socketPath = controlPathArg.slice("ControlPath=".length);
+      assert.ok(socketPath.length < 90, `ControlPath too long: ${socketPath}`);
+      assert.equal(socketPath, resolveSshControlSocketPath("mac").socketPath);
 
       await logger.close();
     } finally {
@@ -1140,6 +1190,202 @@ describe("RepositoryService & HTTP routes", () => {
       await logger.close();
     } finally {
       await t3.close();
+      await tmp.cleanup();
+    }
+  });
+
+  it("maps GitLab Chinese displayName, supports SWR without blocking after TTL expiry, and wires remote=1 over HTTP", async () => {
+    // Unit-check mapGitLabRepository displayName preservation
+    const withChineseName = mapGitLabRepository(
+      {
+        id: 501,
+        path_with_namespace: "mobile/android-client",
+        path: "android-client",
+        name: "安卓客户端",
+        name_with_namespace: "移动端 / 安卓客户端",
+        namespace: { full_path: "mobile" },
+        visibility: "private",
+      },
+      "gitlab.xianghuanji.com",
+      "https://gitlab.xianghuanji.com",
+    );
+    assert.equal(withChineseName?.name, "android-client");
+    assert.equal(withChineseName?.displayName, "安卓客户端");
+
+    const sameAsPath = mapGitLabRepository(
+      {
+        id: 502,
+        path_with_namespace: "SaaS/service.pay",
+        path: "service.pay",
+        name: "service.pay",
+        name_with_namespace: "SaaS / service.pay",
+        namespace: { full_path: "SaaS" },
+        visibility: "private",
+      },
+      "gitlab.xianghuanji.com",
+      "https://gitlab.xianghuanji.com",
+    );
+    assert.equal(sameAsPath?.displayName, undefined);
+
+    const tmp = await makeTempDir();
+    try {
+      let nowMs = 10_000;
+      const logger = new Logger(tmp.path);
+      const secrets = new SecretStore(tmp.path);
+      const settingsStore = new WorkbenchSettingsStore(tmp.path);
+      let gitlabListCalls = 0;
+      let deferredRefresh: {
+        readonly promise: Promise<ExecCommandOutput>;
+        readonly resolve: (value: ExecCommandOutput) => void;
+      } | null = null;
+      let onSecondListStart: (() => void) | null = null;
+      let onSecondCacheWrite: (() => void) | null = null;
+      const createDeferredOutput = () => {
+        let resolve!: (value: ExecCommandOutput) => void;
+        const promise = new Promise<ExecCommandOutput>((res) => {
+          resolve = res;
+        });
+        return { promise, resolve };
+      };
+
+      const runner: ExecCommandRunner = async (input) => {
+        if (input.command === "gh") {
+          if (input.args[1] === "user") return okExec("WorkerXu\n");
+          return okExec("[]");
+        }
+        if (input.command === "ssh") {
+          const stdin = input.stdin ?? "";
+          if (stdin.includes("/api/v4/user")) {
+            return okExec(`${JSON.stringify({ username: "tao.xu" })}\n200\n`);
+          }
+          if (stdin.includes("membership=true&simple=true") && stdin.includes("page=1")) {
+            gitlabListCalls += 1;
+            if (gitlabListCalls === 2) {
+              onSecondListStart?.();
+            }
+            if (deferredRefresh) {
+              return await deferredRefresh.promise;
+            }
+            return okExec(
+              `${JSON.stringify([
+                {
+                  id: 701,
+                  path_with_namespace: "mobile/android-app",
+                  path: "android-app",
+                  name: "安卓应用",
+                  namespace: { full_path: "mobile" },
+                  visibility: "private",
+                  last_activity_at: "2026-12-01T10:00:00Z",
+                },
+              ])}\n200\n`,
+            );
+          }
+          if (stdin.includes("search=%E5%AE%89%E5%8D%93")) {
+            return okExec(
+              `${JSON.stringify([
+                {
+                  id: 702,
+                  path_with_namespace: "mobile/android-sdk",
+                  path: "android-sdk",
+                  name: "安卓基础库",
+                  namespace: { full_path: "mobile" },
+                  visibility: "internal",
+                  last_activity_at: "2026-12-02T10:00:00Z",
+                },
+              ])}\n200\n`,
+            );
+          }
+          return okExec("[]\n200\n");
+        }
+        throw new Error(`Unexpected command: ${input.command}`);
+      };
+
+      const github = new GitHubRepositoryFetcher({ runner });
+      const gitlab = new GitLabRepositoryProvider({
+        dataDir: tmp.path,
+        homeDir: tmp.path,
+        secrets,
+        logger,
+        getSettings: async () => {
+          const s = await settingsStore.read();
+          return { baseUrl: s.gitlabBaseUrl, sshHost: s.gitlabSshHost };
+        },
+        runner,
+      });
+      const service = new RepositoryService({
+        github,
+        gitlab,
+        settingsStore,
+        logger,
+        cacheTtlMs: 60_000,
+        now: () => {
+          if (onSecondCacheWrite && gitlabListCalls === 2 && deferredRefresh === null) {
+            const notify = onSecondCacheWrite;
+            onSecondCacheWrite = null;
+            notify();
+          }
+          return nowMs;
+        },
+      });
+
+      await service.saveGitLabToken("glpat-synthetic-swr-token");
+
+      // Cold load caches initial Chinese displayName repo
+      const initial = await service.search({ query: "安卓" });
+      assert.equal(initial.items.length, 1);
+      assert.equal(initial.items[0]?.displayName, "安卓应用");
+      assert.equal(gitlabListCalls, 1);
+
+      // Advance past TTL: default search returns stale cache immediately while background refresh runs!
+      nowMs += 120_000;
+      deferredRefresh = createDeferredOutput();
+      const secondListStarted = new Promise<void>((resolve) => {
+        onSecondListStart = resolve;
+      });
+      const secondCacheWritten = new Promise<void>((resolve) => {
+        onSecondCacheWrite = resolve;
+      });
+      const stale = await service.search({ query: "安卓" });
+      assert.equal(stale.items.length, 1);
+      assert.equal(stale.items[0]?.id, "gitlab:701");
+
+      await secondListStarted;
+      assert.equal(gitlabListCalls, 2);
+
+      // Resolve background refresh with updated list
+      const resolveBg = deferredRefresh.resolve;
+      deferredRefresh = null;
+      resolveBg(
+        okExec(
+          `${JSON.stringify([
+            {
+              id: 701,
+              path_with_namespace: "mobile/android-app",
+              path: "android-app",
+              name: "安卓主应用",
+              namespace: { full_path: "mobile" },
+              visibility: "private",
+              last_activity_at: "2026-12-01T10:00:00Z",
+            },
+          ])}\n200\n`,
+        ),
+      );
+      await secondCacheWritten;
+      await Promise.resolve();
+
+      // Next search sees refreshed background data without another fetch
+      const afterSwr = await service.search({ query: "主应用" });
+      assert.equal(afterSwr.items.length, 1);
+      assert.equal(afterSwr.items[0]?.displayName, "安卓主应用");
+      assert.equal(gitlabListCalls, 2);
+
+      // Explicit includeRemote=true discovers extra Chinese repo from remote GitLab search
+      const withRemote = await service.search({ query: "安卓", includeRemote: true });
+      assert.equal(withRemote.items.length, 2);
+      assert.ok(withRemote.items.some((repo) => repo.displayName === "安卓基础库"));
+
+      await logger.close();
+    } finally {
       await tmp.cleanup();
     }
   });

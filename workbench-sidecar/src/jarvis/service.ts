@@ -3,7 +3,7 @@ import type { Logger } from "../shared/logger.ts";
 import type { ModelService } from "../shared/modelService.ts";
 import type { WorkbenchSettings } from "../shared/settingsStore.ts";
 import { isRecord } from "../util.ts";
-import { JarvisCli } from "./cli.ts";
+import { JarvisCli, type JarvisAuthInfo } from "./cli.ts";
 import { fetchJarvisRelease, installJarvisRelease } from "./install.ts";
 import { JarvisLoginManager } from "./login.ts";
 import { createJarvisQueryInterpreter, type JarvisQueryInterpreter } from "./query.ts";
@@ -19,6 +19,25 @@ import type {
   JarvisSearchResult,
   JarvisStatus,
 } from "./types.ts";
+
+const AUTH_CACHE_TTL_MS = 60_000;
+const PROJECT_CACHE_FRESH_TTL_MS = 5 * 60_000;
+const PROJECT_CACHE_STALE_TTL_MS = 60 * 60_000;
+
+export interface JarvisListProjectsOptions {
+  readonly refresh?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+interface CachedAuthEntry {
+  readonly info: JarvisAuthInfo;
+  readonly fetchedAt: number;
+}
+
+interface CachedProjectsEntry {
+  readonly result: JarvisProjectListResult;
+  readonly fetchedAt: number;
+}
 
 interface SearchEntry {
   readonly controller: AbortController;
@@ -47,6 +66,11 @@ export class JarvisService {
   readonly #login: JarvisLoginManager;
   readonly #searches = new Map<string, SearchEntry>();
   readonly #lifetime = new AbortController();
+  #cacheGeneration = 0;
+  #authCache: CachedAuthEntry | null = null;
+  #authInFlight: Promise<JarvisAuthInfo> | null = null;
+  #projectsCache: CachedProjectsEntry | null = null;
+  #projectsInFlight: Promise<JarvisProjectListResult> | null = null;
   #installJob: JarvisInstallJob = {
     state: "idle",
     version: null,
@@ -90,7 +114,9 @@ export class JarvisService {
 
   async status(): Promise<JarvisStatus> {
     const settings = await this.#options.getSettings();
-    const [version, auth] = await Promise.all([this.#cli.version(), this.#cli.auth()]);
+    const [version, auth] = await Promise.all([this.#cli.version(), this.#getAuth()]);
+    this.#invalidateIfAuthOrInstallError(version.errorCode);
+    this.#invalidateIfAuthOrInstallError(auth.errorCode);
     const installed = version.errorCode !== "not_installed";
     if (!installed) {
       return {
@@ -161,6 +187,7 @@ export class JarvisService {
       this.#installJob.state = "installed";
       this.#installJob.errorCode = null;
       this.#installJob.errorMessage = null;
+      this.#invalidateCaches();
       await this.#options.logger?.info("jarvis_install", {
         version: release.version,
         platform: release.platform,
@@ -191,24 +218,76 @@ export class JarvisService {
 
   async completeLogin(callbackUrl: string): Promise<{ ok: true }> {
     await this.#login.complete(callbackUrl);
+    this.#invalidateCaches();
     await this.#options.logger?.info("jarvis_login_callback_delivered");
     return { ok: true };
   }
 
   cancelLogin(): void {
     this.#login.cancel();
+    this.#invalidateCaches();
   }
 
   loginSession(): JarvisLoginSession | null {
     return this.#login.session();
   }
 
-  async listProjects(query?: string, signal?: AbortSignal): Promise<JarvisProjectListResult> {
+  warmUpProjects(): void {
+    if (this.#lifetime.signal.aborted) return;
+    if (
+      this.#projectsCache !== null &&
+      this.#now() - this.#projectsCache.fetchedAt < PROJECT_CACHE_FRESH_TTL_MS
+    ) {
+      return;
+    }
+    if (this.#projectsInFlight !== null) return;
+    void this.#fetchDefaultProjects().catch(() => undefined);
+  }
+
+  async listProjects(
+    query?: string,
+    signalOrOptions?: AbortSignal | JarvisListProjectsOptions,
+  ): Promise<JarvisProjectListResult> {
+    const isOptions = signalOrOptions !== undefined && !(signalOrOptions instanceof AbortSignal);
+    const signal = isOptions ? signalOrOptions.signal : signalOrOptions;
+    const refresh = isOptions ? signalOrOptions.refresh === true : false;
+    const trimmedQuery = query?.trim() ?? "";
+
+    if (trimmedQuery === "") {
+      if (!refresh && this.#projectsCache !== null) {
+        const age = this.#now() - this.#projectsCache.fetchedAt;
+        if (age < PROJECT_CACHE_FRESH_TTL_MS) {
+          return this.#projectsCache.result;
+        }
+        if (age < PROJECT_CACHE_STALE_TTL_MS) {
+          void this.#fetchDefaultProjects().catch(() => undefined);
+          return this.#projectsCache.result;
+        }
+      }
+      if (signal?.aborted) {
+        return {
+          available: false,
+          errorCode: "cancelled",
+          projects: [],
+          complete: false,
+          userId: null,
+        };
+      }
+      return await awaitWithSignal(this.#fetchDefaultProjects({ force: refresh }), signal, () => ({
+        available: false,
+        errorCode: "cancelled",
+        projects: [],
+        complete: false,
+        userId: null,
+      }));
+    }
+
     const [auth, result] = await Promise.all([
-      this.#cli.auth(signal),
-      this.#cli.projectList(query, signal),
+      this.#getAuth({ force: refresh, ...(signal ? { signal } : {}) }),
+      this.#cli.projectList(trimmedQuery, signal),
     ]);
     if (!auth.user) {
+      this.#invalidateIfAuthOrInstallError(auth.errorCode ?? "not_logged_in");
       return {
         available: false,
         errorCode: auth.errorCode ?? "not_logged_in",
@@ -218,6 +297,7 @@ export class JarvisService {
       };
     }
     if (result.errorCode) {
+      this.#invalidateIfAuthOrInstallError(result.errorCode);
       return {
         available: false,
         errorCode: result.errorCode,
@@ -229,7 +309,7 @@ export class JarvisService {
     const projects = result.projects.slice(0, 100);
     await this.#options.logger?.info("jarvis_projects", {
       count: projects.length,
-      filtered: Boolean(query?.trim()),
+      filtered: true,
     });
     return {
       available: true,
@@ -245,7 +325,9 @@ export class JarvisService {
     title: string,
     signal?: AbortSignal,
   ): Promise<JarvisSearchResult> {
-    return await this.#search.previewTitle(projectId, title, signal);
+    const result = await this.#search.previewTitle(projectId, title, signal);
+    this.#invalidateIfAuthOrInstallError(result.errorCode);
+    return result;
   }
 
   startBugSearch(input: JarvisProjectBugSearchInput & { requestId: string }): JarvisSearchJob {
@@ -283,6 +365,7 @@ export class JarvisService {
   ): Promise<void> {
     try {
       const result = await this.#search.searchProjectBugs(input, entry.controller.signal);
+      this.#invalidateIfAuthOrInstallError(result.errorCode);
       entry.result = result;
       entry.state = "done";
       await this.#options.logger?.info("jarvis_bug_search", {
@@ -320,6 +403,7 @@ export class JarvisService {
   async bugDetail(projectId: number, bugId: number): Promise<JarvisBugDetailResult> {
     const result = await this.#cli.bugDetail(projectId, bugId);
     if (result.errorCode || !result.data) {
+      this.#invalidateIfAuthOrInstallError(result.errorCode);
       return {
         available: false,
         errorCode: result.errorCode ?? "invalid_response",
@@ -335,10 +419,152 @@ export class JarvisService {
 
   dispose(): void {
     this.#lifetime.abort();
+    this.#invalidateCaches();
     for (const entry of this.#searches.values()) entry.controller.abort();
     this.#searches.clear();
     this.#login.cancel();
   }
+
+  #now(): number {
+    return this.#options.now?.() ?? Date.now();
+  }
+
+  #invalidateCaches(): void {
+    this.#cacheGeneration += 1;
+    this.#authCache = null;
+    this.#authInFlight = null;
+    this.#projectsCache = null;
+    this.#projectsInFlight = null;
+  }
+
+  #invalidateIfAuthOrInstallError(errorCode: string | null | undefined): void {
+    if (errorCode === "not_logged_in" || errorCode === "not_installed") {
+      this.#invalidateCaches();
+    }
+  }
+
+  async #getAuth(
+    options: { readonly force?: boolean; readonly signal?: AbortSignal } = {},
+  ): Promise<JarvisAuthInfo> {
+    if (options.signal?.aborted) {
+      return { user: null, errorCode: "cancelled" };
+    }
+    const force = options.force === true;
+    const now = this.#now();
+    if (!force && this.#authCache !== null && now - this.#authCache.fetchedAt < AUTH_CACHE_TTL_MS) {
+      return this.#authCache.info;
+    }
+    if (!force && this.#authInFlight !== null) {
+      return await awaitWithSignal(this.#authInFlight, options.signal, () => ({
+        user: null,
+        errorCode: "cancelled",
+      }));
+    }
+    const generation = this.#cacheGeneration;
+    const promise = this.#cli
+      .auth(this.#lifetime.signal)
+      .then((info) => {
+        if (info.errorCode === "not_logged_in" || info.errorCode === "not_installed") {
+          this.#invalidateCaches();
+        } else if (info.user !== null && generation === this.#cacheGeneration) {
+          this.#authCache = { info, fetchedAt: this.#now() };
+        }
+        return info;
+      })
+      .finally(() => {
+        if (this.#authInFlight === promise) {
+          this.#authInFlight = null;
+        }
+      });
+    this.#authInFlight = promise;
+    return await awaitWithSignal(promise, options.signal, () => ({
+      user: null,
+      errorCode: "cancelled",
+    }));
+  }
+
+  #fetchDefaultProjects(
+    options: { readonly force?: boolean } = {},
+  ): Promise<JarvisProjectListResult> {
+    const force = options.force === true;
+    if (!force && this.#projectsInFlight !== null) {
+      return this.#projectsInFlight;
+    }
+    const generation = this.#cacheGeneration;
+    const promise = (async (): Promise<JarvisProjectListResult> => {
+      const [auth, result] = await Promise.all([
+        this.#getAuth({ force }),
+        this.#cli.projectList(undefined, this.#lifetime.signal),
+      ]);
+      if (!auth.user) {
+        this.#invalidateIfAuthOrInstallError(auth.errorCode ?? "not_logged_in");
+        return {
+          available: false,
+          errorCode: auth.errorCode ?? "not_logged_in",
+          projects: [],
+          complete: false,
+          userId: null,
+        };
+      }
+      if (result.errorCode) {
+        this.#invalidateIfAuthOrInstallError(result.errorCode);
+        return {
+          available: false,
+          errorCode: result.errorCode,
+          projects: [],
+          complete: false,
+          userId: auth.user.id,
+        };
+      }
+      const projects = result.projects.slice(0, 100);
+      await this.#options.logger?.info("jarvis_projects", {
+        count: projects.length,
+        filtered: false,
+      });
+      const payload: JarvisProjectListResult = {
+        available: true,
+        errorCode: null,
+        projects,
+        complete: result.complete && result.projects.length <= projects.length,
+        userId: auth.user.id,
+      };
+      if (generation === this.#cacheGeneration && !this.#lifetime.signal.aborted) {
+        this.#projectsCache = { result: payload, fetchedAt: this.#now() };
+      }
+      return payload;
+    })().finally(() => {
+      if (this.#projectsInFlight === promise) {
+        this.#projectsInFlight = null;
+      }
+    });
+    this.#projectsInFlight = promise;
+    return promise;
+  }
+}
+
+async function awaitWithSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbort: () => T,
+): Promise<T> {
+  if (!signal) return await promise;
+  if (signal.aborted) return onAbort();
+  return await new Promise<T>((resolve, reject) => {
+    const handleAbort = () => {
+      resolve(onAbort());
+    };
+    signal.addEventListener("abort", handleAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", handleAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", handleAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 function normalizeDetail(

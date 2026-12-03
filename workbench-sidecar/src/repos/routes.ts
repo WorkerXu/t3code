@@ -39,9 +39,10 @@ export async function handleReposRoute(
     const rawSource = url.searchParams.get("source")?.trim() ?? "all";
     const source = rawSource === "github" || rawSource === "gitlab" ? rawSource : "all";
     const refresh = url.searchParams.get("refresh") === "1";
+    const includeRemote = url.searchParams.get("remote") === "1";
     const rawLimit = Number(url.searchParams.get("limit") ?? "500");
     const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 1000) : 500;
-    const result = await service.search({ query, source, refresh, limit });
+    const result = await service.search({ query, source, refresh, includeRemote, limit });
     sendJson(response, 200, result);
     return;
   }

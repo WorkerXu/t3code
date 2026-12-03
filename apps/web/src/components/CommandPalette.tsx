@@ -3553,6 +3553,7 @@ function OpenCommandPaletteDialog(props: {
           data={myReposSearch.data}
           isLoading={myReposSearch.isLoading}
           isRefreshing={myReposSearch.isRefreshing}
+          isSearchingRemote={myReposSearch.isSearchingRemote}
           error={myReposSearch.error}
           onRefresh={() => {
             setMyReposRefreshNonce((nonce) => nonce + 1);

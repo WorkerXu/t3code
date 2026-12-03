@@ -424,11 +424,37 @@ export async function cancelJarvisLogin(
 
 export async function fetchJarvisProjects(
   environmentId: string,
-  query?: string,
-  signal?: AbortSignal,
+  queryOrOptions?:
+    | string
+    | {
+        readonly query?: string;
+        readonly refresh?: boolean;
+        readonly signal?: AbortSignal;
+      },
+  signalOrOptions?:
+    | AbortSignal
+    | {
+        readonly refresh?: boolean;
+        readonly signal?: AbortSignal;
+      },
 ): Promise<JarvisProjectListData> {
+  const query = typeof queryOrOptions === "string" ? queryOrOptions : queryOrOptions?.query;
+  const secondOptions =
+    signalOrOptions !== undefined && !(signalOrOptions instanceof AbortSignal)
+      ? signalOrOptions
+      : undefined;
+  const signal =
+    signalOrOptions instanceof AbortSignal
+      ? signalOrOptions
+      : (secondOptions?.signal ??
+        (typeof queryOrOptions === "object" ? queryOrOptions?.signal : undefined));
+  const refresh =
+    secondOptions?.refresh === true ||
+    (typeof queryOrOptions === "object" && queryOrOptions?.refresh === true);
+
   const params = new URLSearchParams({ environmentId });
   if (query?.trim()) params.set("query", query.trim());
+  if (refresh) params.set("refresh", "1");
   return requestJson<JarvisProjectListData>(`/jarvis/projects?${params.toString()}`, {
     method: "GET",
     ...(signal ? { signal } : {}),

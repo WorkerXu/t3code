@@ -47,6 +47,7 @@ export interface RepositoryServiceOptions {
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
 const DEFAULT_QUERY_CACHE_TTL_MS = 60_000;
 const MAX_REMOTE_QUERY_CACHE = 40;
+const MAX_DISCOVERED_REMOTE_REPOS = 200;
 const CLONE_JOB_RETENTION_MS = 30 * 60_000;
 const MAX_CLONE_JOBS = 32;
 const CANCEL_SETTLE_WAIT_MS = 3_000;
@@ -75,9 +76,12 @@ export class RepositoryService {
 
   #githubCache: CachedSourceData | null = null;
   #githubInFlight: Promise<CachedSourceData> | null = null;
+  #githubGeneration = 0;
   #gitlabCache: CachedSourceData | null = null;
   #gitlabInFlight: Promise<CachedSourceData> | null = null;
+  #gitlabGeneration = 0;
   readonly #gitlabQueryCache = new Map<string, RemoteQueryCacheEntry>();
+  readonly #gitlabDiscoveredRepos = new Map<string, RepositoryEntry>();
   readonly #cloneJobs = new Map<string, CloneJobRecord>();
 
   constructor(options: RepositoryServiceOptions) {
@@ -91,12 +95,15 @@ export class RepositoryService {
   }
 
   invalidateGitLabCache(): void {
+    this.#gitlabGeneration += 1;
     this.#gitlabCache = null;
     this.#gitlabInFlight = null;
     this.#gitlabQueryCache.clear();
+    this.#gitlabDiscoveredRepos.clear();
   }
 
   invalidateAllCaches(): void {
+    this.#githubGeneration += 1;
     this.#githubCache = null;
     this.#githubInFlight = null;
     this.invalidateGitLabCache();
@@ -106,19 +113,23 @@ export class RepositoryService {
     readonly query?: string;
     readonly source?: RepositorySourceFilter;
     readonly refresh?: boolean;
+    readonly includeRemote?: boolean;
     readonly limit?: number;
   }): Promise<RepositorySearchResult> {
     const query = (input.query ?? "").trim();
     const sourceFilter: RepositorySourceFilter =
       input.source === "github" || input.source === "gitlab" ? input.source : "all";
     const refresh = input.refresh === true;
+    const includeRemote = input.includeRemote === true;
     const limit = input.limit ?? 500;
     const settings = await this.#settingsStore.read();
     const gitlabHost = extractGitLabHost(settings.gitlabBaseUrl);
 
     if (refresh) {
       if (sourceFilter === "all" || sourceFilter === "github") {
+        this.#githubGeneration += 1;
         this.#githubCache = null;
+        this.#githubInFlight = null;
       }
       if (sourceFilter === "all" || sourceFilter === "gitlab") {
         this.invalidateGitLabCache();
@@ -126,12 +137,13 @@ export class RepositoryService {
     }
 
     const [githubOutcome, gitlabOutcome] = await Promise.all([
-      this.#loadGitHub(sourceFilter === "all" || sourceFilter === "github"),
-      this.#loadGitLab(sourceFilter === "all" || sourceFilter === "gitlab", gitlabHost),
+      this.#loadGitHub(sourceFilter === "all" || sourceFilter === "github", refresh),
+      this.#loadGitLab(sourceFilter === "all" || sourceFilter === "gitlab", gitlabHost, refresh),
     ]);
 
     let extraGitLabItems: readonly RepositoryEntry[] = [];
     if (
+      includeRemote &&
       query.length >= 2 &&
       (sourceFilter === "all" || sourceFilter === "gitlab") &&
       gitlabOutcome.status.status === "ready"
@@ -154,7 +166,10 @@ export class RepositoryService {
     }
     if (sourceFilter === "all" || sourceFilter === "gitlab") {
       append(gitlabOutcome.items);
-      append(extraGitLabItems);
+      if (gitlabOutcome.status.status === "ready") {
+        append(extraGitLabItems);
+        append([...this.#gitlabDiscoveredRepos.values()]);
+      }
     }
 
     const ranked = rankRepositories(combined, query, limit);
@@ -391,12 +406,23 @@ export class RepositoryService {
     }
   }
 
-  async #loadGitHub(shouldFetch: boolean): Promise<{
+  async #loadGitHub(
+    shouldFetch: boolean,
+    refresh: boolean,
+  ): Promise<{
     readonly items: readonly RepositoryEntry[];
     readonly status: RepositorySourceStatus;
   }> {
     const now = this.#now();
-    if (this.#githubCache && now - this.#githubCache.fetchedAtMs < this.#cacheTtlMs) {
+    if (this.#githubCache !== null && !refresh) {
+      const isStale = now - this.#githubCache.fetchedAtMs >= this.#cacheTtlMs;
+      if (isStale && shouldFetch) {
+        void this.#fetchGitHubDeduped().catch((error: unknown) => {
+          const code = error instanceof SidecarError ? error.code : "github_fetch_failed";
+          const message = error instanceof Error ? error.message : "拉取 GitHub 仓库失败。";
+          void this.#logger.warn("github_repo_list_failed", { code, message });
+        });
+      }
       return {
         items: this.#githubCache.items,
         status: {
@@ -461,6 +487,7 @@ export class RepositoryService {
 
   async #fetchGitHubDeduped(): Promise<CachedSourceData> {
     if (this.#githubInFlight) return await this.#githubInFlight;
+    const generation = this.#githubGeneration;
     const promise = this.#github
       .listRepositories()
       .then((result) => {
@@ -469,11 +496,15 @@ export class RepositoryService {
           account: result.account,
           fetchedAtMs: this.#now(),
         };
-        this.#githubCache = entry;
+        if (generation === this.#githubGeneration) {
+          this.#githubCache = entry;
+        }
         return entry;
       })
       .finally(() => {
-        this.#githubInFlight = null;
+        if (this.#githubInFlight === promise) {
+          this.#githubInFlight = null;
+        }
       });
     this.#githubInFlight = promise;
     return await promise;
@@ -482,12 +513,24 @@ export class RepositoryService {
   async #loadGitLab(
     shouldFetch: boolean,
     host: string,
+    refresh: boolean,
   ): Promise<{
     readonly items: readonly RepositoryEntry[];
     readonly status: RepositorySourceStatus;
   }> {
     const now = this.#now();
-    if (this.#gitlabCache && now - this.#gitlabCache.fetchedAtMs < this.#cacheTtlMs) {
+    if (this.#gitlabCache !== null && !refresh) {
+      const isStale = now - this.#gitlabCache.fetchedAtMs >= this.#cacheTtlMs;
+      if (isStale && shouldFetch) {
+        void this.#fetchGitLabDeduped().catch((error: unknown) => {
+          const code = error instanceof SidecarError ? error.code : "gitlab_fetch_failed";
+          const message = error instanceof Error ? error.message : "拉取内网 GitLab 仓库失败。";
+          const needsToken = code === "gitlab_token_missing" || code === "gitlab_unauthorized";
+          if (!needsToken) {
+            void this.#logger.warn("gitlab_repo_list_failed", { code, message });
+          }
+        });
+      }
       return {
         items: this.#gitlabCache.items,
         status: {
@@ -498,6 +541,7 @@ export class RepositoryService {
           totalCached: this.#gitlabCache.items.length,
           errorCode: null,
           errorMessage: null,
+          needsToken: false,
         },
       };
     }
@@ -561,6 +605,7 @@ export class RepositoryService {
 
   async #fetchGitLabDeduped(): Promise<CachedSourceData> {
     if (this.#gitlabInFlight) return await this.#gitlabInFlight;
+    const generation = this.#gitlabGeneration;
     const promise = this.#gitlab
       .listBaseRepositories()
       .then((result) => {
@@ -569,11 +614,15 @@ export class RepositoryService {
           account: result.account,
           fetchedAtMs: this.#now(),
         };
-        this.#gitlabCache = entry;
+        if (generation === this.#gitlabGeneration) {
+          this.#gitlabCache = entry;
+        }
         return entry;
       })
       .finally(() => {
-        this.#gitlabInFlight = null;
+        if (this.#gitlabInFlight === promise) {
+          this.#gitlabInFlight = null;
+        }
       });
     this.#gitlabInFlight = promise;
     return await promise;
@@ -586,13 +635,24 @@ export class RepositoryService {
     if (cached && now - cached.fetchedAtMs < this.#queryCacheTtlMs) {
       return cached.items;
     }
+    const generation = this.#gitlabGeneration;
     try {
       const items = await this.#gitlab.searchRemoteRepositories(query);
+      if (generation !== this.#gitlabGeneration) {
+        return [];
+      }
       if (this.#gitlabQueryCache.size >= MAX_REMOTE_QUERY_CACHE) {
         const oldestKey = this.#gitlabQueryCache.keys().next().value;
         if (oldestKey !== undefined) this.#gitlabQueryCache.delete(oldestKey);
       }
       this.#gitlabQueryCache.set(key, { items, fetchedAtMs: this.#now() });
+      for (const item of items) {
+        if (this.#gitlabDiscoveredRepos.size >= MAX_DISCOVERED_REMOTE_REPOS) {
+          const oldestId = this.#gitlabDiscoveredRepos.keys().next().value;
+          if (oldestId !== undefined) this.#gitlabDiscoveredRepos.delete(oldestId);
+        }
+        this.#gitlabDiscoveredRepos.set(item.id, item);
+      }
       return items;
     } catch {
       return [];

@@ -45,6 +45,8 @@ function scoreSubsequence(rawText: string, token: string): number | null {
 
 function scoreTokenAgainstRepo(repo: RepositoryEntry, token: string): number | null {
   const nameLower = repo.name.toLowerCase();
+  const displayNameRaw = repo.displayName?.trim() ?? "";
+  const displayNameLower = displayNameRaw.toLowerCase();
   const fullNameLower = repo.fullName.toLowerCase();
   const ownerLower = repo.owner.toLowerCase();
   const descLower = repo.description.toLowerCase();
@@ -56,8 +58,12 @@ function scoreTokenAgainstRepo(repo: RepositoryEntry, token: string): number | n
   };
 
   if (nameLower === token) consider(1000);
+  if (displayNameLower.length > 0 && displayNameLower === token) consider(1000);
   if (fullNameLower === token) consider(950);
   if (nameLower.startsWith(token)) consider(680 - Math.min(80, nameLower.length - token.length));
+  if (displayNameLower.length > 0 && displayNameLower.startsWith(token)) {
+    consider(680 - Math.min(80, displayNameLower.length - token.length));
+  }
   if (fullNameLower.startsWith(token)) {
     consider(540 - Math.min(80, fullNameLower.length - token.length));
   }
@@ -66,12 +72,23 @@ function scoreTokenAgainstRepo(repo: RepositoryEntry, token: string): number | n
   if (nameSegments.some((segment) => segment === token)) consider(600);
   else if (nameSegments.some((segment) => segment.startsWith(token))) consider(520);
 
+  if (displayNameRaw.length > 0) {
+    const displaySegments = splitSegments(displayNameRaw);
+    if (displaySegments.some((segment) => segment === token)) consider(600);
+    else if (displaySegments.some((segment) => segment.startsWith(token))) consider(520);
+  }
+
   const fullSegments = splitSegments(repo.fullName);
   if (fullSegments.some((segment) => segment === token)) consider(480);
   else if (fullSegments.some((segment) => segment.startsWith(token))) consider(430);
 
   const nameIdx = nameLower.indexOf(token);
   if (nameIdx !== -1) consider(360 - Math.min(60, nameIdx * 2));
+
+  if (displayNameLower.length > 0) {
+    const displayIdx = displayNameLower.indexOf(token);
+    if (displayIdx !== -1) consider(360 - Math.min(60, displayIdx * 2));
+  }
 
   const fullIdx = fullNameLower.indexOf(token);
   if (fullIdx !== -1) consider(300 - Math.min(60, fullIdx));
@@ -81,6 +98,11 @@ function scoreTokenAgainstRepo(repo: RepositoryEntry, token: string): number | n
 
   const nameSubseq = scoreSubsequence(repo.name, token);
   if (nameSubseq !== null) consider(160 + nameSubseq);
+
+  if (displayNameRaw.length > 0) {
+    const displaySubseq = scoreSubsequence(displayNameRaw, token);
+    if (displaySubseq !== null) consider(160 + displaySubseq);
+  }
 
   const fullSubseq = scoreSubsequence(repo.fullName, token);
   if (fullSubseq !== null) consider(120 + fullSubseq);
@@ -106,9 +128,16 @@ export function scoreRepositoryMatch(repo: RepositoryEntry, rawQuery: string): n
 
   const fullNameLower = repo.fullName.toLowerCase();
   const nameLower = repo.name.toLowerCase();
+  const displayNameLower = (repo.displayName ?? "").trim().toLowerCase();
   if (tokens.length > 1) {
-    if (nameLower.includes(trimmed)) total += 150;
-    else if (fullNameLower.includes(trimmed)) total += 110;
+    if (
+      nameLower.includes(trimmed) ||
+      (displayNameLower.length > 0 && displayNameLower.includes(trimmed))
+    ) {
+      total += 150;
+    } else if (fullNameLower.includes(trimmed)) {
+      total += 110;
+    }
   }
   if (repo.archived) total -= 40;
   return total;

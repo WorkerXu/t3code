@@ -735,4 +735,153 @@ describe("My Repositories UI", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("filters locally by Chinese displayName instantaneously, enriches non-blockingly via remote=1, and refreshes with refresh=1", async () => {
+    const androidLocal = makeRepo({
+      id: "gitlab:801",
+      source: "gitlab",
+      fullName: "mobile/android-client",
+      name: "android-client",
+      displayName: "安卓客户端",
+      description: "移动端主工程",
+      visibility: "private",
+    });
+    const payLocal = makeRepo({
+      id: "gitlab:802",
+      source: "gitlab",
+      fullName: "SaaS/service.pay",
+      name: "service.pay",
+      description: "支付核心服务",
+      visibility: "internal",
+    });
+    const androidRemote = makeRepo({
+      id: "gitlab:803",
+      source: "gitlab",
+      fullName: "mobile/android-sdk",
+      name: "android-sdk",
+      displayName: "安卓基础库",
+      description: "公共基础组件",
+      visibility: "internal",
+    });
+    const refreshedRepo = makeRepo({
+      id: "gitlab:804",
+      source: "gitlab",
+      fullName: "mobile/ios-client",
+      name: "ios-client",
+      displayName: "苹果客户端",
+      visibility: "private",
+    });
+
+    // Verify displayName appears in buildMyRepositoryResultGroups too
+    const paletteGroups = buildMyRepositoryResultGroups({
+      items: [androidLocal],
+      totalMatched: 1,
+      query: "安卓",
+      onSelect: vi.fn(),
+    });
+    expect(paletteGroups[0]?.items[0]?.title).toBe("mobile/android-client · 安卓客户端");
+
+    const searchUrls: string[] = [];
+    const remoteSearchDeferred = Promise.withResolvers<Response>();
+
+    const makeSearchPayload = (items: readonly RepositoryEntryData[]) => ({
+      items,
+      totalMatched: items.length,
+      sources: {
+        github: {
+          source: "github" as const,
+          host: "github.com",
+          status: "ready" as const,
+          account: "WorkerXu",
+          totalCached: 0,
+          errorCode: null,
+          errorMessage: null,
+        },
+        gitlab: {
+          source: "gitlab" as const,
+          host: "gitlab.xianghuanji.com",
+          status: "ready" as const,
+          account: "tao.xu",
+          totalCached: items.length,
+          errorCode: null,
+          errorMessage: null,
+        },
+      },
+      fetchedAt: "2026-12-03T06:00:00Z",
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/repos/gitlab/status")) {
+        return jsonResponse({
+          baseUrl: "https://gitlab.xianghuanji.com",
+          host: "gitlab.xianghuanji.com",
+          sshHost: "mac",
+          token: { configured: true, masked: "glpa••••1234" },
+        });
+      }
+      if (url.includes("/api/workbench/repos/search")) {
+        searchUrls.push(url);
+        if (url.includes("remote=1")) {
+          return await remoteSearchDeferred.promise;
+        }
+        if (url.includes("refresh=1")) {
+          return jsonResponse(makeSearchPayload([androidLocal, refreshedRepo]));
+        }
+        return jsonResponse(makeSearchPayload([androidLocal, payLocal]));
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    try {
+      await using _screen = await render(
+        <AddProjectFolderDialog
+          environmentId={EnvironmentId.make("env-local-search-test")}
+          isLocalEnvironment
+          workspaceRoot="/home/ubuntu/agent"
+          workspaceRootIsGit={false}
+          platform="linux"
+          canBrowse
+          busy={false}
+          onAddLocal={vi.fn()}
+          onCloned={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+
+      await page.getByRole("tab", { name: "我的仓库" }).click();
+      await expect.element(page.getByText("mobile/android-client")).toBeVisible();
+      await expect.element(page.getByText("安卓客户端")).toBeVisible();
+      await expect.element(page.getByText("SaaS/service.pay")).toBeVisible();
+
+      // Typing Chinese displayName filters locally immediately without hiding local match while remote=1 runs in background
+      const searchInput = page.getByLabelText("搜索 GitHub / GitLab 仓库");
+      await searchInput.fill("安卓");
+
+      await expect.element(page.getByText("mobile/android-client")).toBeVisible();
+      await expect.element(page.getByText("SaaS/service.pay")).not.toBeInTheDocument();
+
+      // Debounced background remote=1 triggers and shows subtle non-blocking status while local match stays visible
+      await expect.element(page.getByText("远端搜索中")).toBeVisible();
+      await expect.element(page.getByText("mobile/android-client")).toBeVisible();
+
+      // Resolving remote search merges extra hit seamlessly
+      remoteSearchDeferred.resolve(jsonResponse(makeSearchPayload([androidRemote])));
+      await expect.element(page.getByText("mobile/android-sdk")).toBeVisible();
+      await expect.element(page.getByText("安卓基础库")).toBeVisible();
+      await expect.element(page.getByText("远端搜索中")).not.toBeInTheDocument();
+
+      // Manual refresh sends refresh=1 and reloads catalog
+      await searchInput.fill("");
+      await page.getByRole("button", { name: "刷新仓库列表" }).click();
+      await expect.element(page.getByText("mobile/ios-client")).toBeVisible();
+      await expect.element(page.getByText("苹果客户端")).toBeVisible();
+      expect(searchUrls.some((url) => url.includes("remote=1"))).toBe(true);
+      expect(searchUrls.some((url) => url.includes("refresh=1"))).toBe(true);
+    } finally {
+      remoteSearchDeferred.resolve(jsonResponse(makeSearchPayload([])));
+      fetchSpy.mockRestore();
+    }
+  });
 });

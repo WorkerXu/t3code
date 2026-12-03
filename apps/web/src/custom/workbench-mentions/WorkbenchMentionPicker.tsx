@@ -5,6 +5,7 @@ import {
   BugIcon,
   CheckIcon,
   MessageSquareDotIcon,
+  RefreshCwIcon,
   SearchIcon,
   XIcon,
 } from "lucide-react";
@@ -12,6 +13,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
+import { Spinner } from "../../components/ui/spinner";
 import {
   WorkbenchApiError,
   cancelJarvisBugSearch,
@@ -20,7 +22,6 @@ import {
   fetchJarvisBugSearchStatus,
   fetchJarvisLastProject,
   fetchJarvisProjects,
-  fetchJarvisStatus,
   previewJarvisBugs,
   primeDingTalkMentionMessages,
   primeJarvisBugDetail,
@@ -62,11 +63,21 @@ export function WorkbenchMentionPicker({
 }: WorkbenchMentionPickerProps) {
   if (source === "dingtalk") {
     return (
-      <DingTalkMentionPicker environmentId={environmentId} onSelect={onSelect} onClose={onClose} />
+      <DingTalkMentionPicker
+        key={environmentId}
+        environmentId={environmentId}
+        onSelect={onSelect}
+        onClose={onClose}
+      />
     );
   }
   return (
-    <JarvisMentionPicker environmentId={environmentId} onSelect={onSelect} onClose={onClose} />
+    <JarvisMentionPicker
+      key={environmentId}
+      environmentId={environmentId}
+      onSelect={onSelect}
+      onClose={onClose}
+    />
   );
 }
 
@@ -423,6 +434,14 @@ function DingTalkMentionPicker({
   );
 }
 
+interface JarvisPickerCacheEntry {
+  readonly projects: readonly JarvisProjectData[];
+  readonly userId: number | null;
+  readonly lastProject: JarvisProjectData | null;
+}
+
+const jarvisPickerCache = new Map<string, JarvisPickerCacheEntry>();
+
 function JarvisMentionPicker({
   environmentId,
   onSelect,
@@ -433,14 +452,20 @@ function JarvisMentionPicker({
   readonly onClose: () => void;
 }) {
   const navigate = useNavigate();
+  const initialCache = jarvisPickerCache.get(environmentId) ?? null;
   const [step, setStep] = useState<"projects" | "bugs">("projects");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(initialCache === null);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [needsSetup, setNeedsSetup] = useState(false);
-  const [userId, setUserId] = useState<number | null>(null);
-  const [projects, setProjects] = useState<readonly JarvisProjectData[]>([]);
+  const [userId, setUserId] = useState<number | null>(initialCache?.userId ?? null);
+  const [projects, setProjects] = useState<readonly JarvisProjectData[]>(
+    initialCache?.projects ?? [],
+  );
   const [projectFilter, setProjectFilter] = useState("");
-  const [lastProject, setLastProject] = useState<JarvisProjectData | null>(null);
+  const [lastProject, setLastProject] = useState<JarvisProjectData | null>(
+    initialCache?.lastProject ?? null,
+  );
   const [activeIndex, setActiveIndex] = useState(0);
 
   const [selectedProject, setSelectedProject] = useState<JarvisProjectData | null>(null);
@@ -452,6 +477,8 @@ function JarvisMentionPicker({
   const [searchingBugs, setSearchingBugs] = useState(false);
 
   const activeRequestIdRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const projectLoadSeqRef = useRef(0);
 
   const cancelActiveSearch = () => {
     const reqId = activeRequestIdRef.current;
@@ -462,7 +489,9 @@ function JarvisMentionPicker({
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels any in-flight sidecar Jarvis search when the picker unmounts
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       const reqId = activeRequestIdRef.current;
       if (!reqId) return;
       activeRequestIdRef.current = null;
@@ -470,69 +499,159 @@ function JarvisMentionPicker({
     };
   }, [environmentId]);
 
-  const loadProjects = async () => {
-    setLoading(true);
-    setError(null);
-    setNeedsSetup(false);
-    try {
-      const status = await fetchJarvisStatus(environmentId);
-      if (!status.installed || !status.authenticated) {
-        setNeedsSetup(true);
-        setLoading(false);
-        return;
-      }
-      const list = await fetchJarvisProjects(environmentId);
-      if (!list.available) {
-        setError(`读取 Jarvis 项目失败（${list.errorCode ?? "cli_failed"}）。`);
-        setLoading(false);
-        return;
-      }
-      setUserId(list.userId);
-      setProjects(list.projects);
-      if (list.userId) {
-        const remembered = await fetchJarvisLastProject(environmentId, list.userId).catch(() => ({
-          project: null,
-        }));
+  const fetchLastProjectInBackground = (targetUserId: number, loadSeq: number) => {
+    void fetchJarvisLastProject(environmentId, targetUserId)
+      .then((remembered) => {
+        if (!mountedRef.current || projectLoadSeqRef.current !== loadSeq) return;
         setLastProject(remembered.project);
-      }
-    } catch (err) {
-      setError(err instanceof WorkbenchApiError ? err.message : "读取 Jarvis 状态失败。");
-    }
-    setLoading(false);
+        const existing = jarvisPickerCache.get(environmentId);
+        if (existing && existing.userId === targetUserId) {
+          jarvisPickerCache.set(environmentId, {
+            ...existing,
+            lastProject: remembered.project,
+          });
+        }
+      })
+      .catch(() => undefined);
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads initial Jarvis status and project list from the local sidecar on mount
-  useEffect(() => {
-    let active = true;
-    const init = async () => {
-      try {
-        const status = await fetchJarvisStatus(environmentId);
-        if (!active) return;
-        if (!status.installed || !status.authenticated) {
+  const loadProjects = async (options?: { readonly refresh?: boolean }) => {
+    const refresh = options?.refresh === true;
+    const loadSeq = ++projectLoadSeqRef.current;
+    const cached = jarvisPickerCache.get(environmentId) ?? null;
+    if (refresh) {
+      setRefreshing(true);
+      setError(null);
+      setNeedsSetup(false);
+    } else if (cached === null) {
+      setLoading(true);
+      setError(null);
+      setNeedsSetup(false);
+    }
+
+    let fetchedLastForUserId: number | null = null;
+    if (cached?.userId) {
+      fetchedLastForUserId = cached.userId;
+      fetchLastProjectInBackground(cached.userId, loadSeq);
+    }
+
+    try {
+      const list = await fetchJarvisProjects(environmentId, { refresh });
+      if (!mountedRef.current || projectLoadSeqRef.current !== loadSeq) return;
+      if (!list.available) {
+        if (list.errorCode === "not_installed" || list.errorCode === "not_logged_in") {
+          jarvisPickerCache.delete(environmentId);
+          setProjects([]);
+          setUserId(null);
+          setLastProject(null);
           setNeedsSetup(true);
-          setLoading(false);
-          return;
-        }
-        const list = await fetchJarvisProjects(environmentId);
-        if (!active) return;
-        if (!list.available) {
+        } else if (cached === null || refresh) {
           setError(`读取 Jarvis 项目失败（${list.errorCode ?? "cli_failed"}）。`);
-          setLoading(false);
-          return;
         }
-        setUserId(list.userId);
-        setProjects(list.projects);
-        if (list.userId) {
-          const remembered = await fetchJarvisLastProject(environmentId, list.userId).catch(() => ({
-            project: null,
-          }));
-          if (active) setLastProject(remembered.project);
-        }
-      } catch (err) {
-        if (!active) return;
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
+
+      const prevCached = jarvisPickerCache.get(environmentId);
+      const preservedLastProject =
+        prevCached && prevCached.userId === list.userId ? prevCached.lastProject : null;
+      jarvisPickerCache.set(environmentId, {
+        projects: list.projects,
+        userId: list.userId,
+        lastProject: preservedLastProject,
+      });
+      setNeedsSetup(false);
+      setError(null);
+      setUserId(list.userId);
+      setProjects(list.projects);
+      setLastProject(preservedLastProject);
+      setLoading(false);
+      setRefreshing(false);
+
+      if (list.userId && list.userId !== fetchedLastForUserId) {
+        fetchLastProjectInBackground(list.userId, loadSeq);
+      }
+    } catch (err) {
+      if (!mountedRef.current || projectLoadSeqRef.current !== loadSeq) return;
+      if (cached === null || refresh) {
         setError(err instanceof WorkbenchApiError ? err.message : "读取 Jarvis 状态失败。");
       }
-      if (active) setLoading(false);
+      setLoading(false);
+      setRefreshing(false);
+    }
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads initial Jarvis project list from the local sidecar (with instant cache render and background refresh)
+  useEffect(() => {
+    let active = true;
+    const loadSeq = ++projectLoadSeqRef.current;
+    const cached = jarvisPickerCache.get(environmentId) ?? null;
+
+    const requestLastProject = (targetUserId: number) => {
+      void fetchJarvisLastProject(environmentId, targetUserId)
+        .then((remembered) => {
+          if (!active || projectLoadSeqRef.current !== loadSeq) return;
+          setLastProject(remembered.project);
+          const existing = jarvisPickerCache.get(environmentId);
+          if (existing && existing.userId === targetUserId) {
+            jarvisPickerCache.set(environmentId, {
+              ...existing,
+              lastProject: remembered.project,
+            });
+          }
+        })
+        .catch(() => undefined);
+    };
+
+    let fetchedLastForUserId: number | null = null;
+    if (cached?.userId) {
+      fetchedLastForUserId = cached.userId;
+      requestLastProject(cached.userId);
+    }
+
+    const init = async () => {
+      try {
+        const list = await fetchJarvisProjects(environmentId);
+        if (!active || projectLoadSeqRef.current !== loadSeq) return;
+        if (!list.available) {
+          if (list.errorCode === "not_installed" || list.errorCode === "not_logged_in") {
+            jarvisPickerCache.delete(environmentId);
+            setProjects([]);
+            setUserId(null);
+            setLastProject(null);
+            setNeedsSetup(true);
+          } else if (cached === null) {
+            setError(`读取 Jarvis 项目失败（${list.errorCode ?? "cli_failed"}）。`);
+          }
+          setLoading(false);
+          return;
+        }
+        const prevCached = jarvisPickerCache.get(environmentId);
+        const preservedLastProject =
+          prevCached && prevCached.userId === list.userId ? prevCached.lastProject : null;
+        jarvisPickerCache.set(environmentId, {
+          projects: list.projects,
+          userId: list.userId,
+          lastProject: preservedLastProject,
+        });
+        setNeedsSetup(false);
+        setError(null);
+        setUserId(list.userId);
+        setProjects(list.projects);
+        setLastProject(preservedLastProject);
+        setLoading(false);
+
+        if (list.userId && list.userId !== fetchedLastForUserId) {
+          requestLastProject(list.userId);
+        }
+      } catch (err) {
+        if (!active || projectLoadSeqRef.current !== loadSeq) return;
+        if (cached === null) {
+          setError(err instanceof WorkbenchApiError ? err.message : "读取 Jarvis 状态失败。");
+        }
+        setLoading(false);
+      }
     };
     void init();
     return () => {
@@ -542,6 +661,7 @@ function JarvisMentionPicker({
 
   const enterProject = async (project: JarvisProjectData) => {
     setSelectedProject(project);
+    setLastProject(project);
     setStep("bugs");
     setBugQuery("");
     setConditions([]);
@@ -551,6 +671,10 @@ function JarvisMentionPicker({
     setSearchingBugs(true);
     setError(null);
     if (userId) {
+      const existing = jarvisPickerCache.get(environmentId);
+      if (existing) {
+        jarvisPickerCache.set(environmentId, { ...existing, lastProject: project });
+      }
       void rememberJarvisProject(environmentId, userId, project).catch(() => undefined);
     }
     try {
@@ -755,6 +879,19 @@ function JarvisMentionPicker({
                   上次：{lastProject.name}
                 </Button>
               ) : null}
+              <Button
+                size="xs"
+                variant="outline"
+                aria-label="刷新项目列表"
+                disabled={loading || refreshing}
+                onClick={() => void loadProjects({ refresh: true })}
+              >
+                {refreshing ? (
+                  <Spinner className="size-3.5" />
+                ) : (
+                  <RefreshCwIcon className="size-3.5" />
+                )}
+              </Button>
             </div>
             <div className="flex-1 overflow-y-auto p-2">
               {loading ? (
@@ -764,7 +901,11 @@ function JarvisMentionPicker({
               ) : error ? (
                 <div className="flex flex-col items-center gap-2 p-4 text-xs text-destructive">
                   <span>{error}</span>
-                  <Button size="xs" variant="outline" onClick={() => void loadProjects()}>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => void loadProjects({ refresh: true })}
+                  >
                     重试
                   </Button>
                 </div>

@@ -16,6 +16,7 @@ export interface RepositoryEntryData {
   readonly host: string;
   readonly fullName: string;
   readonly name: string;
+  readonly displayName?: string;
   readonly owner: string;
   readonly description: string;
   readonly visibility: RepositoryVisibility;
@@ -183,6 +184,7 @@ export async function searchMyRepositories(input: {
   readonly query?: string;
   readonly source?: RepositorySourceFilter;
   readonly refresh?: boolean;
+  readonly remote?: boolean;
   readonly limit?: number;
   readonly signal?: AbortSignal;
 }): Promise<RepositorySearchResultData> {
@@ -192,6 +194,7 @@ export async function searchMyRepositories(input: {
   });
   if (input.query && input.query.trim().length > 0) params.set("q", input.query.trim());
   if (input.refresh) params.set("refresh", "1");
+  if (input.remote) params.set("remote", "1");
   if (input.limit !== undefined) params.set("limit", String(input.limit));
   return requestReposJson<RepositorySearchResultData>(`/search?${params.toString()}`, {
     method: "GET",

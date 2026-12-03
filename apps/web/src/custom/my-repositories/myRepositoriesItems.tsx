@@ -9,6 +9,7 @@ import {
 } from "../../components/CommandPalette.logic";
 import { remoteProjectSourceIcon } from "../../components/CommandPaletteAddProject";
 import type { RepositoryEntryData, RepositoryVisibility } from "./api";
+import { getDistinctRepoDisplayName } from "./fuzzy";
 
 export const MY_REPOSITORIES_INPUT_PLACEHOLDER = "搜索仓库...";
 
@@ -83,6 +84,7 @@ export function buildMyRepositoryResultGroups(input: {
 
   const actionItems: CommandPaletteActionItem[] = input.items.map((repo) => {
     const updated = formatRepoUpdatedAt(repo.updatedAt);
+    const distinctDisplayName = getDistinctRepoDisplayName(repo);
     const transportText = repo.cloneTransport === "mac-ssh" ? "经 Mac SSH" : null;
     const descriptionParts = [repo.description.trim() || null, transportText, updated].filter(
       (part): part is string => part !== null,
@@ -91,8 +93,16 @@ export function buildMyRepositoryResultGroups(input: {
     return {
       kind: "action",
       value: `my-repo:${repo.id}`,
-      searchTerms: [repo.fullName, repo.name, repo.owner, repo.description, repo.source, repo.host],
-      title: repo.fullName,
+      searchTerms: [
+        repo.fullName,
+        repo.name,
+        ...(distinctDisplayName ? [distinctDisplayName] : []),
+        repo.owner,
+        repo.description,
+        repo.source,
+        repo.host,
+      ],
+      title: distinctDisplayName ? `${repo.fullName} · ${distinctDisplayName}` : repo.fullName,
       description: descriptionParts.join(" · "),
       icon: remoteProjectSourceIcon(SourceControlProviderKind.make(repo.source), ITEM_ICON_CLASS),
       titleTrailingContent: (

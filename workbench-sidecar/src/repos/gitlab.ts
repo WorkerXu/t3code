@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 import { SidecarError } from "../errors.ts";
@@ -25,6 +26,28 @@ const GITLAB_PER_PAGE = 100;
 const GITLAB_SEARCH_PER_PAGE = 50;
 const SSH_HOST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const REPO_PATH_SEGMENT = /^[A-Za-z0-9._-]+$/u;
+const MAX_CONTROL_SOCKET_PATH_LEN = 85;
+
+export function resolveSshControlSocketPath(sshHost: string): {
+  readonly dir: string;
+  readonly socketPath: string;
+} {
+  let uid = "u";
+  try {
+    const rawUid = os.userInfo().uid;
+    if (typeof rawUid === "number" && rawUid >= 0) uid = String(rawUid);
+  } catch {
+    uid = "u";
+  }
+  const hash = createHash("sha256").update(sshHost).digest("hex").slice(0, 12);
+  const primaryDir = path.join(os.tmpdir(), `t3-ssh-${uid}`);
+  const primaryPath = path.join(primaryDir, `m-${hash}`);
+  if (primaryPath.length <= MAX_CONTROL_SOCKET_PATH_LEN) {
+    return { dir: primaryDir, socketPath: primaryPath };
+  }
+  const fallbackDir = path.join("/tmp", `t3-ssh-${uid}`);
+  return { dir: fallbackDir, socketPath: path.join(fallbackDir, `m-${hash}`) };
+}
 
 export interface GitLabSettingsView {
   readonly baseUrl: string;
@@ -222,8 +245,18 @@ export function mapGitLabRepository(
 ): RepositoryEntry | null {
   if (!isRecord(raw)) return null;
   const fullName = readText(raw, "path_with_namespace");
-  const name = readText(raw, "path") || readText(raw, "name");
+  const pathName = readText(raw, "path");
+  const rawName = readText(raw, "name");
+  const name = pathName || rawName;
   if (!fullName || !name) return null;
+  const rawNameWithNamespace = readText(raw, "name_with_namespace");
+  const displayName =
+    rawName && rawName.toLowerCase() !== name.toLowerCase()
+      ? rawName
+      : rawNameWithNamespace &&
+          rawNameWithNamespace.replace(/\s*\/\s*/gu, "/").toLowerCase() !== fullName.toLowerCase()
+        ? rawNameWithNamespace
+        : undefined;
   const idVal =
     typeof raw.id === "number" || typeof raw.id === "string"
       ? String(raw.id)
@@ -244,6 +277,7 @@ export function mapGitLabRepository(
     host,
     fullName,
     name,
+    ...(displayName ? { displayName } : {}),
     owner,
     description: readText(raw, "description"),
     visibility: parseGitLabVisibility(raw),
@@ -454,34 +488,52 @@ export class GitLabRepositoryProvider {
       }
     };
 
-    for (let page = 1; page <= MAX_GITLAB_MEMBER_PAGES; page += 1) {
-      const batch = await this.#fetchApiArray(
-        settings,
-        `/api/v4/projects?membership=true&simple=true&archived=false&order_by=last_activity_at&sort=desc&per_page=${String(GITLAB_PER_PAGE)}&page=${String(page)}`,
-        token,
-      );
-      addBatch(batch);
-      if (batch.length < GITLAB_PER_PAGE) break;
-    }
+    // Fetch page 1 first to establish the ControlMaster SSH connection cleanly, then reuse it in parallel.
+    const firstPage = await this.#fetchApiArray(
+      settings,
+      `/api/v4/projects?membership=true&simple=true&archived=false&order_by=last_activity_at&sort=desc&per_page=${String(GITLAB_PER_PAGE)}&page=1`,
+      token,
+    );
+    addBatch(firstPage);
+
+    const remainingMemberPagesPromise: Promise<unknown[][]> =
+      firstPage.length < GITLAB_PER_PAGE
+        ? Promise.resolve([])
+        : (async () => {
+            const pages: unknown[][] = [];
+            for (let page = 2; page <= MAX_GITLAB_MEMBER_PAGES; page += 1) {
+              const batch = await this.#fetchApiArray(
+                settings,
+                `/api/v4/projects?membership=true&simple=true&archived=false&order_by=last_activity_at&sort=desc&per_page=${String(GITLAB_PER_PAGE)}&page=${String(page)}`,
+                token,
+              );
+              pages.push(batch);
+              if (batch.length < GITLAB_PER_PAGE) break;
+            }
+            return pages;
+          })();
 
     // Also include recent visible internal/public repos so company repos the user can read are searchable immediately.
-    try {
-      const visibleBatch = await this.#fetchApiArray(
-        settings,
-        `/api/v4/projects?simple=true&archived=false&order_by=last_activity_at&sort=desc&per_page=${String(GITLAB_PER_PAGE)}&page=1`,
-        token,
-      );
-      addBatch(visibleBatch);
-    } catch {
-      // Membership repos already loaded; ignore secondary visible-list error.
-    }
+    const visibleBatchPromise: Promise<unknown[]> = this.#fetchApiArray(
+      settings,
+      `/api/v4/projects?simple=true&archived=false&order_by=last_activity_at&sort=desc&per_page=${String(GITLAB_PER_PAGE)}&page=1`,
+      token,
+    ).catch(() => []);
 
-    let account: string | null = null;
-    try {
-      account = (await this.#verifyApiToken(settings, token)).username;
-    } catch {
-      // Optional metadata.
+    const accountPromise: Promise<string | null> = this.#verifyApiToken(settings, token)
+      .then((user) => user.username)
+      .catch(() => null);
+
+    const [remainingBatches, visibleBatch, account] = await Promise.all([
+      remainingMemberPagesPromise,
+      visibleBatchPromise,
+      accountPromise,
+    ]);
+    for (const batch of remainingBatches) {
+      addBatch(batch);
     }
+    addBatch(visibleBatch);
+
     return { items: repos, account };
   }
 
@@ -717,6 +769,9 @@ export class GitLabRepositoryProvider {
     const sshHost = assertValidSshHost(settings.sshHost);
     const fullUrl = `${settings.baseUrl.replace(/\/+$/u, "")}${apiPath}`;
     const curlStdin = buildCurlConfigStdin(fullUrl, token);
+    const { dir: controlDir, socketPath: controlPath } = resolveSshControlSocketPath(sshHost);
+    await mkdir(controlDir, { recursive: true, mode: 0o700 }).catch(() => undefined);
+    await chmod(controlDir, 0o700).catch(() => undefined);
 
     let output;
     try {
@@ -727,6 +782,12 @@ export class GitLabRepositoryProvider {
           "BatchMode=yes",
           "-o",
           "ConnectTimeout=10",
+          "-o",
+          "ControlMaster=auto",
+          "-o",
+          "ControlPersist=300",
+          "-o",
+          `ControlPath=${controlPath}`,
           "-T",
           "--",
           sshHost,

@@ -122,22 +122,20 @@ describe("WorkbenchMentionPicker", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("shows Jarvis settings link when CLI is not logged in", async () => {
+  it("shows Jarvis settings link directly from /projects without serial /status call when not logged in", async () => {
     using env = stubFetch();
+    const seenUrls: string[] = [];
     env.fetchMock.mockImplementation(async (input) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes("/api/workbench/jarvis/status")) {
+      seenUrls.push(url);
+      if (url.includes("/api/workbench/jarvis/projects")) {
         return jsonResponse({
-          installed: true,
-          version: "0.26.0",
-          platform: "linux-arm64",
-          configuredVersion: "0.26.0",
-          configuredPlatform: "linux-arm64",
-          authenticated: false,
-          userName: null,
-          userId: null,
+          available: false,
           errorCode: "not_logged_in",
+          projects: [],
+          complete: false,
+          userId: null,
         });
       }
       return jsonResponse({ error: { code: "not_found", message: url } }, 404);
@@ -146,12 +144,111 @@ describe("WorkbenchMentionPicker", () => {
     await using _screen = await render(
       <WorkbenchMentionPicker
         source="jarvis"
-        environmentId="env-local"
+        environmentId="env-jarvis-unauth"
         onSelect={vi.fn()}
         onClose={vi.fn()}
       />,
     );
 
     await vi.waitFor(() => expect(document.body.textContent).toContain("前往 Jarvis 设置"));
+    expect(seenUrls.some((url) => url.includes("/api/workbench/jarvis/status"))).toBe(false);
+    expect(seenUrls.some((url) => url.includes("/api/workbench/jarvis/projects"))).toBe(true);
+  });
+
+  it("renders Jarvis projects immediately from cache on reopen and sends refresh=1 on manual refresh", async () => {
+    using env = stubFetch();
+    const seenUrls: string[] = [];
+    let projectFetchCount = 0;
+    const secondRefreshDeferred = Promise.withResolvers<Response>();
+
+    env.fetchMock.mockImplementation(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(url);
+      if (url.includes("/api/workbench/jarvis/projects")) {
+        projectFetchCount += 1;
+        if (url.includes("refresh=1")) {
+          return jsonResponse({
+            available: true,
+            errorCode: null,
+            projects: [
+              { id: 101, name: "安心买" },
+              { id: 103, name: "风控中心" },
+            ],
+            complete: true,
+            userId: 42,
+          });
+        }
+        if (projectFetchCount === 2) {
+          return await secondRefreshDeferred.promise;
+        }
+        return jsonResponse({
+          available: true,
+          errorCode: null,
+          projects: [{ id: 101, name: "安心买" }],
+          complete: true,
+          userId: 42,
+        });
+      }
+      if (url.includes("/api/workbench/jarvis/last-project")) {
+        return jsonResponse({ project: { id: 101, name: "安心买" } });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    // First open populates module cache
+    {
+      await using _first = await render(
+        <WorkbenchMentionPicker
+          source="jarvis"
+          environmentId="env-jarvis-cached"
+          onSelect={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      await vi.waitFor(() => expect(document.body.textContent).toContain("安心买"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("上次：安心买"));
+    }
+
+    // Reopen renders cached project immediately even while background refresh is still pending
+    await using _second = await render(
+      <WorkbenchMentionPicker
+        source="jarvis"
+        environmentId="env-jarvis-cached"
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(document.body.textContent).toContain("安心买");
+    expect(document.body.textContent).not.toContain("正在加载项目列表");
+
+    // Background refresh updates list when resolved
+    secondRefreshDeferred.resolve(
+      jsonResponse({
+        available: true,
+        errorCode: null,
+        projects: [
+          { id: 101, name: "安心买" },
+          { id: 102, name: "结算中心" },
+        ],
+        complete: true,
+        userId: 42,
+      }),
+    );
+    await vi.waitFor(() => expect(document.body.textContent).toContain("结算中心"));
+
+    // Clicking manual refresh calls /projects?...&refresh=1
+    const refreshBtn = document.querySelector('button[aria-label="刷新项目列表"]');
+    expect(refreshBtn).not.toBeNull();
+    await act(async () => {
+      (refreshBtn as HTMLButtonElement).click();
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("风控中心"));
+    expect(
+      seenUrls.some(
+        (url) => url.includes("/api/workbench/jarvis/projects") && url.includes("refresh=1"),
+      ),
+    ).toBe(true);
+    expect(seenUrls.some((url) => url.includes("/api/workbench/jarvis/status"))).toBe(false);
   });
 });

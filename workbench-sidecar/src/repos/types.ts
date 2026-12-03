@@ -14,6 +14,7 @@ export interface RepositoryEntry {
   readonly host: string;
   readonly fullName: string;
   readonly name: string;
+  readonly displayName?: string;
   readonly owner: string;
   readonly description: string;
   readonly visibility: RepositoryVisibility;
