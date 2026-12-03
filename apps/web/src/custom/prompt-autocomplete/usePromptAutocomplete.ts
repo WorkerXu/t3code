@@ -1,7 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 
 import type { ComposerPromptEditorHandle } from "../../components/ComposerPromptEditorTiptap";
-import { expandCollapsedComposerCursor } from "../../composer-logic";
+import {
+  collapseExpandedComposerCursor,
+  expandCollapsedComposerCursor,
+} from "../../composer-logic";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   requestPromptAutocompleteRewrite,
@@ -66,6 +69,43 @@ const MAX_REWRITE_PROMPT_CHARS = 400;
 const EMPTY_KNOWLEDGE_CARDS: readonly KnowledgeAutocompleteCardData[] = [];
 const EMPTY_CANDIDATES: readonly PromptAutocompleteCandidate[] = [];
 const EMPTY_REWRITE_SUGGESTIONS: readonly PromptAutocompleteRewriteSuggestionData[] = [];
+
+interface InlineAutocompletePreview {
+  readonly text: string;
+  readonly isPurePrefixSuffix: boolean;
+}
+
+function resolveInlineAutocompletePreview(
+  prompt: string,
+  candidate: PromptAutocompleteCandidate,
+): InlineAutocompletePreview | null {
+  if (candidate.ghostSuffix && candidate.ghostSuffix.length > 0) {
+    return {
+      text: candidate.ghostSuffix,
+      isPurePrefixSuffix: true,
+    };
+  }
+  const safeStart = Math.max(0, Math.min(prompt.length, candidate.replaceStart));
+  const safeEnd = Math.max(safeStart, Math.min(prompt.length, candidate.replaceEnd));
+  const typed = prompt.slice(safeStart, safeEnd);
+  if (
+    typed.length > 0 &&
+    candidate.text.length > typed.length &&
+    candidate.text.toLowerCase().startsWith(typed.toLowerCase())
+  ) {
+    return {
+      text: candidate.text.slice(typed.length),
+      isPurePrefixSuffix: true,
+    };
+  }
+  if (candidate.text.length === 0) {
+    return null;
+  }
+  return {
+    text: ` → ${candidate.text}`,
+    isPurePrefixSuffix: false,
+  };
+}
 
 export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   const {
@@ -292,8 +332,9 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   const activeCandidate = candidates[activeIndex] ?? candidates[0] ?? null;
   const isActive = eligible && candidates.length > 0 && activeCandidate !== null;
   const isRewriting = Boolean(isActive && rewriteCacheKey && rewriteLoadingKey === rewriteCacheKey);
-  const inlineAutocompleteSuffix =
-    isActive && activeCandidate.ghostSuffix ? activeCandidate.ghostSuffix : null;
+  const inlineAutocompletePreview =
+    isActive && activeCandidate ? resolveInlineAutocompletePreview(prompt, activeCandidate) : null;
+  const inlineAutocompleteSuffix = inlineAutocompletePreview?.text ?? null;
 
   const liveRef = useRef<LiveAutocompleteState>({
     active: false,
@@ -354,7 +395,32 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       candidate.text,
     );
     if (applied) {
-      setDismissed(null);
+      const safeStart = Math.max(0, Math.min(live.prompt.length, candidate.replaceStart));
+      const safeEnd = Math.max(safeStart, Math.min(live.prompt.length, candidate.replaceEnd));
+      const expectedPrompt =
+        live.prompt.slice(0, safeStart) + candidate.text + live.prompt.slice(safeEnd);
+      const expectedCursor = expandCollapsedComposerCursor(
+        expectedPrompt,
+        collapseExpandedComposerCursor(
+          expectedPrompt,
+          safeStart + candidate.text.length,
+          isLiteralPendingAnswer,
+        ),
+        isLiteralPendingAnswer,
+      );
+      const afterSnapshot = readComposerSnapshot();
+      const snapshotUpdated =
+        afterSnapshot.value !== live.prompt || afterSnapshot.expandedCursor !== live.cursor;
+      const actualPrompt = snapshotUpdated ? afterSnapshot.value : expectedPrompt;
+      const actualCursor = snapshotUpdated ? afterSnapshot.expandedCursor : expectedCursor;
+      liveRef.current = {
+        ...live,
+        active: false,
+        candidates: EMPTY_CANDIDATES,
+        prompt: actualPrompt,
+        cursor: actualCursor,
+      };
+      setDismissed({ prompt: actualPrompt, cursor: actualCursor });
       setSelectionState({ inputKey: "", candidateId: null });
     }
     return applied;
@@ -383,7 +449,8 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     hasGhostSuffix: () => {
       const live = liveRef.current;
       const candidate = live.candidates[live.activeIndex] ?? live.candidates[0] ?? null;
-      return Boolean(candidate?.ghostSuffix);
+      if (!candidate) return false;
+      return resolveInlineAutocompletePreview(live.prompt, candidate)?.isPurePrefixSuffix ?? false;
     },
     candidateCount: () => liveRef.current.candidates.length,
     acceptActive: () => {

@@ -884,10 +884,12 @@ function createInlineAutocompleteGhostDom(suffix: string): HTMLElement {
   wrapper.contentEditable = "false";
   wrapper.setAttribute("aria-hidden", "true");
   wrapper.setAttribute("data-composer-inline-autocomplete", "true");
-  wrapper.className = "pointer-events-none select-none text-muted-foreground/55";
+  wrapper.className =
+    "pointer-events-none select-none whitespace-pre-wrap break-words text-muted-foreground/55";
 
   const textSpan = document.createElement("span");
   textSpan.setAttribute("data-composer-inline-autocomplete-text", "true");
+  textSpan.className = "whitespace-pre-wrap break-words";
   textSpan.textContent = suffix;
   wrapper.appendChild(textSpan);
 

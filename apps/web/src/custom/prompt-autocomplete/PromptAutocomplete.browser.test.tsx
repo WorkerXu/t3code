@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
-import { act, render } from "../../../test/render";
+import { act, fakeTimers, render } from "../../../test/render";
 import {
   ComposerPromptEditorTiptap,
   type ComposerPromptEditorHandle,
@@ -478,10 +478,11 @@ describe("PromptAutocomplete browser integration", () => {
     });
   });
 
-  it("supports substring keyword match without misleading ghost suffix and replaces on Tab", async () => {
+  it("shows full arrow ghost preview for substring keyword match, guards ArrowRight, and replaces cleanly on Tab", async () => {
     using _store = resetAutocompleteStore();
     await using screen = await render(<PromptAutocompleteHarness initialPrompt="说明书" />);
     const editor = editorIn(screen.container);
+    const depthBeforeFocus = undoDepth(editor.state);
 
     await act(async () => {
       editor.commands.focus("end");
@@ -492,14 +493,26 @@ describe("PromptAutocomplete browser integration", () => {
       expect(popup).not.toBeNull();
       expect(popup?.querySelector("mark")?.textContent).toBe("说明书");
       expect(popup?.textContent).toContain("实现时注意说明书问题");
+      expect(
+        screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+      ).toBe(" → 实现时注意说明书问题");
     });
-    // Substring match must NOT show an inline ghost suffix
-    expect(screen.container.querySelector("[data-composer-inline-autocomplete]")).toBeNull();
+    expect(serializeEditorDoc(editor.state.doc).value).toBe("说明书");
+    expect(undoDepth(editor.state)).toBe(depthBeforeFocus);
+
+    // ArrowRight must NOT accept whole-sentence arrow replacement previews
+    await userEvent.keyboard("{ArrowRight}");
+    expect(serializeEditorDoc(editor.state.doc).value).toBe("说明书");
+    expect(
+      screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+    ).toBe(" → 实现时注意说明书问题");
 
     await userEvent.keyboard("{Tab}");
 
     await vi.waitFor(() => {
       expect(serializeEditorDoc(editor.state.doc).value).toBe("实现时注意说明书问题");
+      expect(screen.container.querySelector("[data-composer-inline-autocomplete]")).toBeNull();
+      expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
     });
   });
 
@@ -703,13 +716,14 @@ describe("PromptAutocomplete browser integration", () => {
     });
   });
 
-  it("matches misspelled '更新 hidesight' at 0ms from knowledge cards without ghost suffix and replaces on Tab", async () => {
+  it("shows full wrapping arrow ghost preview for knowledge card match, guards ArrowRight, and replaces cleanly on Tab without reopening", async () => {
     using _store = resetAutocompleteStore([], {
       knowledgeCards: SAMPLE_KNOWLEDGE_CARDS,
       modelAvailable: false,
     });
     await using screen = await render(<PromptAutocompleteHarness initialPrompt="更新 hidesight" />);
     const editor = editorIn(screen.container);
+    const depthBeforeFocus = undoDepth(editor.state);
 
     await act(async () => {
       editor.commands.focus("end");
@@ -720,10 +734,26 @@ describe("PromptAutocomplete browser integration", () => {
       expect(popup).not.toBeNull();
       expect(popup?.textContent).toContain("经验 · hindsight-deploy");
       expect(popup?.textContent).toContain("strip-t3-instructions.sh");
+      expect(
+        screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+      ).toBe(` → ${SAMPLE_KNOWLEDGE_CARDS[0]!.templatePrompt}`);
     });
 
-    // Knowledge candidates must NEVER render inline ghost text
-    expect(screen.container.querySelector("[data-composer-inline-autocomplete]")).toBeNull();
+    // Ghost preview must be view-only, wrap cleanly without horizontal clipping, and preserve undo history
+    expect(serializeEditorDoc(editor.state.doc).value).toBe("更新 hidesight");
+    expect(undoDepth(editor.state)).toBe(depthBeforeFocus);
+    const ghostWrapper = screen.container.querySelector<HTMLElement>(
+      "[data-composer-inline-autocomplete]",
+    );
+    expect(ghostWrapper?.className).toContain("whitespace-pre-wrap");
+    expect(ghostWrapper?.className).toContain("break-words");
+    expect(ghostWrapper?.className).toContain("pointer-events-none");
+    expect(ghostWrapper?.className).toContain("select-none");
+    expect(editor.view.dom.scrollWidth).toBeLessThanOrEqual(editor.view.dom.clientWidth + 2);
+
+    // ArrowRight must NOT accept arrow replacement preview
+    await userEvent.keyboard("{ArrowRight}");
+    expect(serializeEditorDoc(editor.state.doc).value).toBe("更新 hidesight");
 
     await userEvent.keyboard("{Tab}");
 
@@ -731,6 +761,8 @@ describe("PromptAutocomplete browser integration", () => {
       expect(serializeEditorDoc(editor.state.doc).value).toBe(
         SAMPLE_KNOWLEDGE_CARDS[0]!.templatePrompt,
       );
+      expect(screen.container.querySelector("[data-composer-inline-autocomplete]")).toBeNull();
+      expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
     });
   });
 
@@ -1005,13 +1037,16 @@ describe("PromptAutocomplete browser integration", () => {
         expect(rewriteSignals[0]?.aborted).toBe(true);
       });
 
-      // After next 600ms pause -> second rewrite resolves and displays at top
+      // After next 600ms pause -> second rewrite resolves and displays at top with full arrow ghost preview
       await vi.waitFor(
         () => {
           expect(callCount).toBe(2);
           const firstOption = document.querySelector<HTMLElement>("[role='option']");
           expect(firstOption?.dataset.promptAutocompleteTier).toBe("rewrite");
           expect(firstOption?.textContent).toContain("0.9.5");
+          expect(
+            screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+          ).toBe(" → 升级 hindsight 插件到 0.9.5，同步 hooks.json 与 mcp_config.json 并重跑补丁");
         },
         { timeout: 2_500 },
       );
@@ -1021,6 +1056,8 @@ describe("PromptAutocomplete browser integration", () => {
         expect(serializeEditorDoc(editor.state.doc).value).toBe(
           "升级 hindsight 插件到 0.9.5，同步 hooks.json 与 mcp_config.json 并重跑补丁",
         );
+        expect(screen.container.querySelector("[data-composer-inline-autocomplete]")).toBeNull();
+        expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
       });
     } finally {
       fetchSpy.mockRestore();
@@ -1115,6 +1152,263 @@ describe("PromptAutocomplete browser integration", () => {
       await masterToggle.click();
       await expect.element(knowledgeToggle).not.toBeInTheDocument();
       await expect.element(rewriteToggle).not.toBeInTheDocument();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("updates full inline ghost preview live on ArrowDown, ArrowUp, and mouse hover across all candidate tiers without mutating editor text", async () => {
+    const rewriteText =
+      "升级并更新 hindsight 插件，同步 hooks.json、mcp_config.json 并重跑补丁脚本";
+    const historyEntries: PromptHistoryEntryData[] = [
+      {
+        text: "更新 hindsight 前先备份 compose",
+        kind: "full",
+        count: 10,
+        lastUsedAt: "2026-12-03T11:55:00.000Z",
+        projectIds: ["proj-1"],
+      },
+      {
+        text: "运维记录：更新 hindsight 后检查容器健康",
+        kind: "full",
+        count: 6,
+        lastUsedAt: "2026-12-03T11:30:00.000Z",
+        projectIds: ["proj-1"],
+      },
+    ];
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/prompt-autocomplete/rewrite")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              suggestions: [
+                {
+                  text: rewriteText,
+                  cardId: "learn-doc:hindsight-deploy#1",
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      using _store = resetAutocompleteStore(historyEntries, {
+        knowledgeCards: SAMPLE_KNOWLEDGE_CARDS,
+        modelAvailable: true,
+      });
+      await using screen = await render(
+        <PromptAutocompleteHarness initialPrompt="更新 hindsight" isLocalWorkbenchEnv />,
+      );
+      const editor = editorIn(screen.container);
+      const depthBeforeFocus = undoDepth(editor.state);
+
+      await act(async () => {
+        editor.commands.focus("end");
+      });
+
+      // Wait for rewrite to settle: [0] full-prefix, [1] rewrite, [2] knowledge #1 (prefix), [3] knowledge #2 (arrow), [4] substring (arrow)
+      await vi.waitFor(
+        () => {
+          const options = [...document.querySelectorAll<HTMLElement>("[role='option']")];
+          expect(options.length).toBe(5);
+          expect(options[0]?.dataset.promptAutocompleteTier).toBe("full-prefix");
+          expect(options[1]?.dataset.promptAutocompleteTier).toBe("rewrite");
+          expect(options[2]?.dataset.promptAutocompleteTier).toBe("knowledge");
+          expect(options[3]?.dataset.promptAutocompleteTier).toBe("knowledge");
+          expect(options[4]?.dataset.promptAutocompleteTier).toBe("substring");
+        },
+        { timeout: 2_500 },
+      );
+
+      expect(
+        screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+      ).toBe(" 前先备份 compose");
+
+      // ArrowDown -> rewrite (non-prefix -> arrow full preview)
+      await userEvent.keyboard("{ArrowDown}");
+      await vi.waitFor(() => {
+        expect(
+          screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+        ).toBe(` → ${rewriteText}`);
+      });
+      expect(serializeEditorDoc(editor.state.doc).value).toBe("更新 hindsight");
+      expect(undoDepth(editor.state)).toBe(depthBeforeFocus);
+
+      // ArrowRight must NOT accept rewrite arrow preview
+      await userEvent.keyboard("{ArrowRight}");
+      expect(serializeEditorDoc(editor.state.doc).value).toBe("更新 hindsight");
+
+      // ArrowDown -> knowledge #1 (starts with typed "更新 hindsight" -> pure prefix continuation without arrow)
+      await userEvent.keyboard("{ArrowDown}");
+      const expectedKnowledgePrefixSuffix = SAMPLE_KNOWLEDGE_CARDS[0]!.templatePrompt.slice(
+        "更新 hindsight".length,
+      );
+      await vi.waitFor(() => {
+        expect(
+          screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+        ).toBe(expectedKnowledgePrefixSuffix);
+      });
+
+      // ArrowDown -> knowledge #2 (non-prefix -> arrow full preview)
+      await userEvent.keyboard("{ArrowDown}");
+      await vi.waitFor(() => {
+        expect(
+          screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+        ).toBe(` → ${SAMPLE_KNOWLEDGE_CARDS[1]!.templatePrompt}`);
+      });
+
+      // ArrowRight must NOT accept knowledge arrow preview
+      await userEvent.keyboard("{ArrowRight}");
+      expect(serializeEditorDoc(editor.state.doc).value).toBe("更新 hindsight");
+
+      // ArrowUp -> back to knowledge #1 prefix suffix
+      await userEvent.keyboard("{ArrowUp}");
+      await vi.waitFor(() => {
+        expect(
+          screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+        ).toBe(expectedKnowledgePrefixSuffix);
+      });
+
+      // Hover over substring option -> switches ghost preview immediately without modifying doc
+      const substringOption = page.getByRole("option", {
+        name: /运维记录：更新 hindsight 后检查容器健康/,
+      });
+      await userEvent.hover(substringOption);
+      await vi.waitFor(() => {
+        expect(
+          screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+        ).toBe(" → 运维记录：更新 hindsight 后检查容器健康");
+      });
+      expect(serializeEditorDoc(editor.state.doc).value).toBe("更新 hindsight");
+      expect(undoDepth(editor.state)).toBe(depthBeforeFocus);
+
+      // Click rewrite option -> replaces text cleanly (no " → ") and closes popup + ghost
+      const rewriteOption = page.getByRole("option", { name: new RegExp(rewriteText) });
+      await rewriteOption.click();
+      await vi.waitFor(() => {
+        expect(serializeEditorDoc(editor.state.doc).value).toBe(rewriteText);
+        expect(screen.container.querySelector("[data-composer-inline-autocomplete]")).toBeNull();
+        expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("suppresses nested re-open and 600ms rewrite after accepting a multi-trigger sentence, allows clean Enter submit, and re-activates on further typing", async () => {
+    let rewriteRequestCount = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/prompt-autocomplete/rewrite")) {
+        rewriteRequestCount += 1;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              suggestions: [
+                {
+                  text: "更新 hindsight 插件并同步配置与补丁单测",
+                  cardId: "learn-doc:hindsight-deploy#1",
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      using _store = resetAutocompleteStore([], {
+        knowledgeCards: SAMPLE_KNOWLEDGE_CARDS,
+        modelAvailable: true,
+      });
+      const onSubmit = vi.fn();
+      await using screen = await render(
+        <PromptAutocompleteHarness
+          initialPrompt="更新 hidesight"
+          onSubmit={onSubmit}
+          isLocalWorkbenchEnv
+        />,
+      );
+      const editor = editorIn(screen.container);
+
+      await act(async () => {
+        editor.commands.focus("end");
+      });
+
+      // Immediately shows 0ms knowledge cards + full arrow ghost preview
+      await vi.waitFor(() => {
+        expect(document.querySelectorAll("[role='option']").length).toBe(2);
+        expect(
+          screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+        ).toBe(` → ${SAMPLE_KNOWLEDGE_CARDS[0]!.templatePrompt}`);
+      });
+
+      const requestsBeforeAccept = rewriteRequestCount;
+
+      {
+        using _timers = fakeTimers();
+        // Accept long knowledge template (which contains multiple triggers: hindsight, hooks.json, 补丁)
+        await userEvent.keyboard("{Tab}");
+
+        await vi.waitFor(() => {
+          expect(serializeEditorDoc(editor.state.doc).value).toBe(
+            SAMPLE_KNOWLEDGE_CARDS[0]!.templatePrompt,
+          );
+          expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
+          expect(screen.container.querySelector("[data-composer-inline-autocomplete]")).toBeNull();
+        });
+
+        // Advance past the 600ms rewrite debounce: popup must stay closed and no new rewrite request may fire
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(800);
+        });
+        expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
+        expect(screen.container.querySelector("[data-composer-inline-autocomplete]")).toBeNull();
+        expect(rewriteRequestCount).toBe(requestsBeforeAccept);
+      }
+
+      // Enter submits the replaced sentence cleanly with zero interference
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() => {
+        expect(onSubmit).toHaveBeenCalledTimes(1);
+        expect(onSubmit).toHaveBeenCalledWith(SAMPLE_KNOWLEDGE_CARDS[0]!.templatePrompt);
+      });
+
+      // Typing further text changes the snapshot and naturally re-activates autocomplete
+      await userEvent.keyboard("，补丁单测");
+      await vi.waitFor(() => {
+        expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).not.toBeNull();
+        expect(
+          screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+        ).toBe(` → ${SAMPLE_KNOWLEDGE_CARDS[0]!.templatePrompt}`);
+      });
+
+      // And after pausing again, rewrite naturally re-engages for the newly edited prompt
+      await vi.waitFor(
+        () => {
+          expect(rewriteRequestCount).toBe(requestsBeforeAccept + 1);
+          expect(
+            screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+          ).toBe(" → 更新 hindsight 插件并同步配置与补丁单测");
+        },
+        { timeout: 2_500 },
+      );
     } finally {
       fetchSpy.mockRestore();
     }
