@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
+import { ToastProvider, toastManager } from "../../components/ui/toast";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { resetWorkbenchHealthCache } from "../skill-search/api";
 import { DingTalkPage } from "./DingTalkPage";
@@ -42,7 +43,11 @@ function stubFetch(localEnvironmentId: string | null) {
 describe("DingTalkPage", () => {
   it("shows local-only notice when local environment is unavailable", async () => {
     using env = stubFetch(null);
-    await using _screen = await render(<DingTalkPage />);
+    await using _screen = await render(
+      <ToastProvider>
+        <DingTalkPage />
+      </ToastProvider>,
+    );
     await vi.waitFor(() =>
       expect(document.body.textContent).toContain("钉钉工作台仅在运行 Sidecar 的本机环境可用"),
     );
@@ -197,7 +202,11 @@ describe("DingTalkPage", () => {
       return jsonResponse({ error: { code: "not_found", message: url } }, 404);
     });
 
-    await using _screen = await render(<DingTalkPage />);
+    await using _screen = await render(
+      <ToastProvider>
+        <DingTalkPage />
+      </ToastProvider>,
+    );
     await vi.waitFor(() => expect(document.body.textContent).toContain("普通群"));
 
     const convButton = [...document.querySelectorAll("button")].find((btn) =>
@@ -438,7 +447,11 @@ describe("DingTalkPage", () => {
       return jsonResponse({ error: { code: "not_found", message: url } }, 404);
     });
 
-    await using _screen = await render(<DingTalkPage />);
+    await using _screen = await render(
+      <ToastProvider>
+        <DingTalkPage />
+      </ToastProvider>,
+    );
     await vi.waitFor(() => expect(document.body.textContent).toContain("研发讨论群"));
     expect(document.body.textContent).toContain("值班告警群");
 
@@ -540,13 +553,25 @@ describe("DingTalkPage", () => {
       (btn) => btn.textContent?.trim() === "确认已读",
     );
     expect(confirmAllBtn).toBeDefined();
-    await act(async () => {
-      confirmAllBtn!.click();
-    });
-    await vi.waitFor(() => expect(markAllCalls).toBe(1));
-    await vi.waitFor(() =>
-      expect(document.body.textContent).toContain("已将全部未读会话（2 个）同步标记为已读。"),
-    );
-    expect(document.body.textContent).not.toContain("值班告警群");
+    const toastAddSpy = vi.spyOn(toastManager, "add");
+    try {
+      await act(async () => {
+        confirmAllBtn!.click();
+      });
+      await vi.waitFor(() => expect(markAllCalls).toBe(1));
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain("已将全部未读会话（2 个）同步标记为已读。"),
+      );
+      expect(toastAddSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "success",
+          title: "已将全部未读会话（2 个）同步标记为已读。",
+          timeout: 3_000,
+        }),
+      );
+      expect(document.body.textContent).not.toContain("值班告警群");
+    } finally {
+      toastAddSpy.mockRestore();
+    }
   });
 });

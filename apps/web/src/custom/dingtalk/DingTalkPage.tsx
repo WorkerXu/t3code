@@ -43,6 +43,7 @@ import { TraitsPicker } from "../../components/chat/TraitsPicker";
 import { Button } from "../../components/ui/button";
 import { SidebarInset } from "../../components/ui/sidebar";
 import { Spinner } from "../../components/ui/spinner";
+import { stackedThreadToast, toastManager } from "../../components/ui/toast";
 import { newMessageId, newThreadId } from "../../lib/utils";
 import { getCustomModelOptionsByInstance, selectsPlanAgent } from "../../modelSelection";
 import { providerInstanceEntriesFor } from "../../providerInstances";
@@ -297,6 +298,16 @@ function renderMessageText(text: string): ReactNode {
   });
 }
 
+function showDingTalkNotice(tone: "info" | "success" | "error", text: string): void {
+  toastManager.add(
+    stackedThreadToast({
+      type: tone,
+      title: text,
+      timeout: tone === "error" ? 5_000 : 3_000,
+    }),
+  );
+}
+
 export function DingTalkPage() {
   const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const allProjects = useProjects();
@@ -308,9 +319,6 @@ export function DingTalkPage() {
   const [loading, setLoading] = useState(true);
   const [unavailable, setUnavailable] = useState<string | null>(null);
   const [status, setStatus] = useState<DingTalkStatusData | null>(null);
-  const [notice, setNotice] = useState<{ tone: "info" | "success" | "error"; text: string } | null>(
-    null,
-  );
 
   // Conversations & messages
   const [conversations, setConversations] = useState<readonly DingTalkConversationData[]>([]);
@@ -640,10 +648,10 @@ export function DingTalkPage() {
           setMessagesLoading(false);
         } catch (error) {
           if (conversationEpochRef.current !== options.epoch) return;
-          setNotice({
-            tone: "error",
-            text: error instanceof WorkbenchApiError ? error.message : "读取消息失败。",
-          });
+          showDingTalkNotice(
+            "error",
+            error instanceof WorkbenchApiError ? error.message : "读取消息失败。",
+          );
           setMessagesLoading(false);
           setLoadingOlder(false);
         }
@@ -816,30 +824,28 @@ export function DingTalkPage() {
 
   const handleInstallDws = async () => {
     if (!envId) return;
-    setNotice(null);
     try {
       await startDingTalkDwsInstall(envId);
       await refreshStatus(envId);
-      setNotice({ tone: "info", text: "已开始下载并校验 dws CLI…" });
+      showDingTalkNotice("info", "已开始下载并校验 dws CLI…");
     } catch (error) {
-      setNotice({
-        tone: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "启动 dws 安装失败。",
-      });
+      showDingTalkNotice(
+        "error",
+        error instanceof WorkbenchApiError ? error.message : "启动 dws 安装失败。",
+      );
     }
   };
 
   const handleStartLogin = async () => {
     if (!envId) return;
-    setNotice(null);
     try {
       await startDingTalkLogin(envId);
       await refreshStatus(envId);
     } catch (error) {
-      setNotice({
-        tone: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "发起钉钉登录失败。",
-      });
+      showDingTalkNotice(
+        "error",
+        error instanceof WorkbenchApiError ? error.message : "发起钉钉登录失败。",
+      );
     }
   };
 
@@ -926,7 +932,6 @@ export function DingTalkPage() {
       return;
     }
     setSearching(true);
-    setNotice(null);
     try {
       for (let attempt = 0; attempt < 25; attempt += 1) {
         if (searchEpochRef.current !== epoch) return;
@@ -940,13 +945,13 @@ export function DingTalkPage() {
         await new Promise((resolve) => window.setTimeout(resolve, 350));
       }
       if (searchEpochRef.current !== epoch) return;
-      setNotice({ tone: "error", text: "搜索超时，请重试。" });
+      showDingTalkNotice("error", "搜索超时，请重试。");
     } catch (error) {
       if (searchEpochRef.current !== epoch) return;
-      setNotice({
-        tone: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "搜索失败。",
-      });
+      showDingTalkNotice(
+        "error",
+        error instanceof WorkbenchApiError ? error.message : "搜索失败。",
+      );
     }
     if (searchEpochRef.current === epoch) {
       setSearching(false);
@@ -961,10 +966,10 @@ export function DingTalkPage() {
       const res = await fetchDingTalkAgents(envId, true);
       setAgents(res.agents);
     } catch (error) {
-      setNotice({
-        tone: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "读取智能体列表失败。",
-      });
+      showDingTalkNotice(
+        "error",
+        error instanceof WorkbenchApiError ? error.message : "读取智能体列表失败。",
+      );
     }
     setAgentsLoading(false);
   };
@@ -993,10 +998,10 @@ export function DingTalkPage() {
       const res = await fetchDingTalkAgents(envId, false);
       setAgents(res.agents);
     } catch (error) {
-      setNotice({
-        tone: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "保存智能体配置失败。",
-      });
+      showDingTalkNotice(
+        "error",
+        error instanceof WorkbenchApiError ? error.message : "保存智能体配置失败。",
+      );
     }
     setSavingAgentId(null);
   };
@@ -1035,10 +1040,10 @@ export function DingTalkPage() {
       }
     } catch (error) {
       if (scoreEpochRef.current !== epoch) return;
-      setNotice({
-        tone: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "评分失败，请手动勾选智能体。",
-      });
+      showDingTalkNotice(
+        "error",
+        error instanceof WorkbenchApiError ? error.message : "评分失败，请手动勾选智能体。",
+      );
     }
     if (scoreEpochRef.current === epoch) {
       setScoring(false);
@@ -1056,28 +1061,21 @@ export function DingTalkPage() {
     const isDirect = dispatchMode === "direct";
     if (isDirect) {
       if (!selectedDirectProject) {
-        setNotice({ tone: "error", text: "请先选择工作项目。" });
+        showDingTalkNotice("error", "请先选择工作项目。");
         return;
       }
       if (directInstructions.trim().length > MAX_TEMP_INSTRUCTIONS_LENGTH) {
-        setNotice({
-          tone: "error",
-          text: `临时指令不能超过 ${MAX_TEMP_INSTRUCTIONS_LENGTH} 字。`,
-        });
+        showDingTalkNotice("error", `临时指令不能超过 ${MAX_TEMP_INSTRUCTIONS_LENGTH} 字。`);
         return;
       }
     } else {
       if (selectedAgents.length === 0) return;
       if (agentExtraInstructions.trim().length > MAX_TEMP_INSTRUCTIONS_LENGTH) {
-        setNotice({
-          tone: "error",
-          text: `临时补充指令不能超过 ${MAX_TEMP_INSTRUCTIONS_LENGTH} 字。`,
-        });
+        showDingTalkNotice("error", `临时补充指令不能超过 ${MAX_TEMP_INSTRUCTIONS_LENGTH} 字。`);
         return;
       }
     }
     setDispatching(true);
-    setNotice(null);
     try {
       const prepared = isDirect
         ? await prepareDingTalkDispatch(
@@ -1185,23 +1183,23 @@ export function DingTalkPage() {
         void loadMessages(envId, selectedId, { epoch: conversationEpochRef.current, silent: true });
       }
       if (errors.length > 0 && startedNames.length === 0) {
-        setNotice({ tone: "error", text: errors.join("；") });
+        showDingTalkNotice("error", errors.join("；"));
       } else if (errors.length > 0) {
-        setNotice({
-          tone: "info",
-          text: `已派发：${startedNames.join("、")}；部分提示：${errors.join("；")}`,
-        });
+        showDingTalkNotice(
+          "info",
+          `已派发：${startedNames.join("、")}；部分提示：${errors.join("；")}`,
+        );
       } else {
-        setNotice({
-          tone: "success",
-          text: `已成功派发给 ${startedNames.join("、")}，进度将自动同步至钉钉卡片。`,
-        });
+        showDingTalkNotice(
+          "success",
+          `已成功派发给 ${startedNames.join("、")}，进度将自动同步至钉钉卡片。`,
+        );
       }
     } catch (error) {
-      setNotice({
-        tone: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "派发失败。",
-      });
+      showDingTalkNotice(
+        "error",
+        error instanceof WorkbenchApiError ? error.message : "派发失败。",
+      );
     }
     setDispatching(false);
   };
@@ -1237,7 +1235,6 @@ export function DingTalkPage() {
     if (!envId || markingAllRead) return;
     cancelConfirmMarkAllRead();
     setMarkingAllRead(true);
-    setNotice(null);
     try {
       const result = await markAllDingTalkRead(envId);
       const currentActiveId = activeConvRef.current?.conversationId ?? null;
@@ -1253,19 +1250,18 @@ export function DingTalkPage() {
       setSearchResults((prev) =>
         prev ? prev.map((item) => ({ ...item, unreadCount: 0, atMe: false })) : prev,
       );
-      setNotice({
-        tone: "success",
-        text:
-          result.clearedCount > 0
-            ? `已将全部未读会话（${result.clearedCount} 个）同步标记为已读。`
-            : "已同步清除全部钉钉会话未读红点。",
-      });
+      showDingTalkNotice(
+        "success",
+        result.clearedCount > 0
+          ? `已将全部未读会话（${result.clearedCount} 个）同步标记为已读。`
+          : "已同步清除全部钉钉会话未读红点。",
+      );
       void loadConversations(envId).catch(() => undefined);
     } catch (error) {
-      setNotice({
-        tone: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "全部已读同步失败，请稍后重试。",
-      });
+      showDingTalkNotice(
+        "error",
+        error instanceof WorkbenchApiError ? error.message : "全部已读同步失败，请稍后重试。",
+      );
     }
     setMarkingAllRead(false);
   };
@@ -1276,7 +1272,6 @@ export function DingTalkPage() {
   ) => {
     if (!envId || markingReadId || markingAllRead) return;
     setMarkingReadId(conversationId);
-    setNotice(null);
     const isSelected = selectedId === conversationId;
     const newestReal = isSelected ? latestRealMessage(messages) : null;
     const lastMessageAt =
@@ -1317,16 +1312,15 @@ export function DingTalkPage() {
             )
           : prev,
       );
-      setNotice({
-        tone: "success",
-        text:
-          result.mode === "mark-read" ? "已同步标记该会话为已读。" : "已同步清除该会话未读红点。",
-      });
+      showDingTalkNotice(
+        "success",
+        result.mode === "mark-read" ? "已同步标记该会话为已读。" : "已同步清除该会话未读红点。",
+      );
     } catch (error) {
-      setNotice({
-        tone: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "标记已读失败，请稍后重试。",
-      });
+      showDingTalkNotice(
+        "error",
+        error instanceof WorkbenchApiError ? error.message : "标记已读失败，请稍后重试。",
+      );
     }
     setMarkingReadId(null);
   };
@@ -1419,7 +1413,6 @@ export function DingTalkPage() {
     const trimmed = replyText.trim();
     if (!trimmed) return;
     setSendingReply(true);
-    setNotice(null);
     const activeMentions = isGroupChat
       ? replyMentions.filter((member) => trimmed.includes(`@${member.name}`))
       : [];
@@ -1438,10 +1431,10 @@ export function DingTalkPage() {
       stickToBottomRef.current = true;
       void loadMessages(envId, selectedId, { epoch: conversationEpochRef.current });
     } catch (error) {
-      setNotice({
-        tone: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "发送钉钉消息失败。",
-      });
+      showDingTalkNotice(
+        "error",
+        error instanceof WorkbenchApiError ? error.message : "发送钉钉消息失败。",
+      );
     }
     setSendingReply(false);
   };
@@ -1509,29 +1502,6 @@ export function DingTalkPage() {
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground">
-        {notice ? (
-          <div
-            role="status"
-            className={`mx-4 mt-2.5 flex shrink-0 items-center justify-between rounded-lg border px-3.5 py-2 text-xs ${
-              notice.tone === "success"
-                ? "border-success/40 bg-success/10 text-success"
-                : notice.tone === "error"
-                  ? "border-destructive/40 bg-destructive/10 text-destructive"
-                  : "border-border bg-card text-foreground"
-            }`}
-          >
-            <span>{notice.text}</span>
-            <button
-              type="button"
-              aria-label="关闭提示"
-              className="ml-2 text-muted-foreground hover:text-foreground"
-              onClick={() => setNotice(null)}
-            >
-              <XIcon className="size-3.5" />
-            </button>
-          </div>
-        ) : null}
-
         {loading ? (
           <div className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
             <Spinner size="sm" aria-hidden="true" />
