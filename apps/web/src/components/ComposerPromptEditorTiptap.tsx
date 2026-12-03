@@ -178,6 +178,7 @@ export interface ComposerPromptEditorHandle {
     contextIds: string[];
   };
   isCaretOnVisualEdge: (edge: "start" | "end") => boolean;
+  isInCodeBlock?: () => boolean;
 }
 
 export interface ComposerPromptEditorProps {
@@ -198,6 +199,8 @@ export interface ComposerPromptEditorProps {
   placeholder: string;
   /** Rendered after the placeholder text, such as a key hint. */
   placeholderSuffix?: ReactNode;
+  /** Ghost suffix rendered inline after the caret without mutating the ProseMirror document. */
+  inlineAutocompleteSuffix?: string | null;
   ariaLabel?: string | undefined;
   suggestionListId?: string | undefined;
   activeSuggestionId?: string | undefined;
@@ -217,6 +220,8 @@ export interface ComposerPromptEditorProps {
     fromHistory?: boolean,
   ) => void;
   onVisibleSelectionChange?: () => void;
+  onCompositionChange?: (composing: boolean) => void;
+  onFocusChange?: (focused: boolean) => void;
   onCommandKeyDown?: (key: string, event: KeyboardEvent, isTaskItem?: boolean) => boolean;
   onPageScrollKeyDown?: (key: "PageUp" | "PageDown") => void;
   onPageScrollKeyUp?: (key: string) => void;
@@ -857,6 +862,105 @@ function chipSelectionDecorations({ doc, selection }: EditorState): DecorationSe
   return DecorationSet.create(doc, decorations);
 }
 
+interface InlineAutocompletePluginState {
+  readonly suffix: string | null;
+  readonly focused: boolean;
+  readonly composing: boolean;
+}
+
+interface InlineAutocompleteMetaPatch {
+  readonly suffix?: string | null;
+  readonly focused?: boolean;
+  readonly composing?: boolean;
+}
+
+const InlineAutocompletePluginKey = new PluginKey<InlineAutocompletePluginState>(
+  "composer-inline-autocomplete",
+);
+const INLINE_AUTOCOMPLETE_META = "composerInlineAutocomplete";
+
+function createInlineAutocompleteGhostDom(suffix: string): HTMLElement {
+  const wrapper = document.createElement("span");
+  wrapper.contentEditable = "false";
+  wrapper.setAttribute("aria-hidden", "true");
+  wrapper.setAttribute("data-composer-inline-autocomplete", "true");
+  wrapper.className = "pointer-events-none select-none text-muted-foreground/55";
+
+  const textSpan = document.createElement("span");
+  textSpan.setAttribute("data-composer-inline-autocomplete-text", "true");
+  textSpan.textContent = suffix;
+  wrapper.appendChild(textSpan);
+
+  const hint = document.createElement("kbd");
+  hint.setAttribute("data-composer-inline-autocomplete-kbd", "true");
+  hint.className =
+    "ml-1.5 inline-flex items-center rounded border border-border/70 bg-muted/40 px-1 py-0.5 align-baseline font-sans text-xs leading-none text-muted-foreground/75";
+  hint.textContent = "Tab";
+  wrapper.appendChild(hint);
+
+  return wrapper;
+}
+
+/** Renders inline ghost completion text immediately after the caret via view-only widget decoration. */
+const ComposerInlineAutocompleteExtension = Extension.create({
+  name: "composer-inline-autocomplete",
+  addProseMirrorPlugins() {
+    return [
+      new Plugin<InlineAutocompletePluginState>({
+        key: InlineAutocompletePluginKey,
+        state: {
+          init: () => ({ suffix: null, focused: false, composing: false }),
+          apply: (tr, prev) => {
+            const patch = tr.getMeta(INLINE_AUTOCOMPLETE_META) as
+              | InlineAutocompleteMetaPatch
+              | undefined;
+            if (!patch) return prev;
+            const suffix = patch.suffix !== undefined ? patch.suffix : prev.suffix;
+            const focused = patch.focused !== undefined ? patch.focused : prev.focused;
+            const composing = patch.composing !== undefined ? patch.composing : prev.composing;
+            if (
+              suffix === prev.suffix &&
+              focused === prev.focused &&
+              composing === prev.composing
+            ) {
+              return prev;
+            }
+            return { suffix, focused, composing };
+          },
+        },
+        props: {
+          decorations: (state) => {
+            const pluginState = InlineAutocompletePluginKey.getState(state);
+            if (
+              !pluginState ||
+              !pluginState.focused ||
+              pluginState.composing ||
+              !pluginState.suffix
+            ) {
+              return DecorationSet.empty;
+            }
+            const { selection } = state;
+            if (!selection.empty || !(selection instanceof TextSelection)) {
+              return DecorationSet.empty;
+            }
+            if (selection.$from.parent.type.spec.code === true) {
+              return DecorationSet.empty;
+            }
+            const suffix = pluginState.suffix;
+            return DecorationSet.create(state.doc, [
+              Decoration.widget(selection.head, () => createInlineAutocompleteGhostDom(suffix), {
+                side: 1,
+                key: `inline-autocomplete:${suffix}`,
+                ignoreSelection: true,
+              }),
+            ]);
+          },
+        },
+      }),
+    ];
+  },
+});
+
 type TiptapEditor = NonNullable<ReturnType<typeof useEditor>>;
 
 const SILENT_SELECTION_META = "composerSilentSelection";
@@ -954,6 +1058,7 @@ function createComposerExtensions(richText: boolean) {
     ComposerCitationExtension,
     ComposerContextReferenceExtension,
     ComposerChipSelectionExtension,
+    ComposerInlineAutocompleteExtension,
     ...(richText
       ? [
           ComposerMarkdownSourceExtension,
@@ -1058,8 +1163,11 @@ function ComposerPromptEditorTiptapInner(
     className,
     placeholderClassName,
     placeholderSuffix,
+    inlineAutocompleteSuffix,
     onChange,
     onVisibleSelectionChange,
+    onCompositionChange,
+    onFocusChange,
     onCommandKeyDown,
     onPageScrollKeyDown,
     onPageScrollKeyUp,
@@ -1086,6 +1194,8 @@ function ComposerPromptEditorTiptapInner(
   const readCallbacks = useStableCallback(() => ({
     onChange,
     onVisibleSelectionChange,
+    onCompositionChange,
+    onFocusChange,
     onCommandKeyDown,
     isPathQueryActive,
     importContextFragment,
@@ -1374,6 +1484,58 @@ function ComposerPromptEditorTiptapInner(
               return true;
             }
             return hasCommandForKeyDown(event);
+          },
+          focus: (view) => {
+            const pluginState = InlineAutocompletePluginKey.getState(view.state);
+            if (pluginState && !pluginState.focused) {
+              view.dispatch(
+                view.state.tr
+                  .setMeta(INLINE_AUTOCOMPLETE_META, { focused: true })
+                  .setMeta("addToHistory", false)
+                  .setMeta(SILENT_SELECTION_META, true),
+              );
+            }
+            readCallbacks().onFocusChange?.(true);
+            return false;
+          },
+          blur: (view) => {
+            const pluginState = InlineAutocompletePluginKey.getState(view.state);
+            if (pluginState?.focused) {
+              view.dispatch(
+                view.state.tr
+                  .setMeta(INLINE_AUTOCOMPLETE_META, { focused: false })
+                  .setMeta("addToHistory", false)
+                  .setMeta(SILENT_SELECTION_META, true),
+              );
+            }
+            readCallbacks().onFocusChange?.(false);
+            return false;
+          },
+          compositionstart: (view) => {
+            const pluginState = InlineAutocompletePluginKey.getState(view.state);
+            if (pluginState && (pluginState.suffix !== null || !pluginState.composing)) {
+              view.dispatch(
+                view.state.tr
+                  .setMeta(INLINE_AUTOCOMPLETE_META, { composing: true })
+                  .setMeta("addToHistory", false)
+                  .setMeta(SILENT_SELECTION_META, true),
+              );
+            }
+            readCallbacks().onCompositionChange?.(true);
+            return false;
+          },
+          compositionend: (view) => {
+            const pluginState = InlineAutocompletePluginKey.getState(view.state);
+            if (pluginState?.composing) {
+              view.dispatch(
+                view.state.tr
+                  .setMeta(INLINE_AUTOCOMPLETE_META, { composing: false })
+                  .setMeta("addToHistory", false)
+                  .setMeta(SILENT_SELECTION_META, true),
+              );
+            }
+            readCallbacks().onCompositionChange?.(false);
+            return false;
           },
         },
         handleKeyDown: (view, event) => {
@@ -1866,6 +2028,17 @@ function ComposerPromptEditorTiptapInner(
           plugins: editor.state.plugins,
         }),
       );
+      if (isFocused) {
+        editor.view.dispatch(
+          editor.state.tr
+            .setMeta(INLINE_AUTOCOMPLETE_META, {
+              focused: true,
+              composing: editor.view.composing,
+            })
+            .setMeta("addToHistory", false)
+            .setMeta(SILENT_SELECTION_META, true),
+        );
+      }
     } else if (previousSnapshot.value !== value) {
       saveCitationDraft(editor, previousSnapshot.value);
       editor.commands.setContent(
@@ -1922,6 +2095,34 @@ function ComposerPromptEditorTiptapInner(
   ]);
 
   // Reconcile loaded or switched provider skills and models without rebuilding citation node views.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs view-only inline autocomplete decoration state without mutating the document or undo stack
+  useLayoutEffect(() => {
+    if (!editor?.isInitialized || editor.isDestroyed) return;
+    const focused = editor.view.hasFocus();
+    const composing = editor.view.composing;
+    const normalizedSuffix =
+      !composing && inlineAutocompleteSuffix ? inlineAutocompleteSuffix : null;
+    const current = InlineAutocompletePluginKey.getState(editor.state);
+    if (
+      current &&
+      current.suffix === normalizedSuffix &&
+      current.focused === focused &&
+      current.composing === composing
+    ) {
+      return;
+    }
+    editor.view.dispatch(
+      editor.state.tr
+        .setMeta(INLINE_AUTOCOMPLETE_META, {
+          suffix: normalizedSuffix,
+          focused,
+          composing,
+        })
+        .setMeta("addToHistory", false)
+        .setMeta(SILENT_SELECTION_META, true),
+    );
+  }, [editor, inlineAutocompleteSuffix]);
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- replaces skill and model chip nodes in the Tiptap document when the provider skill or model list loads or changes
   useEffect(() => {
     if (!editor || literalText) return;
@@ -2078,6 +2279,7 @@ function ComposerPromptEditorTiptapInner(
           ? caretRect.top - edgeRect.top < threshold
           : edgeRect.bottom - caretRect.bottom < threshold;
       },
+      isInCodeBlock: () => (editor ? isInCodeBlock(editor.view) : false),
     }),
     [editor, focusAt, literalText, readSnapshot],
   );

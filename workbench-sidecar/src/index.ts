@@ -18,6 +18,7 @@ import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
 import { HindsightClient } from "./memory/hindsightClient.ts";
 import { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { MemoryService } from "./memory/service.ts";
+import { PromptHistoryService } from "./prompt-history/service.ts";
 import { GitHubRepositoryFetcher } from "./repos/github.ts";
 import { GitLabRepositoryProvider } from "./repos/gitlab.ts";
 import { RepositoryService } from "./repos/service.ts";
@@ -247,6 +248,9 @@ const fsPickerService = new FsPickerService({
   modelService,
   logger,
 });
+const promptHistoryService = new PromptHistoryService({
+  databasePath: config.t3DatabasePath,
+});
 
 const server = createServer({
   config,
@@ -278,6 +282,7 @@ const server = createServer({
   worktree: worktreeRemovalService,
   worktreeAddBranch: worktreeAddBranchService,
   fsPicker: fsPickerService,
+  promptHistory: promptHistoryService,
 });
 
 server.listen(config.port, config.host, () => {
@@ -296,6 +301,7 @@ const shutdown = (signal: NodeJS.Signals) => {
   jarvisService.dispose();
   dingtalkMentions.dispose();
   dingtalkDispatcher.dispose();
+  promptHistoryService.close();
   server.close(async () => {
     await Promise.all([
       dingtalkService.dispose(),

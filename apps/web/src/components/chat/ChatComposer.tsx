@@ -277,6 +277,8 @@ import { ComposerMemoryBar } from "../../custom/memory-assist/ComposerMemoryBar"
 import { ComposerMemoryTriggerButton } from "../../custom/memory-assist/ComposerMemoryTriggerButton";
 import { MemoryPickerDialog } from "../../custom/memory-assist/MemoryPickerDialog";
 import { MacFilePickerDialog } from "../../custom/mac-picker/MacFilePickerDialog";
+import { PromptAutocompletePopup } from "../../custom/prompt-autocomplete/PromptAutocompletePopup";
+import { usePromptAutocomplete } from "../../custom/prompt-autocomplete/usePromptAutocomplete";
 import { SkillDistillDialog } from "../../custom/skill-distill/SkillDistillDialog";
 import { SkillDistillTriggerButton } from "../../custom/skill-distill/SkillDistillTriggerButton";
 import { resolveSkillDistillTriggerState } from "../../custom/skill-distill/skillDistillPrompt";
@@ -1208,6 +1210,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
+  const promptAutocompleteListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-prompt-autocomplete`;
   const promptHistoryPositionRef = useRef<{
     targetKey: string;
     position: ComposerPromptHistoryPosition;
@@ -2760,6 +2763,79 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ? promptSuggestion
       : null;
 
+  const {
+    stashQueue,
+    isStashMenuOpen,
+    setIsStashMenuOpen,
+    stashPulseKey,
+    restoreStashEntryStable,
+    deleteStashEntryStable,
+    toggleStashMenuStable,
+  } = useComposerStash({
+    environmentId,
+    composerDraftTarget,
+    promptRef,
+    readAttachmentDraft: () => ({
+      images: composerImagesRef.current,
+      files: composerFilesRef.current,
+    }),
+    readTerminalContexts: () => composerTerminalContextsRef.current,
+    routeThreadRef,
+    projectSelectionRequired,
+    pendingUserInputs,
+    activePendingProgress,
+    prompt,
+    composerMenuOpen,
+    isComposerCollapsedMobile,
+    composerPreviewAnnotations,
+    composerReviewComments,
+    composerThreadContexts,
+    attachmentTargetKey,
+    isComposerDraftTargetOpen: (key) => composerDraftTargetKeyRef.current === key,
+    composerEditorRef,
+    isRevertingCheckpoint: () => isRevertingCheckpointRef.current,
+    pendingThreadImportsRef,
+    setComposerCursor,
+    setComposerTrigger,
+    importContextRecords,
+    expandMobileComposer: expandMobileComposerStable,
+    editingQueuedMessage:
+      activeEditingQueuedAttachments !== null && onMoveEditingQueuedMessageToStash
+        ? {
+            canMoveToStash: canMoveEditingQueuedMessageToStash === true,
+            onMovedToStash: onMoveEditingQueuedMessageToStash,
+          }
+        : null,
+  });
+
+  const composerEditorDisabled =
+    projectSelectionRequired ||
+    isChoiceOnlyPendingQuestion ||
+    activePendingIsResponding ||
+    speechInput.freezesEditor;
+  const promptAutocomplete = usePromptAutocomplete({
+    environmentId,
+    currentProjectId: activeProjectId,
+    isLocalWorkbenchEnv,
+    environmentUnavailable: environmentUnavailable !== null,
+    prompt,
+    cursor: composerCursor,
+    composerMenuOpen,
+    isStashMenuOpen,
+    isLiteralPendingAnswer,
+    hasPendingQuestion: activePendingProgress !== null,
+    editorDisabled: composerEditorDisabled,
+    composerEditorRef,
+    readComposerSnapshot,
+    applyPromptReplacement,
+  });
+  const onEditorPromptChangeStable = useStableCallback(
+    (...args: Parameters<typeof onPromptChange>) => {
+      onPromptChangeStable(...args);
+      promptAutocomplete.syncEditorCursorState();
+    },
+  );
+
   const onComposerCommandKey = (key: string, event: KeyboardEvent, isTaskItem?: boolean) => {
     if (key === "Escape" && composerSendHeld && !event.isComposing) {
       cancelHeldSend();
@@ -2807,53 +2883,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         submitComposer(event, mode, intent, { fromShortcut: true }),
       promptSuggestion: offeredPromptSuggestion,
       dismissPromptSuggestion,
+      promptAutocomplete: promptAutocomplete.keyActions,
     })(key, event, isTaskItem);
   };
-
-  const {
-    stashQueue,
-    isStashMenuOpen,
-    setIsStashMenuOpen,
-    stashPulseKey,
-    restoreStashEntryStable,
-    deleteStashEntryStable,
-    toggleStashMenuStable,
-  } = useComposerStash({
-    environmentId,
-    composerDraftTarget,
-    promptRef,
-    readAttachmentDraft: () => ({
-      images: composerImagesRef.current,
-      files: composerFilesRef.current,
-    }),
-    readTerminalContexts: () => composerTerminalContextsRef.current,
-    routeThreadRef,
-    projectSelectionRequired,
-    pendingUserInputs,
-    activePendingProgress,
-    prompt,
-    composerMenuOpen,
-    isComposerCollapsedMobile,
-    composerPreviewAnnotations,
-    composerReviewComments,
-    composerThreadContexts,
-    attachmentTargetKey,
-    isComposerDraftTargetOpen: (key) => composerDraftTargetKeyRef.current === key,
-    composerEditorRef,
-    isRevertingCheckpoint: () => isRevertingCheckpointRef.current,
-    pendingThreadImportsRef,
-    setComposerCursor,
-    setComposerTrigger,
-    importContextRecords,
-    expandMobileComposer: expandMobileComposerStable,
-    editingQueuedMessage:
-      activeEditingQueuedAttachments !== null && onMoveEditingQueuedMessageToStash
-        ? {
-            canMoveToStash: canMoveEditingQueuedMessageToStash === true,
-            onMovedToStash: onMoveEditingQueuedMessageToStash,
-          }
-        : null,
-  });
   const hasBlockingComposerTopDrawer = pendingUserInputs.length > 0;
   const composerControlsCollapsed = isComposerCollapsedMobile;
   // The collapsed mobile web composer keeps a second controls row inside the card.
@@ -4243,6 +4275,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   onSelect={onSelectComposerItemStable}
                 />
               </DeferredComposerCommandMenuLayer>
+              {promptAutocomplete.popupOpen && !composerSuggestionsVisible && !isStashMenuOpen ? (
+                <ComposerCommandMenuLayer anchor={composerMenuAnchor}>
+                  <PromptAutocompletePopup
+                    listId={promptAutocompleteListId}
+                    candidates={promptAutocomplete.candidates}
+                    activeIndex={promptAutocomplete.activeIndex}
+                    onHighlight={promptAutocomplete.highlightIndex}
+                    onAccept={promptAutocomplete.acceptCandidate}
+                  />
+                </ComposerCommandMenuLayer>
+              ) : null}
 
               {!isComposerCollapsedMobile &&
                 activeEditingQueuedAttachments !== null &&
@@ -4329,7 +4372,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     importContextFragment={importContextFragmentStable}
                     skills={selectedProviderSkills}
                     className={cn(showMobilePendingAnswerActions && "max-sm:pb-12")}
-                    onChange={onPromptChangeStable}
+                    inlineAutocompleteSuffix={promptAutocomplete.inlineAutocompleteSuffix}
+                    onChange={onEditorPromptChangeStable}
+                    onVisibleSelectionChange={promptAutocomplete.syncEditorCursorState}
+                    onCompositionChange={promptAutocomplete.onCompositionChange}
+                    onFocusChange={promptAutocomplete.onFocusChange}
                     onCommandKeyDown={onComposerCommandKeyStable}
                     onPageScrollKeyDown={onPageScrollKeyDown}
                     onPageScrollKeyUp={onPageScrollKeyUp}
@@ -4381,12 +4428,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         </button>
                       ) : undefined
                     }
-                    disabled={
-                      projectSelectionRequired ||
-                      isChoiceOnlyPendingQuestion ||
-                      activePendingIsResponding ||
-                      speechInput.freezesEditor
-                    }
+                    disabled={composerEditorDisabled}
                   />
                 </ComposerContextActionsContext>
                 {showMobilePendingAnswerActions ? (

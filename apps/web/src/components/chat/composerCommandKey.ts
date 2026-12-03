@@ -33,6 +33,7 @@ import {
   listOutdentForTab,
 } from "../../composer-list-continuation";
 import type { Dispatch, RefObject, SetStateAction } from "react";
+import type { PromptAutocompleteKeyActions } from "../../custom/prompt-autocomplete/usePromptAutocomplete";
 
 /**
  * The composer's key handling inside the editor: send shortcuts, the slash/mention menu,
@@ -102,6 +103,8 @@ export function composerCommandKeyHandler(input: {
   /** Predicted next prompt that Tab fills into an empty composer; Escape dismisses it. */
   readonly promptSuggestion: string | null;
   readonly dismissPromptSuggestion: () => void;
+  /** Historical prompt autocomplete actions (strictly lower priority than code blocks, command menus, and empty-composer suggestions). */
+  readonly promptAutocomplete?: PromptAutocompleteKeyActions | undefined;
 }) {
   const {
     keybindings,
@@ -144,6 +147,7 @@ export function composerCommandKeyHandler(input: {
     submitComposer,
     promptSuggestion,
     dismissPromptSuggestion,
+    promptAutocomplete,
   } = input;
 
   // The composer persists across threads. A recall from thread A must not
@@ -251,9 +255,15 @@ export function composerCommandKeyHandler(input: {
         dismissPromptSuggestion();
         return true;
       }
-      if (!menuIsActive) return false;
-      dismissComposerTrigger(trigger);
-      return true;
+      if (menuIsActive) {
+        dismissComposerTrigger(trigger);
+        return true;
+      }
+      if (promptRef.current.length > 0 && promptAutocomplete?.isActive()) {
+        promptAutocomplete.dismiss();
+        return true;
+      }
+      return false;
     }
     if (
       menuIsActive &&
@@ -289,6 +299,41 @@ export function composerCommandKeyHandler(input: {
     ) {
       // The typing guard must see this draft, so an approval that lands next is not answered with it.
       return applyPromptReplacement(0, 0, acceptedSuggestion);
+    }
+    const historicalAutocompleteActive =
+      !menuIsActive &&
+      promptRef.current.length > 0 &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.isComposing &&
+      event.keyCode !== 229 &&
+      !(composerEditorRef.current?.isInCodeBlock?.() ?? false) &&
+      (promptAutocomplete?.isActive() ?? false);
+    if (historicalAutocompleteActive && promptAutocomplete) {
+      if (key === "Tab") {
+        return promptAutocomplete.acceptActive();
+      }
+      if (key === "ArrowRight" && promptAutocomplete.hasGhostSuffix()) {
+        const selection = composerEditorRef.current?.readSelectionRange();
+        const snapshot = readComposerSnapshot();
+        if (!selection || selection.start === selection.end) {
+          const caret = selection ? selection.start : snapshot.value.length;
+          const nextNewline = snapshot.value.indexOf("\n", caret);
+          const restOfLine =
+            nextNewline === -1
+              ? snapshot.value.slice(caret)
+              : snapshot.value.slice(caret, nextNewline);
+          if (restOfLine.trim().length === 0) {
+            return promptAutocomplete.acceptActive();
+          }
+        }
+      }
+      if ((key === "ArrowDown" || key === "ArrowUp") && promptAutocomplete.candidateCount() >= 2) {
+        promptAutocomplete.cycle(key === "ArrowDown" ? "next" : "prev");
+        return true;
+      }
     }
     if ((key === "ArrowUp" || key === "ArrowDown") && submissionIntent === null) {
       return navigatePromptHistory(key === "ArrowUp" ? "backward" : "forward", event);

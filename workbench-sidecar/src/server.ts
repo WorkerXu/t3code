@@ -22,6 +22,7 @@ import { handleMemoryRoute } from "./memory/routes.ts";
 import type { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { handleProjectMemoryRoute } from "./memory/projectMemoryRoutes.ts";
 import type { MemoryService } from "./memory/service.ts";
+import type { PromptHistoryServiceLike } from "./prompt-history/types.ts";
 import { handleReposRoute } from "./repos/routes.ts";
 import type { RepositoryService } from "./repos/service.ts";
 import { extractGeminiText } from "./shared/geminiClient.ts";
@@ -51,6 +52,7 @@ export interface ServerDependencies {
   readonly worktree?: WorktreeRemovalService;
   readonly worktreeAddBranch?: WorktreeAddBranchService;
   readonly fsPicker?: FsPickerService;
+  readonly promptHistory?: PromptHistoryServiceLike;
   /** Shared with the installer so both see the same live Magpie state. */
   readonly resolveTargets?: (
     environmentId: string,
@@ -63,6 +65,7 @@ export interface ServerDependencies {
 
 const HEALTH_PATH = "/api/workbench/health";
 const THREAD_LAUNCHES_PATH = "/api/workbench/thread-launches";
+const PROMPT_HISTORY_INDEX_PATH = "/api/workbench/prompt-history/index";
 const SETTINGS_PATH = "/api/workbench/settings";
 const MODEL_SERVICE_PREFIX = "/api/workbench/model-service/";
 const JARVIS_PREFIX = "/api/workbench/jarvis/";
@@ -433,6 +436,27 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         200,
         await threadLaunchRelations.listForThread({ threadId, localEnvironmentId }),
       );
+      return;
+    }
+
+    if (pathname === PROMPT_HISTORY_INDEX_PATH) {
+      if (!dependencies.promptHistory) {
+        throw new SidecarError(
+          "service_unavailable",
+          "Prompt history module is not configured.",
+          503,
+        );
+      }
+      if (request.method !== "GET") {
+        throw new SidecarError("method_not_allowed", "Use GET for prompt history index.", 405);
+      }
+      await requireSessionScope("orchestration:read");
+      const environmentId = requireQueryString(url, "environmentId");
+      requireLocalEnvironment(environmentId, await localEnvironment.get());
+      sendJson(response, 200, {
+        ok: true,
+        data: await dependencies.promptHistory.getIndex(),
+      });
       return;
     }
 

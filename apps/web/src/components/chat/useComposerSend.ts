@@ -1,4 +1,5 @@
 import { useMemoryAssistStore } from "../../custom/memory-assist/memoryAssistStore";
+import { usePromptAutocompleteStore } from "../../custom/prompt-autocomplete/promptAutocompleteStore";
 import { expandWorkbenchMentionsForSend } from "../../custom/workbench-mentions/expandWorkbenchMentionsForSend";
 import { useWorkbenchMentionStore } from "../../custom/workbench-mentions/workbenchMentionStore";
 import * as Equal from "effect/Equal";
@@ -1091,6 +1092,11 @@ export function useComposerSend(input: ComposerSendInput) {
         }),
         interactionMode: followUp.interactionMode,
       });
+      if (followUpSent) {
+        usePromptAutocompleteStore
+          .getState()
+          .recordSentPrompt(followUpPromptSnapshot, activeProject?.id ?? null);
+      }
       if (!followUpSent) {
         restorePlanFollowUpComposer({
           snapshot: {
@@ -1652,6 +1658,7 @@ export function useComposerSend(input: ComposerSendInput) {
       draftTarget: composerDraftTarget,
     });
     if (multipleModelSelections !== null) {
+      usePromptAutocompleteStore.getState().recordSentPrompt(promptAtSend, activeProject.id);
       await sendToMultipleModels({
         threadId: threadIdForSend,
         project: activeProject,
@@ -1724,6 +1731,7 @@ export function useComposerSend(input: ComposerSendInput) {
       useWorkbenchMentionStore.getState().clearMentions(workbenchDraftKey);
     }
     useMemoryAssistStore.getState().clearDraft(workbenchDraftKey);
+    usePromptAutocompleteStore.getState().recordSentPrompt(promptAtSend, activeProject.id);
     // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
     if (currentRouteThreadKeyRef.current === routeThreadKey) {
       promptRef.current = "";

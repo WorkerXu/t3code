@@ -119,3 +119,186 @@ describe("Shift+Tab plan mode toggle", () => {
     expect(toggleInteractionMode).not.toHaveBeenCalled();
   });
 });
+
+describe("historical prompt autocomplete key priority", () => {
+  function setupWithAutocomplete(options: {
+    prompt: string;
+    menuActive?: boolean;
+    promptSuggestion?: string | null;
+    inCodeBlock?: boolean;
+    hasGhostSuffix?: boolean;
+    candidateCount?: number;
+    autocompleteActive?: boolean;
+  }) {
+    const applyPromptReplacement = vi.fn(() => true);
+    const submitComposer = vi.fn();
+    const onSelectComposerItem = vi.fn();
+    const dismissComposerTrigger = vi.fn();
+    const dismissPromptSuggestion = vi.fn();
+    const acceptActive = vi.fn(() => true);
+    const cycle = vi.fn();
+    const dismiss = vi.fn();
+
+    const trigger = options.menuActive
+      ? { kind: "slash-command" as const, query: "mo", rangeStart: 0, rangeEnd: 3 }
+      : null;
+
+    const input: Parameters<typeof composerCommandKeyHandler>[0] = {
+      keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
+      getShortcutContext: () => ({
+        terminalFocus: false,
+        terminalOpen: false,
+        previewFocus: false,
+        previewOpen: false,
+        isWeb: true,
+        isDesktop: false,
+      }),
+      sendShortcut: "enter",
+      composerRichTextEnabled: true,
+      routeKind: "draft",
+      phase: "ready",
+      canSteer: true,
+      followUpBehavior: "queue",
+      isSoftwareKeyboardOpen: false,
+      planModeUiEnabled: false,
+      isLiteralPendingAnswer: false,
+      pendingUserInputs: [],
+      promptHistoryEntries: [],
+      promptHistoryPositionRef: { current: null },
+      composerDraftTarget: DraftId.make("draft"),
+      promptRef: { current: options.prompt },
+      composerImagesRef: { current: [] },
+      composerFilesRef: { current: [] },
+      composerTerminalContextsRef: { current: [] },
+      composerPreviewAnnotations: [],
+      composerReviewComments: [],
+      composerEditorRef: {
+        current: {
+          focus: vi.fn(),
+          focusAt: vi.fn(),
+          focusAtEnd: vi.fn(),
+          pasteAtCodeBlockEnd: () => false,
+          readSelectionRange: () => ({
+            start: options.prompt.length,
+            end: options.prompt.length,
+          }),
+          captureAttachmentInsertion: () => undefined,
+          requestCitationComment: vi.fn(),
+          readSnapshot: () => ({
+            value: options.prompt,
+            cursor: options.prompt.length,
+            expandedCursor: options.prompt.length,
+            contextIds: [],
+          }),
+          isCaretOnVisualEdge: () => false,
+          isInCodeBlock: () => options.inCodeBlock ?? false,
+        },
+      },
+      composerMenuItemsRef: {
+        current: options.menuActive
+          ? [
+              {
+                id: "slash:model",
+                type: "slash-command",
+                command: "model",
+                label: "/model",
+                description: "Switch model",
+              },
+            ]
+          : [],
+      },
+      activeComposerMenuItemRef: { current: null },
+      setComposerDraftPrompt: vi.fn(),
+      setComposerDraftThreadContexts: vi.fn(),
+      setComposerDraftEnvironmentContexts: vi.fn(),
+      setComposerCursor: vi.fn(),
+      setComposerTrigger: vi.fn(),
+      setComposerHighlightedItemId: vi.fn(),
+      dismissComposerTrigger,
+      toggleInteractionMode: vi.fn(),
+      nudgeComposerMenuHighlight: vi.fn(),
+      onSelectComposerItem,
+      resolveActiveComposerTrigger: () => ({ trigger }),
+      readComposerSnapshot: () => ({ value: options.prompt }),
+      applyPromptReplacement,
+      submitComposer,
+      promptSuggestion: options.promptSuggestion ?? null,
+      dismissPromptSuggestion,
+      promptAutocomplete: {
+        isActive: () => options.autocompleteActive ?? true,
+        hasGhostSuffix: () => options.hasGhostSuffix ?? true,
+        candidateCount: () => options.candidateCount ?? 2,
+        acceptActive,
+        cycle,
+        dismiss,
+      },
+    };
+
+    return {
+      onKey: composerCommandKeyHandler(input),
+      applyPromptReplacement,
+      submitComposer,
+      onSelectComposerItem,
+      dismissComposerTrigger,
+      dismissPromptSuggestion,
+      acceptActive,
+      cycle,
+      dismiss,
+    };
+  }
+
+  it("handles Tab, ArrowRight, ArrowDown/Up, Escape and never hijacks Enter", () => {
+    const ctx = setupWithAutocomplete({ prompt: "实现时", candidateCount: 3 });
+
+    expect(ctx.onKey("Tab", keyEvent("Tab", false))).toBe(true);
+    expect(ctx.acceptActive).toHaveBeenCalledTimes(1);
+
+    expect(ctx.onKey("ArrowRight", keyEvent("ArrowRight", false))).toBe(true);
+    expect(ctx.acceptActive).toHaveBeenCalledTimes(2);
+
+    expect(ctx.onKey("ArrowDown", keyEvent("ArrowDown", false))).toBe(true);
+    expect(ctx.cycle).toHaveBeenLastCalledWith("next");
+
+    expect(ctx.onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(true);
+    expect(ctx.cycle).toHaveBeenLastCalledWith("prev");
+
+    expect(ctx.onKey("Escape", keyEvent("Escape", false))).toBe(true);
+    expect(ctx.dismiss).toHaveBeenCalledTimes(1);
+
+    // Enter must submit normally, never accept autocomplete
+    expect(ctx.onKey("Enter", keyEvent("Enter", false))).toBe(true);
+    expect(ctx.submitComposer).toHaveBeenCalledTimes(1);
+    expect(ctx.acceptActive).toHaveBeenCalledTimes(2);
+  });
+
+  it("yields to command menu, empty-composer promptSuggestion, code blocks, and IME composition", () => {
+    const withMenu = setupWithAutocomplete({ prompt: "/mo", menuActive: true });
+    expect(withMenu.onKey("Tab", keyEvent("Tab", false))).toBe(true);
+    expect(withMenu.onSelectComposerItem).toHaveBeenCalledTimes(1);
+    expect(withMenu.acceptActive).not.toHaveBeenCalled();
+
+    const withSuggestion = setupWithAutocomplete({
+      prompt: "",
+      promptSuggestion: "Next suggested prompt",
+    });
+    expect(withSuggestion.onKey("Tab", keyEvent("Tab", false))).toBe(true);
+    expect(withSuggestion.applyPromptReplacement).toHaveBeenCalledWith(
+      0,
+      0,
+      "Next suggested prompt",
+    );
+    expect(withSuggestion.acceptActive).not.toHaveBeenCalled();
+
+    const inCode = setupWithAutocomplete({ prompt: "const a = 1", inCodeBlock: true });
+    expect(inCode.onKey("Tab", keyEvent("Tab", false))).toBe(false);
+    expect(inCode.acceptActive).not.toHaveBeenCalled();
+
+    const composing = setupWithAutocomplete({ prompt: "实现时" });
+    const imeTab = {
+      ...keyEvent("Tab", false),
+      isComposing: true,
+    } as KeyboardEvent;
+    expect(composing.onKey("Tab", imeTab)).toBe(false);
+    expect(composing.acceptActive).not.toHaveBeenCalled();
+  });
+});
