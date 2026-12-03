@@ -23,6 +23,7 @@ import {
   extendReplacementRangeForTrailingSpace,
   formatAssistantCitationForComposer,
   isPathSuggestionCurrent,
+  parseStandaloneComposerSlashCommand,
   replaceTextRange,
 } from "./composer-logic";
 import { slashCommandItemsForPromptPosition } from "./components/chat/composerSlashCommandSearch";
@@ -613,15 +614,29 @@ describe("extendReplacementRangeForTrailingSpace", () => {
 
 describe("side chat slash commands", () => {
   it("are not offered after the start of a message", () => {
-    const items = (["side", "btw", "clear", "model"] as const).map((command) => ({
-      id: `slash:${command}`,
-      type: "slash-command" as const,
-      command,
-      label: `/${command}`,
-      description: "",
-    }));
+    const items = (["side", "btw", "clear", "model", "plan", "default"] as const).map(
+      (command) => ({
+        id: `slash:${command}`,
+        type: "slash-command" as const,
+        command,
+        label: `/${command}`,
+        description: "",
+      }),
+    );
     expect(slashCommandItemsForPromptPosition(items, false).map((item) => item.id)).toEqual([
       "slash:model",
+      "slash:plan",
+      "slash:default",
     ]);
+  });
+});
+
+describe("parseStandaloneComposerSlashCommand", () => {
+  it("recognizes standalone /plan and /default commands only", () => {
+    expect(parseStandaloneComposerSlashCommand("/plan")).toBe("plan");
+    expect(parseStandaloneComposerSlashCommand("  /PLAN  ")).toBe("plan");
+    expect(parseStandaloneComposerSlashCommand("/default")).toBe("default");
+    expect(parseStandaloneComposerSlashCommand("/plan fix it")).toBeNull();
+    expect(parseStandaloneComposerSlashCommand("/model")).toBeNull();
   });
 });

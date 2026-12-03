@@ -19,6 +19,23 @@ export interface WorkbenchSettingsData {
   readonly dingtalkDwsExecutable: string | null;
   readonly dingtalkHome: string | null;
   readonly dingtalkCodexHome: string | null;
+  readonly gitlabBaseUrl?: string;
+  readonly gitlabSshHost?: string;
+}
+
+export interface GeminiKeySummaryData {
+  readonly id: string;
+  readonly label: string;
+  readonly masked: string;
+  readonly isPrimary: boolean;
+  readonly cooldownUntil: number | null;
+  readonly lastErrorCode: string | null;
+  readonly lastTest: {
+    readonly ok: boolean;
+    readonly latencyMs: number;
+    readonly errorCode: string | null;
+    readonly testedAt: string;
+  } | null;
 }
 
 export interface ModelServiceStatusData {
@@ -29,17 +46,17 @@ export interface ModelServiceStatusData {
     readonly configured: boolean;
     readonly masked: string | null;
   };
+  readonly keys: readonly GeminiKeySummaryData[];
 }
 
-export interface ModelTestResultData {
-  readonly ok: boolean;
-  readonly latencyMs: number;
-  readonly errorCode: string | null;
-}
-
-export interface ModelTestJobData {
-  readonly state: "idle" | "running" | "done";
-  readonly result?: ModelTestResultData;
+export interface GeminiKeyTestResponseData {
+  readonly keyId: string;
+  readonly result: {
+    readonly ok: boolean;
+    readonly latencyMs: number;
+    readonly errorCode: string | null;
+  };
+  readonly status: ModelServiceStatusData;
 }
 
 export class WorkbenchApiError extends Error {
@@ -73,8 +90,16 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
       return "无法连接本机工作台服务，请确认 Sidecar 正在运行。";
     case "not_local_environment":
       return "此配置仅在运行工作台 Sidecar 的本机环境可用。";
+    case "duplicate_key":
+      return "该密钥已存在";
+    case "key_not_found":
+      return "密钥不存在";
+    case "too_many_keys":
+      return "最多配置 20 条密钥";
+    case "invalid_label":
+      return "备注最多 32 个字符";
     case "invalid_secret":
-      return "密钥格式无效：长度需在 8～512 位之间且不能包含空白字符。";
+      return "密钥格式无效";
     case "invalid_model":
       return "Gemini 模型名称格式无效。";
     case "invalid_setting":
@@ -179,49 +204,66 @@ export async function fetchModelServiceStatus(
   });
 }
 
-export async function saveGeminiApiKey(
+export async function addGeminiApiKey(
   environmentId: string,
   key: string,
+  label?: string,
   signal?: AbortSignal,
 ): Promise<ModelServiceStatusData> {
-  return requestJson<ModelServiceStatusData>("/model-service/key", {
+  return requestJson<ModelServiceStatusData>("/model-service/keys", {
     method: "POST",
-    body: JSON.stringify({ environmentId, key }),
+    body: JSON.stringify({
+      environmentId,
+      key,
+      ...(label !== undefined ? { label } : {}),
+    }),
     ...(signal ? { signal } : {}),
   });
 }
 
-export async function clearGeminiApiKey(
+export async function deleteGeminiApiKey(
   environmentId: string,
+  keyId: string,
   signal?: AbortSignal,
 ): Promise<ModelServiceStatusData> {
   const params = new URLSearchParams({ environmentId });
-  return requestJson<ModelServiceStatusData>(`/model-service/key?${params.toString()}`, {
-    method: "DELETE",
-    ...(signal ? { signal } : {}),
-  });
+  return requestJson<ModelServiceStatusData>(
+    `/model-service/keys/${encodeURIComponent(keyId)}?${params.toString()}`,
+    {
+      method: "DELETE",
+      ...(signal ? { signal } : {}),
+    },
+  );
 }
 
-export async function startModelServiceTest(
+export async function promoteGeminiApiKey(
   environmentId: string,
+  keyId: string,
   signal?: AbortSignal,
-): Promise<ModelTestJobData> {
-  return requestJson<ModelTestJobData>("/model-service/test/start", {
-    method: "POST",
-    body: JSON.stringify({ environmentId }),
-    ...(signal ? { signal } : {}),
-  });
+): Promise<ModelServiceStatusData> {
+  return requestJson<ModelServiceStatusData>(
+    `/model-service/keys/${encodeURIComponent(keyId)}/promote`,
+    {
+      method: "POST",
+      body: JSON.stringify({ environmentId }),
+      ...(signal ? { signal } : {}),
+    },
+  );
 }
 
-export async function fetchModelServiceTestStatus(
+export async function testGeminiApiKey(
   environmentId: string,
+  keyId: string,
   signal?: AbortSignal,
-): Promise<ModelTestJobData> {
-  const params = new URLSearchParams({ environmentId });
-  return requestJson<ModelTestJobData>(`/model-service/test/status?${params.toString()}`, {
-    method: "GET",
-    ...(signal ? { signal } : {}),
-  });
+): Promise<GeminiKeyTestResponseData> {
+  return requestJson<GeminiKeyTestResponseData>(
+    `/model-service/keys/${encodeURIComponent(keyId)}/test`,
+    {
+      method: "POST",
+      body: JSON.stringify({ environmentId }),
+      ...(signal ? { signal } : {}),
+    },
+  );
 }
 
 export interface JarvisStatusData {
@@ -753,6 +795,55 @@ export async function markDingTalkViewed(
   });
 }
 
+export interface DingTalkMarkReadResultData {
+  readonly ok: boolean;
+  readonly conversationId: string;
+  readonly messageId: string | null;
+  readonly mode: "mark-read" | "clear-red-point";
+  readonly deduplicated: boolean;
+  readonly unreadCount: number;
+  readonly viewedAt: number;
+  readonly errorCode: string | null;
+}
+
+export async function markDingTalkRead(
+  environmentId: string,
+  input: {
+    readonly conversationId: string;
+    readonly messageId?: string | null;
+    readonly lastMessageAt?: number | null;
+    readonly force?: boolean;
+  },
+): Promise<DingTalkMarkReadResultData> {
+  return requestJson<DingTalkMarkReadResultData>("/dingtalk/mark-read", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      conversationId: input.conversationId,
+      ...(input.messageId ? { messageId: input.messageId } : {}),
+      ...(input.lastMessageAt !== undefined && input.lastMessageAt !== null
+        ? { lastMessageAt: input.lastMessageAt }
+        : {}),
+      ...(input.force === true ? { force: true } : {}),
+    }),
+  });
+}
+
+export interface DingTalkMarkAllReadResultData {
+  readonly ok: boolean;
+  readonly clearedCount: number;
+  readonly errorCode: string | null;
+}
+
+export async function markAllDingTalkRead(
+  environmentId: string,
+): Promise<DingTalkMarkAllReadResultData> {
+  return requestJson<DingTalkMarkAllReadResultData>("/dingtalk/mark-all-read", {
+    method: "POST",
+    body: JSON.stringify({ environmentId }),
+  });
+}
+
 export interface DingTalkMemberData {
   readonly openDingTalkId: string;
   readonly name: string;
@@ -969,122 +1060,228 @@ export async function expandWorkbenchMentions(
   });
 }
 
-export type MagpieMemoryKind =
-  | "profile"
-  | "preference"
-  | "rule"
-  | "fact"
-  | "reference"
-  | "procedure"
-  | "episode";
+export type HindsightFactType = "world" | "experience" | "observation";
+export type HindsightBudget = "low" | "mid" | "high";
+export type HindsightTagsMatch = "any" | "all" | "any_strict" | "all_strict" | "exact";
 
-export type MagpieMemoryStatus = "active" | "candidate" | "archived" | "superseded";
-export type MagpieMemoryOrigin = "user" | "agent" | "inferred";
-
-export interface MagpieMemoryProjectData {
-  readonly key: string;
-  readonly name: string;
-  readonly roots: readonly string[];
+export interface HindsightBankInfoData {
+  readonly bankId: string;
+  readonly name: string | null;
+  readonly factCount: number;
+  readonly lastWriteAt: string | null;
+  readonly updatedAt: string | null;
 }
 
-export interface MagpieMemoryItemData {
+export interface HindsightBanksResponseData {
+  readonly banks: readonly HindsightBankInfoData[];
+  readonly suggestedBankId: string | null;
+}
+
+export interface HindsightBankConfigResponseData {
+  readonly bankId: string;
+  readonly recallPreferObservations: boolean;
+}
+
+export interface HindsightTemporalWindowData {
+  readonly start: string;
+  readonly end: string;
+}
+
+export interface HindsightRecallItemData {
   readonly id: string;
+  readonly bankId: string;
+  readonly type: string;
   readonly text: string;
-  readonly kind: MagpieMemoryKind;
-  readonly scope: string;
-  readonly scopeLabel: string;
+  readonly context: string | null;
+  readonly entities: readonly string[];
   readonly tags: readonly string[];
-  readonly why: string;
-  readonly origin: MagpieMemoryOrigin;
-  readonly status: MagpieMemoryStatus;
-  readonly pinned: boolean;
-  readonly created: string;
-  readonly updated: string;
-  readonly edited: string;
+  readonly occurredStart: string | null;
+  readonly occurredEnd: string | null;
+  readonly mentionedAt: string | null;
+  readonly documentId: string | null;
+  readonly chunkId: string | null;
+  readonly chunkText: string | null;
 }
 
-export interface MemoryRecallCandidateData {
-  readonly memory: MagpieMemoryItemData;
-  readonly matchKind: "keyword" | "semantic";
-  readonly matchedClauses: readonly string[];
-  readonly matchedTerms: readonly string[];
-  readonly scopeTier: "project" | "global" | "other";
-  readonly tentative: boolean;
+export interface HindsightRecallResponseData {
+  readonly bankId: string;
+  readonly query: string;
+  readonly results: readonly HindsightRecallItemData[];
+  readonly entitiesCount: number;
+  readonly chunksCount: number;
 }
 
-export interface MemoryListResponseData {
-  readonly memories: readonly MagpieMemoryItemData[];
-  readonly projects: readonly MagpieMemoryProjectData[];
-  readonly currentProjectKey: string | null;
-  readonly semanticEnabled: boolean;
+export interface HindsightReflectBasedOnMemoryData {
+  readonly id: string;
+  readonly bankId: string;
+  readonly type: string;
+  readonly text: string;
+  readonly context: string | null;
+  readonly tags: readonly string[];
+  readonly occurredStart: string | null;
+  readonly occurredEnd: string | null;
+  readonly mentionedAt: string | null;
 }
 
-export interface MemoryRecallResponseData {
-  readonly candidates: readonly MemoryRecallCandidateData[];
-  readonly currentProjectKey: string | null;
-  readonly semanticUsed: boolean;
+export interface HindsightReflectBasedOnMentalModelData {
+  readonly id: string;
+  readonly bankId: string;
+  readonly text: string;
+  readonly context: string | null;
 }
+
+export interface HindsightReflectBasedOnDirectiveData {
+  readonly id: string;
+  readonly bankId: string;
+  readonly name: string;
+  readonly content: string;
+}
+
+export interface HindsightReflectToolCallData {
+  readonly tool: string;
+  readonly input: unknown;
+  readonly output?: unknown;
+  readonly durationMs: number;
+  readonly iteration: number;
+}
+
+export interface HindsightReflectUsageData {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+}
+
+export interface HindsightReflectResponseData {
+  readonly reflectId: string;
+  readonly bankId: string;
+  readonly query: string;
+  readonly usedPluginPrompt: boolean;
+  readonly budget: HindsightBudget;
+  readonly text: string;
+  readonly basedOn: {
+    readonly memories: readonly HindsightReflectBasedOnMemoryData[];
+    readonly mentalModels: readonly HindsightReflectBasedOnMentalModelData[];
+    readonly directives: readonly HindsightReflectBasedOnDirectiveData[];
+  };
+  readonly toolCalls: readonly HindsightReflectToolCallData[];
+  readonly usage: HindsightReflectUsageData | null;
+}
+
+export type HindsightSelectedItemRefData =
+  | { readonly kind: "memory"; readonly bankId: string; readonly id: string }
+  | { readonly kind: "reflect"; readonly bankId: string; readonly reflectId: string }
+  | { readonly kind: "mental_model"; readonly bankId: string; readonly id: string }
+  | { readonly kind: "directive"; readonly bankId: string; readonly id: string };
 
 export interface MemoryOptimizeResponseData {
   readonly optimizedPrompt: string;
   readonly notes: string | null;
 }
 
-export interface MemoryDraftTurnInput {
-  readonly role: "user" | "assistant";
-  readonly text: string;
-}
-
-export interface MemoryDraftResponseData {
-  readonly text: string;
-  readonly kind: MagpieMemoryKind;
-  readonly scope: string;
-  readonly why: string;
-  readonly fallback: boolean;
-  readonly error: string | null;
-  readonly similarMemories: readonly MagpieMemoryItemData[];
-}
-
-export interface MemorySaveResponseData {
-  readonly memory: MagpieMemoryItemData;
-  readonly updated: boolean;
-}
-
-export async function fetchMemoryList(
+export async function fetchMemoryBanks(
   environmentId: string,
-  options: {
-    readonly projectCwd?: string | null;
-    readonly includeAllStatuses?: boolean;
-    readonly refresh?: boolean;
-  } = {},
+  options: { readonly projectCwd?: string | null } = {},
   signal?: AbortSignal,
-): Promise<MemoryListResponseData> {
+): Promise<HindsightBanksResponseData> {
   const params = new URLSearchParams({ environmentId });
   if (options.projectCwd) params.set("projectCwd", options.projectCwd);
-  if (options.includeAllStatuses) params.set("all", "1");
-  if (options.refresh) params.set("refresh", "1");
-  return requestJson(`/memory/list?${params.toString()}`, {
+  return requestJson(`/memory/banks?${params.toString()}`, {
     method: "GET",
     ...(signal ? { signal } : {}),
   });
 }
 
-export async function recallMemories(
+export async function fetchMemoryBankConfig(
+  environmentId: string,
+  bankId: string,
+  signal?: AbortSignal,
+): Promise<HindsightBankConfigResponseData> {
+  const params = new URLSearchParams({ environmentId, bankId });
+  return requestJson(`/memory/bank-config?${params.toString()}`, {
+    method: "GET",
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function recallHindsightMemories(
   environmentId: string,
   input: {
+    readonly bankId: string;
     readonly query: string;
-    readonly projectCwd?: string | null;
-    readonly limit?: number;
+    readonly types?: readonly HindsightFactType[];
+    readonly budget?: HindsightBudget;
+    readonly maxTokens?: number;
+    readonly queryTimestamp?: string | null;
+    readonly includeChunks?: boolean;
+    readonly includeEntities?: boolean;
+    readonly preferObservations?: boolean | null;
+    readonly tags?: readonly string[];
+    readonly tagsMatch?: HindsightTagsMatch;
+    readonly temporalWindow?: HindsightTemporalWindowData | null;
   },
   signal?: AbortSignal,
-): Promise<MemoryRecallResponseData> {
+): Promise<HindsightRecallResponseData> {
   return requestJson("/memory/recall", {
     method: "POST",
     body: JSON.stringify({
       environmentId,
+      bankId: input.bankId,
       query: input.query,
-      ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
-      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      ...(input.types ? { types: [...input.types] } : {}),
+      ...(input.budget ? { budget: input.budget } : {}),
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      ...(input.queryTimestamp ? { queryTimestamp: input.queryTimestamp } : {}),
+      ...(input.includeChunks !== undefined ? { includeChunks: input.includeChunks } : {}),
+      ...(input.includeEntities !== undefined ? { includeEntities: input.includeEntities } : {}),
+      ...(typeof input.preferObservations === "boolean"
+        ? { preferObservations: input.preferObservations }
+        : {}),
+      ...(input.tags && input.tags.length > 0
+        ? { tags: [...input.tags], tagsMatch: input.tagsMatch ?? "any" }
+        : {}),
+      ...(input.temporalWindow ? { temporalWindow: input.temporalWindow } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function reflectHindsightMemories(
+  environmentId: string,
+  input: {
+    readonly bankId: string;
+    readonly query: string;
+    readonly usePluginPrompt?: boolean;
+    readonly budget?: HindsightBudget;
+    readonly maxTokens?: number;
+    readonly factTypes?: readonly HindsightFactType[];
+    readonly includeFacts?: boolean;
+    readonly includeToolCalls?: boolean;
+    readonly tags?: readonly string[];
+    readonly tagsMatch?: HindsightTagsMatch;
+    readonly excludeMentalModels?: boolean;
+    readonly excludeMentalModelIds?: readonly string[];
+  },
+  signal?: AbortSignal,
+): Promise<HindsightReflectResponseData> {
+  return requestJson("/memory/reflect", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      bankId: input.bankId,
+      query: input.query,
+      ...(input.usePluginPrompt !== undefined ? { usePluginPrompt: input.usePluginPrompt } : {}),
+      ...(input.budget ? { budget: input.budget } : {}),
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      ...(input.factTypes && input.factTypes.length > 0 ? { factTypes: [...input.factTypes] } : {}),
+      ...(input.includeFacts !== undefined ? { includeFacts: input.includeFacts } : {}),
+      ...(input.includeToolCalls !== undefined ? { includeToolCalls: input.includeToolCalls } : {}),
+      ...(input.tags && input.tags.length > 0
+        ? { tags: [...input.tags], tagsMatch: input.tagsMatch ?? "any" }
+        : {}),
+      ...(input.excludeMentalModels ? { excludeMentalModels: true } : {}),
+      ...(input.excludeMentalModelIds && input.excludeMentalModelIds.length > 0
+        ? { excludeMentalModelIds: [...input.excludeMentalModelIds] }
+        : {}),
     }),
     ...(signal ? { signal } : {}),
   });
@@ -1094,8 +1291,7 @@ export async function optimizePromptWithMemories(
   environmentId: string,
   input: {
     readonly prompt: string;
-    readonly memoryIds: readonly string[];
-    readonly projectCwd?: string | null;
+    readonly items: readonly HindsightSelectedItemRefData[];
   },
   signal?: AbortSignal,
 ): Promise<MemoryOptimizeResponseData> {
@@ -1104,57 +1300,8 @@ export async function optimizePromptWithMemories(
     body: JSON.stringify({
       environmentId,
       prompt: input.prompt,
-      memoryIds: [...input.memoryIds],
-      ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
+      items: [...input.items],
     }),
     ...(signal ? { signal } : {}),
-  });
-}
-
-export async function draftMemoryFromConversation(
-  environmentId: string,
-  input: {
-    readonly targetText: string;
-    readonly turns: readonly MemoryDraftTurnInput[];
-    readonly mode?: "conversation" | "single";
-    readonly projectCwd?: string | null;
-  },
-  signal?: AbortSignal,
-): Promise<MemoryDraftResponseData> {
-  return requestJson("/memory/draft", {
-    method: "POST",
-    body: JSON.stringify({
-      environmentId,
-      targetText: input.targetText,
-      turns: input.turns,
-      ...(input.mode ? { mode: input.mode } : {}),
-      ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
-    }),
-    ...(signal ? { signal } : {}),
-  });
-}
-
-export async function saveMemoryToMagpie(
-  environmentId: string,
-  input: {
-    readonly id?: string | null;
-    readonly text: string;
-    readonly kind: MagpieMemoryKind;
-    readonly scope: string;
-    readonly why?: string;
-    readonly tags?: readonly string[];
-  },
-): Promise<MemorySaveResponseData> {
-  return requestJson("/memory/save", {
-    method: "POST",
-    body: JSON.stringify({
-      environmentId,
-      ...(input.id ? { id: input.id } : {}),
-      text: input.text,
-      kind: input.kind,
-      scope: input.scope,
-      why: input.why ?? "",
-      tags: input.tags ?? [],
-    }),
   });
 }

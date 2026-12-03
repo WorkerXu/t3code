@@ -28,7 +28,12 @@ import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
 } from "./runtime.ts";
-import { createProject, deleteProject, updateProject } from "../operations/commands.ts";
+import {
+  type CreateProjectInput,
+  createProject,
+  deleteProject,
+  updateProject,
+} from "../operations/commands.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createFileMetadataAtoms } from "./fileMetadata.ts";
 import { resolveWorkspaceFilePath } from "@t3tools/shared/path";
@@ -90,6 +95,10 @@ export function createProjectEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | SecureRandom.SecureRandom | R, E>,
   options: {
     readonly projectAtom: (ref: ScopedProjectRef) => Atom.Atom<EnvironmentProject | null>;
+    readonly onProjectCreated?: (input: {
+      readonly environmentId: EnvironmentId;
+      readonly workspaceRoot: string;
+    }) => void;
   },
 ) {
   const fileMetadata = createFileMetadataAtoms(runtime);
@@ -175,7 +184,17 @@ export function createProjectEnvironmentAtoms<R, E>(
       optimisticFileFamily(optimisticProjectFileKey(target)),
     create: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:project:create",
-      execute: createProject,
+      execute: (input: CreateProjectInput, _registry, environmentId) =>
+        createProject(input).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              options.onProjectCreated?.({
+                environmentId,
+                workspaceRoot: input.workspaceRoot,
+              });
+            }),
+          ),
+        ),
       scheduler: projectScheduler,
       concurrency: projectConcurrency,
     }),
@@ -224,12 +243,52 @@ export function createProjectEnvironmentAtoms<R, E>(
       tag: WS_METHODS.projectsCreateNew,
       scheduler: projectScheduler,
       concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+      onSuccess: ({ environmentId }, _registry, result) =>
+        Effect.sync(() => {
+          options.onProjectCreated?.({
+            environmentId,
+            workspaceRoot: result.workspaceRoot,
+          });
+        }),
     }),
     createFromThread: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:projects:create-from-thread",
       tag: WS_METHODS.projectsCreateFromThread,
       scheduler: projectScheduler,
       concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+      onSuccess: ({ environmentId }, registry, result) => {
+        const notify = options.onProjectCreated;
+        if (!notify) return Effect.void;
+        const existing = registry.get(
+          options.projectAtom({ environmentId, projectId: result.projectId }),
+        );
+        if (existing) {
+          return Effect.sync(() => {
+            if (!existing.isScratch) {
+              notify({ environmentId, workspaceRoot: existing.workspaceRoot });
+            }
+          });
+        }
+        return Effect.forkDetach(
+          AtomRegistry.toStream(
+            registry,
+            options.projectAtom({ environmentId, projectId: result.projectId }),
+          ).pipe(
+            Stream.filter(Predicate.isNotNull),
+            Stream.runHead,
+            Effect.timeoutOption("5 seconds"),
+            Effect.map(Option.flatten),
+            Effect.tap((maybeProject) =>
+              Effect.sync(() => {
+                if (Option.isSome(maybeProject) && !maybeProject.value.isScratch) {
+                  notify({ environmentId, workspaceRoot: maybeProject.value.workspaceRoot });
+                }
+              }),
+            ),
+            Effect.asVoid,
+          ),
+        ).pipe(Effect.asVoid);
+      },
     }),
     writeFile: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:projects:write-file",

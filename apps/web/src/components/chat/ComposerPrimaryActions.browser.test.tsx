@@ -2,6 +2,7 @@ import "~/index.css";
 
 import type { ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 
 vi.mock("~/hooks/useSettings", () => ({
@@ -193,4 +194,24 @@ it("swaps the collapsed composer's send button for Stop while a turn can be stop
     .toBeDisabled();
   await screen.rerender(collapsed({ canInterrupt: false }));
   await expect.element(screen.getByRole("button", { name: "Send message" })).toBeVisible();
+});
+
+it("renders Implement, Implement in a new thread, and Refine for plan follow-up", async () => {
+  const onImplementPlanInNewThread = vi.fn();
+  const baseProps = {
+    ...setup(),
+    isRunning: false,
+    canInterrupt: false,
+    showPlanFollowUpPrompt: true,
+    promptHasText: false,
+    onImplementPlanInNewThread,
+  };
+  await using screen = await render(<ComposerPrimaryActions {...baseProps} />);
+  await expect.element(screen.getByRole("button", { name: "Implement" })).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Implementation actions" }));
+  await userEvent.click(page.getByRole("menuitem", { name: "Implement in a new thread" }));
+  expect(onImplementPlanInNewThread).toHaveBeenCalledTimes(1);
+
+  await screen.rerender(<ComposerPrimaryActions {...baseProps} promptHasText />);
+  await expect.element(screen.getByRole("button", { name: "Refine" })).toBeVisible();
 });

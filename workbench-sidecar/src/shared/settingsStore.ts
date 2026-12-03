@@ -20,6 +20,8 @@ export const DEFAULT_DWS_DOWNLOAD_URL =
   "https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/download/{version}/dws-linux-arm64.tar.gz";
 export const DEFAULT_DWS_CHECKSUMS_URL =
   "https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/download/{version}/checksums.txt";
+export const DEFAULT_GITLAB_BASE_URL = "https://gitlab.xianghuanji.com";
+export const DEFAULT_GITLAB_SSH_HOST = "mac";
 
 export interface WorkbenchSettings {
   readonly geminiModel: string;
@@ -36,6 +38,8 @@ export interface WorkbenchSettings {
   readonly dingtalkDwsExecutable: string | null;
   readonly dingtalkHome: string | null;
   readonly dingtalkCodexHome: string | null;
+  readonly gitlabBaseUrl: string;
+  readonly gitlabSshHost: string;
 }
 
 const ALLOWED_KEYS: ReadonlySet<string> = new Set([
@@ -53,6 +57,8 @@ const ALLOWED_KEYS: ReadonlySet<string> = new Set([
   "dingtalkDwsExecutable",
   "dingtalkHome",
   "dingtalkCodexHome",
+  "gitlabBaseUrl",
+  "gitlabSshHost",
 ]);
 
 const MAX_SETTINGS_BYTES = 64 * 1024;
@@ -162,6 +168,42 @@ function parseDwsTemplate(value: unknown, fallback: string, label: string): stri
   return raw;
 }
 
+function parseGitLabBaseUrl(value: unknown): string {
+  const raw = optionalText(value, "gitlabBaseUrl") ?? DEFAULT_GITLAB_BASE_URL;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new SidecarError("invalid_setting", "gitlabBaseUrl must be a valid HTTP(S) URL.", 400);
+  }
+  if (
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    throw new SidecarError(
+      "invalid_setting",
+      "gitlabBaseUrl must be an HTTP(S) URL without credentials, query, or fragment.",
+      400,
+    );
+  }
+  return url.toString().replace(/\/+$/u, "");
+}
+
+function parseGitLabSshHost(value: unknown): string {
+  const raw = optionalText(value, "gitlabSshHost") ?? DEFAULT_GITLAB_SSH_HOST;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(raw)) {
+    throw new SidecarError(
+      "invalid_setting",
+      "gitlabSshHost must be a valid SSH Host alias (letters, digits, dot, underscore, hyphen).",
+      400,
+    );
+  }
+  return raw;
+}
+
 export function parseWorkbenchSettings(raw: Readonly<Record<string, unknown>>): WorkbenchSettings {
   const jarvisVersion = optionalText(raw.jarvisVersion, "jarvisVersion") ?? DEFAULT_JARVIS_VERSION;
   if (!/^[0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z.-]+)?$/u.test(jarvisVersion)) {
@@ -222,6 +264,8 @@ export function parseWorkbenchSettings(raw: Readonly<Record<string, unknown>>): 
     dingtalkDwsExecutable: absolutePathOrNull(raw.dingtalkDwsExecutable, "dingtalkDwsExecutable"),
     dingtalkHome: absolutePathOrNull(raw.dingtalkHome, "dingtalkHome"),
     dingtalkCodexHome: absolutePathOrNull(raw.dingtalkCodexHome, "dingtalkCodexHome"),
+    gitlabBaseUrl: parseGitLabBaseUrl(raw.gitlabBaseUrl),
+    gitlabSshHost: parseGitLabSshHost(raw.gitlabSshHost),
   };
 }
 

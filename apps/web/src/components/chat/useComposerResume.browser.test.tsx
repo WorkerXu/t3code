@@ -43,6 +43,7 @@ function composerShowing(selectedModelSelection: typeof threadAModel) {
 
 function ResumeButton(props: {
   readonly composerRef: ComposerHandleRef;
+  readonly interactionMode?: "default" | "plan";
   readonly persistSettings: () => Promise<AtomCommandResult<void, unknown>>;
 }) {
   const { onResume } = useComposerResume({
@@ -58,6 +59,7 @@ function ResumeButton(props: {
     threadDetailLoading: false,
     activeEnvironmentUnavailable: false,
     runtimeMode: "full-access",
+    interactionMode: props.interactionMode ?? "default",
     localCheckoutBranchMismatch: null,
     composerRef: props.composerRef,
     persistThreadSettingsForNextTurn: props.persistSettings,
@@ -78,7 +80,11 @@ it("continues on the resumed thread's model after the composer moves to another 
   // ChatView keeps one composer across thread routes, so its ref follows navigation.
   const composerRef: ComposerHandleRef = { current: composerShowing(threadAModel) };
   await using screen = await render(
-    <ResumeButton composerRef={composerRef} persistSettings={() => settingsPersisted.promise} />,
+    <ResumeButton
+      composerRef={composerRef}
+      interactionMode="plan"
+      persistSettings={() => settingsPersisted.promise}
+    />,
   );
 
   await screen.getByRole("button", { name: "Resume" }).click();
@@ -89,5 +95,6 @@ it("continues on the resumed thread's model after the composer moves to another 
     threadId: threadA,
     manualContinuationOfRunId: "run:interrupted",
     modelSelection: threadAModel,
+    interactionMode: "plan",
   });
 });

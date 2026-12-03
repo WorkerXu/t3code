@@ -383,6 +383,149 @@ describe("threadRepositorySections", () => {
       }),
     ).toEqual([{ repositoryPath: "/work/shared", name: "shared" }]);
   });
+
+  it("hides removed tracked repositories from live task folder sections and DiffPanel while preserving active submodules", () => {
+    const trackedFolderPaths = [
+      "/work/wrapper",
+      "/work/wrapper/web",
+      "/work/wrapper/services/api",
+      "/work/shared",
+    ];
+    const remainingTaskFolder = {
+      root: "/wt/task",
+      projectRoot: "/work/wrapper",
+      repositories: [
+        { repositoryPath: "/work/wrapper/web", worktreePath: "/wt/task/web", name: "web" },
+      ],
+    };
+    const historicalChanged = [
+      {
+        scopeId: CheckpointScopeId.make("scope:api"),
+        name: "api",
+        repositoryPath: "/work/wrapper/services/api",
+        cwd: "/wt/task/services/api",
+      },
+      {
+        scopeId: CheckpointScopeId.make("scope:api-sub"),
+        name: "api-sub",
+        repositoryPath: "/work/wrapper/services/api/vendor/sub",
+        cwd: "/wt/task/services/api/vendor/sub",
+      },
+      {
+        scopeId: CheckpointScopeId.make("scope:web"),
+        name: "web",
+        repositoryPath: "/work/wrapper/web",
+        cwd: "/wt/task/web",
+      },
+      {
+        scopeId: CheckpointScopeId.make("scope:web-sub"),
+        name: "lib",
+        repositoryPath: "/work/wrapper/web/vendor/lib",
+        cwd: "/wt/task/web/vendor/lib",
+      },
+      {
+        scopeId: CheckpointScopeId.make("scope:root-sub"),
+        name: "root-sub",
+        repositoryPath: "/work/wrapper/vendor/root-sub",
+        cwd: "/wt/task/vendor/root-sub",
+      },
+    ];
+
+    const sections = threadRepositorySections({
+      changed: historicalChanged,
+      pinned: [],
+      threadCwd: "/wt/task",
+      showAll: true,
+      taskFolder: remainingTaskFolder,
+      trackedFolderPaths,
+    });
+    expect(sections.visible.map((section) => [section.key, section.cwd, section.origin])).toEqual([
+      ["/work/wrapper/web", "/wt/task/web", "worktree"],
+      ["/work/wrapper/web/vendor/lib", "/wt/task/web/vendor/lib", "changed"],
+      ["/work/wrapper/vendor/root-sub", "/wt/task/vendor/root-sub", "changed"],
+    ]);
+
+    expect(
+      threadGitRepositories({
+        changed: historicalChanged,
+        taskFolder: remainingTaskFolder,
+        folders: null,
+        threadCwd: "/wt/task",
+        trackedFolderPaths,
+      }).map((repo) => [repo.repositoryPath, repo.cwd]),
+    ).toEqual([
+      ["/work/wrapper/web", "/wt/task/web"],
+      ["/work/wrapper/web/vendor/lib", "/wt/task/web/vendor/lib"],
+      ["/work/wrapper/vendor/root-sub", "/wt/task/vendor/root-sub"],
+    ]);
+
+    // When the last subrepository is removed, DiffPanel must not fall back to the removed repo either.
+    const emptyTaskFolder = {
+      root: "/wt/task",
+      projectRoot: "/work/wrapper",
+      repositories: [],
+    };
+    expect(
+      threadGitRepositories({
+        changed: [historicalChanged[0]!, historicalChanged[2]!],
+        taskFolder: emptyTaskFolder,
+        folders: null,
+        threadCwd: "/wt/task",
+        trackedFolderPaths,
+      }),
+    ).toEqual([]);
+    expect(
+      threadRepositorySections({
+        changed: [historicalChanged[0]!, historicalChanged[2]!],
+        pinned: [],
+        threadCwd: "/wt/task",
+        showAll: true,
+        taskFolder: emptyTaskFolder,
+        trackedFolderPaths,
+      }).visible,
+    ).toEqual([]);
+  });
+
+  it("keeps submodules inside a nested active repository when its outer tracked repository is removed", () => {
+    const taskFolder = {
+      root: "/wt/task",
+      projectRoot: "/work/wrapper",
+      repositories: [
+        {
+          repositoryPath: "/work/wrapper/outer/inner",
+          worktreePath: "/wt/task/outer/inner",
+          name: "inner",
+        },
+      ],
+    };
+    const changedScopes = [
+      {
+        scopeId: CheckpointScopeId.make("scope:outer"),
+        name: "outer",
+        repositoryPath: "/work/wrapper/outer",
+        cwd: "/wt/task/outer",
+      },
+      {
+        scopeId: CheckpointScopeId.make("scope:inner-sub"),
+        name: "inner-sub",
+        repositoryPath: "/work/wrapper/outer/inner/vendor/sub",
+        cwd: "/wt/task/outer/inner/vendor/sub",
+      },
+    ];
+    expect(
+      threadRepositorySections({
+        changed: changedScopes,
+        pinned: [],
+        threadCwd: "/wt/task",
+        showAll: true,
+        taskFolder,
+        trackedFolderPaths: ["/work/wrapper/outer", "/work/wrapper/outer/inner"],
+      }).visible.map((section) => [section.key, section.origin]),
+    ).toEqual([
+      ["/work/wrapper/outer/inner", "worktree"],
+      ["/work/wrapper/outer/inner/vendor/sub", "changed"],
+    ]);
+  });
 });
 
 describe("rewindFileRestore", () => {

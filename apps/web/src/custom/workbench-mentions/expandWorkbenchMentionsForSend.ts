@@ -13,7 +13,10 @@ import {
   expandWorkbenchMentions,
   type WorkbenchMentionExpandItem,
 } from "../workbench/api";
-import { encodeMemoryMentionItemId } from "../memory-assist/memoryAssistStore";
+import {
+  encodeHindsightMentionItemId,
+  type SelectedMemoryItem,
+} from "../memory-assist/memoryAssistStore";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
 export type ExpandWorkbenchMentionsResult =
@@ -21,7 +24,7 @@ export type ExpandWorkbenchMentionsResult =
   | { readonly ok: false; readonly message: string };
 
 /**
- * Scheme A: expand selected @DingTalk / @Jarvis / Magpie Memory items via Sidecar, wrap each block
+ * Scheme A: expand selected @DingTalk / @Jarvis / Hindsight Memory items via Sidecar, wrap each block
  * as a UTF-8 `text/plain` file attachment (without `pasted-text` source tag), and
  * upload it through T3's native attachment upload queue before sending the turn.
  * Any failure aborts the send and preserves the user's draft and chips.
@@ -31,11 +34,11 @@ let expandSeq = 0;
 export async function expandWorkbenchMentionsForSend(input: {
   readonly environmentId: EnvironmentId;
   readonly mentions: readonly WorkbenchMentionChip[];
-  readonly memoryIds?: readonly string[];
+  readonly memoryItems?: readonly SelectedMemoryItem[];
   readonly usesAttachmentUploads: boolean;
 }): Promise<ExpandWorkbenchMentionsResult> {
-  const memoryIds = input.memoryIds ?? [];
-  if (input.mentions.length === 0 && memoryIds.length === 0) {
+  const memoryItems = input.memoryItems ?? [];
+  if (input.mentions.length === 0 && memoryItems.length === 0) {
     return { ok: true, attachments: [] };
   }
   if (!input.usesAttachmentUploads) {
@@ -52,11 +55,11 @@ export async function expandWorkbenchMentionsForSend(input: {
     itemId: chip.itemId,
     label: chip.label,
   }));
-  if (memoryIds.length > 0) {
+  for (const item of memoryItems) {
     payload.push({
       sourceId: "memory",
-      itemId: encodeMemoryMentionItemId(memoryIds),
-      label: `已选记忆（${memoryIds.length} 条）`,
+      itemId: encodeHindsightMentionItemId(item.ref),
+      label: item.title,
     });
   }
 

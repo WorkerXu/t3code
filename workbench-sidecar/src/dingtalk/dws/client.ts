@@ -776,6 +776,36 @@ export class DingTalkDwsClient {
     return { ok: result.errorCode === null && result.exitCode === 0, errorCode: result.errorCode };
   }
 
+  async markRead(
+    conversationId: string,
+    messageId: string,
+  ): Promise<{ ok: boolean; errorCode: string | null }> {
+    const cid = conversationId.trim();
+    const mid = messageId.trim();
+    if (!cid || !mid) {
+      return { ok: false, errorCode: "invalid_request" };
+    }
+    const result = await this.runJson(
+      ["chat", "mark-read", "--conversation-id", cid, "--message-id", mid],
+      8_000,
+    );
+    return { ok: result.errorCode === null && result.exitCode === 0, errorCode: result.errorCode };
+  }
+
+  async clearRedPoint(conversationId: string): Promise<{ ok: boolean; errorCode: string | null }> {
+    const cid = conversationId.trim();
+    if (!cid) {
+      return { ok: false, errorCode: "invalid_request" };
+    }
+    const result = await this.runJson(["chat", "clear-red-point", "--conversation-id", cid], 8_000);
+    return { ok: result.errorCode === null && result.exitCode === 0, errorCode: result.errorCode };
+  }
+
+  async clearAllRedPoints(): Promise<{ ok: boolean; errorCode: string | null }> {
+    const result = await this.runJson(["chat", "clear-all-red-point"], 10_000);
+    return { ok: result.errorCode === null && result.exitCode === 0, errorCode: result.errorCode };
+  }
+
   async assertCanSend(target: { group: string } | { openDingTalkId: string }): Promise<void> {
     await this.#sendPolicy.assertTarget(target);
   }

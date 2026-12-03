@@ -344,6 +344,7 @@ export default function DiffPanel({
         : threadChangedRepositories(repositoryStructure.projection),
     taskFolder: taskFolderQuery.data?.taskFolder ?? null,
     folders: projectFoldersQuery.data?.folders ?? null,
+    trackedFolderPaths: activeProject?.trackedFolders?.map((folder) => folder.path),
     threadCwd: activeCwd ?? null,
   });
   const [gitRepositoryPath, setGitRepositoryPath] = useState<string | null>(null);

@@ -1,4 +1,4 @@
-import type { RuntimeMode } from "@t3tools/contracts";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
 import { type ReactNode, useRef, useState } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -13,6 +13,7 @@ import {
   markOpenToPermissions,
   useComposerMenuProps,
 } from "./composerEventScope";
+import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { ComposerFooterModeControls, ComposerPermissionsSection } from "./ComposerFooterControls";
 import { ComposerPickerFooter } from "./ComposerModelEffort";
 import { resolveRuntimeModeOption, runtimeModeOptions } from "./runtimeModeConfig";
@@ -163,9 +164,12 @@ function PermissionsChip() {
       </button>
       {mode === "full-access" ? null : (
         <ComposerFooterModeControls
+          showInteractionModeToggle={false}
+          interactionMode="default"
           runtimeMode={mode}
           runtimeModeOptions={options}
           accessDisplay="label"
+          onToggleInteractionMode={() => {}}
           onRuntimeModeChange={setMode}
         />
       )}
@@ -217,4 +221,54 @@ it("opens permissions directly from the context strip and applies a supported mo
     .toHaveAttribute("aria-checked", "true");
   await userEvent.keyboard("{Escape}");
   await expect.element(trigger).toHaveFocus();
+});
+
+function InteractionModeControls() {
+  const [interactionMode, setInteractionMode] = useState<ProviderInteractionMode>("default");
+  const toggle = () => setInteractionMode((current) => (current === "plan" ? "default" : "plan"));
+  return (
+    <>
+      <ComposerFooterModeControls
+        showInteractionModeToggle
+        interactionMode={interactionMode}
+        runtimeMode="full-access"
+        runtimeModeOptions={options}
+        accessDisplay="hidden"
+        onToggleInteractionMode={toggle}
+        onRuntimeModeChange={() => {}}
+      />
+      <CompactComposerControlsMenu
+        interactionMode={interactionMode}
+        runtimeMode="full-access"
+        runtimeModeOptions={options}
+        showInteractionModeToggle
+        showPermissions={false}
+        onToggleInteractionMode={toggle}
+        onRuntimeModeChange={() => {}}
+      />
+      <p role="status">{interactionMode}</p>
+    </>
+  );
+}
+
+it("toggles Build and Plan mode from both the footer button and overflow menu", async () => {
+  await using screen = await render(<InteractionModeControls />, { router: false });
+  const toggleButton = screen.getByRole("button", {
+    name: "Default mode. Click to enter plan mode",
+  });
+  await expect.element(toggleButton).toHaveAttribute("aria-pressed", "false");
+  await userEvent.click(toggleButton);
+  await expect.element(screen.getByRole("status")).toHaveTextContent("plan");
+  await expect
+    .element(
+      screen.getByRole("button", { name: "Plan mode. Click to return to normal build mode" }),
+    )
+    .toHaveAttribute("aria-pressed", "true");
+
+  await userEvent.click(screen.getByRole("button", { name: "More composer controls" }));
+  await expect
+    .element(page.getByRole("menuitemradio", { name: "Plan" }))
+    .toHaveAttribute("aria-checked", "true");
+  await userEvent.click(page.getByRole("menuitemradio", { name: "Build" }));
+  await expect.element(screen.getByRole("status")).toHaveTextContent("default");
 });

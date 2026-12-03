@@ -63,6 +63,7 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
+  BookMarkedIcon,
   BugIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
@@ -288,6 +289,29 @@ import { Button } from "./ui/button";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { suggestAppAccessForRemote } from "./sourceControlAppAccessToast";
 import { ComposerHandleContext, useComposerHandleContext } from "../composerHandleContext";
+import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
+import {
+  cloneGitLabRepository,
+  isGitLabCloneCancelledError,
+  type GitLabCloneProgressData,
+  type RepositoryEntryData,
+  type RepositorySourceFilter,
+} from "../custom/my-repositories/api";
+import {
+  CloneProgressBar,
+  INITIAL_GITLAB_CLONE_PROGRESS,
+} from "../custom/my-repositories/CloneProgressBar";
+import { GitLabConfigPanel } from "../custom/my-repositories/GitLabConfigPanel";
+import {
+  MY_REPOSITORIES_INPUT_PLACEHOLDER,
+  buildMyRepositoriesSourceItem,
+  buildMyRepositoryResultGroups,
+  describeCustomCloneTransport,
+  myRepositoriesEmptyMessage,
+} from "../custom/my-repositories/myRepositoriesItems";
+import { MyRepositoriesToolbar } from "../custom/my-repositories/MyRepositoriesToolbar";
+import { useMyRepositoriesSearch } from "../custom/my-repositories/useMyRepositoriesSearch";
+import { MacFilePickerDialog } from "../custom/mac-picker/MacFilePickerDialog";
 import type { ChatComposerHandle } from "./chat/ChatComposer";
 import {
   isPickableProjectMember,
@@ -582,6 +606,11 @@ function OpenCommandPaletteDialog(props: {
   );
   const [isPickingProjectFolder, setIsPickingProjectFolder] = useState(false);
   const [addProjectCloneFlow, setAddProjectCloneFlow] = useState<AddProjectCloneFlow | null>(null);
+  const [myReposSourceFilter, setMyReposSourceFilter] = useState<RepositorySourceFilter>("all");
+  const [myReposRefreshNonce, setMyReposRefreshNonce] = useState(0);
+  const [gitlabConfigOpen, setGitlabConfigOpen] = useState(false);
+  const [localMacPickerEnvId, setLocalMacPickerEnvId] = useState<EnvironmentId | null>(null);
+  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const [newProjectFlow, setNewProjectFlow] = useState<{
     readonly environmentId: EnvironmentId;
     readonly sourcesEnvironmentId: EnvironmentId | null;
@@ -660,8 +689,13 @@ function OpenCommandPaletteDialog(props: {
   };
   const createNewProject = useNewProject();
   const cloneLookupGeneration = useRef(0);
+  const macSshCloneAbortRef = useRef<AbortController | null>(null);
   const [isRemoteProjectLookingUp, setIsRemoteProjectLookingUp] = useState(false);
   const [isRemoteProjectCloning, setIsRemoteProjectCloning] = useState(false);
+  const [macSshCloneProgress, setMacSshCloneProgress] = useState<GitLabCloneProgressData | null>(
+    null,
+  );
+  const [isCancellingMacSshClone, setIsCancellingMacSshClone] = useState(false);
   const { environmentLabelById, projectEnvironmentLocationById } = useEnvironmentLookups();
   const projectGroups = useSortedProjectGroups(environmentLabelById);
   const contextualProjectRef = resolveThreadActionProjectRef({
@@ -777,6 +811,7 @@ function OpenCommandPaletteDialog(props: {
   );
   const isRemoteProjectCloneFlow = addProjectCloneFlow !== null;
   const isRemoteProjectRepositoryStep = addProjectCloneFlow?.step === "repository";
+  const isMyRepositoriesStep = addProjectCloneFlow?.step === "my-repositories";
   const pinnedCloneDirectoryName =
     addProjectCloneFlow?.step === "confirm"
       ? getCloneDirectoryLeafName(
@@ -784,11 +819,23 @@ function OpenCommandPaletteDialog(props: {
           environments.find(
             (candidate) => candidate.environmentId === addProjectCloneFlow.environmentId,
           )?.serverConfig?.settings.ghqCloneLayout === true,
-          addProjectCloneFlow.repository?.nameWithOwner ?? addProjectCloneFlow.remoteUrl,
+          addProjectCloneFlow.repository?.nameWithOwner ??
+            addProjectCloneFlow.repositoryInput ??
+            addProjectCloneFlow.remoteUrl,
         )
       : "";
   const canBrowsePaths =
-    browseEnvironmentId !== null && !isRemoteProjectRepositoryStep && newProjectFlow === null;
+    browseEnvironmentId !== null &&
+    !isRemoteProjectRepositoryStep &&
+    !isMyRepositoriesStep &&
+    newProjectFlow === null;
+  const myReposSearch = useMyRepositoriesSearch({
+    active: isMyRepositoriesStep && !gitlabConfigOpen,
+    environmentId: isMyRepositoriesStep ? addProjectCloneFlow.environmentId : null,
+    query,
+    sourceFilter: myReposSourceFilter,
+    refreshNonce: myReposRefreshNonce,
+  });
   const browsePath = getFilesystemBrowsePath(query, browseEnvironmentPlatform, canBrowsePaths);
   const isBrowsing = browsePath.isBrowsing;
   const browseDirectoryPath = browsePath.directoryPath;
@@ -915,6 +962,8 @@ function OpenCommandPaletteDialog(props: {
       browseNavigation.invalidate();
       // A replaced or closed session must not report its in-flight lookup or clone start.
       cloneLookupGeneration.current += 1;
+      macSshCloneAbortRef.current?.abort();
+      macSshCloneAbortRef.current = null;
     },
     [browseNavigation],
   );
@@ -1074,7 +1123,37 @@ function OpenCommandPaletteDialog(props: {
     setHighlightedItemValue(null);
   });
 
+  const cancelMacSshClone = useStableCallback((): void => {
+    if (!macSshCloneAbortRef.current) return;
+    setIsCancellingMacSshClone(true);
+    macSshCloneAbortRef.current.abort();
+  });
+
   const popView = useStableCallback((): void => {
+    if (gitlabConfigOpen) {
+      setGitlabConfigOpen(false);
+      return;
+    }
+    if (macSshCloneAbortRef.current) {
+      macSshCloneAbortRef.current.abort();
+      macSshCloneAbortRef.current = null;
+    }
+    setMacSshCloneProgress(null);
+    setIsCancellingMacSshClone(false);
+    if (addProjectCloneFlow?.step === "confirm" && addProjectCloneFlow.fromMyRepositories) {
+      viewGeneration.current += 1;
+      browseNavigation.invalidate();
+      cloneLookupGeneration.current += 1;
+      setIsRemoteProjectLookingUp(false);
+      setAddProjectCloneFlow({
+        step: "my-repositories",
+        environmentId: addProjectCloneFlow.environmentId,
+      });
+      setHighlightedItemValue(null);
+      setQuery("");
+      setBrowseGeneration((generation) => generation + 1);
+      return;
+    }
     viewGeneration.current += 1;
     browseNavigation.invalidate();
     cloneLookupGeneration.current += 1;
@@ -1154,6 +1233,39 @@ function OpenCommandPaletteDialog(props: {
     });
   };
 
+  const startMyRepositoriesSearch = (environmentId: EnvironmentId): void => {
+    setAddProjectEnvironmentId(environmentId);
+    setAddProjectCloneFlow({ step: "my-repositories", environmentId });
+    setMyReposSourceFilter("all");
+    setGitlabConfigOpen(false);
+    pushPaletteView({
+      addonIcon: <BookMarkedIcon className={ADDON_ICON_CLASS} />,
+      groups: [],
+      initialQuery: "",
+    });
+  };
+
+  const selectMyRepository = (repo: RepositoryEntryData): void => {
+    if (addProjectCloneFlow?.step !== "my-repositories") return;
+    const environmentId = addProjectCloneFlow.environmentId;
+    const remoteUrl = repo.cloneTransport === "mac-ssh" ? repo.sshUrl : repo.cloneUrl;
+    const destinationPath = getDefaultCloneDestination(environmentId, remoteUrl, repo.fullName);
+    setAddProjectCloneFlow({
+      step: "confirm",
+      environmentId,
+      source: SourceControlProviderKind.make(repo.source),
+      repositoryInput: repo.fullName,
+      repository: null,
+      remoteUrl,
+      cloneTransport: repo.cloneTransport,
+      summaryDescription: describeCustomCloneTransport(repo),
+      fromMyRepositories: true,
+    });
+    setHighlightedItemValue(null);
+    setQuery(destinationPath);
+    setBrowseGeneration((generation) => generation + 1);
+  };
+
   const newProjectsRootFor = (environmentId: EnvironmentId | null): string | null =>
     environments.find((environment) => environment.environmentId === environmentId)?.serverConfig
       ?.newProjectsRoot ?? null;
@@ -1196,6 +1308,14 @@ function OpenCommandPaletteDialog(props: {
         icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
         keepOpen: true,
         run: async () => {
+          const canUseLocalWebPicker =
+            environmentId === localEnvironmentId &&
+            typeof window !== "undefined" &&
+            window.desktopBridge?.pickFolder === undefined;
+          if (canUseLocalWebPicker) {
+            setLocalMacPickerEnvId(environmentId);
+            return;
+          }
           await startAddProjectBrowse(environmentId);
         },
       },
@@ -1270,6 +1390,16 @@ function OpenCommandPaletteDialog(props: {
           ...(titleTrailingContent ? { titleTrailingContent } : {}),
           run: async () => {},
         });
+        if (source === "github" && environmentId === localEnvironmentId) {
+          sourceItems.push(
+            buildMyRepositoriesSourceItem({
+              environmentId,
+              onSelect: () => {
+                startMyRepositoriesSearch(environmentId);
+              },
+            }),
+          );
+        }
         continue;
       }
 
@@ -1286,6 +1416,30 @@ function OpenCommandPaletteDialog(props: {
           startAddProjectClone(environmentId, source);
         },
       });
+      if (source === "github" && environmentId === localEnvironmentId) {
+        sourceItems.push(
+          buildMyRepositoriesSourceItem({
+            environmentId,
+            onSelect: () => {
+              startMyRepositoriesSearch(environmentId);
+            },
+          }),
+        );
+      }
+    }
+
+    if (
+      environmentId === localEnvironmentId &&
+      !orderedSources.includes(SourceControlProviderKind.make("github"))
+    ) {
+      sourceItems.push(
+        buildMyRepositoriesSourceItem({
+          environmentId,
+          onSelect: () => {
+            startMyRepositoriesSearch(environmentId);
+          },
+        }),
+      );
     }
 
     return [{ value: `sources:${environmentId}`, label: gt("Sources"), items: sourceItems }];
@@ -2296,6 +2450,10 @@ function OpenCommandPaletteDialog(props: {
       return;
     }
 
+    if (addProjectCloneFlow.step === "my-repositories") {
+      return;
+    }
+
     if (addProjectCloneFlow.step === "repository") {
       const rawRepository = query.trim();
       if (rawRepository.length === 0 || isRemoteProjectLookingUp) {
@@ -2433,6 +2591,72 @@ function OpenCommandPaletteDialog(props: {
 
     const paletteAtStart = useCommandPaletteStore.getState();
     const flowGeneration = cloneLookupGeneration.current;
+    if (addProjectCloneFlow.cloneTransport === "mac-ssh") {
+      const controller = new AbortController();
+      macSshCloneAbortRef.current = controller;
+      setIsCancellingMacSshClone(false);
+      setMacSshCloneProgress(INITIAL_GITLAB_CLONE_PROGRESS);
+      setIsRemoteProjectCloning(true);
+      let clonedPath: string | null = null;
+      let cloneFailure: unknown = null;
+      try {
+        const cloned = await cloneGitLabRepository({
+          environmentId: addProjectCloneFlow.environmentId,
+          sshUrl: addProjectCloneFlow.remoteUrl,
+          destinationPath,
+          signal: controller.signal,
+          onProgress: (job) => {
+            if (cloneLookupGeneration.current === flowGeneration) {
+              setMacSshCloneProgress(job.progress);
+            }
+          },
+        });
+        clonedPath = cloned.path;
+      } catch (error) {
+        cloneFailure = error;
+      }
+      if (macSshCloneAbortRef.current === controller) {
+        macSshCloneAbortRef.current = null;
+      }
+      setIsRemoteProjectCloning(false);
+      setIsCancellingMacSshClone(false);
+      setMacSshCloneProgress(null);
+      if (cloneFailure !== null) {
+        if (!isGitLabCloneCancelledError(cloneFailure)) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: gt("Clone failed"),
+              description: thrownErrorMessage(cloneFailure, m) ?? gt("An error occurred."),
+            }),
+          );
+        }
+        return;
+      }
+      if (clonedPath === null) {
+        return;
+      }
+      const palette = useCommandPaletteStore.getState();
+      if (
+        palette.session !== paletteAtStart.session ||
+        (palette.open &&
+          (palette !== paletteAtStart || cloneLookupGeneration.current !== flowGeneration))
+      ) {
+        return;
+      }
+      await handleAddProjectForEnvironment(
+        {
+          environmentId: addProjectCloneFlow.environmentId,
+          rawCwd: clonedPath,
+          platform: browseEnvironmentPlatform,
+          currentProjectCwd: currentProjectCwdForBrowse,
+        },
+        () => {
+          if (useCommandPaletteStore.getState().open) setOpen(false);
+        },
+      );
+      return;
+    }
     using projectOpen = captureProjectOpen();
     setIsRemoteProjectCloning(true);
     const startResult = await startProjectClone({
@@ -2687,6 +2911,15 @@ function OpenCommandPaletteDialog(props: {
           },
         ];
 
+  const myRepositoryGroups = isMyRepositoriesStep
+    ? buildMyRepositoryResultGroups({
+        items: myReposSearch.data?.items ?? [],
+        totalMatched: myReposSearch.data?.totalMatched ?? 0,
+        query,
+        onSelect: selectMyRepository,
+      })
+    : [];
+
   let displayedGroups: CommandPaletteView["groups"] = filteredGroups;
   if (newProjectFlow !== null) {
     displayedGroups = [
@@ -2694,6 +2927,8 @@ function OpenCommandPaletteDialog(props: {
       ...newProjectOptionGroups,
       ...(newProjectExistingGroup ? [newProjectExistingGroup] : []),
     ];
+  } else if (isMyRepositoriesStep) {
+    displayedGroups = myRepositoryGroups;
   } else if (addProjectCloneFlow?.step === "repository") {
     displayedGroups = [];
   } else if (addProjectCloneFlow?.step === "confirm") {
@@ -2703,13 +2938,15 @@ function OpenCommandPaletteDialog(props: {
   }
   const resultRows = buildCommandPaletteRows(displayedGroups);
   const autoHighlightsFirstRow =
-    !isBrowsing && !isRemoteProjectCloneFlow && newProjectFlow === null;
+    isMyRepositoriesStep || (!isBrowsing && !isRemoteProjectCloneFlow && newProjectFlow === null);
 
   const inputPlaceholder =
     newProjectFlow !== null
       ? gt("Project name")
-      : (remoteProjectInputPlaceholder(addProjectCloneFlow, messages) ??
-        getCommandPaletteInputPlaceholder(paletteMode, messages));
+      : isMyRepositoriesStep
+        ? MY_REPOSITORIES_INPUT_PLACEHOLDER
+        : (remoteProjectInputPlaceholder(addProjectCloneFlow, messages) ??
+          getCommandPaletteInputPlaceholder(paletteMode, messages));
   const isSubmenu = paletteMode === "submenu" || paletteMode === "submenu-browse";
   const hasHighlightedBrowseItem = highlightedItemValue?.startsWith("browse:") ?? false;
   const canWriteSourceControl = useEnvironmentScope(
@@ -2749,11 +2986,12 @@ function OpenCommandPaletteDialog(props: {
   const createShortcutLabel = hasHighlightedNewProjectItem
     ? `${submitModifierLabel} Enter`
     : "Enter";
-  const remoteProjectButtonLabel = addProjectCloneFlow
-    ? addProjectCloneFlow.source === "url"
-      ? gt("Continue")
-      : gt("Lookup")
-    : null;
+  const remoteProjectButtonLabel =
+    addProjectCloneFlow && addProjectCloneFlow.step !== "my-repositories"
+      ? addProjectCloneFlow.source === "url"
+        ? gt("Continue")
+        : gt("Lookup")
+      : null;
   const isRemoteProjectPending = isRemoteProjectLookingUp || isRemoteProjectCloning;
   const canSubmitRemoteProjectFlow =
     addProjectCloneFlow?.step === "repository" &&
@@ -3226,6 +3464,20 @@ function OpenCommandPaletteDialog(props: {
     </span>
   ) : null;
 
+  if (gitlabConfigOpen && addProjectCloneFlow?.step === "my-repositories") {
+    return (
+      <GitLabConfigPanel
+        environmentId={addProjectCloneFlow.environmentId}
+        onBack={() => {
+          setGitlabConfigOpen(false);
+        }}
+        onChanged={() => {
+          setMyReposRefreshNonce((nonce) => nonce + 1);
+        }}
+      />
+    );
+  }
+
   return (
     <CommandPaletteContent
       key={`${viewStack.length}-${browseGeneration}-${isBrowsing}-${newProjectFlow ? "new-project" : (addProjectCloneFlow?.step ?? "none")}`}
@@ -3294,14 +3546,45 @@ function OpenCommandPaletteDialog(props: {
           environmentLabel={newProjectEnvironmentLabel}
         />
       ) : null}
+      {isMyRepositoriesStep ? (
+        <MyRepositoriesToolbar
+          sourceFilter={myReposSourceFilter}
+          onSourceFilterChange={setMyReposSourceFilter}
+          data={myReposSearch.data}
+          isLoading={myReposSearch.isLoading}
+          isRefreshing={myReposSearch.isRefreshing}
+          error={myReposSearch.error}
+          onRefresh={() => {
+            setMyReposRefreshNonce((nonce) => nonce + 1);
+          }}
+          onOpenGitLabConfig={() => {
+            setGitlabConfigOpen(true);
+          }}
+        />
+      ) : null}
       {addProjectCloneFlow?.step === "confirm" ? (
         <RemoteRepositorySummary
           source={addProjectCloneFlow.source}
           title={
             addProjectCloneFlow.repository?.nameWithOwner ?? addProjectCloneFlow.repositoryInput
           }
-          description={addProjectCloneFlow.repository?.url ?? addProjectCloneFlow.remoteUrl}
+          description={
+            addProjectCloneFlow.summaryDescription ??
+            addProjectCloneFlow.repository?.url ??
+            addProjectCloneFlow.remoteUrl
+          }
         />
+      ) : null}
+      {addProjectCloneFlow?.step === "confirm" &&
+      isRemoteProjectCloning &&
+      macSshCloneProgress !== null ? (
+        <div className="border-b border-border/70 px-4 py-2.5">
+          <CloneProgressBar
+            progress={macSshCloneProgress}
+            cancelling={isCancellingMacSshClone}
+            onCancel={cancelMacSshClone}
+          />
+        </div>
       ) : null}
       {browseAccessError ? (
         <div role="alert" className="px-4 py-3 text-sm text-muted-foreground">
@@ -3320,30 +3603,71 @@ function OpenCommandPaletteDialog(props: {
           isActionsOnly={isActionsOnly}
           keybindings={keybindings}
           onExecuteItem={executeItem}
-          {...(addProjectCloneFlow?.step === "repository"
+          {...(isMyRepositoriesStep
             ? {
-                emptyStateMessage:
-                  addProjectCloneFlow.source === "url"
-                    ? gt("Enter a Git clone URL and press Enter to continue.")
-                    : gt("Enter a repository path and press Enter to look it up."),
+                emptyStateMessage: myRepositoriesEmptyMessage({
+                  isLoading: myReposSearch.isLoading,
+                  query,
+                }),
               }
-            : addProjectCloneFlow?.step === "confirm"
-              ? { emptyStateMessage: gt("Choose a destination path and press Enter to clone.") }
-              : relativePathNeedsActiveProject
-                ? { emptyStateMessage: gt("Relative paths require an active project.") }
-                : willCreateProjectPath
-                  ? {
-                      emptyStateMessage: gt(
-                        "Press Enter to create this folder and add it as a project.",
-                      ),
-                    }
-                  : isThreadSearchPending
-                    ? { emptyStateMessage: gt("Searching thread messages…") }
-                    : isThreadSearchFailed
-                      ? { emptyStateMessage: gt("Couldn't search thread messages.") }
-                      : {})}
+            : addProjectCloneFlow?.step === "repository"
+              ? {
+                  emptyStateMessage:
+                    addProjectCloneFlow.source === "url"
+                      ? gt("Enter a Git clone URL and press Enter to continue.")
+                      : gt("Enter a repository path and press Enter to look it up."),
+                }
+              : addProjectCloneFlow?.step === "confirm"
+                ? { emptyStateMessage: gt("Choose a destination path and press Enter to clone.") }
+                : relativePathNeedsActiveProject
+                  ? { emptyStateMessage: gt("Relative paths require an active project.") }
+                  : willCreateProjectPath
+                    ? {
+                        emptyStateMessage: gt(
+                          "Press Enter to create this folder and add it as a project.",
+                        ),
+                      }
+                    : isThreadSearchPending
+                      ? { emptyStateMessage: gt("Searching thread messages…") }
+                      : isThreadSearchFailed
+                        ? { emptyStateMessage: gt("Couldn't search thread messages.") }
+                        : {})}
         />
       </CommandPaletteThreadQueryContext>
+      {localMacPickerEnvId !== null ? (
+        <MacFilePickerDialog
+          environmentId={localMacPickerEnvId}
+          mode="directory"
+          initialDir={getBrowseDirectoryPath(
+            getAddProjectInitialQueryForEnvironment(localMacPickerEnvId),
+          )}
+          projectCwd={getBrowseCwdForEnvironment(localMacPickerEnvId)}
+          onSelect={(entry) => {
+            const targetEnvironmentId = localMacPickerEnvId;
+            setLocalMacPickerEnvId(null);
+            const targetEnvironment = environments.find(
+              (candidate) => candidate.environmentId === targetEnvironmentId,
+            );
+            const targetPlatform = getEnvironmentBrowsePlatform(
+              targetEnvironment?.serverConfig?.environment.platform.os,
+            );
+            void handleAddProjectForEnvironment(
+              {
+                environmentId: targetEnvironmentId,
+                rawCwd: entry.path,
+                platform: targetPlatform,
+                currentProjectCwd: getBrowseCwdForEnvironment(targetEnvironmentId),
+              },
+              () => {
+                setOpen(false);
+              },
+            );
+          }}
+          onCancel={() => {
+            setLocalMacPickerEnvId(null);
+          }}
+        />
+      ) : null}
     </CommandPaletteContent>
   );
 }

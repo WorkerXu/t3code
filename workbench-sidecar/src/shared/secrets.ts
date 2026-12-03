@@ -12,6 +12,7 @@ export interface SecretStatus {
 
 const NAME_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/u;
 const MAX_SECRET_BYTES = 8 * 1024;
+const MAX_JSON_SECRET_BYTES = 64 * 1024;
 
 export class SecretStore {
   readonly #directory: string;
@@ -85,6 +86,79 @@ export class SecretStore {
       throw new SidecarError("secret_write_failed", "Could not remove the saved secret.", 500);
     }
     return { configured: false, masked: null };
+  }
+
+  async readJson<T>(name: string): Promise<T | null> {
+    const file = this.#path(name);
+    let info;
+    try {
+      info = await lstat(file);
+    } catch (error) {
+      if (isMissing(error)) return null;
+      throw new SidecarError("secret_read_failed", "Could not read the saved secret.", 500);
+    }
+    if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_JSON_SECRET_BYTES) {
+      throw new SidecarError("secret_read_failed", "The saved secret is not a regular file.", 500);
+    }
+    let handle;
+    try {
+      await chmod(file, 0o600);
+      handle = await open(file, "r");
+      const raw = await handle.readFile("utf8");
+      if (Buffer.byteLength(raw) > MAX_JSON_SECRET_BYTES) {
+        throw new SidecarError(
+          "secret_read_failed",
+          "The saved secret exceeds the size limit.",
+          500,
+        );
+      }
+      return JSON.parse(raw) as T;
+    } catch (error) {
+      if (error instanceof SidecarError) throw error;
+      throw new SidecarError("secret_read_failed", "Could not read the saved secret.", 500);
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  async writeJson(name: string, data: unknown): Promise<void> {
+    const file = this.#path(name);
+    const serialized = `${JSON.stringify(data)}\n`;
+    if (Buffer.byteLength(serialized) > MAX_JSON_SECRET_BYTES) {
+      throw new SidecarError("invalid_secret", "The secret payload exceeds the size limit.", 400);
+    }
+    try {
+      const existing = await lstat(file);
+      if (!existing.isFile() || existing.isSymbolicLink()) {
+        throw new SidecarError(
+          "secret_write_failed",
+          "The target secret path is not a regular file.",
+          500,
+        );
+      }
+    } catch (error) {
+      if (!isMissing(error)) {
+        if (error instanceof SidecarError) throw error;
+        throw new SidecarError("secret_write_failed", "Could not write the secret.", 500);
+      }
+    }
+    await mkdir(this.#directory, { recursive: true, mode: 0o700 });
+    await chmod(this.#directory, 0o700).catch(() => undefined);
+    const temporary = path.join(this.#directory, `.${path.basename(file)}.${randomUUID()}.tmp`);
+    try {
+      await writeFile(temporary, serialized, { mode: 0o600, flag: "wx" });
+      const handle = await open(temporary, "r+");
+      try {
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await rename(temporary, file);
+      await chmod(file, 0o600);
+      await this.#syncDirectory();
+    } finally {
+      await rm(temporary, { force: true }).catch(() => undefined);
+    }
   }
 
   #path(name: string): string {

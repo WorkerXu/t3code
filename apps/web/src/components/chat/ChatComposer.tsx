@@ -39,6 +39,7 @@ import type {
   PreviewAnnotationPayload,
   ThreadContextRecord,
   EnvironmentContextRecord,
+  ProviderInteractionMode,
   ResolvedKeybindingsConfig,
   RuntimeMode,
   RuntimeRequestId,
@@ -97,7 +98,11 @@ import {
   replaceTextRange,
 } from "../../composer-logic";
 import { DEFAULT_COMPOSER_PLACEHOLDER } from "../../composerPlaceholder";
-import { deriveComposerSendState, getAntigravitySendBlockReason } from "../ChatView.logic";
+import {
+  deriveComposerSendState,
+  getAntigravitySendBlockReason,
+  resolveComposerInteractionMode,
+} from "../ChatView.logic";
 import { threadHasStarted } from "../../lib/chatThreadActions";
 import {
   dataTransferHasComposerMention,
@@ -236,6 +241,7 @@ import {
 import { CollapsedComposerStopAction, ComposerPrimaryActions } from "./ComposerPrimaryActions";
 import { ComposerFooterPrimaryActions } from "./ComposerFooterControls";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
+import { ComposerPlanFollowUpBanner } from "./ComposerPlanFollowUpBanner";
 import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
 import { buildPullRequestReferenceContext } from "../pullRequest/pullRequestDetail.logic";
 import { getComposerPromptInjectionState, getComposerReasoningStep } from "./composerProviderState";
@@ -268,11 +274,12 @@ import { assistantCitationNavigation } from "../../lib/assistantCitationNavigati
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import { ComposerMemoryBar } from "../../custom/memory-assist/ComposerMemoryBar";
+import { ComposerMemoryTriggerButton } from "../../custom/memory-assist/ComposerMemoryTriggerButton";
 import { MemoryPickerDialog } from "../../custom/memory-assist/MemoryPickerDialog";
-import {
-  useDraftSelectedMemories,
-  useMemoryAssistStore,
-} from "../../custom/memory-assist/memoryAssistStore";
+import { MacFilePickerDialog } from "../../custom/mac-picker/MacFilePickerDialog";
+import { SkillDistillDialog } from "../../custom/skill-distill/SkillDistillDialog";
+import { SkillDistillTriggerButton } from "../../custom/skill-distill/SkillDistillTriggerButton";
+import { resolveSkillDistillTriggerState } from "../../custom/skill-distill/skillDistillPrompt";
 import { SkillSearchDialog } from "../../custom/skill-search/SkillSearchDialog";
 import { WorkbenchMentionChips } from "../../custom/workbench-mentions/WorkbenchMentionChips";
 import { WorkbenchMentionPicker } from "../../custom/workbench-mentions/WorkbenchMentionPicker";
@@ -287,10 +294,16 @@ import { useManagedPolicy } from "../../state/managedPolicy";
 import { hasProviderSetup } from "./ProviderStatusBanner";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
+import { proposedPlanTitle } from "@t3tools/shared/proposedPlanText";
 import { isVideoAttachment, type SessionPhase, type Thread } from "../../types";
 import { type ComposerPromptHistoryPosition } from "./composerPromptHistory";
 import { usePendingUserInputDraft } from "./usePendingThreadRequests";
-import type { PendingApproval, PendingUserInput, TimelineEntry } from "../../session-logic";
+import type {
+  LatestProposedPlanState,
+  PendingApproval,
+  PendingUserInput,
+  TimelineEntry,
+} from "../../session-logic";
 import {
   composerRunsDraftLocally,
   resolveComposerDispatchMode,
@@ -404,6 +417,8 @@ export interface ChatComposerHandle {
     selectedProvider: ProviderDriverKind;
     selectedModel: string;
     selectedProviderModels: ReadonlyArray<ServerProvider["models"][number]>;
+    interactionMode: ProviderInteractionMode;
+    interactionModeEnabled: boolean;
     shownPendingApprovalIds: ReadonlyArray<RuntimeRequestId>;
   };
   validateProviderInput: (providerInput: string) => boolean;
@@ -463,8 +478,12 @@ export interface ChatComposerProps {
   activePendingIsResponding: boolean;
   respondingRequestIds: RuntimeRequestId[];
 
+  showPlanFollowUpPrompt: boolean;
+  activeProposedPlan: LatestProposedPlanState | null;
+
   runtimeMode: RuntimeMode;
   defaultRuntimeMode?: RuntimeMode;
+  interactionMode: ProviderInteractionMode;
 
   lockedProvider: ProviderDriverKind | null;
   providerStatuses: ServerProvider[];
@@ -533,6 +552,7 @@ export interface ChatComposerProps {
   ) => void;
   onResume: () => void;
   onInterrupt: () => void;
+  onImplementPlanInNewThread: () => void;
   onSelectActivePendingUserInputOption: (questionId: string, optionValue: string) => void;
   onAdvanceActivePendingUserInput: () => void;
   onDismissActivePendingUserInput: (requestId: RuntimeRequestId) => void;
@@ -552,7 +572,9 @@ export interface ChatComposerProps {
   ) => void;
   onOpenProviderSetup: (instanceId: ProviderInstanceId) => void;
   getModelDisabledReason: (instanceId: ProviderInstanceId, model: string) => string | null;
+  toggleInteractionMode: () => void;
   handleRuntimeModeChange: (mode: RuntimeMode) => void;
+  handleInteractionModeChange: (mode: ProviderInteractionMode) => void;
 
   focusComposer: () => void;
   scheduleComposerFocus: () => void;
@@ -602,7 +624,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     pendingUserInputs: incomingPendingUserInputs,
     activePendingIsResponding: incomingPendingIsResponding,
     respondingRequestIds,
+    showPlanFollowUpPrompt,
+    activeProposedPlan,
     runtimeMode,
+    interactionMode: requestedInteractionMode,
     lockedProvider,
     providerStatuses,
     providerCatalogKnown,
@@ -637,6 +662,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     captureDetachedSend,
     onResume,
     onInterrupt,
+    onImplementPlanInNewThread,
     onSelectActivePendingUserInputOption,
     onAdvanceActivePendingUserInput,
     onDismissActivePendingUserInput,
@@ -645,7 +671,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onProviderModelSelect,
     onOpenProviderSetup,
     getModelDisabledReason,
+    toggleInteractionMode,
     handleRuntimeModeChange,
+    handleInteractionModeChange,
     focusComposer,
     scheduleComposerFocus,
     setThreadError,
@@ -1111,6 +1139,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const selectedPromptEffort = composerProviderState.promptEffort;
   const selectedModelOptionsForDispatch = composerProviderState.modelOptionsForDispatch;
+  const { enabled: planModeUiEnabled, interactionMode } = resolveComposerInteractionMode({
+    provider: selectedProviderStatus,
+    interactionMode: requestedInteractionMode,
+  });
   const selectedModelSelection: ModelSelection = createModelSelection(
     selectedInstanceId,
     selectedModel,
@@ -1159,8 +1191,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     "dingtalk" | "jarvis" | null
   >(null);
   const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);
+  const [skillDistillOpen, setSkillDistillOpen] = useState(false);
   const isLocalWorkbenchEnv = useWorkbenchLocalEnvironment(environmentId);
-  const selectedMemories = useDraftSelectedMemories(composerDraftTargetKey);
+  const skillDistillTrigger = resolveSkillDistillTriggerState({
+    isLocalWorkbenchEnv,
+    isLiteralPendingAnswer,
+    environmentUnavailable: environmentUnavailable !== null,
+    routeKind,
+    canOperateThread,
+    hasActiveThread: activeThread !== undefined && activeThreadId !== null,
+    isSideChat: activeThread?.lineage.sideChat === true,
+    isSubagent: activeThread?.lineage.relationshipToParent === "subagent",
+    sideChatAvailable: props.sideChatAvailable === true,
+    sideChatDisabledReason: props.sideChatDisabledReason ?? null,
+    runs: activeThreadRuns,
+  });
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
   const promptHistoryPositionRef = useRef<{
@@ -1299,6 +1344,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     pullRequestProjectId,
     pullRequestRepository,
     threadPullRequests,
+    planModeUiEnabled,
     sideChatAvailable: props.sideChatAvailable === true,
     sideChatDisabledReason: props.sideChatDisabledReason ?? null,
     freshSessionAvailable: props.onFreshSession !== undefined,
@@ -1345,14 +1391,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const activePendingUserInput = pendingUserInputs[0] ?? null;
   const isChoiceOnlyPendingQuestion =
     activePendingProgress?.activeQuestion?.allowCustomAnswer === false;
-  const showComposerTopDrawer = pendingUserInputs.length > 0;
+  const showComposerTopDrawer =
+    pendingUserInputs.length > 0 ||
+    (!isComposerCollapsedMobile && showPlanFollowUpPrompt && activeProposedPlan !== null);
   const showCollapsedMobilePromptRow = isComposerCollapsedMobile;
   const showComposerAttachAction =
     fileStagingLimit !== null &&
     (!activePendingProgress ||
       (supportsQuestionAttachments &&
         activePendingProgress.activeQuestion?.allowCustomAnswer !== false));
-  const composerFooterHasWideActions = activePendingProgress !== null;
+  const composerFooterHasWideActions = showPlanFollowUpPrompt || activePendingProgress !== null;
 
   const editPromptFromTraits = (edit: (prompt: string) => string) => {
     const currentPrompt = getComposerDraft(composerDraftTarget)?.prompt ?? "";
@@ -2243,6 +2291,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         if (applied) setComposerHighlightedItemId(null);
         return;
       }
+      if (!planModeUiEnabled) return;
+      handleInteractionModeChange(item.command === "plan" ? "plan" : "default");
+      const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
+        expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
+      });
+      if (applied) {
+        setComposerHighlightedItemId(null);
+      }
       return;
     }
     if (item.type === "provider-slash-command") {
@@ -2414,7 +2470,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (activePendingProgress) {
       return activePendingProgress.isLastQuestion && Boolean(activePendingResolvedAnswers);
     }
-    return hasMessageToSend;
+    return showPlanFollowUpPrompt || hasMessageToSend;
   };
 
   const submitComposerRef = useRef<
@@ -2698,6 +2754,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerContextRecords.size === 0 &&
     !isComposerApprovalState &&
     !activePendingProgress &&
+    !showPlanFollowUpPrompt &&
     !projectSelectionRequired &&
     !showProviderUnavailable
       ? promptSuggestion
@@ -2718,6 +2775,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       canSteer,
       followUpBehavior,
       isSoftwareKeyboardOpen,
+      planModeUiEnabled,
       isLiteralPendingAnswer,
       pendingUserInputs,
       promptHistoryEntries,
@@ -2739,6 +2797,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       setComposerTrigger,
       setComposerHighlightedItemId,
       dismissComposerTrigger,
+      toggleInteractionMode,
       nudgeComposerMenuHighlight,
       onSelectComposerItem,
       resolveActiveComposerTrigger,
@@ -2852,9 +2911,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         reportedModelSelection={reportedModelSelection}
         promptUltrathink={promptUltrathink}
         onPromptEdit={editPromptFromTraitsStable}
+        planModeUiEnabled={planModeUiEnabled}
+        interactionMode={interactionMode}
         compatibleRuntimeMode={compatibleRuntimeMode}
         defaultRuntimeMode={props.defaultRuntimeMode}
         compatibleRuntimeModeOptions={compatibleRuntimeModeOptions}
+        toggleInteractionMode={toggleInteractionMode}
         handleRuntimeModeChange={handleRuntimeModeChange}
         composerControlsCollapsed={composerControlsCollapsed}
         effortDisplay={settings.effortDisplay}
@@ -3196,11 +3258,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   // A synchronous IPC read on desktop; the setting only changes with a restart, so read it once.
   const [localEnvironmentDisabledAtMount] = useState(isLocalEnvironmentDisabled);
+  const [webFolderPickerDraftKey, setWebFolderPickerDraftKey] = useState<string | null>(null);
   const preparedConnection = usePreparedConnection(environmentId);
   const pickFolder = window.desktopBridge?.pickFolder;
   // The picker returns a path on this computer, so it is offered under the same rule as dropped
   // folders. It refuses to open while the local environment is off, even for a loopback server.
-  const canPickLocalFolder =
+  const canPickDesktopLocalFolder =
     pickFolder !== undefined &&
     !localEnvironmentDisabledAtMount &&
     folderDropTarget({
@@ -3212,18 +3275,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       // Only "remote" or not matters here; WSL conversion is decided when a folder is picked.
       primaryRunsInWsl: false,
     }) !== "remote";
+  const canPickWebLocalFolder =
+    pickFolder === undefined &&
+    !localEnvironmentDisabledAtMount &&
+    isLocalWorkbenchEnv &&
+    environmentUnavailable === null;
+  const canPickLocalFolder = canPickDesktopLocalFolder || canPickWebLocalFolder;
   const pickComposerFolder = async () => {
-    const target = resolveFolderTarget();
-    if (!pickFolder || target === "remote") return;
-    const draftKey = attachmentTargetKeyRef.current;
-    // gitCwd is a path on the backend; it only names a folder here when no WSL conversion applies.
-    const initialPath = target === "local" ? gitCwd : null;
-    const path = await pickFolder(initialPath ? { initialPath } : undefined).catch(() => {
-      toastManager.add({ type: "error", title: gt("Couldn't open the folder picker") });
-      return null;
-    });
-    if (path === null) return;
-    addFolderPaths([{ name: path, path }], target, draftKey);
+    if (pickFolder !== undefined) {
+      const target = resolveFolderTarget();
+      if (target === "remote") return;
+      const draftKey = attachmentTargetKeyRef.current;
+      // gitCwd is a path on the backend; it only names a folder here when no WSL conversion applies.
+      const initialPath = target === "local" ? gitCwd : null;
+      const path = await pickFolder(initialPath ? { initialPath } : undefined).catch(() => {
+        toastManager.add({ type: "error", title: gt("Couldn't open the folder picker") });
+        return null;
+      });
+      if (path === null) return;
+      addFolderPaths([{ name: path, path }], target, draftKey);
+      return;
+    }
+    if (!canPickWebLocalFolder) return;
+    setWebFolderPickerDraftKey(attachmentTargetKeyRef.current);
   };
   const pickComposerFolderStable = useStableCallback(pickComposerFolder);
 
@@ -3450,6 +3524,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     void onInterrupt();
   };
   const handleInterruptPrimaryActionStable = useStableCallback(handleInterruptPrimaryAction);
+  const handleImplementPlanInNewThreadPrimaryAction = () => {
+    void onImplementPlanInNewThread();
+  };
+  const handleImplementPlanInNewThreadPrimaryActionStable = useStableCallback(
+    handleImplementPlanInNewThreadPrimaryAction,
+  );
   const scheduleComposerCollapseCheck = () => {
     if (!isMobileViewport || mobileComposerExpandInFlightRef.current) {
       return;
@@ -3735,6 +3815,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         selectedProvider,
         selectedModel,
         selectedProviderModels,
+        interactionMode,
+        interactionModeEnabled: planModeUiEnabled,
       }),
       setMultipleModelSelections,
       validateProviderInput: (providerInput: string) => {
@@ -3799,6 +3881,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       selectedPromptEffort,
       selectedProvider,
       selectedProviderModels,
+      interactionMode,
+      planModeUiEnabled,
       compactThreadContextStable,
     ],
   );
@@ -3867,6 +3951,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         ) {
           event.preventDefault();
           cancelHeldSend();
+          return;
+        }
+        if (
+          event.altKey &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.shiftKey &&
+          event.key.toLowerCase() === "m" &&
+          !event.nativeEvent.isComposing &&
+          isLocalWorkbenchEnv &&
+          !isLiteralPendingAnswer &&
+          environmentUnavailable === null
+        ) {
+          event.preventDefault();
+          setMemoryPickerOpen((open) => !open);
         }
       }}
       onFocusCapture={(event) => {
@@ -3940,6 +4039,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onToggleOption={onSelectActivePendingUserInputOption}
                     onAdvance={onAdvanceActivePendingUserInput}
                     onDismiss={onDismissActivePendingUserInput}
+                  />
+                ) : !isComposerCollapsedMobile && showPlanFollowUpPrompt && activeProposedPlan ? (
+                  <ComposerPlanFollowUpBanner
+                    key={activeProposedPlan.id}
+                    planTitle={proposedPlanTitle(activeProposedPlan.planMarkdown) ?? null}
                   />
                 ) : null}
               </ComposerBanner.Root>
@@ -4246,11 +4350,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               : gt(
                                   "Type your own answer, or leave this blank to use the selected option",
                                 )
-                          : projectSelectionRequired
-                            ? gt("Choose a project above to start a thread")
-                            : showProviderUnavailable
-                              ? gt("Enable a provider in Settings to send a message")
-                              : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
+                          : showPlanFollowUpPrompt && activeProposedPlan
+                            ? gt(
+                                "Add feedback to refine the plan, or leave this blank to implement it",
+                              )
+                            : projectSelectionRequired
+                              ? gt("Choose a project above to start a thread")
+                              : showProviderUnavailable
+                                ? gt("Enable a provider in Settings to send a message")
+                                : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
                     }
                     placeholderSuffix={
                       offeredPromptSuggestion !== null ? (
@@ -4334,8 +4442,31 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     "hidden sm:flex",
                 )}
               >
-                {composerAttachButton && !dictationTakesFooter ? (
-                  <div className="me-2">{composerAttachButton}</div>
+                {!dictationTakesFooter &&
+                (composerAttachButton ||
+                  (isLocalWorkbenchEnv &&
+                    !isLiteralPendingAnswer &&
+                    environmentUnavailable === null)) ? (
+                  <div className="me-2 flex items-center gap-1">
+                    {composerAttachButton}
+                    <ComposerMemoryTriggerButton
+                      draftKey={composerDraftTargetKey}
+                      environmentId={environmentId}
+                      prompt={prompt}
+                      projectCwd={gitCwd ?? null}
+                      enabled={
+                        isLocalWorkbenchEnv &&
+                        !isLiteralPendingAnswer &&
+                        environmentUnavailable === null
+                      }
+                      onOpenPicker={() => setMemoryPickerOpen(true)}
+                    />
+                    <SkillDistillTriggerButton
+                      visible={skillDistillTrigger.visible}
+                      disabledReason={skillDistillTrigger.disabledReason}
+                      onOpen={() => setSkillDistillOpen(true)}
+                    />
+                  </div>
                 ) : null}
                 <div
                   data-chat-composer-actions="right"
@@ -4382,6 +4513,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         },
                       },
                     )}
+                    showPlanFollowUpPrompt={
+                      pendingUserInputs.length === 0 &&
+                      !isEditingQueuedMessage &&
+                      showPlanFollowUpPrompt
+                    }
+                    promptHasText={prompt.trim().length > 0 || voiceInputActive}
                     voiceInputActive={voiceInputActive}
                     isSendBusy={isSendBusy}
                     isSendHeld={composerSendHeld}
@@ -4396,6 +4533,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onResume={onResume}
                     onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
                     onInterrupt={handleInterruptPrimaryActionStable}
+                    onImplementPlanInNewThread={handleImplementPlanInNewThreadPrimaryActionStable}
                     compactBeforeSendTokens={props.resumeCompactionTokens}
                     hideCompactToggle={dictationTakesFooter}
                     keepFullHistory={props.keepFullHistory}
@@ -4496,13 +4634,39 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       )}
       {memoryPickerOpen ? (
         <MemoryPickerDialog
+          draftKey={composerDraftTargetKey}
           environmentId={environmentId}
           projectCwd={gitCwd ?? null}
-          initialSelected={selectedMemories}
-          onConfirm={(memories) => {
-            useMemoryAssistStore.getState().setMemories(composerDraftTargetKey, memories);
-          }}
+          composerPrompt={prompt}
           onClose={() => setMemoryPickerOpen(false)}
+        />
+      ) : null}
+      {webFolderPickerDraftKey !== null ? (
+        <MacFilePickerDialog
+          environmentId={environmentId}
+          mode="both"
+          initialDir={gitCwd ?? null}
+          projectCwd={gitCwd ?? null}
+          onSelect={(entry) => {
+            const draftKey = webFolderPickerDraftKey;
+            setWebFolderPickerDraftKey(null);
+            addFolderPaths([{ name: entry.name, path: entry.path }], "local", draftKey);
+          }}
+          onCancel={() => {
+            setWebFolderPickerDraftKey(null);
+          }}
+        />
+      ) : null}
+      {skillDistillOpen && activeThread && activeThreadId ? (
+        <SkillDistillDialog
+          key={`${environmentId}:${activeThreadId}`}
+          sourceThreadRef={routeThreadRef}
+          sourceThreadTitle={activeThread.title}
+          sourceThreadRuns={activeThreadRuns}
+          runtimeMode={runtimeMode}
+          providerInstanceEntries={providerInstanceEntries}
+          modelOptionsByInstance={modelOptionsByInstance}
+          onClose={() => setSkillDistillOpen(false)}
         />
       ) : null}
     </form>

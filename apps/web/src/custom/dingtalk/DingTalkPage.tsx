@@ -12,6 +12,8 @@ import { Link } from "@tanstack/react-router";
 import {
   AtSignIcon,
   BotIcon,
+  CheckCheckIcon,
+  CheckIcon,
   DownloadIcon,
   ExternalLinkIcon,
   FileTextIcon,
@@ -60,6 +62,8 @@ import {
   fetchDingTalkMembers,
   fetchDingTalkMessages,
   fetchDingTalkStatus,
+  markAllDingTalkRead,
+  markDingTalkRead,
   markDingTalkViewed,
   prefetchDingTalkConversations,
   prepareDingTalkDispatch,
@@ -267,6 +271,14 @@ function detectMentionTrigger(text: string, caret: number): MentionTrigger | nul
   return { start: atIndex, end: caret, query };
 }
 
+function latestRealMessage(messages: readonly DingTalkMessageData[]): DingTalkMessageData | null {
+  for (const msg of messages) {
+    const id = msg.messageId.trim();
+    if (id && !id.startsWith("local-send:")) return msg;
+  }
+  return null;
+}
+
 function renderMessageText(text: string): ReactNode {
   const normalized = normalizeDuplicateMentions(text);
   const parts = normalized.split(/(@[^\s@，。！？,.:;；：()（）]{1,24})/gu);
@@ -357,14 +369,28 @@ export function DingTalkPage() {
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
 
+  // Read-sync actions
+  const [markingReadId, setMarkingReadId] = useState<string | null>(null);
+  const [markingAllRead, setMarkingAllRead] = useState(false);
+  const [confirmMarkAllRead, setConfirmMarkAllRead] = useState(false);
+
   const envIdRef = useRef<string | null>(null);
-  const activeConvRef = useRef<{ conversationId: string; lastMessageAt: number } | null>(null);
+  const activeConvRef = useRef<{
+    conversationId: string;
+    lastMessageAt: number;
+    hadUnread: boolean;
+    latestRealMessageId: string | null;
+    fallbackSynced: boolean;
+  } | null>(null);
   const conversationEpochRef = useRef(0);
   const searchEpochRef = useRef(0);
   const scoreEpochRef = useRef(0);
   const convPollTimerRef = useRef<number | null>(null);
   const msgPollTimerRef = useRef<number | null>(null);
   const sseConvTimerRef = useRef<number | null>(null);
+  const confirmMarkAllTimerRef = useRef<number | null>(null);
+  const syncedReadRef = useRef(new Map<string, string>());
+  const inflightAutoSyncRef = useRef(new Set<string>());
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -384,6 +410,33 @@ export function DingTalkPage() {
       if (fresh.length === 0) return;
       for (const id of fresh) prefetchedIdsRef.current.add(id);
       void prefetchDingTalkConversations(targetEnvId, fresh).catch(() => undefined);
+    },
+  );
+
+  const syncAutoRead = useStableCallback(
+    async (
+      targetEnvId: string,
+      conversationId: string,
+      messageId: string | null,
+      lastMessageAt: number,
+    ): Promise<void> => {
+      if (messageId && syncedReadRef.current.get(conversationId) === messageId) return;
+      const lockKey = `${conversationId}\u0000${messageId ?? ""}`;
+      if (inflightAutoSyncRef.current.has(lockKey)) return;
+      inflightAutoSyncRef.current.add(lockKey);
+      try {
+        const result = await markDingTalkRead(targetEnvId, {
+          conversationId,
+          ...(messageId ? { messageId } : {}),
+          ...(lastMessageAt > 0 ? { lastMessageAt } : {}),
+        });
+        if (result.ok && messageId) {
+          syncedReadRef.current.set(conversationId, messageId);
+        }
+      } catch {
+        // Auto-sync failure falls back quietly to local viewed state without interrupting chat.
+      }
+      inflightAutoSyncRef.current.delete(lockKey);
     },
   );
 
@@ -521,23 +574,55 @@ export function DingTalkPage() {
             }
             return;
           }
-          if (res.conversation) setSelectedConversation(res.conversation);
+          const serverReportsUnread =
+            (res.conversation?.unreadCount ?? 0) > 0 || res.conversation?.atMe === true;
+          if (res.conversation) {
+            setSelectedConversation({ ...res.conversation, unreadCount: 0, atMe: false });
+          }
           if (res.messages.length > 0 || !res.pending) {
             setMessages(res.messages);
             setHasMore(res.hasMore);
             setNextCursor(res.nextCursor);
             setMessagesLoading(false);
             const newest = res.messages[0]?.createdAt ?? 0;
+            const newestReal = latestRealMessage(res.messages);
+            const activeConv =
+              activeConvRef.current?.conversationId === conversationId
+                ? activeConvRef.current
+                : null;
             if (newest > 0) {
-              if (activeConvRef.current?.conversationId === conversationId) {
-                activeConvRef.current = {
-                  conversationId,
-                  lastMessageAt: Math.max(activeConvRef.current.lastMessageAt, newest),
-                };
+              if (activeConv) {
+                activeConv.lastMessageAt = Math.max(activeConv.lastMessageAt, newest);
               }
               void markDingTalkViewed(targetEnvId, conversationId, newest, true).catch(
                 () => undefined,
               );
+            }
+            if (activeConv && newestReal) {
+              const prevLatestId = activeConv.latestRealMessageId;
+              const receivedNewMessage =
+                prevLatestId !== null && prevLatestId !== newestReal.messageId;
+              activeConv.latestRealMessageId = newestReal.messageId;
+              if (activeConv.hadUnread || serverReportsUnread || receivedNewMessage) {
+                activeConv.hadUnread = false;
+                void syncAutoRead(
+                  targetEnvId,
+                  conversationId,
+                  newestReal.messageId,
+                  newestReal.createdAt || newest,
+                );
+              }
+            } else if (
+              activeConv &&
+              !newestReal &&
+              !res.pending &&
+              res.refreshing !== true &&
+              (activeConv.hadUnread || serverReportsUnread) &&
+              !activeConv.fallbackSynced
+            ) {
+              activeConv.hadUnread = false;
+              activeConv.fallbackSynced = true;
+              void syncAutoRead(targetEnvId, conversationId, null, activeConv.lastMessageAt);
             }
             if ((attempt === 0 && !options.silent) || stickToBottomRef.current) {
               setScrollToBottomSeq((seq) => seq + 1);
@@ -621,6 +706,10 @@ export function DingTalkPage() {
       if (msgPollTimerRef.current !== null) {
         window.clearTimeout(msgPollTimerRef.current);
         msgPollTimerRef.current = null;
+      }
+      if (confirmMarkAllTimerRef.current !== null) {
+        window.clearTimeout(confirmMarkAllTimerRef.current);
+        confirmMarkAllTimerRef.current = null;
       }
       const leavingEnv = envIdRef.current;
       const leavingConv = activeConvRef.current;
@@ -785,6 +874,9 @@ export function DingTalkPage() {
     activeConvRef.current = {
       conversationId: conv.conversationId,
       lastMessageAt: conv.lastMessageAt ?? 0,
+      hadUnread: conv.unreadCount > 0 || conv.atMe === true,
+      latestRealMessageId: null,
+      fallbackSynced: false,
     };
     stickToBottomRef.current = true;
     setSelectedId(conv.conversationId);
@@ -1115,8 +1207,129 @@ export function DingTalkPage() {
   };
 
   const visibleConversations = searchResults ?? conversations;
+  const unreadConversationCount = conversations.filter(
+    (conv) => conv.unreadCount > 0 || conv.atMe === true,
+  ).length;
   const activeBadge = selectedConversation ? groupBadgeLabel(selectedConversation) : null;
   const orderedMessages = messages.slice().reverse();
+
+  const cancelConfirmMarkAllRead = () => {
+    if (confirmMarkAllTimerRef.current !== null) {
+      window.clearTimeout(confirmMarkAllTimerRef.current);
+      confirmMarkAllTimerRef.current = null;
+    }
+    setConfirmMarkAllRead(false);
+  };
+
+  const handleRequestMarkAllRead = () => {
+    if (!envId || markingAllRead || unreadConversationCount === 0) return;
+    setConfirmMarkAllRead(true);
+    if (confirmMarkAllTimerRef.current !== null) {
+      window.clearTimeout(confirmMarkAllTimerRef.current);
+    }
+    confirmMarkAllTimerRef.current = window.setTimeout(() => {
+      confirmMarkAllTimerRef.current = null;
+      setConfirmMarkAllRead(false);
+    }, 5_000);
+  };
+
+  const handleConfirmMarkAllRead = async () => {
+    if (!envId || markingAllRead) return;
+    cancelConfirmMarkAllRead();
+    setMarkingAllRead(true);
+    setNotice(null);
+    try {
+      const result = await markAllDingTalkRead(envId);
+      const currentActiveId = activeConvRef.current?.conversationId ?? null;
+      if (activeConvRef.current) {
+        activeConvRef.current.hadUnread = false;
+      }
+      setConversations((prev) =>
+        prev
+          .filter((item) => item.conversationId === currentActiveId)
+          .map((item) => ({ ...item, unreadCount: 0, atMe: false })),
+      );
+      setSelectedConversation((prev) => (prev ? { ...prev, unreadCount: 0, atMe: false } : prev));
+      setSearchResults((prev) =>
+        prev ? prev.map((item) => ({ ...item, unreadCount: 0, atMe: false })) : prev,
+      );
+      setNotice({
+        tone: "success",
+        text:
+          result.clearedCount > 0
+            ? `已将全部未读会话（${result.clearedCount} 个）同步标记为已读。`
+            : "已同步清除全部钉钉会话未读红点。",
+      });
+      void loadConversations(envId).catch(() => undefined);
+    } catch (error) {
+      setNotice({
+        tone: "error",
+        text: error instanceof WorkbenchApiError ? error.message : "全部已读同步失败，请稍后重试。",
+      });
+    }
+    setMarkingAllRead(false);
+  };
+
+  const handleMarkConversationRead = async (
+    conversationId: string,
+    row?: DingTalkConversationData,
+  ) => {
+    if (!envId || markingReadId || markingAllRead) return;
+    setMarkingReadId(conversationId);
+    setNotice(null);
+    const isSelected = selectedId === conversationId;
+    const newestReal = isSelected ? latestRealMessage(messages) : null;
+    const lastMessageAt =
+      newestReal?.createdAt ??
+      row?.lastMessageAt ??
+      (isSelected ? (selectedConversation?.lastMessageAt ?? 0) : 0);
+    try {
+      const result = await markDingTalkRead(envId, {
+        conversationId,
+        ...(newestReal ? { messageId: newestReal.messageId } : {}),
+        ...(lastMessageAt > 0 ? { lastMessageAt } : {}),
+        force: true,
+      });
+      if (newestReal) {
+        syncedReadRef.current.set(conversationId, newestReal.messageId);
+      }
+      if (activeConvRef.current?.conversationId === conversationId) {
+        activeConvRef.current.hadUnread = false;
+      }
+      setConversations((prev) =>
+        isSelected
+          ? prev.map((item) =>
+              item.conversationId === conversationId
+                ? { ...item, unreadCount: 0, atMe: false }
+                : item,
+            )
+          : prev.filter((item) => item.conversationId !== conversationId),
+      );
+      if (isSelected) {
+        setSelectedConversation((prev) => (prev ? { ...prev, unreadCount: 0, atMe: false } : prev));
+      }
+      setSearchResults((prev) =>
+        prev
+          ? prev.map((item) =>
+              item.conversationId === conversationId
+                ? { ...item, unreadCount: 0, atMe: false }
+                : item,
+            )
+          : prev,
+      );
+      setNotice({
+        tone: "success",
+        text:
+          result.mode === "mark-read" ? "已同步标记该会话为已读。" : "已同步清除该会话未读红点。",
+      });
+    } catch (error) {
+      setNotice({
+        tone: "error",
+        text: error instanceof WorkbenchApiError ? error.message : "标记已读失败，请稍后重试。",
+      });
+    }
+    setMarkingReadId(null);
+  };
 
   const isGroupChat = selectedConversation !== null && !selectedConversation.singleChat;
   const mentionCandidates: readonly DingTalkMemberData[] = (() => {
@@ -1455,25 +1668,64 @@ export function DingTalkPage() {
                 </Button>
               </div>
 
-              <div className="flex items-center justify-between px-3 py-1.5 text-xs text-muted-foreground">
-                <span className="font-medium text-foreground/80">
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs text-muted-foreground">
+                <span className="shrink-0 font-medium text-foreground/80">
                   {searching
                     ? "正在搜索…"
                     : searchResults
                       ? `搜索结果（${visibleConversations.length}）`
                       : "未读消息"}
                 </span>
-                {searching ? (
-                  <span className="inline-flex items-center gap-1 text-primary">
-                    <Spinner size="xs" aria-hidden="true" />
-                    搜索中
-                  </span>
-                ) : conversationsPending ? (
-                  <span className="inline-flex items-center gap-1">
-                    <Spinner size="xs" aria-hidden="true" />
-                    同步中
-                  </span>
-                ) : null}
+                <div className="flex items-center gap-1.5">
+                  {searching ? (
+                    <span className="inline-flex items-center gap-1 text-primary">
+                      <Spinner size="xs" aria-hidden="true" />
+                      搜索中
+                    </span>
+                  ) : conversationsPending ? (
+                    <span className="inline-flex items-center gap-1">
+                      <Spinner size="xs" aria-hidden="true" />
+                      同步中
+                    </span>
+                  ) : null}
+                  {!searching && !searchResults ? (
+                    confirmMarkAllRead ? (
+                      <div className="flex items-center gap-1">
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={markingAllRead}
+                          onClick={() => void handleConfirmMarkAllRead()}
+                        >
+                          确认已读
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={markingAllRead}
+                          onClick={cancelConfirmMarkAllRead}
+                        >
+                          取消
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        size="xs"
+                        variant="ghost-muted"
+                        aria-label="全部已读"
+                        disabled={unreadConversationCount === 0 || markingAllRead}
+                        onClick={handleRequestMarkAllRead}
+                      >
+                        {markingAllRead ? (
+                          <Spinner size="xs" aria-hidden="true" className="mr-1" />
+                        ) : (
+                          <CheckCheckIcon className="mr-1 size-3.5" />
+                        )}
+                        {markingAllRead ? "同步中…" : "全部已读"}
+                      </Button>
+                    )
+                  ) : null}
+                </div>
               </div>
 
               <div className="flex-1 space-y-1 overflow-y-auto px-2 pb-2">
@@ -1495,63 +1747,86 @@ export function DingTalkPage() {
                     const active = selectedId === conv.conversationId;
                     const title = conv.title || (conv.singleChat ? "私聊" : "未命名群聊");
                     const badge = groupBadgeLabel(conv);
+                    const hasUnread = conv.unreadCount > 0 || conv.atMe === true;
                     return (
-                      <button
+                      <div
                         key={conv.conversationId}
-                        type="button"
-                        className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2.5 text-left transition-colors ${
-                          active ? "bg-primary/12 text-foreground" : "hover:bg-accent/60"
-                        }`}
-                        onMouseEnter={() => {
-                          if (envId) triggerPrefetch(envId, [conv.conversationId]);
-                        }}
-                        onClick={() => handleSelectConversation(conv)}
+                        className="group/conv relative flex items-center"
                       >
-                        <div className="relative shrink-0">
-                          <div
-                            className={`flex size-9 items-center justify-center rounded-lg text-xs font-semibold ${avatarColorClass(
-                              conv.conversationId,
-                            )}`}
-                          >
-                            {avatarLabel(title, conv.singleChat)}
-                          </div>
-                          {conv.unreadCount > 0 ? (
-                            <span
-                              className={`absolute -top-1.5 -right-1.5 inline-flex min-w-4.5 items-center justify-center rounded-full px-1 text-3xs font-semibold leading-4 ring-2 ring-background ${
-                                conv.muted
-                                  ? "bg-muted-foreground/80 text-background"
-                                  : "bg-destructive text-primary-foreground"
-                              }`}
+                        <button
+                          type="button"
+                          className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2.5 text-left transition-colors ${
+                            active ? "bg-primary/12 text-foreground" : "hover:bg-accent/60"
+                          }`}
+                          onMouseEnter={() => {
+                            if (envId) triggerPrefetch(envId, [conv.conversationId]);
+                          }}
+                          onClick={() => handleSelectConversation(conv)}
+                        >
+                          <div className="relative shrink-0">
+                            <div
+                              className={`flex size-9 items-center justify-center rounded-lg text-xs font-semibold ${avatarColorClass(
+                                conv.conversationId,
+                              )}`}
                             >
-                              {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-1">
-                              <span className="truncate text-sm font-medium text-foreground">
-                                {title}
-                              </span>
-                              {badge ? (
-                                <span className="shrink-0 rounded border border-primary/35 bg-primary/8 px-1 py-0 text-2xs leading-4 text-primary">
-                                  {badge}
-                                </span>
-                              ) : null}
+                              {avatarLabel(title, conv.singleChat)}
                             </div>
-                            <span className="shrink-0 text-xs text-muted-foreground">
-                              {formatConversationTime(conv.lastMessageAt)}
-                            </span>
+                            {conv.unreadCount > 0 ? (
+                              <span
+                                className={`absolute -top-1.5 -right-1.5 inline-flex min-w-4.5 items-center justify-center rounded-full px-1 text-3xs font-semibold leading-4 ring-2 ring-background ${
+                                  conv.muted
+                                    ? "bg-muted-foreground/80 text-background"
+                                    : "bg-destructive text-primary-foreground"
+                                }`}
+                              >
+                                {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
+                              </span>
+                            ) : null}
                           </div>
-                          {conv.atMe ? (
-                            <div className="mt-1 flex items-center">
-                              <span className="inline-flex rounded bg-warning/15 px-1.5 py-0 text-2xs font-medium leading-4 text-warning">
-                                @我
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-1">
+                                <span className="truncate text-sm font-medium text-foreground">
+                                  {title}
+                                </span>
+                                {badge ? (
+                                  <span className="shrink-0 rounded border border-primary/35 bg-primary/8 px-1 py-0 text-2xs leading-4 text-primary">
+                                    {badge}
+                                  </span>
+                                ) : null}
+                              </div>
+                              <span className="shrink-0 text-xs text-muted-foreground">
+                                {formatConversationTime(conv.lastMessageAt)}
                               </span>
                             </div>
-                          ) : null}
-                        </div>
-                      </button>
+                            {conv.atMe ? (
+                              <div className="mt-1 flex items-center">
+                                <span className="inline-flex rounded bg-warning/15 px-1.5 py-0 text-2xs font-medium leading-4 text-warning">
+                                  @我
+                                </span>
+                              </div>
+                            ) : null}
+                          </div>
+                        </button>
+                        {hasUnread ? (
+                          <button
+                            type="button"
+                            aria-label={`标记「${title}」已读`}
+                            disabled={markingReadId === conv.conversationId || markingAllRead}
+                            className="absolute top-1/2 right-1.5 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-md border border-border/80 bg-card/95 text-muted-foreground opacity-0 shadow-2xs transition-opacity hover:border-primary/40 hover:text-primary focus-visible:opacity-100 group-hover/conv:opacity-100 disabled:opacity-50"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void handleMarkConversationRead(conv.conversationId, conv);
+                            }}
+                          >
+                            {markingReadId === conv.conversationId ? (
+                              <Spinner size="xs" aria-hidden="true" />
+                            ) : (
+                              <CheckIcon className="size-3.5" />
+                            )}
+                          </button>
+                        ) : null}
+                      </div>
                     );
                   })
                 )}
@@ -1611,15 +1886,31 @@ export function DingTalkPage() {
                         ) : null}
                       </div>
                     </div>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="shrink-0"
-                      onClick={() => void handleOpenAgents()}
-                    >
-                      <Settings2Icon className="mr-1 size-3.5" />
-                      智能体配置
-                    </Button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="shrink-0"
+                        disabled={markingReadId === selectedId || markingAllRead}
+                        onClick={() => void handleMarkConversationRead(selectedId)}
+                      >
+                        {markingReadId === selectedId ? (
+                          <Spinner size="xs" aria-hidden="true" className="mr-1" />
+                        ) : (
+                          <CheckIcon className="mr-1 size-3.5" />
+                        )}
+                        {markingReadId === selectedId ? "同步中…" : "标记已读"}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="shrink-0"
+                        onClick={() => void handleOpenAgents()}
+                      >
+                        <Settings2Icon className="mr-1 size-3.5" />
+                        智能体配置
+                      </Button>
+                    </div>
                   </header>
 
                   <div

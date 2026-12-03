@@ -25,6 +25,7 @@ before(async () => {
     platform: "node",
     format: "esm",
     target: "node22",
+    external: ["onnxruntime-node"],
     outfile: bundlePath,
     logLevel: "silent",
   });

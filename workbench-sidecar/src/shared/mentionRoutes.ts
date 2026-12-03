@@ -93,10 +93,17 @@ function parseMentions(value: unknown): MentionInput[] {
   }
   const externalCount = [...unique.values()].filter((m) => m.sourceId !== "memory").length;
   const memoryCount = [...unique.values()].filter((m) => m.sourceId === "memory").length;
-  if (externalCount > MENTION_MAX_ITEMS || memoryCount > 8) {
+  if (externalCount > MENTION_MAX_ITEMS) {
     throw new SidecarError(
       "mention_limit_exceeded",
       `单轮最多引用 ${MENTION_MAX_ITEMS} 条钉钉/Jarvis 上下文，请减少引用后重试。`,
+      400,
+    );
+  }
+  if (memoryCount > 200) {
+    throw new SidecarError(
+      "mention_limit_exceeded",
+      "单轮引用的记忆条数过多（上限 200 条），请精简后重试。",
       400,
     );
   }
@@ -150,13 +157,13 @@ export async function handleMentionRoute(
       const tasks: Promise<ExpandedMentionBlock>[] = [];
       if (memoryMentions.length > 0) {
         if (!deps.memory) {
-          throw new SidecarError("service_unavailable", "Magpie 记忆服务未启用。", 503);
+          throw new SidecarError("service_unavailable", "Hindsight 记忆服务未启用。", 503);
         }
         tasks.push(
-          deps.memory.expandMentions(memoryMentions, { failClosed: true }).then((raw) => ({
+          deps.memory.expandMentions(memoryMentions, { failClosed: true, signal }).then((raw) => ({
             sourceId: "memory" as const,
-            filename: "magpie-memory-context.txt",
-            text: truncateMentionText(raw, MENTION_MAX_ITEM_CHARS, "\n…（记忆上下文已截断）"),
+            filename: "hindsight-memory-context.txt",
+            text: truncateMentionText(raw, MENTION_MAX_TURN_CHARS, "\n…（记忆上下文已截断）"),
           })),
         );
       }

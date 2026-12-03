@@ -115,6 +115,24 @@ export class DingTalkSendPolicy {
       .slice(0, args[0] === "chat" && args[1] === "message" ? 3 : args[0] === "version" ? 1 : 2)
       .join(" ");
     if (READ_COMMANDS.has(command)) return [...args];
+    if (command === "chat mark-read" || command === "chat clear-red-point") {
+      if (args.some((value) => /^--(?:open-dingtalk-id|user|users)(?:=|$)/u.test(value))) {
+        this.#reject();
+      }
+      const target = argument(args, ["--conversation-id", "--group", "--id"]);
+      if (!target || !allowed.has(target)) this.#reject();
+      return [...args];
+    }
+    if (
+      command === "chat clear-all-red-point" ||
+      command === "chat +conversation-clear-all-red-point"
+    ) {
+      throw new SidecarError(
+        "dingtalk_send_not_allowed",
+        "测试发送白名单模式下禁止执行全部已读。",
+        403,
+      );
+    }
     if (command === "chat message update-a2ui-card") {
       const bizId = argument(args, ["--biz-id"]);
       const target = bizId ? this.#cards.get(bizId) : null;

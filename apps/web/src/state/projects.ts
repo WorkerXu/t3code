@@ -3,6 +3,7 @@ import { createProjectEnvironmentAtoms } from "@t3tools/client-runtime/state/pro
 import { createEnvironmentRpcQueryAtomFamily } from "@t3tools/client-runtime/state/runtime";
 import { WS_METHODS } from "@t3tools/contracts";
 
+import { autoBindNewLocalProjectHindsight } from "../custom/hindsight-project/autoBind";
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { environmentShell, environmentSnapshotAtom, expectsPrimaryEnvironment } from "./shell";
@@ -18,6 +19,7 @@ export const environmentProjects = createEnvironmentProjectAtoms({
 });
 export const projectEnvironment = createProjectEnvironmentAtoms(connectionAtomRuntime, {
   projectAtom: environmentProjects.projectAtom,
+  onProjectCreated: autoBindNewLocalProjectHindsight,
 });
 export const projectContentSearch = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "environment-data:projects:search-contents",

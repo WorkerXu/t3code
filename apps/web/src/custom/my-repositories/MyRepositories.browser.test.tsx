@@ -1,0 +1,569 @@
+import { EnvironmentId } from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
+
+import "~/index.css";
+import { render } from "../../../test/render";
+
+import { AddProjectFolderDialog } from "./AddProjectFolderDialog";
+import {
+  cancelGitLabCloneJob,
+  fetchGitLabCloneJobStatus,
+  startGitLabCloneJob,
+  type RepositoryEntryData,
+  type RepositorySearchResultData,
+} from "./api";
+import { GitLabConfigPanel } from "./GitLabConfigPanel";
+import {
+  buildMyRepositoriesSourceItem,
+  buildMyRepositoryResultGroups,
+  describeCustomCloneTransport,
+} from "./myRepositoriesItems";
+import { MyRepositoriesToolbar } from "./MyRepositoriesToolbar";
+
+vi.mock("../../state/session", async (original) => ({
+  ...(await original<typeof import("../../state/session")>()),
+  useEnvironmentScope: () => true,
+}));
+vi.mock("../../state/query", () => ({
+  useEnvironmentQuery: () => ({ data: null, error: null, isPending: false }),
+}));
+vi.mock("../../state/use-atom-query-runner", () => ({
+  useAtomQueryRunner: () => vi.fn(),
+}));
+vi.mock("../../state/use-atom-command", () => ({
+  useAtomCommand: () => vi.fn(),
+}));
+vi.mock("../mac-picker/MacFilePicker", () => ({
+  MacFilePicker: () => <div data-testid="mock-mac-picker" />,
+}));
+vi.mock("../mac-picker/MacFilePickerDialog", () => ({
+  MacFilePickerDialog: () => null,
+}));
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function makeRepo(
+  overrides: Partial<RepositoryEntryData> & { id: string; fullName: string; name: string },
+): RepositoryEntryData {
+  const source = overrides.source ?? "github";
+  const host = overrides.host ?? (source === "github" ? "github.com" : "gitlab.xianghuanji.com");
+  return {
+    source,
+    host,
+    owner: overrides.fullName.split("/").slice(0, -1).join("/"),
+    description: "",
+    visibility: "private",
+    archived: false,
+    defaultBranch: "main",
+    webUrl: `https://${host}/${overrides.fullName}`,
+    cloneUrl:
+      source === "github"
+        ? `https://${host}/${overrides.fullName}.git`
+        : `git@${host}:${overrides.fullName}.git`,
+    sshUrl: `git@${host}:${overrides.fullName}.git`,
+    httpUrl: `https://${host}/${overrides.fullName}.git`,
+    updatedAt: "2026-12-01T08:00:00Z",
+    cloneTransport: source === "github" ? "native" : "mac-ssh",
+    ...overrides,
+  };
+}
+
+describe("My Repositories UI", () => {
+  it("builds source entry and result items with Mac SSH transport labels", async () => {
+    const onOpen = vi.fn();
+    const envId = EnvironmentId.make("env-local");
+    const sourceItem = buildMyRepositoriesSourceItem({ environmentId: envId, onSelect: onOpen });
+    expect(sourceItem.title).toBe("我的仓库");
+    await sourceItem.run();
+    expect(onOpen).toHaveBeenCalledTimes(1);
+
+    const gitlabRepo = makeRepo({
+      id: "gitlab:1",
+      source: "gitlab",
+      fullName: "SaaS/service.pay",
+      name: "service.pay",
+      description: "支付核心服务",
+      visibility: "internal",
+    });
+    const onSelectRepo = vi.fn();
+    const groups = buildMyRepositoryResultGroups({
+      items: [gitlabRepo],
+      totalMatched: 1,
+      query: "pay",
+      onSelect: onSelectRepo,
+    });
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.items[0]?.title).toBe("SaaS/service.pay");
+    expect(groups[0]?.items[0]?.description).toContain("经 Mac SSH");
+    expect(describeCustomCloneTransport(gitlabRepo)).toContain("经 Mac SSH");
+    const firstItem = groups[0]?.items[0];
+    expect(firstItem?.kind).toBe("action");
+    if (firstItem?.kind === "action") {
+      await firstItem.run();
+    }
+    expect(onSelectRepo).toHaveBeenCalledWith(gitlabRepo);
+  });
+
+  it("renders toolbar counts, source tabs, and GitLab unconfigured banner", async () => {
+    const onSourceFilterChange = vi.fn();
+    const onRefresh = vi.fn();
+    const onOpenGitLabConfig = vi.fn();
+    const data: RepositorySearchResultData = {
+      items: [],
+      totalMatched: 10,
+      sources: {
+        github: {
+          source: "github",
+          host: "github.com",
+          status: "ready",
+          account: "WorkerXu",
+          totalCached: 10,
+          errorCode: null,
+          errorMessage: null,
+        },
+        gitlab: {
+          source: "gitlab",
+          host: "gitlab.xianghuanji.com",
+          status: "unconfigured",
+          account: null,
+          totalCached: 0,
+          errorCode: "gitlab_token_missing",
+          errorMessage: "尚未配置内网 GitLab 只读 Token。",
+          needsToken: true,
+        },
+      },
+      fetchedAt: "2026-12-01T09:00:00Z",
+    };
+
+    await using _screen = await render(
+      <MyRepositoriesToolbar
+        sourceFilter="all"
+        onSourceFilterChange={onSourceFilterChange}
+        data={data}
+        isLoading={false}
+        isRefreshing={false}
+        error={null}
+        onRefresh={onRefresh}
+        onOpenGitLabConfig={onOpenGitLabConfig}
+      />,
+    );
+
+    await expect.element(page.getByText(/gitlab\.xianghuanji\.com/)).toBeVisible();
+    await page.getByRole("tab", { name: /^GitHub/ }).click();
+    expect(onSourceFilterChange).toHaveBeenCalledWith("github");
+    await page.getByRole("button", { name: "配置", exact: true }).click();
+    expect(onOpenGitLabConfig).toHaveBeenCalledTimes(1);
+    await page.getByRole("button", { name: "刷新仓库列表" }).click();
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports Mac SSH read_api token minting and connection test in GitLabConfigPanel", async () => {
+    const calls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push(`${init?.method ?? "GET"} ${url}`);
+      if (url.includes("/api/workbench/repos/gitlab/status")) {
+        return jsonResponse({
+          baseUrl: "https://gitlab.xianghuanji.com",
+          host: "gitlab.xianghuanji.com",
+          sshHost: "mac",
+          token: { configured: false, masked: null },
+        });
+      }
+      if (url.includes("/api/workbench/repos/gitlab/token/ssh-mint")) {
+        return jsonResponse({
+          token: { configured: true, masked: "glpa••••1234" },
+          username: "tao.xu",
+          expiresNote: "已生成只读 Token（read_api，有效期 365 天）",
+        });
+      }
+      if (url.includes("/api/workbench/repos/gitlab/test")) {
+        return jsonResponse({
+          ok: true,
+          sshOk: true,
+          apiOk: true,
+          username: "tao.xu",
+          message: "连接正常：API 与 Mac SSH 均已就绪（@tao.xu）。",
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    try {
+      const onBack = vi.fn();
+      const onChanged = vi.fn();
+      await using _screen = await render(
+        <GitLabConfigPanel environmentId="env-local" onBack={onBack} onChanged={onChanged} />,
+      );
+
+      await expect.element(page.getByText("Token 未配置")).toBeVisible();
+      await page.getByRole("button", { name: "一键生成" }).click();
+      await expect.element(page.getByText(/已生成只读 Token/)).toBeVisible();
+      await expect.element(page.getByText(/Token 已配置/)).toBeVisible();
+      expect(onChanged).toHaveBeenCalledTimes(1);
+
+      await page.getByRole("button", { name: "测试 SSH 与 API" }).click();
+      await expect.element(page.getByText(/API 与 Mac SSH 均已就绪/)).toBeVisible();
+      expect(
+        calls.some((c) => c.startsWith("POST /api/workbench/repos/gitlab/token/ssh-mint")),
+      ).toBe(true);
+      expect(calls.some((c) => c.startsWith("POST /api/workbench/repos/gitlab/test"))).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("polls async clone progress in AddProjectFolderDialog and calls onCloned on completion", async () => {
+    const gitlabRepo = makeRepo({
+      id: "gitlab:42",
+      source: "gitlab",
+      fullName: "SaaS/service.stock.java",
+      name: "service.stock.java",
+      description: "库存核心服务",
+      visibility: "internal",
+    });
+
+    const calls: string[] = [];
+    let statusPollCount = 0;
+    const secondPoll = Promise.withResolvers<void>();
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      calls.push(`${method} ${url}`);
+
+      if (url.includes("/api/workbench/repos/gitlab/status")) {
+        return jsonResponse({
+          baseUrl: "https://gitlab.xianghuanji.com",
+          host: "gitlab.xianghuanji.com",
+          sshHost: "mac",
+          token: { configured: true, masked: "glpa••••1234" },
+        });
+      }
+      if (url.includes("/api/workbench/repos/search")) {
+        return jsonResponse({
+          items: [gitlabRepo],
+          totalMatched: 1,
+          sources: {
+            github: {
+              source: "github",
+              host: "github.com",
+              status: "ready",
+              account: "WorkerXu",
+              totalCached: 0,
+              errorCode: null,
+              errorMessage: null,
+            },
+            gitlab: {
+              source: "gitlab",
+              host: "gitlab.xianghuanji.com",
+              status: "ready",
+              account: "tao.xu",
+              totalCached: 1,
+              errorCode: null,
+              errorMessage: null,
+            },
+          },
+          fetchedAt: "2026-12-03T05:00:00Z",
+        });
+      }
+      if (url.includes("/api/workbench/repos/clone/start")) {
+        return jsonResponse(
+          {
+            jobId: "job-progress-1",
+            state: "running",
+            destinationPath: "/home/ubuntu/agent/service.stock.java",
+            progress: {
+              stage: "connecting",
+              stageLabel: "连接仓库",
+              stagePercent: null,
+              overallPercent: 0,
+              transferred: null,
+              speed: null,
+              elapsedMs: 0,
+            },
+          },
+          202,
+        );
+      }
+      if (url.includes("/api/workbench/repos/clone/status")) {
+        statusPollCount += 1;
+        if (statusPollCount === 1) {
+          return jsonResponse({
+            jobId: "job-progress-1",
+            state: "running",
+            destinationPath: "/home/ubuntu/agent/service.stock.java",
+            progress: {
+              stage: "receiving",
+              stageLabel: "下载对象",
+              stagePercent: 74,
+              overallPercent: 68,
+              transferred: "153.20 MiB",
+              speed: "1.85 MiB/s",
+              elapsedMs: 1200,
+            },
+          });
+        }
+        await secondPoll.promise;
+        return jsonResponse({
+          jobId: "job-progress-1",
+          state: "done",
+          destinationPath: "/home/ubuntu/agent/service.stock.java",
+          progress: {
+            stage: "done",
+            stageLabel: "克隆完成",
+            stagePercent: 100,
+            overallPercent: 100,
+            transferred: "210.00 MiB",
+            speed: null,
+            elapsedMs: 2400,
+          },
+          result: {
+            path: "/home/ubuntu/agent/service.stock.java",
+            remoteUrl: "git@gitlab.xianghuanji.com:SaaS/service.stock.java.git",
+            source: "gitlab",
+            sshHost: "mac",
+          },
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    try {
+      const onCloned = vi.fn();
+      const onClose = vi.fn();
+      await using _screen = await render(
+        <AddProjectFolderDialog
+          environmentId={EnvironmentId.make("env-local")}
+          isLocalEnvironment
+          workspaceRoot="/home/ubuntu/agent"
+          workspaceRootIsGit={false}
+          platform="linux"
+          canBrowse
+          busy={false}
+          onAddLocal={vi.fn()}
+          onCloned={onCloned}
+          onClose={onClose}
+        />,
+      );
+
+      await page.getByRole("tab", { name: "我的仓库" }).click();
+      await page.getByText("SaaS/service.stock.java").click();
+      await page.getByRole("button", { name: "克隆并添加" }).click();
+
+      await expect.element(page.getByRole("progressbar", { name: "下载对象" })).toBeVisible();
+      await expect.element(page.getByText("68% · 153.20 MiB · 1.85 MiB/s")).toBeVisible();
+      await expect.element(page.getByRole("button", { name: /正在克隆… 68%/ })).toBeVisible();
+
+      secondPoll.resolve();
+      await expect.poll(() => onCloned.mock.calls.length).toBe(1);
+      expect(onCloned).toHaveBeenCalledWith({
+        path: "/home/ubuntu/agent/service.stock.java",
+        name: "service.stock.java",
+        autoDiscovered: true,
+        seedAfterClone: true,
+      });
+      expect(calls.some((c) => c.startsWith("POST /api/workbench/repos/clone/start"))).toBe(true);
+      expect(calls.some((c) => c.startsWith("GET /api/workbench/repos/clone/status"))).toBe(true);
+    } finally {
+      secondPoll.resolve();
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("cancels an in-flight Mac SSH clone in AddProjectFolderDialog and restores editable state", async () => {
+    const gitlabRepo = makeRepo({
+      id: "gitlab:99",
+      source: "gitlab",
+      fullName: "SaaS/service.order.java",
+      name: "service.order.java",
+      visibility: "private",
+    });
+
+    const cancelPayloads: unknown[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/repos/gitlab/status")) {
+        return jsonResponse({
+          baseUrl: "https://gitlab.xianghuanji.com",
+          host: "gitlab.xianghuanji.com",
+          sshHost: "mac",
+          token: { configured: true, masked: "glpa••••1234" },
+        });
+      }
+      if (url.includes("/api/workbench/repos/search")) {
+        return jsonResponse({
+          items: [gitlabRepo],
+          totalMatched: 1,
+          sources: {
+            github: {
+              source: "github",
+              host: "github.com",
+              status: "ready",
+              account: "WorkerXu",
+              totalCached: 0,
+              errorCode: null,
+              errorMessage: null,
+            },
+            gitlab: {
+              source: "gitlab",
+              host: "gitlab.xianghuanji.com",
+              status: "ready",
+              account: "tao.xu",
+              totalCached: 1,
+              errorCode: null,
+              errorMessage: null,
+            },
+          },
+          fetchedAt: "2026-12-03T05:00:00Z",
+        });
+      }
+      if (url.includes("/api/workbench/repos/clone/start")) {
+        return jsonResponse(
+          {
+            jobId: "job-cancel-1",
+            state: "running",
+            destinationPath: "/home/ubuntu/agent/service.order.java",
+            progress: {
+              stage: "receiving",
+              stageLabel: "下载对象",
+              stagePercent: 40,
+              overallPercent: 46,
+              transferred: "42.00 MiB",
+              speed: "1.20 MiB/s",
+              elapsedMs: 500,
+            },
+          },
+          202,
+        );
+      }
+      if (url.includes("/api/workbench/repos/clone/status")) {
+        return jsonResponse({
+          jobId: "job-cancel-1",
+          state: "running",
+          destinationPath: "/home/ubuntu/agent/service.order.java",
+          progress: {
+            stage: "receiving",
+            stageLabel: "下载对象",
+            stagePercent: 45,
+            overallPercent: 49,
+            transferred: "48.00 MiB",
+            speed: "1.20 MiB/s",
+            elapsedMs: 1300,
+          },
+        });
+      }
+      if (url.includes("/api/workbench/repos/clone/cancel")) {
+        if (typeof init?.body === "string") {
+          cancelPayloads.push(JSON.parse(init.body));
+        }
+        return jsonResponse({
+          jobId: "job-cancel-1",
+          state: "cancelled",
+          destinationPath: "/home/ubuntu/agent/service.order.java",
+          progress: {
+            stage: "receiving",
+            stageLabel: "下载对象",
+            stagePercent: 45,
+            overallPercent: 49,
+            transferred: "48.00 MiB",
+            speed: "1.20 MiB/s",
+            elapsedMs: 1400,
+          },
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    try {
+      const onCloned = vi.fn();
+      await using _screen = await render(
+        <AddProjectFolderDialog
+          environmentId={EnvironmentId.make("env-local")}
+          isLocalEnvironment
+          workspaceRoot="/home/ubuntu/agent"
+          workspaceRootIsGit={false}
+          platform="linux"
+          canBrowse
+          busy={false}
+          onAddLocal={vi.fn()}
+          onCloned={onCloned}
+          onClose={vi.fn()}
+        />,
+      );
+
+      await page.getByRole("tab", { name: "我的仓库" }).click();
+      await page.getByText("SaaS/service.order.java").click();
+      await page.getByRole("button", { name: "克隆并添加" }).click();
+
+      await expect.element(page.getByRole("progressbar", { name: "下载对象" })).toBeVisible();
+      await page.getByRole("button", { name: "取消", exact: true }).first().click();
+
+      await expect.poll(() => cancelPayloads.length).toBe(1);
+      expect(cancelPayloads[0]).toEqual({
+        environmentId: "env-local",
+        jobId: "job-cancel-1",
+      });
+      await expect.element(page.getByRole("button", { name: "克隆并添加" })).toBeEnabled();
+      expect(onCloned).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("calls clone job API helpers directly with expected endpoints and payloads", async () => {
+    const requests: Array<{ method: string; url: string; body: string | null }> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requests.push({
+        method: init?.method ?? "GET",
+        url,
+        body: typeof init?.body === "string" ? init.body : null,
+      });
+      return jsonResponse({
+        jobId: "job-direct",
+        state: "running",
+        destinationPath: "/home/ubuntu/agent/demo",
+        progress: {
+          stage: "connecting",
+          stageLabel: "连接仓库",
+          stagePercent: null,
+          overallPercent: 0,
+          transferred: null,
+          speed: null,
+          elapsedMs: 0,
+        },
+      });
+    });
+
+    try {
+      const started = await startGitLabCloneJob({
+        environmentId: "env-local",
+        sshUrl: "git@gitlab.xianghuanji.com:SaaS/demo.git",
+        destinationPath: "/home/ubuntu/agent/demo",
+      });
+      expect(started.jobId).toBe("job-direct");
+
+      await fetchGitLabCloneJobStatus({ environmentId: "env-local", jobId: "job-direct" });
+      await cancelGitLabCloneJob({ environmentId: "env-local", jobId: "job-direct" });
+
+      expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+        "POST /api/workbench/repos/clone/start",
+        "GET /api/workbench/repos/clone/status?environmentId=env-local&jobId=job-direct",
+        "POST /api/workbench/repos/clone/cancel",
+      ]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});

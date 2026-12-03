@@ -149,6 +149,56 @@ export class DingTalkLiveStore {
     this.#commit(entry, before);
   }
 
+  markRead(conversationId: string, lastMessageAt: number, now: number): boolean {
+    const entry = this.#ensure(conversationId);
+    const hadUnread =
+      this.effectiveUnreadCount(conversationId) > 0 ||
+      entry.row.unreadCount > 0 ||
+      entry.row.atMe === true;
+    const newestMessageAt = entry.messages[0]?.createdAt ?? 0;
+    const targetViewedAt = Math.max(
+      entry.viewedAt,
+      coverTimestamp(lastMessageAt),
+      entry.row.lastMessageAt ?? 0,
+      coverTimestamp(newestMessageAt),
+    );
+    const before = this.#snapshot(entry);
+    entry.viewedAt = targetViewedAt;
+    entry.viewedUnreadBase = 0;
+    if (entry.row.unreadCount !== 0 || entry.row.atMe === true) {
+      this.#setRow(entry, { ...entry.row, unreadCount: 0, atMe: false });
+    }
+    entry.touchedAt = now;
+    this.#commit(entry, before);
+    return hadUnread;
+  }
+
+  markAllViewed(now: number): number {
+    let cleared = 0;
+    for (const entry of this.#entries.values()) {
+      const hadUnread =
+        this.effectiveUnreadCount(entry.row.conversationId) > 0 ||
+        entry.row.unreadCount > 0 ||
+        entry.row.atMe === true;
+      const newestMessageAt = entry.messages[0]?.createdAt ?? 0;
+      const targetViewedAt = Math.max(
+        entry.viewedAt,
+        coverTimestamp(entry.row.lastMessageAt ?? 0),
+        coverTimestamp(newestMessageAt),
+      );
+      const before = this.#snapshot(entry);
+      entry.viewedAt = targetViewedAt;
+      entry.viewedUnreadBase = 0;
+      if (entry.row.unreadCount !== 0 || entry.row.atMe === true) {
+        this.#setRow(entry, { ...entry.row, unreadCount: 0, atMe: false });
+      }
+      entry.touchedAt = now;
+      this.#commit(entry, before);
+      if (hadUnread) cleared += 1;
+    }
+    return cleared;
+  }
+
   applyConversations(
     rows: readonly DingTalkConversation[],
     options: { now: number; keep?: readonly string[]; eventsAfter?: number },

@@ -68,6 +68,31 @@ test("SecretStore saves 0600 secrets, masks them, rejects symlinks, and clears c
     await mkdir(path.join(dir, "secrets"), { recursive: true });
     await symlink(target, filePath);
     await assert.rejects(() => store.read("gemini.api-key"), /regular file/i);
+
+    // JSON secret API: 0600 permissions, size cap, and symlink rejection
+    await store.writeJson("gemini.api-keys", {
+      version: 1,
+      keys: [{ id: "k1", key: "SyntheticKey1" }],
+    });
+    const jsonFilePath = path.join(dir, "secrets", "gemini.api-keys.secret");
+    const jsonInfo = await stat(jsonFilePath);
+    assert.equal(jsonInfo.mode & 0o777, 0o600);
+    const loadedJson = await store.readJson<{ version: number; keys: Array<{ id: string }> }>(
+      "gemini.api-keys",
+    );
+    assert.equal(loadedJson?.version, 1);
+    assert.equal(loadedJson?.keys[0]?.id, "k1");
+
+    await assert.rejects(
+      () => store.writeJson("gemini.api-keys", { blob: "x".repeat(70 * 1024) }),
+      /size limit/i,
+    );
+    await assert.rejects(() => store.writeJson("../bad", { ok: true }), /invalid/i);
+
+    await store.clear("gemini.api-keys");
+    await symlink(target, jsonFilePath);
+    await assert.rejects(() => store.readJson("gemini.api-keys"), /regular file/i);
+    await assert.rejects(() => store.writeJson("gemini.api-keys", { ok: true }), /regular file/i);
   });
 });
 
@@ -402,11 +427,336 @@ test("Sidecar settings and model-service HTTP routes enforce auth scopes and loc
         },
       );
       assert.equal(delRes.status, 200);
-      const delBody = (await delRes.json()) as { gemini: { configured: boolean; masked: null } };
+      const delBody = (await delRes.json()) as {
+        gemini: { configured: boolean; masked: null };
+        keys: unknown[];
+      };
       assert.deepEqual(delBody.gemini, { configured: false, masked: null });
+      assert.deepEqual(delBody.keys, []);
+
+      // Multi-key HTTP routes: add, duplicate 409, promote, test, delete, missing 404, auth & content-type checks
+      const noJsonAdd = await fetch(`${base}/api/workbench/model-service/keys`, {
+        method: "POST",
+        headers: { origin: base, cookie: "t3_session=valid", "content-type": "text/plain" },
+        body: JSON.stringify({ environmentId: "env-local", key: "SyntheticMultiKey0001" }),
+      });
+      assert.equal(noJsonAdd.status, 415);
+
+      sessionPermissions = ["orchestration:read"];
+      const readOnlyAdd = await fetch(`${base}/api/workbench/model-service/keys`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ environmentId: "env-local", key: "SyntheticMultiKey0001" }),
+      });
+      assert.equal(readOnlyAdd.status, 403);
+
+      sessionPermissions = ["orchestration:read", "orchestration:operate"];
+      const remoteAdd = await fetch(`${base}/api/workbench/model-service/keys`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ environmentId: "env-remote", key: "SyntheticMultiKey0001" }),
+      });
+      assert.equal(remoteAdd.status, 400);
+
+      const add1Res = await fetch(`${base}/api/workbench/model-service/keys`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          key: "SyntheticMultiKey0001",
+          label: " 主号 ",
+        }),
+      });
+      assert.equal(add1Res.status, 200);
+      const add1Body = (await add1Res.json()) as {
+        keys: Array<{ id: string; label: string; masked: string; isPrimary: boolean }>;
+      };
+      assert.equal(add1Body.keys.length, 1);
+      assert.equal(add1Body.keys[0]?.label, "主号");
+      assert.equal(add1Body.keys[0]?.masked, "••••0001");
+      assert.equal(add1Body.keys[0]?.isPrimary, true);
+      const key1Id = add1Body.keys[0]!.id;
+
+      // Duplicate key -> 409
+      const dupRes = await fetch(`${base}/api/workbench/model-service/keys`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ environmentId: "env-local", key: "SyntheticMultiKey0001" }),
+      });
+      assert.equal(dupRes.status, 409);
+      const dupBody = (await dupRes.json()) as { error: { code: string } };
+      assert.equal(dupBody.error.code, "duplicate_key");
+
+      // Add second key
+      const add2Res = await fetch(`${base}/api/workbench/model-service/keys`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          key: "SyntheticMultiKey0002",
+          label: "备用",
+        }),
+      });
+      assert.equal(add2Res.status, 200);
+      const add2Body = (await add2Res.json()) as {
+        keys: Array<{ id: string; label: string; masked: string; isPrimary: boolean }>;
+      };
+      assert.equal(add2Body.keys.length, 2);
+      const key2Id = add2Body.keys[1]!.id;
+
+      // Promote second key to primary
+      const promoteRes = await fetch(
+        `${base}/api/workbench/model-service/keys/${encodeURIComponent(key2Id)}/promote`,
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ environmentId: "env-local" }),
+        },
+      );
+      assert.equal(promoteRes.status, 200);
+      const promoteBody = (await promoteRes.json()) as {
+        gemini: { configured: boolean; masked: string };
+        keys: Array<{ id: string; isPrimary: boolean }>;
+      };
+      assert.equal(promoteBody.keys[0]?.id, key2Id);
+      assert.equal(promoteBody.keys[0]?.isPrimary, true);
+      assert.equal(promoteBody.gemini.masked, "••••0002");
+
+      // Test single key via POST /keys/:id/test
+      const testKeyRes = await fetch(
+        `${base}/api/workbench/model-service/keys/${encodeURIComponent(key1Id)}/test`,
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ environmentId: "env-local" }),
+        },
+      );
+      assert.equal(testKeyRes.status, 200);
+      const testKeyBody = (await testKeyRes.json()) as {
+        keyId: string;
+        result: { ok: boolean; latencyMs: number; errorCode: string | null };
+        status: { keys: Array<{ id: string; lastTest: { ok: boolean } | null }> };
+      };
+      assert.equal(testKeyBody.keyId, key1Id);
+      assert.equal(testKeyBody.result.ok, true);
+      assert.equal(typeof testKeyBody.result.latencyMs, "number");
+      assert.equal(
+        testKeyBody.status.keys.find((entry) => entry.id === key1Id)?.lastTest?.ok,
+        true,
+      );
+
+      // Delete missing key -> 404
+      const missingDel = await fetch(
+        `${base}/api/workbench/model-service/keys/non-existent?environmentId=env-local`,
+        {
+          method: "DELETE",
+          headers: { origin: base, cookie: "t3_session=valid" },
+        },
+      );
+      assert.equal(missingDel.status, 404);
+
+      // Delete first key
+      const delete1Res = await fetch(
+        `${base}/api/workbench/model-service/keys/${encodeURIComponent(key1Id)}?environmentId=env-local`,
+        {
+          method: "DELETE",
+          headers: { origin: base, cookie: "t3_session=valid" },
+        },
+      );
+      assert.equal(delete1Res.status, 200);
+      const delete1Body = (await delete1Res.json()) as { keys: Array<{ id: string }> };
+      assert.deepEqual(
+        delete1Body.keys.map((entry) => entry.id),
+        [key2Id],
+      );
+
+      // Response never leaks plaintext keys
+      assert.equal(JSON.stringify(delete1Body).includes("SyntheticMultiKey"), false);
     } finally {
       await new Promise<void>((resolve) => sidecar.close(() => resolve()));
       await Promise.all([mockT3.close(), mockGemini.close(), logger.close()]);
+    }
+  });
+});
+
+test("ModelService migrates legacy single key, redacts logs, and enforces sequential failover with cooldowns", async () => {
+  await withTempDir(async (dir) => {
+    let nowMs = 1_700_000_000_000;
+    const keyStatusMap = new Map<string, number>();
+    const requestKeys: string[] = [];
+
+    const mockGemini = await listenServer((req, res) => {
+      const key =
+        typeof req.headers["x-goog-api-key"] === "string" ? req.headers["x-goog-api-key"] : "";
+      requestKeys.push(key);
+      const statusCode = keyStatusMap.get(key) ?? 200;
+      res.statusCode = statusCode;
+      res.setHeader("content-type", "application/json");
+      if (statusCode === 200) {
+        res.end(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: `ok:${key.slice(-4)}` }] } }],
+            answers: { ok: true },
+          }),
+        );
+      } else {
+        res.end(JSON.stringify({ error: { message: "upstream error" } }));
+      }
+    });
+
+    try {
+      const secrets = new SecretStore(dir);
+      const logger = new Logger(dir);
+      const settingsStore = new WorkbenchSettingsStore(dir);
+
+      // 1. Legacy single-key compatibility before migration
+      await secrets.set("gemini.api-key", "SyntheticLegacyKey1111");
+      const service = new ModelService({
+        secrets,
+        logger,
+        getSettings: () => settingsStore.read(),
+        getTestOrigin: async () => mockGemini.origin,
+        now: () => nowMs,
+      });
+
+      const legacyStatus = await service.status();
+      assert.equal(legacyStatus.gemini.configured, true);
+      assert.equal(legacyStatus.gemini.masked, "••••1111");
+      assert.equal(legacyStatus.keys.length, 1);
+      assert.equal(legacyStatus.keys[0]?.id, "legacy-default");
+      assert.equal(legacyStatus.keys[0]?.label, "");
+      assert.equal(legacyStatus.keys[0]?.isPrimary, true);
+
+      // 2. Adding a second key migrates to gemini.api-keys and deletes legacy file
+      const afterAdd = await service.addKey("SyntheticBackupKey2222", "备用");
+      assert.equal(afterAdd.keys.length, 2);
+      assert.equal(await secrets.read("gemini.api-key"), null);
+      const key1Id = afterAdd.keys[0]!.id;
+      const key2Id = afterAdd.keys[1]!.id;
+
+      // Duplicate key rejected with 409
+      await assert.rejects(
+        () => service.addKey("SyntheticLegacyKey1111"),
+        (error: unknown) =>
+          error instanceof Error &&
+          "code" in error &&
+          (error as { code?: unknown }).code === "duplicate_key" &&
+          (error as { status?: unknown }).status === 409,
+      );
+
+      // 3. Primary hits 429 -> cools down 60s, immediately fails over to backup
+      keyStatusMap.set("SyntheticLegacyKey1111", 429);
+      keyStatusMap.set("SyntheticBackupKey2222", 200);
+      requestKeys.length = 0;
+
+      const res1 = await service.generateContent({ prompt: "hello" });
+      assert.ok(res1);
+      assert.deepEqual(requestKeys, ["SyntheticLegacyKey1111", "SyntheticBackupKey2222"]);
+
+      const coolingStatus = await service.status();
+      assert.equal(coolingStatus.keys[0]?.cooldownUntil, nowMs + 60_000);
+      assert.equal(coolingStatus.keys[0]?.lastErrorCode, "rate_limited");
+      assert.equal(coolingStatus.keys[1]?.cooldownUntil, null);
+
+      // 4. Next request skips cooling primary and goes straight to backup
+      requestKeys.length = 0;
+      nowMs += 30_000;
+      await service.generateContent({ prompt: "second" });
+      assert.deepEqual(requestKeys, ["SyntheticBackupKey2222"]);
+
+      // 5. After cooldown expires (> 60s), primary is tried first again and succeeds
+      nowMs += 31_000;
+      keyStatusMap.set("SyntheticLegacyKey1111", 200);
+      requestKeys.length = 0;
+      await service.generateContent({ prompt: "after-cooldown" });
+      assert.deepEqual(requestKeys, ["SyntheticLegacyKey1111"]);
+      const recoveredStatus = await service.status();
+      assert.equal(recoveredStatus.keys[0]?.cooldownUntil, null);
+      assert.equal(recoveredStatus.keys[0]?.lastErrorCode, null);
+
+      // 6. Test 401 (5m), 402 (5m), 500 (15s) failover + single-key test clears cooldown
+      keyStatusMap.set("SyntheticLegacyKey1111", 401);
+      requestKeys.length = 0;
+      await service.decisions({ input: "score", questions: {} });
+      assert.deepEqual(requestKeys, ["SyntheticLegacyKey1111", "SyntheticBackupKey2222"]);
+      assert.equal((await service.status()).keys[0]?.cooldownUntil, nowMs + 5 * 60_000);
+
+      // Single-key test passing clears cooldown immediately
+      keyStatusMap.set("SyntheticLegacyKey1111", 200);
+      const tested = await service.testKey(key1Id);
+      assert.equal(tested.result.ok, true);
+      assert.equal(tested.status.keys[0]?.cooldownUntil, null);
+      assert.equal(tested.status.keys[0]?.lastErrorCode, null);
+      assert.equal(tested.status.keys[0]?.lastTest?.ok, true);
+
+      // 402 quota_exhausted cools primary for 5m; 500 provider_failed cools backup for 15s
+      keyStatusMap.set("SyntheticLegacyKey1111", 402);
+      keyStatusMap.set("SyntheticBackupKey2222", 500);
+      requestKeys.length = 0;
+      await assert.rejects(
+        () => service.generateContent({ prompt: "all-fail" }),
+        (error: unknown) =>
+          error instanceof Error &&
+          "code" in error &&
+          (error as { code?: unknown }).code === "provider_failed",
+      );
+      assert.deepEqual(requestKeys, ["SyntheticLegacyKey1111", "SyntheticBackupKey2222"]);
+      const bothCooling = await service.status();
+      assert.equal(bothCooling.keys[0]?.cooldownUntil, nowMs + 5 * 60_000);
+      assert.equal(bothCooling.keys[1]?.cooldownUntil, nowMs + 15_000);
+
+      // When ALL keys are cooling, tries earliest-expiring cooldown first (backup 15s < primary 5m)
+      keyStatusMap.set("SyntheticBackupKey2222", 200);
+      requestKeys.length = 0;
+      await service.generateContent({ prompt: "earliest-cooldown" });
+      assert.deepEqual(requestKeys, ["SyntheticBackupKey2222"]);
+
+      // Reset cooldowns by advancing 6 minutes
+      nowMs += 6 * 60_000;
+
+      // 7. HTTP 400 (invalid_params) does NOT fail over to backup key
+      keyStatusMap.set("SyntheticLegacyKey1111", 400);
+      keyStatusMap.set("SyntheticBackupKey2222", 200);
+      requestKeys.length = 0;
+      await assert.rejects(
+        () => service.generateContent({ prompt: "bad-request" }),
+        (error: unknown) =>
+          error instanceof Error &&
+          "code" in error &&
+          (error as { code?: unknown }).code === "invalid_params",
+      );
+      assert.deepEqual(requestKeys, ["SyntheticLegacyKey1111"]);
+
+      // 8. Aborted signal does NOT fail over or call upstream
+      const abortController = new AbortController();
+      abortController.abort();
+      requestKeys.length = 0;
+      await assert.rejects(() =>
+        service.generateContent({ prompt: "aborted", signal: abortController.signal }),
+      );
+      assert.deepEqual(requestKeys, []);
+
+      // 9. Deleting all keys does NOT resurrect legacy file; generateContent throws missing_key
+      await service.deleteKey(key1Id);
+      await service.deleteKey(key2Id);
+      const emptyStatus = await service.status();
+      assert.equal(emptyStatus.keys.length, 0);
+      assert.equal(emptyStatus.gemini.configured, false);
+      await assert.rejects(
+        () => service.generateContent({ prompt: "empty" }),
+        (error: unknown) =>
+          error instanceof Error &&
+          "code" in error &&
+          (error as { code?: unknown }).code === "missing_key",
+      );
+
+      // 10. Log file never contains plaintext keys
+      await logger.close();
+      const logContent = await readFile(path.join(dir, "logs", "workbench.log"), "utf8");
+      assert.equal(logContent.includes("SyntheticLegacyKey1111"), false);
+      assert.equal(logContent.includes("SyntheticBackupKey2222"), false);
+    } finally {
+      await mockGemini.close();
     }
   });
 });

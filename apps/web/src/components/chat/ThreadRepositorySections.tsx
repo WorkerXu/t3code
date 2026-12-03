@@ -1,3 +1,4 @@
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
   addableTaskFolderRepositories,
   pinnableThreadRepositories,
@@ -25,6 +26,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   FolderGitIcon,
+  FolderMinusIcon,
   PinOffIcon,
   PlusIcon,
 } from "lucide-react";
@@ -33,12 +35,22 @@ import { memo, useState } from "react";
 
 import { m } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
-import { useQuietThreadProjection } from "~/state/entities";
+import { useProject, useQuietThreadProjection } from "~/state/entities";
 import { filesystemEnvironment, useFilesystemReadAccess } from "~/state/filesystem";
 import { useEnvironmentQuery } from "~/state/query";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { vcsEnvironment } from "~/state/vcs";
 import { useThreadRepositoryPins, useThreadRepositoryPinsStore } from "~/threadRepositoryPinsStore";
+import { useWorkbenchLocalEnvironment } from "../../custom/skill-search/useSkillSearchInstall";
+import {
+  AddWorktreeRepositoryDialog,
+  type AddWorktreeRepositoryTarget,
+  type NativeAddRepositoryResult,
+} from "../../custom/worktree-add/AddWorktreeRepositoryDialog";
+import {
+  WorktreeRemovalDialog,
+  type WorktreeRemovalTarget,
+} from "../../custom/worktree-removal/WorktreeRemovalDialog";
 
 import { GitActionsControl } from "../GitActionsControl";
 import { Menu, MenuItem, MenuItemLabel, MenuPopup, MenuTrigger } from "../ui/menu";
@@ -68,6 +80,7 @@ interface ThreadRepositorySectionsProps {
   /** Says so when no repository is listed, instead of leaving the section blank. */
   explainsEmpty: boolean;
   showActions: boolean;
+  providerDriver?: string | null;
 }
 
 const RepositorySection = memo(function RepositorySection(props: {
@@ -75,7 +88,8 @@ const RepositorySection = memo(function RepositorySection(props: {
   sectionKey: string;
   name: string;
   cwd: string;
-  removable: boolean;
+  removeKind: "pinned" | "worktree" | null;
+  removeDisabled: boolean;
   expanded: boolean;
   overflow: boolean;
   owner: { readonly threadId?: ThreadId; readonly projectId?: ProjectId };
@@ -151,15 +165,20 @@ const RepositorySection = memo(function RepositorySection(props: {
             showActions={props.showActions}
             showChanges={false}
           />
-          {props.removable ? (
+          {props.removeKind !== null ? (
             <ThreadDetailsControl
               size="sm"
               variant="ghost"
               part="row"
               tone="muted"
+              disabled={props.removeDisabled}
               onClick={() => props.onRemove(props.sectionKey)}
             >
-              <PinOffIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+              {props.removeKind === "worktree" ? (
+                <FolderMinusIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+              ) : (
+                <PinOffIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+              )}
               <span className={THREAD_DETAILS_PANEL_LABEL_CLASS}>
                 <T>Remove from this thread</T>
               </span>
@@ -232,6 +251,9 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
     threadId: props.threadId,
   };
   const structure = useQuietThreadProjection(props.isServerThread ? threadRef : null);
+  const project = useProject(scopeProjectRef(props.environmentId, props.projectId));
+  const trackedFolderPaths = project?.trackedFolders?.map((folder) => folder.path);
+  const isLocalWorkbenchEnv = useWorkbenchLocalEnvironment(props.environmentId);
   const pinned = useThreadRepositoryPins(threadRef);
   const pin = useThreadRepositoryPinsStore((state) => state.pin);
   const unpin = useThreadRepositoryPinsStore((state) => state.unpin);
@@ -246,20 +268,31 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
     label: "task folder add repository",
     reportFailure: false,
   });
+  const refreshVcsStatus = useAtomCommand(vcsEnvironment.refreshStatus, {
+    label: "worktree removal refresh source repo status",
+    reportFailure: false,
+  });
   const [addingName, setAddingName] = useState<string | null>(null);
+  const [addTarget, setAddTarget] = useState<AddWorktreeRepositoryTarget | null>(null);
+  const [removalTarget, setRemovalTarget] = useState<WorktreeRemovalTarget | null>(null);
+  const [removingRepositoryPath, setRemovingRepositoryPath] = useState<string | null>(null);
   const gt = useGT();
 
   const { taskFolder } = props;
+  const shouldUseAddBranchDialog =
+    taskFolder !== null && isLocalWorkbenchEnv && props.isServerThread;
+  const isMutatingWorktree = addingName !== null || removingRepositoryPath !== null;
   const sections = threadRepositorySections({
     changed: structure === null ? [] : threadChangedRepositories(structure.projection),
     pinned,
     threadCwd: props.threadCwd,
     showAll,
     taskFolder,
+    trackedFolderPaths,
     reachesTracked: props.reachesTracked,
   });
   const addWorktree = async (repository: { repositoryPath: string; name: string }) => {
-    if (addingName !== null) return;
+    if (isMutatingWorktree) return;
     setAddingName(repository.name);
     const result = await addTaskFolderRepository({
       environmentId: props.environmentId,
@@ -282,11 +315,61 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
     setShowAll(true);
     setExpandedKey(repository.repositoryPath);
   };
+  const addNativeWorktreeRepository = async (
+    repository: AddWorktreeRepositoryTarget,
+  ): Promise<NativeAddRepositoryResult> => {
+    const result = await addTaskFolderRepository({
+      environmentId: props.environmentId,
+      input: { threadId: props.threadId, repositoryPath: repository.repositoryPath },
+    });
+    if (result._tag === "Failure") {
+      if (isAtomCommandInterrupted(result)) {
+        return { ok: false, message: "", interrupted: true };
+      }
+      const error = squashAtomCommandFailure(result);
+      return {
+        ok: false,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+    return { ok: true };
+  };
   const owner = props.isServerThread
     ? { threadId: props.threadId }
     : { projectId: props.projectId };
+  const removableWorktreeFor = (section: ThreadRepositorySection): WorktreeRemovalTarget | null => {
+    if (
+      !isLocalWorkbenchEnv ||
+      !props.isServerThread ||
+      !canAddWorktree ||
+      taskFolder === null ||
+      section.origin !== "worktree"
+    ) {
+      return null;
+    }
+    const match = taskFolder.repositories.find(
+      (repository) =>
+        repository.repositoryPath === section.key && repository.worktreePath === section.cwd,
+    );
+    if (match === undefined || match.worktreePath === taskFolder.projectPath) return null;
+    return match;
+  };
   const toggle = (key: string) => setExpandedKey((current) => (current === key ? null : key));
-  const remove = (key: string) => unpin(threadRef, key);
+  const remove = (key: string) => {
+    if (isMutatingWorktree) return;
+    const section =
+      sections.visible.find((candidate) => candidate.key === key) ??
+      sections.hidden.find((candidate) => candidate.key === key);
+    if (section === undefined) return;
+    if (section.origin === "pinned") {
+      unpin(threadRef, key);
+      return;
+    }
+    const worktreeTarget = removableWorktreeFor(section);
+    if (worktreeTarget !== null) {
+      setRemovalTarget(worktreeTarget);
+    }
+  };
   const renderSection = (section: ThreadRepositorySection, index: number) => (
     <RepositorySection
       key={section.key}
@@ -294,7 +377,14 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
       sectionKey={section.key}
       name={section.name}
       cwd={section.cwd}
-      removable={section.origin === "pinned"}
+      removeKind={
+        section.origin === "pinned"
+          ? "pinned"
+          : removableWorktreeFor(section) !== null
+            ? "worktree"
+            : null
+      }
+      removeDisabled={isMutatingWorktree}
       expanded={expandedKey === section.key}
       overflow={index >= THREAD_REPOSITORY_SECTIONS_VISIBLE}
       owner={owner}
@@ -337,7 +427,7 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
         <Menu open={isPickerOpen} onOpenChange={setIsPickerOpen}>
           <MenuTrigger
             render={<ThreadDetailsControl size="sm" variant="ghost" part="row" tone="muted" />}
-            disabled={addingName !== null}
+            disabled={isMutatingWorktree}
           >
             <PlusIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
             <span className={THREAD_DETAILS_PANEL_LABEL_CLASS}>
@@ -356,6 +446,11 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
                 sections={sections}
                 onPick={(repository) => {
                   if (taskFolder !== null) {
+                    if (shouldUseAddBranchDialog) {
+                      setIsPickerOpen(false);
+                      setAddTarget(repository);
+                      return;
+                    }
                     void addWorktree(repository);
                     return;
                   }
@@ -368,6 +463,49 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
             ) : null}
           </MenuPopup>
         </Menu>
+      ) : null}
+      {shouldUseAddBranchDialog ? (
+        <AddWorktreeRepositoryDialog
+          environmentId={props.environmentId}
+          threadId={props.threadId}
+          taskFolderWorktreePath={props.threadCwd ?? taskFolder.projectPath}
+          target={addTarget}
+          onOpenChange={(open) => {
+            if (!open) setAddTarget(null);
+          }}
+          onSubmittingChange={setAddingName}
+          onAddNativeRepository={addNativeWorktreeRepository}
+          onAdded={(repository) => {
+            props.onTaskFolderChange();
+            setShowAll(true);
+            setExpandedKey(repository.repositoryPath);
+            void refreshVcsStatus({
+              environmentId: props.environmentId,
+              input: { cwd: repository.repositoryPath, localOnly: true },
+            });
+          }}
+        />
+      ) : null}
+      {taskFolder !== null ? (
+        <WorktreeRemovalDialog
+          environmentId={props.environmentId}
+          threadId={props.threadId}
+          taskFolderWorktreePath={props.threadCwd ?? taskFolder.projectPath}
+          target={removalTarget}
+          providerDriver={props.providerDriver ?? null}
+          onOpenChange={(open) => {
+            if (!open) setRemovalTarget(null);
+          }}
+          onSubmittingChange={setRemovingRepositoryPath}
+          onRemoved={(target) => {
+            props.onTaskFolderChange();
+            setExpandedKey((current) => (current === target.repositoryPath ? null : current));
+            void refreshVcsStatus({
+              environmentId: props.environmentId,
+              input: { cwd: target.repositoryPath, localOnly: true },
+            });
+          }}
+        />
       ) : null}
     </>
   );

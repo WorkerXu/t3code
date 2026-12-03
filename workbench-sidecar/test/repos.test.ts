@@ -1,0 +1,1143 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+
+import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
+import type { SidecarConfig } from "../src/config.ts";
+import { SidecarError } from "../src/errors.ts";
+import {
+  GitCloneProgressTracker,
+  createInitialCloneProgress,
+  parseGitProgressLine,
+} from "../src/repos/cloneProgress.ts";
+import {
+  runCommand,
+  type ExecCommandInput,
+  type ExecCommandOutput,
+  type ExecCommandRunner,
+} from "../src/repos/exec.ts";
+import { rankRepositories, scoreRepositoryMatch } from "../src/repos/fuzzy.ts";
+import { GitHubRepositoryFetcher } from "../src/repos/github.ts";
+import {
+  GitLabRepositoryProvider,
+  buildCurlConfigStdin,
+  buildMacSshWrapperScript,
+  parseGitLabWelcomeUser,
+  parseMintedPersonalAccessToken,
+  resolveCloneDestination,
+  validateGitLabSshUrl,
+} from "../src/repos/gitlab.ts";
+import { RepositoryService } from "../src/repos/service.ts";
+import type { RepositoryEntry } from "../src/repos/types.ts";
+import { createServer } from "../src/server.ts";
+import { Logger } from "../src/shared/logger.ts";
+import { SecretStore } from "../src/shared/secrets.ts";
+import { WorkbenchSettingsStore } from "../src/shared/settingsStore.ts";
+import type { Installer } from "../src/skills/installer.ts";
+import type { SkillsShService } from "../src/skills/skills-sh.ts";
+
+async function makeTempDir(): Promise<{ path: string; cleanup: () => Promise<void> }> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wb-repos-test-"));
+  return {
+    path: dir,
+    cleanup: () => rm(dir, { recursive: true, force: true }),
+  };
+}
+
+function listen(server: http.Server): Promise<{ origin: string; close: () => Promise<void> }> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        reject(new Error("Unexpected address"));
+        return;
+      }
+      resolve({
+        origin: `http://127.0.0.1:${address.port}`,
+        close: () =>
+          new Promise<void>((res, rej) => server.close((err) => (err ? rej(err) : res()))),
+      });
+    });
+  });
+}
+
+function makeRepo(
+  overrides: Partial<RepositoryEntry> & { id: string; fullName: string; name: string },
+): RepositoryEntry {
+  const source = overrides.source ?? "github";
+  const host = overrides.host ?? (source === "github" ? "github.com" : "gitlab.example.internal");
+  return {
+    source,
+    host,
+    owner: overrides.fullName.split("/").slice(0, -1).join("/"),
+    description: "",
+    visibility: "private",
+    archived: false,
+    defaultBranch: "main",
+    webUrl: `https://${host}/${overrides.fullName}`,
+    cloneUrl:
+      source === "github"
+        ? `https://${host}/${overrides.fullName}.git`
+        : `git@${host}:${overrides.fullName}.git`,
+    sshUrl: `git@${host}:${overrides.fullName}.git`,
+    httpUrl: `https://${host}/${overrides.fullName}.git`,
+    updatedAt: "2026-11-30T10:00:00Z",
+    cloneTransport: source === "github" ? "native" : "mac-ssh",
+    ...overrides,
+  };
+}
+
+function okExec(stdout: string, stderr = ""): ExecCommandOutput {
+  return { exitCode: 0, signal: null, stdout, stderr, timedOut: false };
+}
+
+describe("repos fuzzy search", () => {
+  const sample: RepositoryEntry[] = [
+    makeRepo({
+      id: "gitlab:1",
+      source: "gitlab",
+      fullName: "SaaS/service.pay",
+      name: "service.pay",
+      description: "支付核心服务",
+      updatedAt: "2026-11-29T10:00:00Z",
+    }),
+    makeRepo({
+      id: "gitlab:2",
+      source: "gitlab",
+      fullName: "airent-web/saas-bff",
+      name: "saas-bff",
+      description: "租机前端网关 BFF",
+      updatedAt: "2026-12-01T08:00:00Z",
+    }),
+    makeRepo({
+      id: "github:t3code",
+      source: "github",
+      fullName: "WorkerXu/t3code",
+      name: "t3code",
+      description: "T3 Code GUI",
+      updatedAt: "2026-11-30T12:00:00Z",
+    }),
+    makeRepo({
+      id: "gitlab:3",
+      source: "gitlab",
+      fullName: "SaaS/service.wallet.java",
+      name: "service.wallet.java",
+      description: "钱包服务",
+      archived: true,
+      updatedAt: "2026-12-01T09:00:00Z",
+    }),
+  ];
+
+  it("sorts empty query by active first then updatedAt desc", () => {
+    const ranked = rankRepositories(sample, "");
+    assert.deepEqual(
+      ranked.items.map((item) => item.name),
+      ["saas-bff", "t3code", "service.pay", "service.wallet.java"],
+    );
+  });
+
+  it("matches segment prefixes, acronyms, descriptions, and multi-token queries", () => {
+    assert.equal(rankRepositories(sample, "pay").items[0]?.name, "service.pay");
+    assert.equal(rankRepositories(sample, "sb").items[0]?.name, "saas-bff");
+    assert.equal(rankRepositories(sample, "svcpay").items[0]?.name, "service.pay");
+    assert.equal(rankRepositories(sample, "saas java").items[0]?.name, "service.wallet.java");
+    assert.equal(rankRepositories(sample, "网关").items[0]?.name, "saas-bff");
+    assert.equal(scoreRepositoryMatch(sample[0]!, "nonexistent-xyz"), null);
+  });
+});
+
+describe("gitlab safety & parsing helpers", () => {
+  it("builds safe curl -K stdin and rejects control characters", () => {
+    const stdin = buildCurlConfigStdin(
+      "https://gitlab.example.internal/api/v4/user",
+      "tok_test_12345678",
+    );
+    assert.equal(
+      stdin,
+      'url = "https://gitlab.example.internal/api/v4/user"\nheader = "PRIVATE-TOKEN: tok_test_12345678"\n',
+    );
+    assert.throws(() => buildCurlConfigStdin("https://gitlab.example.internal/\ninjected", null));
+    assert.throws(() => buildCurlConfigStdin("https://gitlab.example.internal/api", "bad\ntok"));
+  });
+
+  it("validates GitLab SSH URLs strictly against expected host and safe paths", () => {
+    assert.equal(
+      validateGitLabSshUrl(
+        "git@gitlab.xianghuanji.com:SaaS/service.pay.git",
+        "gitlab.xianghuanji.com",
+      ),
+      "git@gitlab.xianghuanji.com:SaaS/service.pay.git",
+    );
+    assert.equal(
+      validateGitLabSshUrl(
+        "ssh://git@gitlab.xianghuanji.com/group/sub/repo.git",
+        "gitlab.xianghuanji.com",
+      ),
+      "ssh://git@gitlab.xianghuanji.com/group/sub/repo.git",
+    );
+    assert.throws(() =>
+      validateGitLabSshUrl("git@evil.example:SaaS/service.pay.git", "gitlab.xianghuanji.com"),
+    );
+    assert.throws(() =>
+      validateGitLabSshUrl(
+        "git@gitlab.xianghuanji.com:../escape/repo.git",
+        "gitlab.xianghuanji.com",
+      ),
+    );
+    assert.throws(() => validateGitLabSshUrl("-oProxyCommand=bad", "gitlab.xianghuanji.com"));
+  });
+
+  it("resolves destination paths safely and rejects home/root directly", () => {
+    assert.equal(
+      resolveCloneDestination("~/projects/pay", "/home/tester"),
+      "/home/tester/projects/pay",
+    );
+    assert.throws(() => resolveCloneDestination("/", "/home/tester"));
+    assert.throws(() => resolveCloneDestination("~", "/home/tester"));
+    assert.throws(() => resolveCloneDestination("/home/tester", "/home/tester"));
+    assert.throws(() => resolveCloneDestination("relative/path", "/home/tester"));
+  });
+
+  it("parses GitLab SSH welcome and minted personal access tokens", () => {
+    assert.equal(parseGitLabWelcomeUser("Welcome to GitLab, @tao.xu!\n"), "tao.xu");
+    assert.equal(parseGitLabWelcomeUser("Permission denied"), null);
+    assert.equal(
+      parseMintedPersonalAccessToken("Token:   glpat-syntheticTestToken123\nScopes:  read_api\n"),
+      "glpat-syntheticTestToken123",
+    );
+    assert.equal(parseMintedPersonalAccessToken("error: denied"), null);
+  });
+
+  it("builds POSIX single-quoting SSH wrapper script and executes cleanly under /bin/sh", async () => {
+    const script = buildMacSshWrapperScript();
+    assert.ok(script.startsWith("#!/bin/sh\n"));
+    assert.ok(script.includes('exec ssh -o BatchMode=yes -T -- "$MAC_HOST"'));
+    assert.ok(script.includes("*[!A-Za-z0-9._-]*"));
+
+    const tmp = await makeTempDir();
+    try {
+      const binDir = path.join(tmp.path, "bin");
+      await mkdir(binDir, { recursive: true });
+      const wrapperPath = path.join(binDir, "mac-gitlab-ssh.sh");
+      await writeFile(wrapperPath, script, { mode: 0o700 });
+      const fakeSshPath = path.join(binDir, "ssh");
+      await writeFile(fakeSshPath, '#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done\n', {
+        mode: 0o700,
+      });
+
+      const { runCommand } = await import("../src/repos/exec.ts");
+      const okOut = await runCommand({
+        command: "/bin/sh",
+        args: [
+          wrapperPath,
+          "mac",
+          "-o",
+          "SendEnv=GIT_PROTOCOL",
+          "git@gitlab.xianghuanji.com",
+          "git-upload-pack 'SaaS/service.stock.java.git'",
+        ],
+        env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      });
+      assert.equal(okOut.exitCode, 0, okOut.stderr);
+      const lines = okOut.stdout.trim().split("\n");
+      assert.equal(lines[4], "mac");
+      assert.ok(
+        lines[5]?.includes("git-upload-pack '\\''SaaS/service.stock.java.git'\\''"),
+        lines[5],
+      );
+
+      for (const badHost of ["", "-oProxyCommand=id", "mac;id", "mac host"]) {
+        const badOut = await runCommand({
+          command: "/bin/sh",
+          args: [wrapperPath, badHost, "git@gitlab.xianghuanji.com"],
+          env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+        });
+        assert.equal(badOut.exitCode, 2, `expected exit 2 for ${JSON.stringify(badHost)}`);
+        assert.match(badOut.stderr, /Invalid Mac SSH host alias/u);
+      }
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+});
+
+describe("RepositoryService & HTTP routes", () => {
+  it("merges GitHub + GitLab repos, isolates partial failures, and caches remote searches", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const logger = new Logger(tmp.path);
+      const secrets = new SecretStore(tmp.path);
+      const settingsStore = new WorkbenchSettingsStore(tmp.path);
+      const calls: ExecCommandInput[] = [];
+
+      const runner: ExecCommandRunner = async (input) => {
+        calls.push(input);
+        if (input.command === "gh") {
+          if (input.args[1] === "user") return okExec("WorkerXu\n");
+          return okExec(
+            JSON.stringify([
+              {
+                full_name: "WorkerXu/t3code",
+                name: "t3code",
+                owner: { login: "WorkerXu" },
+                description: "Custom T3 Code",
+                visibility: "private",
+                archived: false,
+                default_branch: "main",
+                html_url: "https://github.com/WorkerXu/t3code",
+                clone_url: "https://github.com/WorkerXu/t3code.git",
+                ssh_url: "git@github.com:WorkerXu/t3code.git",
+                pushed_at: "2026-12-01T08:00:00Z",
+              },
+            ]),
+          );
+        }
+
+        if (input.command === "ssh") {
+          const stdin = input.stdin ?? "";
+          if (stdin.includes("/api/v4/user")) {
+            return okExec(`${JSON.stringify({ username: "tao.xu" })}\n200\n`);
+          }
+          if (stdin.includes("search=wallet")) {
+            return okExec(
+              `${JSON.stringify([
+                {
+                  id: 99,
+                  path_with_namespace: "SaaS/service.wallet.java",
+                  path: "service.wallet.java",
+                  namespace: { full_path: "SaaS" },
+                  description: "钱包核心服务",
+                  visibility: "internal",
+                  archived: false,
+                  default_branch: "master",
+                  web_url: "https://gitlab.xianghuanji.com/SaaS/service.wallet.java",
+                  ssh_url_to_repo: "git@gitlab.xianghuanji.com:SaaS/service.wallet.java.git",
+                  http_url_to_repo: "https://gitlab.xianghuanji.com/SaaS/service.wallet.java.git",
+                  last_activity_at: "2026-12-01T07:00:00Z",
+                },
+              ])}\n200\n`,
+            );
+          }
+          if (stdin.includes("membership=true")) {
+            return okExec(
+              `${JSON.stringify([
+                {
+                  id: 10,
+                  path_with_namespace: "airent-web/saas-bff",
+                  path: "saas-bff",
+                  namespace: { full_path: "airent-web" },
+                  description: "BFF 网关",
+                  visibility: "private",
+                  archived: false,
+                  default_branch: "master",
+                  web_url: "https://gitlab.xianghuanji.com/airent-web/saas-bff",
+                  ssh_url_to_repo: "git@gitlab.xianghuanji.com:airent-web/saas-bff.git",
+                  http_url_to_repo: "https://gitlab.xianghuanji.com/airent-web/saas-bff.git",
+                  last_activity_at: "2026-12-01T09:00:00Z",
+                },
+              ])}\n200\n`,
+            );
+          }
+          return okExec("[]\n200\n");
+        }
+
+        throw new Error(`Unexpected command: ${input.command}`);
+      };
+
+      const github = new GitHubRepositoryFetcher({ runner });
+      const gitlab = new GitLabRepositoryProvider({
+        dataDir: tmp.path,
+        homeDir: tmp.path,
+        secrets,
+        logger,
+        getSettings: async () => {
+          const s = await settingsStore.read();
+          return { baseUrl: s.gitlabBaseUrl, sshHost: s.gitlabSshHost };
+        },
+        runner,
+      });
+      const service = new RepositoryService({ github, gitlab, settingsStore, logger });
+
+      // Before GitLab token is configured: GitHub still works cleanly, GitLab reports needsToken.
+      const beforeToken = await service.search({});
+      assert.equal(beforeToken.items.length, 1);
+      assert.equal(beforeToken.items[0]?.fullName, "WorkerXu/t3code");
+      assert.equal(beforeToken.sources.github.status, "ready");
+      assert.equal(beforeToken.sources.gitlab.status, "unconfigured");
+      assert.equal(beforeToken.sources.gitlab.needsToken, true);
+
+      // Save synthetic token (verified via mocked /api/v4/user over curl -K stdin).
+      const saved = await service.saveGitLabToken("glpat-synthetic-test-token-001");
+      assert.equal(saved.token.configured, true);
+      assert.equal(saved.username, "tao.xu");
+      // Verify token never appeared in ssh argv.
+      for (const call of calls) {
+        assert.ok(!call.args.join(" ").includes("glpat-synthetic-test-token-001"));
+      }
+
+      // Search merges GitHub + GitLab cached + GitLab remote search!
+      const walletSearch = await service.search({ query: "wallet" });
+      assert.equal(walletSearch.items.length, 1);
+      assert.equal(walletSearch.items[0]?.fullName, "SaaS/service.wallet.java");
+      assert.equal(walletSearch.items[0]?.cloneTransport, "mac-ssh");
+      assert.equal(walletSearch.sources.gitlab.status, "ready");
+      assert.equal(walletSearch.sources.gitlab.account, "tao.xu");
+
+      await logger.close();
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+
+  it("handles clone via core.sshCommand, rejects existing non-empty dir, and cleans up failed clone", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const logger = new Logger(tmp.path);
+      const secrets = new SecretStore(tmp.path);
+      const settingsStore = new WorkbenchSettingsStore(tmp.path);
+      const gitCalls: ExecCommandInput[] = [];
+      let failNextClone = false;
+
+      const runner: ExecCommandRunner = async (input) => {
+        gitCalls.push(input);
+        if (input.command === "git" && input.args[0] === "clone") {
+          const dest = input.args.at(-1)!;
+          await mkdir(dest, { recursive: true });
+          if (failNextClone) {
+            return {
+              exitCode: 128,
+              signal: null,
+              stdout: "",
+              stderr: "fatal: mock ssh dropped",
+              timedOut: false,
+            };
+          }
+          await mkdir(path.join(dest, ".git"), { recursive: true });
+          return okExec("");
+        }
+        return okExec("");
+      };
+
+      const gitlab = new GitLabRepositoryProvider({
+        dataDir: tmp.path,
+        homeDir: tmp.path,
+        secrets,
+        logger,
+        getSettings: async () => {
+          const s = await settingsStore.read();
+          return { baseUrl: s.gitlabBaseUrl, sshHost: s.gitlabSshHost };
+        },
+        runner,
+      });
+
+      const destOk = path.join(tmp.path, "projects", "saas-bff");
+      const cloned = await gitlab.cloneRepository({
+        sshUrl: "git@gitlab.xianghuanji.com:airent-web/saas-bff.git",
+        destinationPath: destOk,
+      });
+      assert.equal(cloned.path, destOk);
+      assert.equal(cloned.sshHost, "mac");
+      const cloneArgs = gitCalls[0]!.args;
+      assert.equal(cloneArgs[0], "clone");
+      assert.equal(cloneArgs[1], "--progress");
+      assert.equal(cloneArgs[2], "-c");
+      assert.ok(cloneArgs[3]?.startsWith("core.sshCommand='"));
+      assert.ok(cloneArgs[3]?.endsWith("mac-gitlab-ssh.sh' mac"));
+      assert.equal(gitCalls[0]!.env?.LANGUAGE, "C");
+      assert.equal(gitCalls[0]!.env?.LC_ALL, "C");
+
+      const wrapperScript = await readFile(path.join(tmp.path, "bin", "mac-gitlab-ssh.sh"), "utf8");
+      assert.ok(wrapperScript.includes('exec ssh -o BatchMode=yes -T -- "$MAC_HOST"'));
+
+      // Non-empty existing directory must be rejected.
+      await writeFile(path.join(destOk, "README.md"), "existing");
+      await assert.rejects(
+        () =>
+          gitlab.cloneRepository({
+            sshUrl: "git@gitlab.xianghuanji.com:airent-web/saas-bff.git",
+            destinationPath: destOk,
+          }),
+        /目标目录已存在且非空/u,
+      );
+
+      // Failed clone cleans up newly created partial directory.
+      failNextClone = true;
+      const destFail = path.join(tmp.path, "projects", "broken-repo");
+      await assert.rejects(
+        () =>
+          gitlab.cloneRepository({
+            sshUrl: "git@gitlab.xianghuanji.com:airent-web/saas-bff.git",
+            destinationPath: destFail,
+          }),
+        /mock ssh dropped/u,
+      );
+      await assert.rejects(() => stat(destFail));
+
+      await logger.close();
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+
+  it("enforces auth, local env, ssh-mint, test, and clone HTTP routes", async () => {
+    const tmp = await makeTempDir();
+    const t3Server = http.createServer((req, res) => {
+      if (req.url === "/.well-known/t3/environment") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ environmentId: "env-local" }));
+        return;
+      }
+      if (req.url === "/api/auth/session") {
+        const cookie = req.headers.cookie ?? "";
+        res.writeHead(200, { "content-type": "application/json" });
+        if (cookie.includes("op=1")) {
+          res.end(
+            JSON.stringify({
+              authenticated: true,
+              permissions: ["orchestration:read", "orchestration:operate"],
+            }),
+          );
+          return;
+        }
+        if (cookie.includes("ro=1")) {
+          res.end(JSON.stringify({ authenticated: true, permissions: ["orchestration:read"] }));
+          return;
+        }
+        res.end(JSON.stringify({ authenticated: false }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const t3 = await listen(t3Server);
+
+    try {
+      const logger = new Logger(tmp.path);
+      const secrets = new SecretStore(tmp.path);
+      const settingsStore = new WorkbenchSettingsStore(tmp.path);
+
+      const runner: ExecCommandRunner = async (input) => {
+        if (input.command === "gh") {
+          return okExec(input.args[1] === "user" ? "WorkerXu\n" : "[]");
+        }
+        if (input.command === "ssh") {
+          const remoteCmd = input.args.at(-1) ?? "";
+          if (remoteCmd.includes("personal_access_token")) {
+            return okExec("Token:   glpat-mintedSyntheticToken999\nScopes:  read_api\n");
+          }
+          if (remoteCmd.includes("git@gitlab.xianghuanji.com") && !remoteCmd.includes("curl")) {
+            return okExec("Welcome to GitLab, @tao.xu!\n");
+          }
+          if ((input.stdin ?? "").includes("/api/v4/user")) {
+            return okExec(`${JSON.stringify({ username: "tao.xu" })}\n200\n`);
+          }
+          return okExec("[]\n200\n");
+        }
+        return okExec("");
+      };
+
+      const github = new GitHubRepositoryFetcher({ runner });
+      const gitlab = new GitLabRepositoryProvider({
+        dataDir: tmp.path,
+        homeDir: tmp.path,
+        secrets,
+        logger,
+        getSettings: async () => {
+          const s = await settingsStore.read();
+          return { baseUrl: s.gitlabBaseUrl, sshHost: s.gitlabSshHost };
+        },
+        runner,
+      });
+      const repos = new RepositoryService({ github, gitlab, settingsStore, logger });
+
+      const config: SidecarConfig = {
+        host: "127.0.0.1",
+        port: 0,
+        t3ServerOrigin: t3.origin,
+        t3StateDir: tmp.path,
+        t3DatabasePath: path.join(tmp.path, "statev2.sqlite"),
+        workbenchDataDir: tmp.path,
+        homeDir: tmp.path,
+        magpieBaseUrl: "http://127.0.0.1:3430",
+        magpieWebKey: null,
+        magpieConfigDir: tmp.path,
+        magpieLibraryDir: tmp.path,
+        allowedOrigins: [],
+        trustedProxyProto: false,
+        githubToken: null,
+        geminiTestOrigin: null,
+        fetchTimeoutMs: 5_000,
+      };
+
+      const server = createServer({
+        config,
+        skills: {} as SkillsShService,
+        installer: {} as Installer,
+        auth: new SessionAuthenticator({ origin: t3.origin, timeoutMs: 5_000 }),
+        localEnvironment: new LocalEnvironmentResolver({ origin: t3.origin, timeoutMs: 5_000 }),
+        threadLaunchRelations: {
+          listForThread: async ({ threadId }) => ({ threadId, relations: [], truncated: false }),
+        },
+        settingsStore,
+        repos,
+      });
+      const sidecar = await listen(server);
+      try {
+        const headers = (cookie: string, json = false): Record<string, string> => ({
+          origin: t3.origin,
+          cookie,
+          ...(json ? { "content-type": "application/json" } : {}),
+        });
+
+        // Unauthenticated search -> 401
+        const unauth = await fetch(
+          `${sidecar.origin}/api/workbench/repos/search?environmentId=env-local`,
+          {
+            headers: { origin: t3.origin },
+          },
+        );
+        assert.equal(unauth.status, 401);
+
+        // Remote environmentId -> 400 not_local_environment
+        const remote = await fetch(
+          `${sidecar.origin}/api/workbench/repos/search?environmentId=env-remote`,
+          {
+            headers: headers("ro=1"),
+          },
+        );
+        assert.equal(remote.status, 400);
+
+        // Read-only session can search, cannot ssh-mint
+        const searchOk = await fetch(
+          `${sidecar.origin}/api/workbench/repos/search?environmentId=env-local`,
+          { headers: headers("ro=1") },
+        );
+        assert.equal(searchOk.status, 200);
+
+        const mintDenied = await fetch(
+          `${sidecar.origin}/api/workbench/repos/gitlab/token/ssh-mint`,
+          {
+            method: "POST",
+            headers: headers("ro=1", true),
+            body: JSON.stringify({ environmentId: "env-local" }),
+          },
+        );
+        assert.equal(mintDenied.status, 403);
+
+        // Operate session can mint via SSH; response never includes raw token
+        const mintOk = await fetch(`${sidecar.origin}/api/workbench/repos/gitlab/token/ssh-mint`, {
+          method: "POST",
+          headers: headers("op=1", true),
+          body: JSON.stringify({ environmentId: "env-local" }),
+        });
+        assert.equal(mintOk.status, 200);
+        const mintBody = await mintOk.text();
+        assert.ok(!mintBody.includes("glpat-mintedSyntheticToken999"));
+        const mintJson = JSON.parse(mintBody) as {
+          token: { configured: boolean };
+          username: string;
+        };
+        assert.equal(mintJson.token.configured, true);
+        assert.equal(mintJson.username, "tao.xu");
+
+        // Test connection succeeds for both SSH and API
+        const testRes = await fetch(`${sidecar.origin}/api/workbench/repos/gitlab/test`, {
+          method: "POST",
+          headers: headers("op=1", true),
+          body: JSON.stringify({ environmentId: "env-local" }),
+        });
+        assert.equal(testRes.status, 200);
+        const testJson = (await testRes.json()) as { ok: boolean; sshOk: boolean; apiOk: boolean };
+        assert.equal(testJson.ok, true);
+        assert.equal(testJson.sshOk, true);
+        assert.equal(testJson.apiOk, true);
+      } finally {
+        await sidecar.close();
+      }
+      await logger.close();
+    } finally {
+      await t3.close();
+      await tmp.cleanup();
+    }
+  });
+
+  it("parses git --progress stderr chunks across stages monotonically", () => {
+    const tracker = new GitCloneProgressTracker(0);
+    assert.deepEqual(tracker.snapshot(100), {
+      ...createInitialCloneProgress(100),
+      stage: "connecting",
+      stageLabel: "连接仓库",
+      overallPercent: 0,
+    });
+
+    const p1 = tracker.feed(
+      "Cloning into '/tmp/repo'...\nremote: Enumerating objects: 420, done.\n",
+      500,
+    );
+    assert.equal(p1.stage, "counting");
+    assert.equal(p1.stageLabel, "统计对象");
+    assert.equal(p1.overallPercent, 10);
+
+    const p2 = tracker.feed("remote: Compressing objects:  50% (100/200)\r", 1_000);
+    assert.equal(p2.stage, "compressing");
+    assert.equal(p2.stageLabel, "压缩对象");
+    assert.equal(p2.stagePercent, 50);
+    assert.equal(p2.overallPercent, 15);
+
+    // Split chunk + carriage return overwrites during Receiving objects
+    tracker.feed("Receiving objects:  40% (400/1000), 80.5", 2_000);
+    const p3 = tracker.feed(
+      "0 MiB | 1.60 MiB/s\rReceiving objects:  75% (750/1000), 153.20 MiB | 1.85 MiB/s\r",
+      3_000,
+    );
+    assert.equal(p3.stage, "receiving");
+    assert.equal(p3.stageLabel, "下载对象");
+    assert.equal(p3.stagePercent, 75);
+    assert.equal(p3.overallPercent, 69);
+    assert.equal(p3.transferred, "153.20 MiB");
+    assert.equal(p3.speed, "1.85 MiB/s");
+
+    // Out-of-order earlier stage line must never regress stage or overallPercent
+    const pRegress = tracker.feed("remote: Counting objects: 10% (1/10)\r", 3_100);
+    assert.equal(pRegress.stage, "receiving");
+    assert.equal(pRegress.overallPercent, 69);
+    assert.equal(pRegress.stagePercent, 75);
+
+    const p4 = tracker.feed("Resolving deltas:  50% (50/100)\r", 4_000);
+    assert.equal(p4.stage, "resolving");
+    assert.equal(p4.stageLabel, "解析增量");
+    assert.equal(p4.stagePercent, 50);
+    assert.equal(p4.overallPercent, 90);
+    assert.equal(p4.transferred, "153.20 MiB");
+    assert.equal(p4.speed, null);
+
+    const p5 = tracker.feed("Updating files:  75% (30/40)\r", 4_500);
+    assert.equal(p5.stage, "updating");
+    assert.equal(p5.stageLabel, "检出文件");
+    assert.equal(p5.stagePercent, 75);
+    assert.equal(p5.overallPercent, 98);
+
+    const done = tracker.markDone(5_000);
+    assert.equal(done.stage, "done");
+    assert.equal(done.stageLabel, "克隆完成");
+    assert.equal(done.overallPercent, 100);
+    assert.equal(done.stagePercent, 100);
+    assert.equal(done.transferred, "153.20 MiB");
+    assert.equal(done.speed, null);
+
+    assert.equal(parseGitProgressLine("fatal: remote error"), null);
+  });
+
+  it("streams stderr chunks and terminates process group cleanly on AbortSignal", async () => {
+    const controller = new AbortController();
+    const chunks: string[] = [];
+    const output = await runCommand({
+      command: "/bin/sh",
+      args: ["-c", 'printf "step-1\\r" >&2; sleep 5; printf "never" >&2'],
+      timeoutMs: 10_000,
+      signal: controller.signal,
+      onStderrChunk: (chunk) => {
+        chunks.push(chunk);
+        if (chunks.join("").includes("step-1")) {
+          controller.abort();
+        }
+      },
+    });
+    assert.equal(output.cancelled, true);
+    assert.equal(output.timedOut, false);
+    assert.ok(chunks.join("").includes("step-1"));
+  });
+
+  it("manages async clone jobs with progress polling, concurrency lock, preflight checks, and cancellation cleanup", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const logger = new Logger(tmp.path);
+      const secrets = new SecretStore(tmp.path);
+      const settingsStore = new WorkbenchSettingsStore(tmp.path);
+      let nowMs = 10_000;
+
+      interface DeferredClone {
+        readonly dest: string;
+        readonly input: ExecCommandInput;
+        readonly resolve: (out: ExecCommandOutput) => void;
+      }
+      const pendingClones: DeferredClone[] = [];
+      let cloneWaiters: Array<() => void> = [];
+      const waitForCloneCount = async (count: number) => {
+        while (pendingClones.length < count) {
+          await new Promise<void>((resolve) => {
+            cloneWaiters.push(resolve);
+          });
+        }
+      };
+
+      const runner: ExecCommandRunner = (input) => {
+        if (input.command === "git" && input.args[0] === "clone") {
+          const dest = input.args.at(-1)!;
+          return new Promise<ExecCommandOutput>((resolve) => {
+            void mkdir(dest, { recursive: true }).then(() => {
+              if (input.signal?.aborted) {
+                resolve({
+                  exitCode: null,
+                  signal: "SIGTERM",
+                  stdout: "",
+                  stderr: "",
+                  timedOut: false,
+                  cancelled: true,
+                });
+                return;
+              }
+              input.signal?.addEventListener(
+                "abort",
+                () => {
+                  resolve({
+                    exitCode: null,
+                    signal: "SIGTERM",
+                    stdout: "",
+                    stderr: "",
+                    timedOut: false,
+                    cancelled: true,
+                  });
+                },
+                { once: true },
+              );
+              pendingClones.push({ dest, input, resolve });
+              const waiters = cloneWaiters;
+              cloneWaiters = [];
+              for (const wake of waiters) wake();
+            });
+          });
+        }
+        return Promise.resolve(okExec(""));
+      };
+
+      const github = new GitHubRepositoryFetcher({ runner });
+      const gitlab = new GitLabRepositoryProvider({
+        dataDir: tmp.path,
+        homeDir: tmp.path,
+        secrets,
+        logger,
+        getSettings: async () => {
+          const s = await settingsStore.read();
+          return { baseUrl: s.gitlabBaseUrl, sshHost: s.gitlabSshHost };
+        },
+        runner,
+      });
+      const service = new RepositoryService({
+        github,
+        gitlab,
+        settingsStore,
+        logger,
+        now: () => nowMs,
+      });
+
+      // Preflight validation failures reject synchronously without starting a job.
+      await assert.rejects(
+        () =>
+          service.startCloneJob({
+            source: "github",
+            sshUrl: "git@gitlab.xianghuanji.com:SaaS/pay.git",
+            destinationPath: path.join(tmp.path, "projects", "pay"),
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+      await assert.rejects(
+        () =>
+          service.startCloneJob({
+            source: "gitlab",
+            sshUrl: "git@evil.example:SaaS/pay.git",
+            destinationPath: path.join(tmp.path, "projects", "pay"),
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+
+      const nonEmptyDir = path.join(tmp.path, "projects", "existing-non-empty");
+      await mkdir(nonEmptyDir, { recursive: true });
+      await writeFile(path.join(nonEmptyDir, "README.md"), "hello");
+      await assert.rejects(
+        () =>
+          service.startCloneJob({
+            source: "gitlab",
+            sshUrl: "git@gitlab.xianghuanji.com:SaaS/pay.git",
+            destinationPath: nonEmptyDir,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarError && err.status === 409 && err.code === "destination_exists",
+      );
+
+      // Unknown jobId -> 404.
+      assert.throws(
+        () => service.getCloneJob("missing-job"),
+        (err: unknown) => err instanceof SidecarError && err.status === 404,
+      );
+
+      // Start job 1 and poll live progress until done.
+      const dest1 = path.join(tmp.path, "projects", "service.stock.java");
+      const started = await service.startCloneJob({
+        source: "gitlab",
+        sshUrl: "git@gitlab.xianghuanji.com:SaaS/service.stock.java.git",
+        destinationPath: dest1,
+      });
+      assert.equal(started.state, "running");
+      assert.equal(started.destinationPath, dest1);
+      assert.equal(started.progress.stage, "connecting");
+      assert.equal(started.progress.overallPercent, 0);
+
+      // Concurrent clone to the same destination must fail with 409 clone_in_progress.
+      await assert.rejects(
+        () =>
+          service.startCloneJob({
+            source: "gitlab",
+            sshUrl: "git@gitlab.xianghuanji.com:SaaS/service.stock.java.git",
+            destinationPath: dest1,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarError && err.status === 409 && err.code === "clone_in_progress",
+      );
+
+      // Wait until background runner registers the clone invocation.
+      await waitForCloneCount(1);
+      assert.equal(pendingClones.length, 1);
+
+      nowMs += 2_500;
+      pendingClones[0]!.input.onStderrChunk?.(
+        "remote: Counting objects: 100% (100/100), done.\nReceiving objects:  60% (60/100), 120.50 MiB | 2.10 MiB/s\r",
+      );
+      const mid = service.getCloneJob(started.jobId);
+      assert.equal(mid.state, "running");
+      assert.equal(mid.progress.stage, "receiving");
+      assert.equal(mid.progress.stageLabel, "下载对象");
+      assert.equal(mid.progress.overallPercent, 59);
+      assert.equal(mid.progress.transferred, "120.50 MiB");
+      assert.equal(mid.progress.speed, "2.10 MiB/s");
+      assert.equal(mid.progress.elapsedMs, 2_500);
+
+      nowMs += 1_500;
+      pendingClones[0]!.resolve(okExec(""));
+      // Flush runner -> executePreparedClone -> RepositoryService.then microtasks.
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      const done = service.getCloneJob(started.jobId);
+      assert.equal(done.state, "done");
+      assert.equal(done.progress.stage, "done");
+      assert.equal(done.progress.overallPercent, 100);
+      assert.equal(done.result?.path, dest1);
+
+      // Start job 2 and cancel it; partial directory must be removed.
+      const dest2 = path.join(tmp.path, "projects", "cancelled-repo");
+      const started2 = await service.startCloneJob({
+        source: "gitlab",
+        sshUrl: "git@gitlab.xianghuanji.com:SaaS/cancelled-repo.git",
+        destinationPath: dest2,
+      });
+      await waitForCloneCount(2);
+      await writeFile(path.join(dest2, "partial.tmp"), "partial");
+      const cancelled = await service.cancelCloneJob(started2.jobId);
+      assert.equal(cancelled.state, "cancelled");
+      await assert.rejects(() => stat(dest2));
+
+      service.dispose();
+      await logger.close();
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+
+  it("exposes /clone/start, /clone/status, and /clone/cancel HTTP routes with scope enforcement", async () => {
+    const tmp = await makeTempDir();
+    const t3Server = http.createServer((req, res) => {
+      if (req.url === "/.well-known/t3/environment") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ environmentId: "env-local" }));
+        return;
+      }
+      if (req.url === "/api/auth/session") {
+        const cookie = req.headers.cookie ?? "";
+        res.writeHead(200, { "content-type": "application/json" });
+        if (cookie.includes("op=1")) {
+          res.end(
+            JSON.stringify({
+              authenticated: true,
+              permissions: ["orchestration:read", "orchestration:operate"],
+            }),
+          );
+          return;
+        }
+        if (cookie.includes("ro=1")) {
+          res.end(JSON.stringify({ authenticated: true, permissions: ["orchestration:read"] }));
+          return;
+        }
+        res.end(JSON.stringify({ authenticated: false }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const t3 = await listen(t3Server);
+
+    try {
+      const logger = new Logger(tmp.path);
+      const secrets = new SecretStore(tmp.path);
+      const settingsStore = new WorkbenchSettingsStore(tmp.path);
+      const cloneStarted = Promise.withResolvers<() => void>();
+
+      const runner: ExecCommandRunner = (input) => {
+        if (input.command === "git" && input.args[0] === "clone") {
+          const dest = input.args.at(-1)!;
+          return new Promise<ExecCommandOutput>((resolve) => {
+            void mkdir(dest, { recursive: true }).then(() => {
+              input.onStderrChunk?.("Receiving objects:  50% (50/100), 64.00 MiB | 1.50 MiB/s\r");
+              input.signal?.addEventListener(
+                "abort",
+                () => {
+                  resolve({
+                    exitCode: null,
+                    signal: "SIGTERM",
+                    stdout: "",
+                    stderr: "",
+                    timedOut: false,
+                    cancelled: true,
+                  });
+                },
+                { once: true },
+              );
+              cloneStarted.resolve(() => resolve(okExec("")));
+            });
+          });
+        }
+        return Promise.resolve(okExec(""));
+      };
+
+      const github = new GitHubRepositoryFetcher({ runner });
+      const gitlab = new GitLabRepositoryProvider({
+        dataDir: tmp.path,
+        homeDir: tmp.path,
+        secrets,
+        logger,
+        getSettings: async () => {
+          const s = await settingsStore.read();
+          return { baseUrl: s.gitlabBaseUrl, sshHost: s.gitlabSshHost };
+        },
+        runner,
+      });
+      const repos = new RepositoryService({ github, gitlab, settingsStore, logger });
+
+      const config: SidecarConfig = {
+        host: "127.0.0.1",
+        port: 0,
+        t3ServerOrigin: t3.origin,
+        t3StateDir: tmp.path,
+        t3DatabasePath: path.join(tmp.path, "statev2.sqlite"),
+        workbenchDataDir: tmp.path,
+        homeDir: tmp.path,
+        magpieBaseUrl: "http://127.0.0.1:3430",
+        magpieWebKey: null,
+        magpieConfigDir: tmp.path,
+        magpieLibraryDir: tmp.path,
+        allowedOrigins: [],
+        trustedProxyProto: false,
+        githubToken: null,
+        geminiTestOrigin: null,
+        fetchTimeoutMs: 5_000,
+      };
+
+      const server = createServer({
+        config,
+        skills: {} as SkillsShService,
+        installer: {} as Installer,
+        auth: new SessionAuthenticator({ origin: t3.origin, timeoutMs: 5_000 }),
+        localEnvironment: new LocalEnvironmentResolver({ origin: t3.origin, timeoutMs: 5_000 }),
+        threadLaunchRelations: {
+          listForThread: async ({ threadId }) => ({ threadId, relations: [], truncated: false }),
+        },
+        settingsStore,
+        repos,
+      });
+      const sidecar = await listen(server);
+      try {
+        const headers = (cookie: string, json = false): Record<string, string> => ({
+          origin: t3.origin,
+          cookie,
+          ...(json ? { "content-type": "application/json" } : {}),
+        });
+
+        const dest = path.join(tmp.path, "projects", "http-clone");
+
+        // Read-only session cannot start clone
+        const startDenied = await fetch(`${sidecar.origin}/api/workbench/repos/clone/start`, {
+          method: "POST",
+          headers: headers("ro=1", true),
+          body: JSON.stringify({
+            environmentId: "env-local",
+            source: "gitlab",
+            sshUrl: "git@gitlab.xianghuanji.com:SaaS/http-clone.git",
+            destinationPath: dest,
+          }),
+        });
+        assert.equal(startDenied.status, 403);
+
+        // Operate session starts clone -> 202
+        const startOk = await fetch(`${sidecar.origin}/api/workbench/repos/clone/start`, {
+          method: "POST",
+          headers: headers("op=1", true),
+          body: JSON.stringify({
+            environmentId: "env-local",
+            source: "gitlab",
+            sshUrl: "git@gitlab.xianghuanji.com:SaaS/http-clone.git",
+            destinationPath: dest,
+          }),
+        });
+        assert.equal(startOk.status, 202);
+        const startBody = (await startOk.json()) as { jobId: string; state: string };
+        assert.equal(startBody.state, "running");
+        assert.ok(startBody.jobId.length > 0);
+
+        await cloneStarted.promise;
+
+        // Read-only session can poll status -> 200
+        const statusRes = await fetch(
+          `${sidecar.origin}/api/workbench/repos/clone/status?environmentId=env-local&jobId=${encodeURIComponent(startBody.jobId)}`,
+          { headers: headers("ro=1") },
+        );
+        assert.equal(statusRes.status, 200);
+        const statusBody = (await statusRes.json()) as {
+          state: string;
+          progress: { stage: string; transferred: string | null; speed: string | null };
+        };
+        assert.equal(statusBody.state, "running");
+        assert.equal(statusBody.progress.stage, "receiving");
+        assert.equal(statusBody.progress.transferred, "64.00 MiB");
+        assert.equal(statusBody.progress.speed, "1.50 MiB/s");
+
+        // Read-only session cannot cancel -> 403
+        const cancelDenied = await fetch(`${sidecar.origin}/api/workbench/repos/clone/cancel`, {
+          method: "POST",
+          headers: headers("ro=1", true),
+          body: JSON.stringify({ environmentId: "env-local", jobId: startBody.jobId }),
+        });
+        assert.equal(cancelDenied.status, 403);
+
+        // Operate session can cancel -> 200
+        const cancelOk = await fetch(`${sidecar.origin}/api/workbench/repos/clone/cancel`, {
+          method: "POST",
+          headers: headers("op=1", true),
+          body: JSON.stringify({ environmentId: "env-local", jobId: startBody.jobId }),
+        });
+        assert.equal(cancelOk.status, 200);
+        const cancelBody = (await cancelOk.json()) as { state: string };
+        assert.equal(cancelBody.state, "cancelled");
+        await assert.rejects(() => stat(dest));
+      } finally {
+        repos.dispose();
+        await sidecar.close();
+      }
+      await logger.close();
+    } finally {
+      await t3.close();
+      await tmp.cleanup();
+    }
+  });
+});

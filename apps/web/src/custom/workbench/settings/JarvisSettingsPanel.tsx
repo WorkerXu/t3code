@@ -58,6 +58,8 @@ export function JarvisSettingsPanel() {
   const [callbackUrl, setCallbackUrl] = useState("");
   const [settings, setSettings] = useState<WorkbenchSettingsData | null>(null);
 
+  const [geminiModelInput, setGeminiModelInput] = useState("");
+  const [geminiTimeoutInput, setGeminiTimeoutInput] = useState("");
   const [versionInput, setVersionInput] = useState("");
   const [releaseApiInput, setReleaseApiInput] = useState("");
   const [downloadBaseInput, setDownloadBaseInput] = useState("");
@@ -81,6 +83,8 @@ export function JarvisSettingsPanel() {
     setSettings(nextSettings);
     setInstallJob(nextInstall);
     setLoginSession(nextSession.session);
+    setGeminiModelInput(nextSettings.geminiModel);
+    setGeminiTimeoutInput(String(nextSettings.geminiTimeoutMs));
     setVersionInput(nextSettings.jarvisVersion);
     setReleaseApiInput(nextSettings.jarvisReleaseApiUrl);
     setDownloadBaseInput(nextSettings.jarvisDownloadBaseUrl);
@@ -252,22 +256,31 @@ export function JarvisSettingsPanel() {
 
   const handleSaveAdvanced = async () => {
     if (!resolvedEnvId) return;
+    const parsedTimeout = Number(geminiTimeoutInput.trim());
+    if (!Number.isInteger(parsedTimeout) || parsedTimeout < 1000 || parsedTimeout > 120000) {
+      setFeedback({ tone: "error", text: "请求超时需为 1000～120000 的整数。" });
+      return;
+    }
     setBusySave(true);
     setFeedback(null);
     try {
       const updated = await updateWorkbenchSettings(resolvedEnvId, {
+        geminiModel: geminiModelInput.trim(),
+        geminiTimeoutMs: parsedTimeout,
         jarvisVersion: versionInput.trim(),
         jarvisReleaseApiUrl: releaseApiInput.trim(),
         jarvisDownloadBaseUrl: downloadBaseInput.trim(),
         jarvisExecutable: executableInput.trim() || null,
       });
       setSettings(updated);
+      setGeminiModelInput(updated.geminiModel);
+      setGeminiTimeoutInput(String(updated.geminiTimeoutMs));
       setVersionInput(updated.jarvisVersion);
       setReleaseApiInput(updated.jarvisReleaseApiUrl);
       setDownloadBaseInput(updated.jarvisDownloadBaseUrl);
       setExecutableInput(updated.jarvisExecutable ?? "");
       await loadAll(resolvedEnvId);
-      setFeedback({ tone: "success", text: "Jarvis 高级配置已保存。" });
+      setFeedback({ tone: "success", text: "高级配置已保存。" });
     } catch (error) {
       setFeedback({
         tone: "error",
@@ -285,19 +298,14 @@ export function JarvisSettingsPanel() {
 
   return (
     <SettingsPageContainer>
-      <div className="flex flex-col gap-1 px-3 sm:px-4">
-        <div className="flex items-center justify-between gap-2">
-          <h1 className="text-lg font-semibold text-foreground">Jarvis</h1>
-          {resolvedEnvId ? (
-            <Button variant="outline" size="sm" onClick={() => void handleRefresh()}>
-              <RefreshCwIcon className="mr-1.5 size-3.5" />
-              刷新状态
-            </Button>
-          ) : null}
-        </div>
-        <p className="text-sm text-muted-foreground">
-          管理本机 Jarvis CLI 安装与登录态。日常查 Bug 直接在聊天输入框输入 @Jarvis 即可。
-        </p>
+      <div className="flex items-center justify-between gap-2 px-3 sm:px-4">
+        <h1 className="text-lg font-semibold text-foreground">Jarvis</h1>
+        {resolvedEnvId ? (
+          <Button variant="outline" size="sm" onClick={() => void handleRefresh()}>
+            <RefreshCwIcon className="mr-1.5 size-3.5" />
+            刷新状态
+          </Button>
+        ) : null}
       </div>
 
       {loading ? (
@@ -441,11 +449,40 @@ export function JarvisSettingsPanel() {
                 ) : (
                   <ChevronRightIcon className="size-4" />
                 )}
-                发布源与路径设置
+                模型与发布源设置
               </button>
 
               {advancedOpen ? (
                 <div className="mt-4 flex flex-col gap-3">
+                  <div className="flex flex-col gap-1">
+                    <label
+                      className="text-xs font-medium text-muted-foreground"
+                      htmlFor="jarvis-gemini-model"
+                    >
+                      Gemini 模型名
+                    </label>
+                    <Input
+                      id="jarvis-gemini-model"
+                      value={geminiModelInput}
+                      onChange={(event) => setGeminiModelInput(event.target.value)}
+                      placeholder="gemini-3.5-flash-lite"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label
+                      className="text-xs font-medium text-muted-foreground"
+                      htmlFor="jarvis-gemini-timeout"
+                    >
+                      请求超时（毫秒）
+                    </label>
+                    <Input
+                      id="jarvis-gemini-timeout"
+                      inputMode="numeric"
+                      value={geminiTimeoutInput}
+                      onChange={(event) => setGeminiTimeoutInput(event.target.value)}
+                      placeholder="20000"
+                    />
+                  </div>
                   <div className="flex flex-col gap-1">
                     <label
                       className="text-xs font-medium text-muted-foreground"
@@ -491,7 +528,7 @@ export function JarvisSettingsPanel() {
                       className="text-xs font-medium text-muted-foreground"
                       htmlFor="jarvis-executable"
                     >
-                      自定义可执行文件路径（留空使用工作台内置下载目录）
+                      自定义可执行文件路径
                     </label>
                     <Input
                       id="jarvis-executable"

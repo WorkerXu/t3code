@@ -166,6 +166,16 @@ if (args[0] === "--version") {
   out({ success: true, bizId: "biz-card-1" });
 } else if (args[0] === "chat" && args[1] === "message" && args[2] === "update-a2ui-card") {
   out({ success: true });
+} else if (args[0] === "chat" && args[1] === "mark-read") {
+  if (args.includes("m-fail")) {
+    out({ success: false, error: { code: "mark_read_err", message: "simulated failure" } });
+  } else {
+    out({ success: true });
+  }
+} else if (args[0] === "chat" && args[1] === "clear-red-point") {
+  out({ success: true });
+} else if (args[0] === "chat" && args[1] === "clear-all-red-point") {
+  out({ success: true });
 } else {
   out({ success: false, error: { code: "unknown_cmd", message: args.join(" ") } });
 }
@@ -216,6 +226,86 @@ developer_instructions = """
       "--yes",
     ]);
     assert.equal(prepared[prepared.indexOf("--content") + 1], `${TEST_MESSAGE_PREFIX}hello`);
+
+    // Allowlist permits mark-read & clear-red-point only for allowlisted conversation
+    const markReadAllowed = await policy.prepare([
+      "chat",
+      "mark-read",
+      "--conversation-id",
+      "cid-allowed",
+      "--message-id",
+      "m-1",
+    ]);
+    assert.deepEqual(markReadAllowed, [
+      "chat",
+      "mark-read",
+      "--conversation-id",
+      "cid-allowed",
+      "--message-id",
+      "m-1",
+    ]);
+    const clearRedAllowed = await policy.prepare([
+      "chat",
+      "clear-red-point",
+      "--conversation-id",
+      "cid-allowed",
+    ]);
+    assert.deepEqual(clearRedAllowed, [
+      "chat",
+      "clear-red-point",
+      "--conversation-id",
+      "cid-allowed",
+    ]);
+    await assert.rejects(
+      () =>
+        policy.prepare([
+          "chat",
+          "mark-read",
+          "--conversation-id",
+          "cid-other",
+          "--message-id",
+          "m-1",
+        ]),
+      { code: "dingtalk_send_not_allowed", status: 403 },
+    );
+    await assert.rejects(
+      () => policy.prepare(["chat", "clear-red-point", "--conversation-id", "cid-other"]),
+      { code: "dingtalk_send_not_allowed", status: 403 },
+    );
+    await assert.rejects(
+      () => policy.prepare(["chat", "clear-red-point", "--open-dingtalk-id", "u-1"]),
+      { code: "dingtalk_send_not_allowed", status: 403 },
+    );
+    await assert.rejects(() => policy.prepare(["chat", "clear-all-red-point"]), {
+      code: "dingtalk_send_not_allowed",
+      status: 403,
+    });
+    await assert.rejects(() => policy.prepare(["chat", "+conversation-clear-all-red-point"]), {
+      code: "dingtalk_send_not_allowed",
+      status: 403,
+    });
+
+    // Unrestricted mode allows all read-sync commands
+    const openPolicy = new DingTalkSendPolicy({
+      environment: {},
+      readParentEnvironment: async () => "",
+    });
+    assert.equal(await openPolicy.restricted(), false);
+    assert.deepEqual(await openPolicy.prepare(["chat", "clear-all-red-point"]), [
+      "chat",
+      "clear-all-red-point",
+    ]);
+    assert.deepEqual(
+      await openPolicy.prepare([
+        "chat",
+        "mark-read",
+        "--conversation-id",
+        "cid-any",
+        "--message-id",
+        "m-9",
+      ]),
+      ["chat", "mark-read", "--conversation-id", "cid-any", "--message-id", "m-9"],
+    );
   });
 
   it("builds v3 A2UI cards with T3 Code thread URL format", () => {
@@ -1353,6 +1443,443 @@ describe("ThreadProgressReader, DingTalkDispatcher & mentions expand", () => {
       } finally {
         dispatcher.dispose();
         await logger.close();
+      }
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+
+  it("syncs mark-read, fallback clear-red-point, deduplication, and mark-all-read via client, service, and HTTP routes", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const { readFile } = await import("node:fs/promises");
+      const dwsLog = path.join(tmp.path, "dws-read-sync.log");
+      const fakeDws = await writeFakeDws(tmp.path, dwsLog);
+      const logger = new Logger(path.join(tmp.path, "logs"));
+      const settingsStore = new WorkbenchSettingsStore(tmp.path);
+      await settingsStore.update({
+        dingtalkDwsExecutable: fakeDws,
+        dingtalkHome: tmp.path,
+        dingtalkCodexHome: tmp.path,
+      });
+      const readDtSettings = async (): Promise<DingTalkSettingsView> => {
+        const s = await settingsStore.read();
+        return {
+          dwsVersion: s.dingtalkDwsVersion,
+          dwsDownloadUrl: s.dingtalkDwsDownloadUrl,
+          dwsSha256: s.dingtalkDwsSha256,
+          dwsChecksumsUrl: s.dingtalkDwsChecksumsUrl,
+          dwsExecutable: s.dingtalkDwsExecutable,
+          home: s.dingtalkHome ?? tmp.path,
+          codexHome: s.dingtalkCodexHome ?? tmp.path,
+        };
+      };
+      const installer = new DingTalkDwsInstaller({
+        dataDir: tmp.path,
+        logger,
+        getSettings: readDtSettings,
+      });
+      let currentNow = 1_760_000_010_000;
+      const client = new DingTalkDwsClient({
+        dataDir: tmp.path,
+        logger,
+        getSettings: readDtSettings,
+        installer,
+        sendPolicy: { environment: {}, readParentEnvironment: async () => "" },
+      });
+      const service = new DingTalkService({
+        logger,
+        client,
+        installer,
+        now: () => currentNow,
+      });
+
+      const readCalls = async (): Promise<string[][]> => {
+        const raw = await readFile(dwsLog, "utf8").catch(() => "");
+        return raw
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as string[]);
+      };
+
+      const fakeT3 = await startFakeServer((req, res) => {
+        if (req.url === "/api/auth/session") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              authenticated: true,
+              permissions: ["orchestration:read", "orchestration:operate"],
+            }),
+          );
+          return;
+        }
+        if (req.url === "/.well-known/t3/environment") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ environmentId: "env-local" }));
+          return;
+        }
+        res.writeHead(404).end();
+      });
+
+      const dbPath = path.join(tmp.path, "statev2.sqlite");
+      createSyntheticProgressDb(dbPath).close();
+      const agentSettings = new DingTalkAgentSettingsStore(tmp.path);
+      const agentCatalog = new DingTalkAgentCatalog({
+        getSettings: readDtSettings,
+        magpie: null,
+        logger,
+      });
+      const dispatcher = new DingTalkDispatcher({
+        service,
+        settings: agentSettings,
+        agents: agentCatalog,
+        model: { generateContent: async () => null },
+        client,
+        progressReader: new ThreadProgressReader(dbPath),
+        logger,
+      });
+      const mentions = new DingTalkMentionService({
+        service,
+        client,
+        getDwsCommand: () => fakeDws,
+      });
+
+      const config: SidecarConfig = {
+        host: "127.0.0.1",
+        port: 0,
+        t3ServerOrigin: fakeT3.origin,
+        allowedOrigins: [],
+        trustedProxyProto: false,
+        t3StateDir: tmp.path,
+        t3DatabasePath: dbPath,
+        homeDir: tmp.path,
+        magpieBaseUrl: "http://127.0.0.1:1",
+        magpieWebKey: null,
+        magpieConfigDir: path.join(tmp.path, "mc"),
+        magpieLibraryDir: path.join(tmp.path, "ml"),
+        workbenchDataDir: tmp.path,
+        githubToken: null,
+        geminiTestOrigin: null,
+        fetchTimeoutMs: 5_000,
+      };
+      const server = createServer({
+        config,
+        skills: {} as SkillsShService,
+        installer: {} as Installer,
+        auth: new SessionAuthenticator({ origin: fakeT3.origin, timeoutMs: 5_000 }),
+        localEnvironment: new LocalEnvironmentResolver({ origin: fakeT3.origin, timeoutMs: 5_000 }),
+        threadLaunchRelations: {
+          listForThread: async ({ threadId }) => ({ threadId, relations: [], truncated: false }),
+        },
+        settingsStore,
+        modelService: new ModelService({
+          secrets: new SecretStore(tmp.path),
+          logger,
+          getSettings: () => settingsStore.read(),
+        }),
+        dingtalk: {
+          installer,
+          client,
+          service,
+          agentSettings,
+          agentCatalog,
+          dispatcher,
+          mentions,
+        },
+      });
+      const bound = await listen(server);
+
+      const postJson = (route: string, body: unknown) =>
+        fetch(`${bound.origin}${route}`, {
+          method: "POST",
+          headers: {
+            origin: bound.origin,
+            cookie: "sid=ok",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+        });
+
+      try {
+        // Warm conversations list so cid-group-1 is in liveStore with unreadCount=2
+        const listBefore = await service.conversations();
+        assert.equal(listBefore.conversations[0]?.conversationId, "cid-group-1");
+        assert.equal(listBefore.conversations[0]?.unreadCount, 2);
+
+        const streamEvents: string[] = [];
+        const unsub = service.subscribe((ev) => streamEvents.push(ev.type));
+
+        // 1. Method & body validation on routes
+        const getMarkRead = await fetch(`${bound.origin}/api/workbench/dingtalk/mark-read`, {
+          headers: { origin: bound.origin, cookie: "sid=ok" },
+        });
+        assert.equal(getMarkRead.status, 405);
+        const getMarkAll = await fetch(`${bound.origin}/api/workbench/dingtalk/mark-all-read`, {
+          headers: { origin: bound.origin, cookie: "sid=ok" },
+        });
+        assert.equal(getMarkAll.status, 405);
+
+        const missingCid = await postJson("/api/workbench/dingtalk/mark-read", {
+          environmentId: "env-local",
+        });
+        assert.equal(missingCid.status, 400);
+
+        const badMsgId = await postJson("/api/workbench/dingtalk/mark-read", {
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          messageId: 123,
+        });
+        assert.equal(badMsgId.status, 400);
+
+        const badTimestamp = await postJson("/api/workbench/dingtalk/mark-read", {
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          lastMessageAt: -5,
+        });
+        assert.equal(badTimestamp.status, 400);
+
+        // 2. mark-read with real messageId -> calls dws chat mark-read & clears unread
+        const firstRead = await postJson("/api/workbench/dingtalk/mark-read", {
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          messageId: "m-1",
+          lastMessageAt: 1_760_000_000_000,
+        });
+        assert.equal(firstRead.status, 200);
+        const firstBody = (await firstRead.json()) as {
+          ok: boolean;
+          mode: string;
+          deduplicated: boolean;
+          unreadCount: number;
+          messageId: string | null;
+        };
+        assert.equal(firstBody.ok, true);
+        assert.equal(firstBody.mode, "mark-read");
+        assert.equal(firstBody.deduplicated, false);
+        assert.equal(firstBody.unreadCount, 0);
+        assert.equal(firstBody.messageId, "m-1");
+        assert.ok(streamEvents.includes("conversations"));
+
+        // 3. Duplicate mark-read with same (conversationId, messageId) -> deduplicated, no extra dws call
+        const callsAfterFirst = (await readCalls()).filter(
+          (args) => args[0] === "chat" && args[1] === "mark-read",
+        );
+        assert.equal(callsAfterFirst.length, 1);
+        assert.deepEqual(callsAfterFirst[0], [
+          "chat",
+          "mark-read",
+          "--conversation-id",
+          "cid-group-1",
+          "--message-id",
+          "m-1",
+          "--format",
+          "json",
+        ]);
+
+        const secondRead = await postJson("/api/workbench/dingtalk/mark-read", {
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          messageId: "m-1",
+          lastMessageAt: 1_760_000_000_000,
+        });
+        assert.equal(secondRead.status, 200);
+        const secondBody = (await secondRead.json()) as { deduplicated: boolean };
+        assert.equal(secondBody.deduplicated, true);
+        assert.equal(
+          (await readCalls()).filter((args) => args[0] === "chat" && args[1] === "mark-read")
+            .length,
+          1,
+        );
+
+        // 4. force: true bypasses sequential cache for explicit manual re-sync
+        const forcedRead = await postJson("/api/workbench/dingtalk/mark-read", {
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          messageId: "m-1",
+          force: true,
+        });
+        assert.equal(forcedRead.status, 200);
+        const forcedBody = (await forcedRead.json()) as { deduplicated: boolean };
+        assert.equal(forcedBody.deduplicated, false);
+        assert.equal(
+          (await readCalls()).filter((args) => args[0] === "chat" && args[1] === "mark-read")
+            .length,
+          2,
+        );
+
+        // 5. Failed mark-read returns 502 and is NOT cached as synced
+        const failedRead = await postJson("/api/workbench/dingtalk/mark-read", {
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          messageId: "m-fail",
+        });
+        assert.equal(failedRead.status, 502);
+        const retryFailedRead = await postJson("/api/workbench/dingtalk/mark-read", {
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          messageId: "m-fail",
+        });
+        assert.equal(retryFailedRead.status, 502);
+        assert.equal(
+          (await readCalls()).filter(
+            (args) => args[0] === "chat" && args[1] === "mark-read" && args.includes("m-fail"),
+          ).length,
+          2,
+        );
+
+        // 6. Missing messageId or synthetic local-send: messageId falls back to clear-red-point + debounces
+        const fallbackRead = await postJson("/api/workbench/dingtalk/mark-read", {
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          messageId: "local-send:task-1",
+        });
+        assert.equal(fallbackRead.status, 200);
+        const fallbackBody = (await fallbackRead.json()) as {
+          mode: string;
+          messageId: string | null;
+          deduplicated: boolean;
+        };
+        assert.equal(fallbackBody.mode, "clear-red-point");
+        assert.equal(fallbackBody.messageId, null);
+        assert.equal(fallbackBody.deduplicated, false);
+
+        // Immediate repeat without messageId within debounce window is deduplicated
+        const fallbackDup = await postJson("/api/workbench/dingtalk/mark-read", {
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+        });
+        assert.equal(fallbackDup.status, 200);
+        const fallbackDupBody = (await fallbackDup.json()) as { deduplicated: boolean };
+        assert.equal(fallbackDupBody.deduplicated, true);
+        const clearPointCalls = (await readCalls()).filter(
+          (args) => args[0] === "chat" && args[1] === "clear-red-point",
+        );
+        assert.equal(clearPointCalls.length, 1);
+        assert.deepEqual(clearPointCalls[0], [
+          "chat",
+          "clear-red-point",
+          "--conversation-id",
+          "cid-group-1",
+          "--format",
+          "json",
+        ]);
+
+        // 7. Concurrent in-flight markRead calls share one dws invocation
+        const [conc1, conc2] = await Promise.all([
+          service.markRead({ conversationId: "cid-group-1", messageId: "m-concurrent" }),
+          service.markRead({ conversationId: "cid-group-1", messageId: "m-concurrent" }),
+        ]);
+        assert.equal(conc1.ok, true);
+        assert.equal(conc2.ok, true);
+        assert.equal(
+          (await readCalls()).filter(
+            (args) =>
+              args[0] === "chat" && args[1] === "mark-read" && args.includes("m-concurrent"),
+          ).length,
+          1,
+        );
+
+        // 8. Backward compatibility: mark-viewed still returns 200 {}
+        const viewedRes = await postJson("/api/workbench/dingtalk/mark-viewed", {
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          lastMessageAt: 1_760_000_000_000,
+          active: true,
+        });
+        assert.equal(viewedRes.status, 200);
+        assert.deepEqual(await viewedRes.json(), {});
+
+        // 9. mark-all-read calls clear-all-red-point and clears all local unread state
+        currentNow += 5_000;
+        const freshStore = new DingTalkLiveStore();
+        freshStore.applyConversations(
+          [
+            {
+              conversationId: "cid-a",
+              title: "群 A",
+              singleChat: false,
+              unreadCount: 3,
+              lastMessageAt: 1_760_000_000_000,
+              muted: false,
+              atMe: true,
+            },
+            {
+              conversationId: "cid-b",
+              title: "群 B",
+              singleChat: true,
+              unreadCount: 1,
+              lastMessageAt: 1_760_000_001_000,
+              muted: false,
+            },
+          ],
+          { now: currentNow },
+        );
+        assert.equal(freshStore.markAllViewed(currentNow), 2);
+        assert.equal(freshStore.effectiveUnreadCount("cid-a"), 0);
+        assert.equal(freshStore.effectiveUnreadCount("cid-b"), 0);
+        assert.equal(freshStore.row("cid-a")?.atMe, false);
+
+        const markAllRes = await postJson("/api/workbench/dingtalk/mark-all-read", {
+          environmentId: "env-local",
+        });
+        assert.equal(markAllRes.status, 200);
+        const markAllBody = (await markAllRes.json()) as { ok: boolean; clearedCount: number };
+        assert.equal(markAllBody.ok, true);
+        const clearAllCalls = (await readCalls()).filter(
+          (args) => args[0] === "chat" && args[1] === "clear-all-red-point",
+        );
+        assert.equal(clearAllCalls.length, 1);
+        assert.deepEqual(clearAllCalls[0], ["chat", "clear-all-red-point", "--format", "json"]);
+
+        unsub();
+      } finally {
+        dispatcher.dispose();
+        mentions.dispose();
+        await service.dispose();
+        await client.dispose();
+        await logger.close();
+        await bound.close();
+        await fakeT3.close();
+      }
+
+      // 10. Restricted allowlist blocks non-allowlisted mark-read and blocks mark-all-read with 403
+      const restrictedClient = new DingTalkDwsClient({
+        dataDir: tmp.path,
+        logger: new Logger(path.join(tmp.path, "logs-r")),
+        getSettings: readDtSettings,
+        installer,
+        sendPolicy: {
+          environment: { [SEND_ALLOWLIST_ENV]: "cid-allowed" },
+          readParentEnvironment: async () => "",
+        },
+      });
+      const restrictedService = new DingTalkService({
+        logger: new Logger(path.join(tmp.path, "logs-rs")),
+        client: restrictedClient,
+        installer,
+      });
+      try {
+        const okAllowed = await restrictedService.markRead({
+          conversationId: "cid-allowed",
+          messageId: "m-100",
+        });
+        assert.equal(okAllowed.ok, true);
+        await assert.rejects(
+          () =>
+            restrictedService.markRead({
+              conversationId: "cid-blocked",
+              messageId: "m-101",
+            }),
+          { code: "dingtalk_send_not_allowed", status: 403 },
+        );
+        await assert.rejects(() => restrictedService.markAllRead(), {
+          code: "dingtalk_send_not_allowed",
+          status: 403,
+        });
+      } finally {
+        await restrictedService.dispose();
+        await restrictedClient.dispose();
       }
     } finally {
       await tmp.cleanup();

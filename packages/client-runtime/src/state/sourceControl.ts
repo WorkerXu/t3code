@@ -1,4 +1,5 @@
-import { WS_METHODS } from "@t3tools/contracts";
+import { type EnvironmentId, WS_METHODS } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 import { Atom } from "effect/reactivity";
 
 import {
@@ -14,6 +15,12 @@ import { invalidateCachedVcsRefs } from "./vcsRefInvalidation.ts";
 
 export function createSourceControlEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | Persistence.EnvironmentCacheStore | R, E>,
+  options?: {
+    readonly onProjectCreated?: (input: {
+      readonly environmentId: EnvironmentId;
+      readonly workspaceRoot: string;
+    }) => void;
+  },
 ) {
   const commandScheduler = createAtomCommandScheduler();
   return {
@@ -42,6 +49,16 @@ export function createSourceControlEnvironmentAtoms<R, E>(
       label: "environment-data:source-control:repository",
       tag: WS_METHODS.sourceControlLookupRepository,
     }),
+    // Clone a repository directly into destinationPath without creating a new T3 project.
+    cloneRepository: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:source-control:clone-repository",
+      tag: WS_METHODS.sourceControlCloneRepository,
+      scheduler: commandScheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId }) => environmentId,
+      },
+    }),
     // Clone-backed project creation. The RPC returns once the project exists
     // and the clone runs in the background; `projectClones` carries progress.
     startProjectClone: createEnvironmentRpcCommand(runtime, {
@@ -52,6 +69,10 @@ export function createSourceControlEnvironmentAtoms<R, E>(
         mode: "serial",
         key: ({ environmentId }) => environmentId,
       },
+      onSuccess: ({ environmentId }, _registry, result) =>
+        Effect.sync(() => {
+          options?.onProjectCreated?.({ environmentId, workspaceRoot: result.cwd });
+        }),
     }),
     // Cancel and retry share the start queue so a double click cannot race
     // two actions against the same clone.

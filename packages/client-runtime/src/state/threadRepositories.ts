@@ -446,16 +446,79 @@ export function threadChangedRepositories(
 /** A repository whose uncommitted and branch changes a thread can show. */
 export type ThreadGitRepository = Pick<ThreadRepositoryScope, "repositoryPath" | "name" | "cwd">;
 
+function isSameFolder(left: string, right: string): boolean {
+  return relativeFolderPath(left, right) === "";
+}
+
+function isSameOrWithinFolder(candidate: string, folder: string): boolean {
+  const relative = relativeFolderPath(folder, candidate);
+  return relative !== undefined && isRelativePathInsideFolder(relative, folder);
+}
+
+function collectRemovedTrackedFolderPaths(
+  taskFolder: Pick<TaskFolder, "repositories"> & { readonly projectRoot?: string | undefined },
+  trackedFolderPaths: ReadonlyArray<string> | ReadonlySet<string> | null | undefined,
+): ReadonlyArray<string> {
+  if (trackedFolderPaths == null) return [];
+  const removed: string[] = [];
+  for (const folderPath of trackedFolderPaths) {
+    if (taskFolder.projectRoot !== undefined && isSameFolder(folderPath, taskFolder.projectRoot)) {
+      continue;
+    }
+    if (
+      taskFolder.repositories.some((repository) =>
+        isSameFolder(folderPath, repository.repositoryPath),
+      )
+    ) {
+      continue;
+    }
+    removed.push(folderPath);
+  }
+  return removed;
+}
+
+/**
+ * True when a historical changed scope points at (or inside) a tracked folder no longer in
+ * `taskFolder.repositories`, without belonging to a deeper still-active repository worktree.
+ */
+function isRemovedTrackedScope(
+  repositoryPath: string,
+  taskFolder: Pick<TaskFolder, "repositories">,
+  removedTrackedFolders: ReadonlyArray<string>,
+): boolean {
+  let deepestRemoved: string | null = null;
+  for (const removed of removedTrackedFolders) {
+    if (!isSameOrWithinFolder(repositoryPath, removed)) continue;
+    if (
+      deepestRemoved === null ||
+      (isSameOrWithinFolder(removed, deepestRemoved) && !isSameFolder(removed, deepestRemoved))
+    ) {
+      deepestRemoved = removed;
+    }
+  }
+  if (deepestRemoved === null) return false;
+  return !taskFolder.repositories.some(
+    (active) =>
+      isSameOrWithinFolder(repositoryPath, active.repositoryPath) &&
+      isSameOrWithinFolder(active.repositoryPath, deepestRemoved) &&
+      !isSameFolder(active.repositoryPath, deepestRemoved),
+  );
+}
+
 /**
  * Every repository a thread can read Git changes of: the ones it changed first, then the rest of
  * its task folder's worktrees, or of the project's tracked repositories when it runs in place.
  */
 export function threadGitRepositories(input: {
   readonly changed: ReadonlyArray<ThreadGitRepository>;
-  readonly taskFolder: Pick<TaskFolder, "repositories"> | null;
+  readonly taskFolder:
+    | (Pick<TaskFolder, "repositories"> & { readonly projectRoot?: string | undefined })
+    | null;
   /** The project's folders, for a thread in the project folder itself; null otherwise. */
   readonly folders: ReadonlyArray<Pick<WorkspaceFolder, "path" | "name" | "state">> | null;
   readonly threadCwd: string | null;
+  /** Project tracked folders; historical scopes for removed tracked folders stay out of live DiffPanel. */
+  readonly trackedFolderPaths?: ReadonlyArray<string> | ReadonlySet<string> | null | undefined;
 }): ReadonlyArray<ThreadGitRepository> {
   const reached: ReadonlyArray<ThreadGitRepository> =
     input.taskFolder !== null
@@ -469,14 +532,28 @@ export function threadGitRepositories(input: {
             ? [{ repositoryPath: folder.path, name: folder.name, cwd: folder.path }]
             : [],
         );
-  if (reached.length === 0) return input.changed;
+  const removedTracked =
+    input.taskFolder === null
+      ? []
+      : collectRemovedTrackedFolderPaths(input.taskFolder, input.trackedFolderPaths);
+  const activeChanged =
+    input.taskFolder === null || removedTracked.length === 0
+      ? input.changed
+      : input.changed.filter(
+          (repository) =>
+            input.taskFolder!.repositories.some((active) =>
+              isSameFolder(active.repositoryPath, repository.repositoryPath),
+            ) ||
+            !isRemovedTrackedScope(repository.repositoryPath, input.taskFolder!, removedTracked),
+        );
+  if (reached.length === 0) return activeChanged;
   // A checkpoint scope keeps the folder it was captured in, which a moved thread has left.
   const reachedByPath = new Map(
     reached.map((repository) => [repository.repositoryPath, repository]),
   );
-  const listed = new Set(input.changed.map((repository) => repository.repositoryPath));
+  const listed = new Set(activeChanged.map((repository) => repository.repositoryPath));
   return [
-    ...input.changed.map(
+    ...activeChanged.map(
       (repository) => reachedByPath.get(repository.repositoryPath) ?? repository,
     ),
     ...reached.filter((repository) => !listed.has(repository.repositoryPath)),
@@ -488,12 +565,16 @@ export function threadGitRepositories(input: {
  * A changed repository inside one of those worktrees, such as a submodule, follows them.
  */
 function taskFolderSections(
-  taskFolder: Pick<TaskFolder, "repositories" | "root">,
+  taskFolder: Pick<TaskFolder, "repositories" | "root"> & {
+    readonly projectRoot?: string | undefined;
+  },
   changed: ReadonlyArray<ThreadRepositoryScope>,
+  trackedFolderPaths?: ReadonlyArray<string> | ReadonlySet<string> | null | undefined,
 ): ThreadRepositorySection[] {
   const byPath = new Map(
     taskFolder.repositories.map((repository) => [repository.repositoryPath, repository]),
   );
+  const removedTracked = collectRemovedTrackedFolderPaths(taskFolder, trackedFolderPaths);
   const ordered = new Set<string>();
   for (const scope of changed) {
     if (byPath.has(scope.repositoryPath)) ordered.add(scope.repositoryPath);
@@ -510,18 +591,27 @@ function taskFolderSections(
   });
   const inside = changed.flatMap((scope) => {
     const relative = relativeFolderPath(taskFolder.root, scope.cwd);
-    return byPath.has(scope.repositoryPath) ||
+    if (
+      byPath.has(scope.repositoryPath) ||
       relative === undefined ||
       !isRelativePathInsideFolder(relative, taskFolder.root)
-      ? []
-      : [
-          {
-            key: scope.repositoryPath,
-            name: scope.name,
-            cwd: scope.cwd,
-            origin: "changed" as const,
-          },
-        ];
+    ) {
+      return [];
+    }
+    if (
+      removedTracked.length > 0 &&
+      isRemovedTrackedScope(scope.repositoryPath, taskFolder, removedTracked)
+    ) {
+      return [];
+    }
+    return [
+      {
+        key: scope.repositoryPath,
+        name: scope.name,
+        cwd: scope.cwd,
+        origin: "changed" as const,
+      },
+    ];
   });
   return [...worktrees, ...inside];
 }
@@ -538,7 +628,12 @@ export function threadRepositorySections(input: {
   readonly pinned: ReadonlyArray<PinnedThreadRepository>;
   readonly threadCwd: string | null;
   readonly showAll: boolean;
-  readonly taskFolder?: Pick<TaskFolder, "repositories" | "root"> | null | undefined;
+  readonly taskFolder?:
+    | (Pick<TaskFolder, "repositories" | "root"> & { readonly projectRoot?: string | undefined })
+    | null
+    | undefined;
+  /** Project tracked folders; historical scopes for removed tracked folders stay out of live sections. */
+  readonly trackedFolderPaths?: ReadonlyArray<string> | ReadonlySet<string> | null | undefined;
   /**
    * False for a thread that reaches no tracked repository: a project that tracks none, or a
    * single worktree. It lists what it changed, such as a submodule, and no pin.
@@ -547,7 +642,7 @@ export function threadRepositorySections(input: {
 }): ThreadRepositorySections {
   const sections: ThreadRepositorySection[] = [];
   if (input.taskFolder != null) {
-    sections.push(...taskFolderSections(input.taskFolder, input.changed));
+    sections.push(...taskFolderSections(input.taskFolder, input.changed, input.trackedFolderPaths));
   } else {
     const seen = new Set<string>(input.threadCwd === null ? [] : [input.threadCwd]);
     const add = (section: ThreadRepositorySection) => {

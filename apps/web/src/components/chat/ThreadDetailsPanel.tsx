@@ -123,6 +123,10 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       : null,
   );
   const taskFolder = taskFolderQuery.data?.taskFolder ?? null;
+  const providerDriver =
+    props.usage.providers?.find(
+      (provider) => provider.instanceId === props.usage.providerInstanceId,
+    )?.driver ?? null;
   // A task folder's plain project directory can sit inside someone else's repository.
   const folderIsRepo = props.isGitRepo && taskFolder?.projectIsWorktree !== false;
   // A No project thread's folder sits inside the shared scratch root, so it must never get git.
@@ -285,6 +289,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               onTaskFolderChange={taskFolderQuery.refresh}
               explainsEmpty={!folderIsRepo}
               showActions={visible.gitActions}
+              providerDriver={providerDriver}
             />
           ) : null,
           servers:

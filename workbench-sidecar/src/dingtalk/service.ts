@@ -21,6 +21,34 @@ const SEARCH_CACHE_MS = 60_000;
 const SEARCH_CACHE_BYTES = 512 * 1024;
 const SEARCH_JOB_LIMIT = 8;
 const MAX_SEARCH_CONVERSATIONS = 20;
+const SYNCED_READ_LIMIT = 500;
+const CLEAR_RED_POINT_DEBOUNCE_MS = 2_000;
+
+function isRealDingTalkMessageId(messageId: string | null | undefined): messageId is string {
+  if (typeof messageId !== "string") return false;
+  const trimmed = messageId.trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  if (/[\u0000-\u001f\u007f]/u.test(trimmed)) return false;
+  if (trimmed.startsWith("local-send:")) return false;
+  return true;
+}
+
+export interface DingTalkMarkReadResult {
+  readonly ok: boolean;
+  readonly conversationId: string;
+  readonly messageId: string | null;
+  readonly mode: "mark-read" | "clear-red-point";
+  readonly deduplicated: boolean;
+  readonly unreadCount: number;
+  readonly viewedAt: number;
+  readonly errorCode: string | null;
+}
+
+export interface DingTalkMarkAllReadResult {
+  readonly ok: boolean;
+  readonly clearedCount: number;
+  readonly errorCode: string | null;
+}
 
 interface MessageState {
   loading: boolean;
@@ -102,6 +130,10 @@ export class DingTalkService {
   readonly #inflight = new Map<string, Promise<unknown>>();
   readonly #searches = new Map<string, SearchJob>();
   readonly #seenEvents = new Set<string>();
+  readonly #syncedReads = new Map<
+    string,
+    { messageId: string | null; lastMessageAt: number; at: number }
+  >();
   readonly #prefetchQueue: string[] = [];
   readonly #prefetchQueued = new Set<string>();
   #prefetchActive = 0;
@@ -174,7 +206,10 @@ export class DingTalkService {
       auth = await this.#client.authStatus(true);
     }
     this.#lastAuth = auth;
-    if (auth.installed && !auth.authenticated) this.#live.clear();
+    if (auth.installed && !auth.authenticated) {
+      this.#live.clear();
+      this.#syncedReads.clear();
+    }
     if (auth.authenticated) void this.#startEventsQuietly();
     return {
       dws,
@@ -402,6 +437,124 @@ export class DingTalkService {
       this.#active.delete(conversationId);
     }
     return {};
+  }
+
+  async markRead(input: {
+    readonly conversationId: string;
+    readonly messageId?: string | null;
+    readonly lastMessageAt?: number | null;
+    readonly force?: boolean;
+  }): Promise<DingTalkMarkReadResult> {
+    const conversationId = input.conversationId.trim();
+    if (!conversationId) {
+      throw new SidecarError("invalid_request", '"conversationId" is required.', 400);
+    }
+    const validMessageId = isRealDingTalkMessageId(input.messageId) ? input.messageId.trim() : null;
+    const mode: "mark-read" | "clear-red-point" = validMessageId ? "mark-read" : "clear-red-point";
+    const row = this.#live.row(conversationId);
+    const storedMsg = validMessageId ? this.#live.message(conversationId, validMessageId) : null;
+    const effectiveLastMessageAt = Math.max(
+      typeof input.lastMessageAt === "number" && Number.isFinite(input.lastMessageAt)
+        ? Math.max(0, Math.floor(input.lastMessageAt))
+        : 0,
+      storedMsg?.createdAt ?? 0,
+      row?.lastMessageAt ?? 0,
+    );
+    const now = this.#now();
+
+    if (input.force !== true) {
+      const previous = this.#syncedReads.get(conversationId);
+      const isSameMessageSynced = validMessageId !== null && previous?.messageId === validMessageId;
+      const isRecentClearRedPoint =
+        validMessageId === null &&
+        previous !== undefined &&
+        previous.messageId === null &&
+        now - previous.at < CLEAR_RED_POINT_DEBOUNCE_MS &&
+        (row?.lastMessageAt ?? 0) <= previous.lastMessageAt &&
+        this.#live.effectiveUnreadCount(conversationId) === 0;
+      if (isSameMessageSynced || isRecentClearRedPoint) {
+        this.#live.markViewed(conversationId, effectiveLastMessageAt, now);
+        return {
+          ok: true,
+          conversationId,
+          messageId: validMessageId,
+          mode,
+          deduplicated: true,
+          unreadCount: this.#live.effectiveUnreadCount(conversationId),
+          viewedAt: this.#live.viewedAt(conversationId),
+          errorCode: null,
+        };
+      }
+    }
+
+    const dedupeKey = `write:mark-read:${conversationId}:${validMessageId ?? ""}`;
+    return this.#dedupe(dedupeKey, async () => {
+      const result = validMessageId
+        ? await this.#client.markRead(conversationId, validMessageId)
+        : await this.#client.clearRedPoint(conversationId);
+      const doneAt = this.#now();
+      if (!result.ok) {
+        return {
+          ok: false,
+          conversationId,
+          messageId: validMessageId,
+          mode,
+          deduplicated: false,
+          unreadCount: this.#live.effectiveUnreadCount(conversationId),
+          viewedAt: this.#live.viewedAt(conversationId),
+          errorCode: result.errorCode ?? "mark_read_failed",
+        };
+      }
+      const changed = this.#live.markRead(conversationId, effectiveLastMessageAt, doneAt);
+      this.#syncedReads.delete(conversationId);
+      this.#syncedReads.set(conversationId, {
+        messageId: validMessageId,
+        lastMessageAt: Math.max(
+          effectiveLastMessageAt,
+          this.#live.row(conversationId)?.lastMessageAt ?? 0,
+        ),
+        at: doneAt,
+      });
+      if (this.#syncedReads.size > SYNCED_READ_LIMIT) {
+        const oldest = this.#syncedReads.keys().next().value;
+        if (oldest !== undefined) this.#syncedReads.delete(oldest);
+      }
+      if (changed) {
+        this.#emit({ type: "conversations", at: doneAt });
+      }
+      return {
+        ok: true,
+        conversationId,
+        messageId: validMessageId,
+        mode,
+        deduplicated: false,
+        unreadCount: this.#live.effectiveUnreadCount(conversationId),
+        viewedAt: this.#live.viewedAt(conversationId),
+        errorCode: null,
+      };
+    });
+  }
+
+  async markAllRead(): Promise<DingTalkMarkAllReadResult> {
+    return this.#dedupe("write:mark-all-read", async () => {
+      const result = await this.#client.clearAllRedPoints();
+      if (!result.ok) {
+        return {
+          ok: false,
+          clearedCount: 0,
+          errorCode: result.errorCode ?? "mark_all_read_failed",
+        };
+      }
+      const now = this.#now();
+      const clearedCount = this.#live.markAllViewed(now);
+      this.#syncedReads.clear();
+      this.#emit({ type: "conversations", at: now });
+      return {
+        ok: true,
+        clearedCount,
+        errorCode: null,
+      };
+    });
   }
 
   async search(
@@ -722,6 +875,7 @@ export class DingTalkService {
     this.#listeners.clear();
     this.#live.clear();
     this.#searches.clear();
+    this.#syncedReads.clear();
     await this.#client.stopEvents();
   }
 
@@ -829,6 +983,7 @@ export class DingTalkService {
     if (!errorCode) return;
     if (/not[_ -]?logged|unauthenticated|unauthorized|login[_ -]?required|auth/iu.test(errorCode)) {
       this.#live.clear();
+      this.#syncedReads.clear();
     }
   }
 

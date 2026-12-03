@@ -28,6 +28,9 @@ export interface SidecarConfig {
   readonly trustedProxyProto: boolean;
   readonly githubToken: string | null;
   readonly geminiTestOrigin: string | null;
+  readonly hindsightConfigPath?: string;
+  readonly hindsightApiUrl?: string | null;
+  readonly hindsightApiToken?: string | null;
   readonly fetchTimeoutMs: number;
 }
 
@@ -104,6 +107,14 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     .map((entry) => readOrigin(entry, entry));
   const trustedProxyProto = /^(?:1|true)$/iu.test(env.WORKBENCH_TRUSTED_PROXY_PROTO?.trim() ?? "");
 
+  const hindsightConfigPath = (
+    env.HINDSIGHT_CONFIG?.trim() || path.join(homeDir, ".hindsight", "coding-agent.json")
+  ).replace(/\/+$/u, "");
+  const hindsightApiUrl = env.HINDSIGHT_API_URL?.trim()
+    ? readOrigin(env.HINDSIGHT_API_URL, env.HINDSIGHT_API_URL)
+    : null;
+  const hindsightApiToken = env.HINDSIGHT_API_TOKEN?.trim() || null;
+
   return {
     host: env.HOST?.trim() || "127.0.0.1",
     port: readPort(env.PORT, 3880),
@@ -120,6 +131,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     trustedProxyProto,
     githubToken: env.GITHUB_TOKEN?.trim() || null,
     geminiTestOrigin: readGeminiTestOrigin(env),
+    hindsightConfigPath,
+    hindsightApiUrl,
+    hindsightApiToken,
     fetchTimeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 15000,
   };
 }

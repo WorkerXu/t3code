@@ -14,16 +14,25 @@ import { requireCommitSha } from "./skills/skills-sh.ts";
 import { describeTargets, type TargetDescription } from "./skills/targets.ts";
 import type { DingTalkRouteDeps } from "./dingtalk/routes.ts";
 import { handleDingTalkRoute } from "./dingtalk/routes.ts";
+import { handleFsPickerRoute } from "./fs-picker/routes.ts";
+import type { FsPickerService } from "./fs-picker/service.ts";
 import type { JarvisRouteDeps } from "./jarvis/routes.ts";
 import { handleJarvisRoute } from "./jarvis/routes.ts";
 import { handleMemoryRoute } from "./memory/routes.ts";
+import type { ProjectMemoryService } from "./memory/projectMemory.ts";
+import { handleProjectMemoryRoute } from "./memory/projectMemoryRoutes.ts";
 import type { MemoryService } from "./memory/service.ts";
+import { handleReposRoute } from "./repos/routes.ts";
+import type { RepositoryService } from "./repos/service.ts";
 import { extractGeminiText } from "./shared/geminiClient.ts";
 import { MentionExpandController, handleMentionRoute } from "./shared/mentionRoutes.ts";
 import type { ModelService } from "./shared/modelService.ts";
 import type { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
 import type { ThreadLaunchRelationReader } from "./state/ThreadLaunchRelations.ts";
 import { isRecord, readCookieHeader, readJsonBody, readString, sendJson } from "./util.ts";
+import type { WorktreeAddBranchService } from "./worktree/addBranch.ts";
+import { handleWorktreeRoute } from "./worktree/routes.ts";
+import type { WorktreeRemovalService } from "./worktree/service.ts";
 
 export interface ServerDependencies {
   readonly config: SidecarConfig;
@@ -37,6 +46,11 @@ export interface ServerDependencies {
   readonly jarvis?: JarvisRouteDeps;
   readonly dingtalk?: DingTalkRouteDeps;
   readonly memory?: MemoryService;
+  readonly projectMemory?: ProjectMemoryService;
+  readonly repos?: RepositoryService;
+  readonly worktree?: WorktreeRemovalService;
+  readonly worktreeAddBranch?: WorktreeAddBranchService;
+  readonly fsPicker?: FsPickerService;
   /** Shared with the installer so both see the same live Magpie state. */
   readonly resolveTargets?: (
     environmentId: string,
@@ -54,6 +68,10 @@ const MODEL_SERVICE_PREFIX = "/api/workbench/model-service/";
 const JARVIS_PREFIX = "/api/workbench/jarvis/";
 const DINGTALK_PREFIX = "/api/workbench/dingtalk/";
 const MEMORY_PREFIX = "/api/workbench/memory/";
+const HINDSIGHT_PREFIX = "/api/workbench/hindsight/";
+const REPOS_PREFIX = "/api/workbench/repos/";
+const WORKTREE_PREFIX = "/api/workbench/worktree/";
+const FS_PICKER_PREFIX = "/api/workbench/fs-picker/";
 const MENTIONS_PREFIX = "/api/workbench/mentions/";
 const SKILLS_PREFIX = "/api/workbench/skills/";
 const SAFE_DETAIL_KEYS: ReadonlySet<string> = new Set([
@@ -69,6 +87,11 @@ const SAFE_DETAIL_KEYS: ReadonlySet<string> = new Set([
   "backupRetained",
   "failedThreadIds",
   "deletedThreadIds",
+  "dirtyCount",
+  "dirtyFiles",
+  "sharedThreadCount",
+  "sharedThreadIds",
+  "blockers",
 ]);
 
 function requireString(source: Readonly<Record<string, unknown>>, key: string): string {
@@ -85,6 +108,19 @@ function requireQueryString(url: URL, key: string): string {
     throw new SidecarError("invalid_request", `"${key}" is required.`, 400);
   }
   return value;
+}
+
+function decodeKeyId(raw: string): string {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    throw new SidecarError("invalid_request", "Invalid key id.", 400);
+  }
+  if (decoded.trim() === "" || decoded.length > 128 || /[\u0000-\u001f\u007f/\\]/u.test(decoded)) {
+    throw new SidecarError("invalid_request", "Invalid key id.", 400);
+  }
+  return decoded;
 }
 
 function readTargetMode(source: Readonly<Record<string, unknown>>): TargetMode {
@@ -365,7 +401,9 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       return;
     }
 
-    const requireSessionScope = async (scope: "orchestration:read" | "orchestration:operate") => {
+    const requireSessionScope = async (
+      scope: "orchestration:read" | "orchestration:operate" | "source-control:write",
+    ) => {
       const origin = requireSameOrigin(request, config);
       const cookie = readCookieHeader(request);
       if (cookie === null) throw unauthorized();
@@ -469,6 +507,18 @@ export function createServer(dependencies: ServerDependencies): http.Server {
             405,
           );
         }
+        case "keys": {
+          if (request.method !== "POST") {
+            throw new SidecarError("method_not_allowed", "Use POST for model service keys.", 405);
+          }
+          await requireSessionScope("orchestration:operate");
+          requireJsonContentType(request);
+          const body = await readJsonBody(request);
+          const environmentId = requireString(body, "environmentId");
+          requireLocalEnvironment(environmentId, await localEnvironment.get());
+          sendJson(response, 200, await dependencies.modelService.addKey(body.key, body.label));
+          return;
+        }
         case "test/start": {
           if (request.method !== "POST") {
             throw new SidecarError(
@@ -499,8 +549,46 @@ export function createServer(dependencies: ServerDependencies): http.Server {
           sendJson(response, 200, dependencies.modelService.testStatus());
           return;
         }
-        default:
+        default: {
+          const keyMatch = /^keys\/([^/]+)(?:\/(promote|test))?$/u.exec(action);
+          if (keyMatch) {
+            const keyId = decodeKeyId(keyMatch[1]!);
+            const subAction = keyMatch[2];
+            if (!subAction) {
+              if (request.method !== "DELETE") {
+                throw new SidecarError(
+                  "method_not_allowed",
+                  "Use DELETE to remove a model service key.",
+                  405,
+                );
+              }
+              await requireSessionScope("orchestration:operate");
+              const environmentId = requireQueryString(url, "environmentId");
+              requireLocalEnvironment(environmentId, await localEnvironment.get());
+              sendJson(response, 200, await dependencies.modelService.deleteKey(keyId));
+              return;
+            }
+            if (request.method !== "POST") {
+              throw new SidecarError(
+                "method_not_allowed",
+                `Use POST for model service key ${subAction}.`,
+                405,
+              );
+            }
+            await requireSessionScope("orchestration:operate");
+            requireJsonContentType(request);
+            const body = await readJsonBody(request);
+            const environmentId = requireString(body, "environmentId");
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+            if (subAction === "promote") {
+              sendJson(response, 200, await dependencies.modelService.promoteKey(keyId));
+              return;
+            }
+            sendJson(response, 200, await dependencies.modelService.testKey(keyId));
+            return;
+          }
           throw new SidecarError("not_found", "Unknown model service route.", 404);
+        }
       }
     }
 
@@ -556,6 +644,100 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         response,
         url,
         dependencies.memory,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
+      );
+      return;
+    }
+
+    if (pathname.startsWith(HINDSIGHT_PREFIX)) {
+      if (!dependencies.projectMemory) {
+        throw new SidecarError(
+          "service_unavailable",
+          "Hindsight project memory module is not configured.",
+          503,
+        );
+      }
+      await handleProjectMemoryRoute(
+        pathname.slice(HINDSIGHT_PREFIX.length),
+        request,
+        response,
+        url,
+        dependencies.projectMemory,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
+      );
+      return;
+    }
+
+    if (pathname.startsWith(REPOS_PREFIX)) {
+      if (!dependencies.repos) {
+        throw new SidecarError(
+          "service_unavailable",
+          "Repositories module is not configured.",
+          503,
+        );
+      }
+      await handleReposRoute(
+        pathname.slice(REPOS_PREFIX.length),
+        request,
+        response,
+        url,
+        dependencies.repos,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
+      );
+      return;
+    }
+
+    if (pathname.startsWith(WORKTREE_PREFIX)) {
+      if (!dependencies.worktree && !dependencies.worktreeAddBranch) {
+        throw new SidecarError("service_unavailable", "Worktree module is not configured.", 503);
+      }
+      await handleWorktreeRoute(
+        pathname.slice(WORKTREE_PREFIX.length),
+        request,
+        response,
+        {
+          ...(dependencies.worktree ? { removal: dependencies.worktree } : {}),
+          ...(dependencies.worktreeAddBranch ? { addBranch: dependencies.worktreeAddBranch } : {}),
+        },
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
+      );
+      return;
+    }
+
+    if (pathname.startsWith(FS_PICKER_PREFIX)) {
+      if (!dependencies.fsPicker) {
+        throw new SidecarError("service_unavailable", "FS picker module is not configured.", 503);
+      }
+      await handleFsPickerRoute(
+        pathname.slice(FS_PICKER_PREFIX.length),
+        request,
+        response,
+        url,
+        dependencies.fsPicker,
         {
           requireSessionScope,
           requireLocalEnv: async (environmentId) => {
@@ -795,7 +977,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
   });
 
   server.headersTimeout = 15_000;
-  server.requestTimeout = 120_000;
+  server.requestTimeout = 150_000;
   return server;
 }
 

@@ -379,6 +379,80 @@ export async function handleDingTalkRoute(
       sendJson(response, 200, await deps.service.markViewed(conversationId, lastMessageAt, active));
       return;
     }
+    case "mark-read": {
+      if (request.method !== "POST") {
+        throw new SidecarError("method_not_allowed", "Use POST for dingtalk mark-read.", 405);
+      }
+      await helpers.requireSessionScope("orchestration:operate");
+      helpers.requireJsonContentType(request);
+      const body = await readJsonBody(request);
+      await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+      const conversationId = requireBodyString(body, "conversationId", 512).trim();
+      if (!conversationId || /[\u0000-\u001f\u007f]/u.test(conversationId)) {
+        throw new SidecarError("invalid_request", '"conversationId" is invalid.', 400);
+      }
+      if (
+        body.messageId !== undefined &&
+        body.messageId !== null &&
+        typeof body.messageId !== "string"
+      ) {
+        throw new SidecarError("invalid_request", '"messageId" must be a string.', 400);
+      }
+      const rawMessageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
+      if (rawMessageId.length > 512 || /[\u0000-\u001f\u007f]/u.test(rawMessageId)) {
+        throw new SidecarError("invalid_request", '"messageId" is invalid.', 400);
+      }
+      if (
+        body.lastMessageAt !== undefined &&
+        body.lastMessageAt !== null &&
+        (typeof body.lastMessageAt !== "number" ||
+          !Number.isFinite(body.lastMessageAt) ||
+          body.lastMessageAt < 0)
+      ) {
+        throw new SidecarError(
+          "invalid_request",
+          '"lastMessageAt" must be a non-negative number.',
+          400,
+        );
+      }
+      const lastMessageAt =
+        typeof body.lastMessageAt === "number" ? Math.floor(body.lastMessageAt) : undefined;
+      const force = body.force === true;
+      const result = await deps.service.markRead({
+        conversationId,
+        ...(rawMessageId ? { messageId: rawMessageId } : {}),
+        ...(lastMessageAt !== undefined ? { lastMessageAt } : {}),
+        ...(force ? { force: true } : {}),
+      });
+      if (!result.ok) {
+        throw new SidecarError(
+          result.errorCode ?? "mark_read_failed",
+          "同步钉钉已读状态失败，请稍后重试。",
+          502,
+        );
+      }
+      sendJson(response, 200, result);
+      return;
+    }
+    case "mark-all-read": {
+      if (request.method !== "POST") {
+        throw new SidecarError("method_not_allowed", "Use POST for dingtalk mark-all-read.", 405);
+      }
+      await helpers.requireSessionScope("orchestration:operate");
+      helpers.requireJsonContentType(request);
+      const body = await readJsonBody(request);
+      await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+      const result = await deps.service.markAllRead();
+      if (!result.ok) {
+        throw new SidecarError(
+          result.errorCode ?? "mark_all_read_failed",
+          "同步钉钉全部已读失败，请稍后重试。",
+          502,
+        );
+      }
+      sendJson(response, 200, result);
+      return;
+    }
     case "prefetch": {
       if (request.method !== "POST") {
         throw new SidecarError("method_not_allowed", "Use POST for dingtalk prefetch.", 405);

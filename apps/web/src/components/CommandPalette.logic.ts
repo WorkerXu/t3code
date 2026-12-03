@@ -888,12 +888,19 @@ export type AddProjectCloneFlow =
       readonly source: AddProjectRemoteSource;
     }
   | {
+      readonly step: "my-repositories";
+      readonly environmentId: EnvironmentId;
+    }
+  | {
       readonly step: "confirm";
       readonly environmentId: EnvironmentId;
       readonly source: AddProjectRemoteSource;
       readonly repositoryInput: string;
       readonly repository: SourceControlRepositoryInfo | null;
       readonly remoteUrl: string;
+      readonly cloneTransport?: "native" | "mac-ssh";
+      readonly summaryDescription?: string;
+      readonly fromMyRepositories?: boolean;
     };
 
 export function remoteProjectInputPlaceholder(
@@ -901,7 +908,7 @@ export function remoteProjectInputPlaceholder(
   resolve: MessageResolver = m,
 ): string | null {
   if (!flow) return null;
-  if (flow.step === "confirm") return null;
+  if (flow.step === "confirm" || flow.step === "my-repositories") return null;
   if (flow.source === "url") {
     return resolve(msg("Enter Git clone URL"));
   }

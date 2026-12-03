@@ -4,9 +4,10 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { DraftId } from "../../composerDraftStore";
 import { composerCommandKeyHandler } from "./composerCommandKey";
 
-function setup(prompt: string, composerRichTextEnabled: boolean) {
+function setup(prompt: string, composerRichTextEnabled: boolean, planModeUiEnabled = false) {
   const applyPromptReplacement = vi.fn(() => true);
   const submitComposer = vi.fn();
+  const toggleInteractionMode = vi.fn();
   const input: Parameters<typeof composerCommandKeyHandler>[0] = {
     keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
     getShortcutContext: () => ({
@@ -24,6 +25,7 @@ function setup(prompt: string, composerRichTextEnabled: boolean) {
     canSteer: true,
     followUpBehavior: "queue",
     isSoftwareKeyboardOpen: false,
+    planModeUiEnabled,
     isLiteralPendingAnswer: false,
     pendingUserInputs: [],
     promptHistoryEntries: [],
@@ -62,6 +64,7 @@ function setup(prompt: string, composerRichTextEnabled: boolean) {
     setComposerTrigger: vi.fn(),
     setComposerHighlightedItemId: vi.fn(),
     dismissComposerTrigger: vi.fn(),
+    toggleInteractionMode,
     nudgeComposerMenuHighlight: vi.fn(),
     onSelectComposerItem: vi.fn(),
     resolveActiveComposerTrigger: () => ({ trigger: null }),
@@ -75,6 +78,7 @@ function setup(prompt: string, composerRichTextEnabled: boolean) {
     onKey: composerCommandKeyHandler(input),
     applyPromptReplacement,
     submitComposer,
+    toggleInteractionMode,
   };
 }
 
@@ -92,5 +96,26 @@ describe.each([false, true])("composer list keys (rich text: %s)", (richText) =>
     onKey(key, keyEvent(key, shift));
     expect(applyPromptReplacement).toHaveBeenCalledTimes(richText ? 1 : 0);
     expect(submitComposer).not.toHaveBeenCalled();
+  });
+});
+
+describe("Shift+Tab plan mode toggle", () => {
+  it("toggles plan mode when enabled and not outdenting a list item", () => {
+    const { onKey, toggleInteractionMode } = setup("hello", true, true);
+    expect(onKey("Tab", keyEvent("Tab", true))).toBe(true);
+    expect(toggleInteractionMode).toHaveBeenCalledTimes(1);
+  });
+
+  it("outdents an indented rich-text list item instead of toggling plan mode", () => {
+    const { onKey, applyPromptReplacement, toggleInteractionMode } = setup("  1. item", true, true);
+    expect(onKey("Tab", keyEvent("Tab", true))).toBe(true);
+    expect(applyPromptReplacement).toHaveBeenCalledTimes(1);
+    expect(toggleInteractionMode).not.toHaveBeenCalled();
+  });
+
+  it("does not toggle plan mode when disabled for the provider", () => {
+    const { onKey, toggleInteractionMode } = setup("hello", true, false);
+    expect(onKey("Tab", keyEvent("Tab", true))).toBe(false);
+    expect(toggleInteractionMode).not.toHaveBeenCalled();
   });
 });

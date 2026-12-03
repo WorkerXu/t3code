@@ -16,6 +16,8 @@ export interface GeminiDecisionRequest {
   readonly model?: string;
   readonly input: string;
   readonly questions: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  readonly apiKey?: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface GeminiGenerateInput {
@@ -28,6 +30,7 @@ export interface GeminiGenerateInput {
   readonly thinkingLevel?: "minimal" | "low";
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly apiKey?: string;
 }
 
 export interface GeminiClientOptions {
@@ -45,11 +48,10 @@ export class GeminiClient {
     this.#options = options;
   }
 
-  async test(timeoutMs?: number, model?: string): Promise<ModelTestResult> {
+  async test(timeoutMs?: number, model?: string, apiKey?: string): Promise<ModelTestResult> {
     const started = Date.now();
     try {
-      const key = await this.#options.getApiKey();
-      if (!key) throw new SidecarError("missing_key", "Save a Gemini API key first.", 400);
+      const key = await this.#requireKey(apiKey);
       const targetModel = assertModelName(model, "gemini-2.5-flash-lite");
       await this.generateContent({
         model: targetModel,
@@ -57,6 +59,7 @@ export class GeminiClient {
         temperature: 0,
         maxOutputTokens: 8,
         timeoutMs: timeoutMs ?? this.#options.timeoutMs ?? 20_000,
+        apiKey: key,
       });
       return { ok: true, latencyMs: Date.now() - started, errorCode: null };
     } catch (error) {
@@ -70,7 +73,7 @@ export class GeminiClient {
   }
 
   async decisions(request: GeminiDecisionRequest, timeoutMs?: number): Promise<unknown> {
-    const key = await this.#requireKey();
+    const key = await this.#requireKey(request.apiKey);
     if (!request.input || typeof request.input !== "string" || request.input.length > 256 * 1024) {
       throw new SidecarError("invalid_params", "The Gemini input is invalid.", 400);
     }
@@ -83,11 +86,12 @@ export class GeminiClient {
       { model, input: request.input, questions: request.questions },
       key,
       timeoutMs ?? this.#options.timeoutMs ?? 20_000,
+      request.signal,
     );
   }
 
   async generateContent(input: GeminiGenerateInput): Promise<unknown> {
-    const key = await this.#requireKey();
+    const key = await this.#requireKey(input.apiKey);
     const model = assertModelName(input.model, input.model);
     if (!input.prompt || input.prompt.length > 256 * 1024) {
       throw new SidecarError("invalid_params", "The Gemini prompt is invalid.", 400);
@@ -120,8 +124,8 @@ export class GeminiClient {
     );
   }
 
-  async #requireKey(): Promise<string> {
-    const key = await this.#options.getApiKey();
+  async #requireKey(override?: string): Promise<string> {
+    const key = override ?? (await this.#options.getApiKey());
     if (!key) throw new SidecarError("missing_key", "Save a Gemini API key first.", 400);
     this.#options.logger?.registerSecret(key);
     return key;
@@ -161,6 +165,9 @@ export class GeminiClient {
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
+      if (response.status === 400) {
+        throw new SidecarError("invalid_params", "Gemini rejected the request parameters.", 400);
+      }
       if (response.status === 401 || response.status === 403) {
         throw new SidecarError("unauthorized", "Gemini rejected the API key.", 502);
       }

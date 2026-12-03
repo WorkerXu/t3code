@@ -1,42 +1,47 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench settings UI */
 import { useAtomValue } from "@effect/atom-react";
-import {
-  CheckCircle2Icon,
-  KeyRoundIcon,
-  RefreshCwIcon,
-  Trash2Icon,
-  XCircleIcon,
-} from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { CheckCircle2Icon, RefreshCwIcon, Trash2Icon, XCircleIcon } from "lucide-react";
+import { useEffect, useState } from "react";
 
 import {
   SettingsPageContainer,
   SettingsRow,
   SettingsSection,
 } from "../../../components/settings/settingsLayout";
+import { Badge } from "../../../components/ui/badge";
 import { Button } from "../../../components/ui/button";
 import { Input } from "../../../components/ui/input";
 import { Spinner } from "../../../components/ui/spinner";
 import { localEnvironmentIdAtom } from "../../../state/primaryEnvironment";
 import { resetWorkbenchHealthCache } from "../../skill-search/api";
 import {
-  clearGeminiApiKey,
+  addGeminiApiKey,
+  deleteGeminiApiKey,
   describeWorkbenchError,
   fetchModelServiceStatus,
-  fetchModelServiceTestStatus,
-  fetchWorkbenchSettings,
+  promoteGeminiApiKey,
   resolveWorkbenchLocalEnvironment,
-  saveGeminiApiKey,
-  startModelServiceTest,
-  updateWorkbenchSettings,
+  testGeminiApiKey,
   WorkbenchApiError,
+  type GeminiKeySummaryData,
+  type GeminiKeyTestResponseData,
   type ModelServiceStatusData,
-  type ModelTestResultData,
-  type WorkbenchSettingsData,
 } from "../api";
 
-const TEST_POLL_INTERVAL_MS = 500;
-const TEST_POLL_MAX_ATTEMPTS = 90;
+function shortTestError(errorCode: string | null): string {
+  switch (errorCode) {
+    case "unauthorized":
+      return "密钥无效";
+    case "quota_exhausted":
+      return "配额耗尽";
+    case "rate_limited":
+      return "限流";
+    case "timeout":
+      return "超时";
+    default:
+      return "失败";
+  }
+}
 
 export function ModelServiceSettingsPanel() {
   const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
@@ -45,36 +50,16 @@ export function ModelServiceSettingsPanel() {
   const [reloadNonce, setReloadNonce] = useState(0);
 
   const [status, setStatus] = useState<ModelServiceStatusData | null>(null);
-  const [settings, setSettings] = useState<WorkbenchSettingsData | null>(null);
+  const [statusTimestamp, setStatusTimestamp] = useState(0);
 
+  const [labelInput, setLabelInput] = useState("");
   const [keyInput, setKeyInput] = useState("");
-  const [keyBusy, setKeyBusy] = useState(false);
-  const [keyFeedback, setKeyFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(
-    null,
-  );
+  const [adding, setAdding] = useState(false);
+  const [mutatingId, setMutatingId] = useState<string | null>(null);
+  const [testingIds, setTestingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  const [modelInput, setModelInput] = useState("");
-  const [timeoutInput, setTimeoutInput] = useState("");
-  const [webUrlInput, setWebUrlInput] = useState("");
-  const [configBusy, setConfigBusy] = useState(false);
-  const [configFeedback, setConfigFeedback] = useState<{
-    kind: "ok" | "error";
-    text: string;
-  } | null>(null);
-
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<ModelTestResultData | null>(null);
-  const [testError, setTestError] = useState<string | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
-
-  const stopPolling = () => {
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
-  };
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads local sidecar model-service status and workbench settings
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads local sidecar model-service status on mount or retry
   useEffect(() => {
     const controller = new AbortController();
     let active = true;
@@ -89,16 +74,10 @@ export function ModelServiceSettingsPanel() {
           setPhase("unavailable");
           return;
         }
-        const [nextStatus, nextSettings] = await Promise.all([
-          fetchModelServiceStatus(verifiedEnv, controller.signal),
-          fetchWorkbenchSettings(verifiedEnv, controller.signal),
-        ]);
+        const nextStatus = await fetchModelServiceStatus(verifiedEnv, controller.signal);
         if (!active || controller.signal.aborted) return;
         setStatus(nextStatus);
-        setSettings(nextSettings);
-        setModelInput(nextSettings.geminiModel);
-        setTimeoutInput(String(nextSettings.geminiTimeoutMs));
-        setWebUrlInput(nextSettings.webPublicUrl ?? "");
+        setStatusTimestamp(Date.now());
         setPhase("ready");
       } catch (error) {
         if (!active || controller.signal.aborted) return;
@@ -115,10 +94,6 @@ export function ModelServiceSettingsPanel() {
     return () => {
       active = false;
       controller.abort();
-      if (pollTimerRef.current !== null) {
-        window.clearTimeout(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
     };
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- reloadNonce intentionally re-triggers the external fetch on retry
   }, [localEnvironmentId, reloadNonce]);
@@ -128,159 +103,112 @@ export function ModelServiceSettingsPanel() {
     setReloadNonce((n) => n + 1);
   };
 
-  const handleSaveKey = async () => {
-    if (!localEnvironmentId || keyBusy) return;
-    const trimmed = keyInput.trim();
-    if (!trimmed) {
-      setKeyFeedback({ kind: "error", text: "请输入 Gemini API 密钥。" });
-      return;
-    }
-    setKeyBusy(true);
-    setKeyFeedback(null);
-    try {
-      const next = await saveGeminiApiKey(localEnvironmentId, trimmed);
-      setStatus(next);
-      setKeyInput("");
-      setTestResult(null);
-      setTestError(null);
-      setKeyFeedback({ kind: "ok", text: "密钥已加密保存（仅本机 0600 权限）。" });
-    } catch (error) {
-      setKeyFeedback({
-        kind: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "保存密钥失败，请重试。",
-      });
-    }
-    setKeyBusy(false);
-  };
-
-  const handleClearKey = async () => {
-    if (!localEnvironmentId || keyBusy) return;
-    setKeyBusy(true);
-    setKeyFeedback(null);
-    try {
-      const next = await clearGeminiApiKey(localEnvironmentId);
-      setStatus(next);
-      setTestResult(null);
-      setTestError(null);
-      setKeyFeedback({ kind: "ok", text: "已清除保存的 Gemini 密钥。" });
-    } catch (error) {
-      setKeyFeedback({
-        kind: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "清除密钥失败，请重试。",
-      });
-    }
-    setKeyBusy(false);
-  };
-
-  const handleSaveConfig = async () => {
-    if (!localEnvironmentId || configBusy) return;
-    const parsedTimeout = Number(timeoutInput.trim());
-    if (!Number.isInteger(parsedTimeout) || parsedTimeout < 1000 || parsedTimeout > 120000) {
-      setConfigFeedback({ kind: "error", text: "超时时间需为 1000～120000 之间的整数（毫秒）。" });
-      return;
-    }
-    setConfigBusy(true);
-    setConfigFeedback(null);
-    try {
-      const next = await updateWorkbenchSettings(localEnvironmentId, {
-        geminiModel: modelInput.trim(),
-        geminiTimeoutMs: parsedTimeout,
-        webPublicUrl: webUrlInput.trim() || null,
-      });
-      setSettings(next);
-      setModelInput(next.geminiModel);
-      setTimeoutInput(String(next.geminiTimeoutMs));
-      setWebUrlInput(next.webPublicUrl ?? "");
-      setStatus((prev) =>
-        prev ? { ...prev, modelName: next.geminiModel, timeoutMs: next.geminiTimeoutMs } : prev,
-      );
-      setConfigFeedback({ kind: "ok", text: "配置已保存。" });
-    } catch (error) {
-      setConfigFeedback({
-        kind: "error",
-        text: error instanceof WorkbenchApiError ? error.message : "保存配置失败，请重试。",
-      });
-    }
-    setConfigBusy(false);
-  };
-
-  const handleTestConnection = async () => {
-    if (!localEnvironmentId || testing) return;
-    stopPolling();
-    setTesting(true);
-    setTestResult(null);
-    setTestError(null);
-
-    try {
-      const started = await startModelServiceTest(localEnvironmentId);
-      if (started.state === "done" && started.result) {
-        setTestResult(started.result);
-        setTesting(false);
-        return;
-      }
-
-      let attempts = 0;
-      const poll = async () => {
-        attempts += 1;
-        try {
-          const job = await fetchModelServiceTestStatus(localEnvironmentId);
-          if (job.state === "done" && job.result) {
-            setTestResult(job.result);
-            setTesting(false);
-            pollTimerRef.current = null;
-            return;
-          }
-          if (attempts >= TEST_POLL_MAX_ATTEMPTS) {
-            setTestError("测试连接轮询超时，请稍后重试。");
-            setTesting(false);
-            pollTimerRef.current = null;
-            return;
-          }
-          pollTimerRef.current = window.setTimeout(() => void poll(), TEST_POLL_INTERVAL_MS);
-        } catch (error) {
-          setTestError(
-            error instanceof WorkbenchApiError ? error.message : "获取测试状态失败，请重试。",
-          );
-          setTesting(false);
-          pollTimerRef.current = null;
-        }
+  const applyTestResponse = (response: GeminiKeyTestResponseData) => {
+    setStatusTimestamp(Date.now());
+    setStatus((prev) => {
+      if (!prev) return response.status;
+      const updated = response.status.keys.find((entry) => entry.id === response.keyId);
+      if (!updated) return response.status;
+      return {
+        ...prev,
+        keys: prev.keys.map((entry) => (entry.id === response.keyId ? updated : entry)),
       };
-
-      pollTimerRef.current = window.setTimeout(() => void poll(), TEST_POLL_INTERVAL_MS);
-    } catch (error) {
-      setTestError(
-        error instanceof WorkbenchApiError ? error.message : "启动连接测试失败，请重试。",
-      );
-      setTesting(false);
-    }
+    });
   };
 
-  const configDirty =
-    settings !== null &&
-    (modelInput.trim() !== settings.geminiModel ||
-      timeoutInput.trim() !== String(settings.geminiTimeoutMs) ||
-      (webUrlInput.trim() || null) !== settings.webPublicUrl);
+  const handleAddKey = async () => {
+    if (!localEnvironmentId || adding) return;
+    const trimmedKey = keyInput.trim();
+    if (!trimmedKey) {
+      setActionError("请输入 Gemini API 密钥");
+      return;
+    }
+    setAdding(true);
+    setActionError(null);
+    try {
+      const next = await addGeminiApiKey(localEnvironmentId, trimmedKey, labelInput.trim());
+      setStatus(next);
+      setStatusTimestamp(Date.now());
+      setKeyInput("");
+      setLabelInput("");
+    } catch (error) {
+      setActionError(error instanceof WorkbenchApiError ? error.message : "添加失败");
+    }
+    setAdding(false);
+  };
+
+  const handleDeleteKey = async (keyId: string) => {
+    if (!localEnvironmentId || mutatingId !== null) return;
+    setMutatingId(keyId);
+    setActionError(null);
+    try {
+      const next = await deleteGeminiApiKey(localEnvironmentId, keyId);
+      setStatus(next);
+      setStatusTimestamp(Date.now());
+    } catch (error) {
+      setActionError(error instanceof WorkbenchApiError ? error.message : "删除失败");
+    }
+    setMutatingId(null);
+  };
+
+  const handlePromoteKey = async (keyId: string) => {
+    if (!localEnvironmentId || mutatingId !== null) return;
+    setMutatingId(keyId);
+    setActionError(null);
+    try {
+      const next = await promoteGeminiApiKey(localEnvironmentId, keyId);
+      setStatus(next);
+      setStatusTimestamp(Date.now());
+    } catch (error) {
+      setActionError(error instanceof WorkbenchApiError ? error.message : "设为主用失败");
+    }
+    setMutatingId(null);
+  };
+
+  const runSingleTest = async (keyId: string) => {
+    if (!localEnvironmentId) return;
+    setTestingIds((prev) => {
+      const next = new Set(prev);
+      next.add(keyId);
+      return next;
+    });
+    setActionError(null);
+    try {
+      const response = await testGeminiApiKey(localEnvironmentId, keyId);
+      applyTestResponse(response);
+    } catch (error) {
+      setActionError(error instanceof WorkbenchApiError ? error.message : "测试失败");
+    }
+    setTestingIds((prev) => {
+      const next = new Set(prev);
+      next.delete(keyId);
+      return next;
+    });
+  };
+
+  const handleTestAll = async () => {
+    if (!localEnvironmentId || !status || status.keys.length === 0 || testingIds.size > 0) return;
+    const ids = status.keys.map((entry) => entry.id);
+    await Promise.all(ids.map((id) => runSingleTest(id)));
+  };
+
+  const keys: readonly GeminiKeySummaryData[] = status?.keys ?? [];
+  const anyTesting = testingIds.size > 0;
+  const anyMutating = mutatingId !== null || adding;
 
   return (
     <SettingsPageContainer>
-      <div className="mb-2 px-3 sm:px-4">
-        <h2 className="text-lg font-semibold text-foreground">模型服务</h2>
-        <p className="mt-1 text-xs text-muted-foreground">
-          供钉钉智能体打分（Gemini Decisions）与 Jarvis 两步条件解析共用的本机 Gemini 配置。
-        </p>
-      </div>
       {phase === "loading" ? (
-        <SettingsSection title="连接状态">
-          <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
+        <SettingsSection title="Gemini API 密钥">
+          <div className="flex items-center gap-2 px-3 py-4 text-sm text-muted-foreground sm:px-4">
             <Spinner size="sm" />
-            <span>正在读取本机工作台配置…</span>
+            <span>加载中…</span>
           </div>
         </SettingsSection>
       ) : phase === "unavailable" ? (
-        <SettingsSection title="本机工作台未就绪">
+        <SettingsSection title="Gemini API 密钥">
           <SettingsRow
-            title="当前无法使用模型服务配置"
-            description="请确认当前处于本机环境，且 workbench-sidecar 服务正在运行。"
+            title="本机工作台未就绪"
             control={
               <Button type="button" size="sm" variant="outline" onClick={handleRetryLoad}>
                 <RefreshCwIcon className="size-3.5" />
@@ -290,10 +218,9 @@ export function ModelServiceSettingsPanel() {
           />
         </SettingsSection>
       ) : phase === "error" ? (
-        <SettingsSection title="读取失败">
+        <SettingsSection title="Gemini API 密钥">
           <SettingsRow
-            title="加载模型服务状态失败"
-            description={loadError ?? "本机工作台服务返回异常。"}
+            title={loadError ?? "加载失败"}
             control={
               <Button type="button" size="sm" variant="outline" onClick={handleRetryLoad}>
                 <RefreshCwIcon className="size-3.5" />
@@ -303,183 +230,145 @@ export function ModelServiceSettingsPanel() {
           />
         </SettingsSection>
       ) : (
-        <>
-          <SettingsSection title="Gemini API 密钥">
-            <SettingsRow
-              title="当前状态"
-              description={
-                status?.gemini.configured
-                  ? `已保存密钥：${status.gemini.masked ?? "••••"}（仅本机 0600 文件，不经 Magpie 网关）`
-                  : "直连 Google Gemini，不经过 Magpie 网关。尚未配置密钥。"
-              }
-              control={
-                status?.gemini.configured ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={keyBusy}
-                    onClick={() => void handleClearKey()}
-                  >
-                    <Trash2Icon className="size-3.5" />
-                    <span>清除密钥</span>
-                  </Button>
-                ) : null
-              }
-            />
-            <SettingsRow
-              title="设置新密钥"
-              description="输入后点击保存，原有密钥将被原子替换。"
-              control={
-                <div className="flex w-full max-w-sm items-center gap-2">
-                  <Input
-                    type="password"
-                    autoComplete="off"
-                    placeholder="输入 Gemini API Key"
-                    value={keyInput}
-                    disabled={keyBusy}
-                    onChange={(event) => setKeyInput(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") void handleSaveKey();
-                    }}
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={keyBusy || keyInput.trim().length === 0}
-                    onClick={() => void handleSaveKey()}
-                  >
-                    <KeyRoundIcon className="size-3.5" />
-                    <span>{keyBusy ? "保存中…" : "保存密钥"}</span>
-                  </Button>
-                </div>
-              }
-            />
-            {keyFeedback ? (
-              <p
-                role="status"
-                className={
-                  keyFeedback.kind === "ok"
-                    ? "px-1 pt-1 text-xs text-success"
-                    : "px-1 pt-1 text-xs text-destructive"
-                }
+        <SettingsSection
+          title="Gemini API 密钥"
+          headerAction={
+            keys.length > 1 ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={anyTesting || anyMutating}
+                onClick={() => void handleTestAll()}
               >
-                {keyFeedback.text}
-              </p>
-            ) : null}
-          </SettingsSection>
-
-          <SettingsSection title="模型与地址配置">
-            <SettingsRow
-              title="Gemini 模型名"
-              description="用于 Jarvis 两步条件解析（默认 gemini-3.5-flash-lite）。"
-              control={
-                <Input
-                  className="w-full max-w-xs"
-                  value={modelInput}
-                  disabled={configBusy}
-                  placeholder="gemini-3.5-flash-lite"
-                  onChange={(event) => setModelInput(event.target.value)}
-                />
-              }
-            />
-            <SettingsRow
-              title="请求超时（毫秒）"
-              description="单次 Gemini 请求超时上限（1000～120000 毫秒，默认 20000）。"
-              control={
-                <Input
-                  className="w-full max-w-36"
-                  inputMode="numeric"
-                  value={timeoutInput}
-                  disabled={configBusy}
-                  placeholder="20000"
-                  onChange={(event) => setTimeoutInput(event.target.value)}
-                />
-              }
-            />
-            <SettingsRow
-              title="T3 Web 公开地址"
-              description="可选。配置后钉钉进度卡片将附带「在 Web 打开会话」直达按钮（例如 https://t3.example.com）。"
-              control={
-                <Input
-                  className="w-full max-w-xs"
-                  value={webUrlInput}
-                  disabled={configBusy}
-                  placeholder="https://your-t3-host.example"
-                  onChange={(event) => setWebUrlInput(event.target.value)}
-                />
-              }
-            />
-            <SettingsRow
-              title="保存配置"
-              description="变更立即对后续钉钉与 Jarvis 请求生效。"
-              control={
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={configBusy || !configDirty}
-                  onClick={() => void handleSaveConfig()}
+                {anyTesting ? <Spinner size="xs" /> : null}
+                <span>全部测试</span>
+              </Button>
+            ) : null
+          }
+        >
+          {keys.length === 0 ? (
+            <div className="px-3 py-3 text-sm text-muted-foreground sm:px-4">暂无密钥</div>
+          ) : (
+            keys.map((item) => {
+              const isTesting = testingIds.has(item.id);
+              const isCooling = item.cooldownUntil !== null && item.cooldownUntil > statusTimestamp;
+              return (
+                <div
+                  key={item.id}
+                  data-key-id={item.id}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-4"
                 >
-                  {configBusy ? "保存中…" : "保存配置"}
-                </Button>
-              }
-            />
-            {configFeedback ? (
-              <p
-                role="status"
-                className={
-                  configFeedback.kind === "ok"
-                    ? "px-1 pt-1 text-xs text-success"
-                    : "px-1 pt-1 text-xs text-destructive"
-                }
+                  <div className="flex min-w-0 items-center gap-2">
+                    {keys.length > 1 && item.isPrimary ? (
+                      <Badge size="sm" variant="secondary">
+                        主
+                      </Badge>
+                    ) : null}
+                    {item.label ? (
+                      <span className="truncate text-sm font-medium text-foreground">
+                        {item.label}
+                      </span>
+                    ) : null}
+                    <span className="font-mono text-xs text-muted-foreground">{item.masked}</span>
+                    {isTesting ? (
+                      <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                        <Spinner size="xs" />
+                        <span>测试中</span>
+                      </span>
+                    ) : item.lastTest && !item.lastTest.ok ? (
+                      <span className="inline-flex items-center gap-1 text-xs text-destructive">
+                        <XCircleIcon className="size-3.5" />
+                        <span>{shortTestError(item.lastTest.errorCode)}</span>
+                      </span>
+                    ) : isCooling ? (
+                      <span className="text-xs text-warning">冷却中</span>
+                    ) : item.lastTest?.ok ? (
+                      <span className="inline-flex items-center gap-1 text-xs text-success">
+                        <CheckCircle2Icon className="size-3.5" />
+                        <span>{item.lastTest.latencyMs}ms</span>
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {!item.isPrimary ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={anyMutating || isTesting}
+                        onClick={() => void handlePromoteKey(item.id)}
+                      >
+                        设为主用
+                      </Button>
+                    ) : null}
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={anyMutating || isTesting}
+                      onClick={() => void runSingleTest(item.id)}
+                    >
+                      测试
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      aria-label="删除密钥"
+                      disabled={anyMutating || isTesting}
+                      onClick={() => void handleDeleteKey(item.id)}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                    </Button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+
+          <div className="px-3 py-3 sm:px-4">
+            <div className="flex items-center gap-2">
+              <Input
+                className="w-28 sm:w-32"
+                autoComplete="off"
+                maxLength={32}
+                placeholder="备注（可选）"
+                value={labelInput}
+                disabled={adding}
+                onChange={(event) => setLabelInput(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void handleAddKey();
+                }}
+              />
+              <Input
+                className="flex-1"
+                type="password"
+                autoComplete="off"
+                placeholder="输入 Gemini API Key"
+                value={keyInput}
+                disabled={adding}
+                onChange={(event) => setKeyInput(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void handleAddKey();
+                }}
+              />
+              <Button
+                type="button"
+                size="sm"
+                disabled={adding || keyInput.trim().length === 0}
+                onClick={() => void handleAddKey()}
               >
-                {configFeedback.text}
+                {adding ? "添加中…" : "添加"}
+              </Button>
+            </div>
+            {actionError ? (
+              <p role="alert" className="mt-2 text-xs text-destructive">
+                {actionError}
               </p>
             ) : null}
-          </SettingsSection>
-
-          <SettingsSection title="连接测试">
-            <SettingsRow
-              title="测试 Gemini 连通性"
-              description={
-                testing
-                  ? "正在测试连接，请稍候…"
-                  : testResult
-                    ? testResult.ok
-                      ? `连接正常（耗时 ${testResult.latencyMs} 毫秒）。`
-                      : `测试失败：${
-                          testResult.errorCode === "unauthorized"
-                            ? "Gemini API 密钥无效或无权限，请检查密钥。"
-                            : describeWorkbenchError(testResult.errorCode ?? "provider_failed")
-                        }`
-                    : testError
-                      ? `测试失败：${testError}`
-                      : "验证当前密钥与网络链路是否畅通。"
-              }
-              control={
-                <div className="flex items-center gap-2">
-                  {testResult?.ok ? (
-                    <CheckCircle2Icon className="size-4 text-success" />
-                  ) : testResult || testError ? (
-                    <XCircleIcon className="size-4 text-destructive" />
-                  ) : null}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={testing || !status?.gemini.configured}
-                    onClick={() => void handleTestConnection()}
-                  >
-                    {testing ? <Spinner size="xs" /> : <RefreshCwIcon className="size-3.5" />}
-                    <span>
-                      {testing ? "测试中…" : testResult || testError ? "重试" : "测试连接"}
-                    </span>
-                  </Button>
-                </div>
-              }
-            />
-          </SettingsSection>
-        </>
+          </div>
+        </SettingsSection>
       )}
     </SettingsPageContainer>
   );

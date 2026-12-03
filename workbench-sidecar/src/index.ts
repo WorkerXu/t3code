@@ -9,12 +9,18 @@ import { DingTalkDwsInstaller } from "./dingtalk/dws/install.ts";
 import { DingTalkMentionService } from "./dingtalk/mentions.ts";
 import { DingTalkService } from "./dingtalk/service.ts";
 import type { DingTalkSettingsView } from "./dingtalk/types.ts";
+import { FsPickerService } from "./fs-picker/service.ts";
 import { JarvisMentionService } from "./jarvis/mentions.ts";
 import { JarvisPickerStore } from "./jarvis/pickerStore.ts";
 import { JarvisService } from "./jarvis/service.ts";
 import { MagpieClient, SerialQueue, readMagpieWebKey } from "./magpie.ts";
 import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
+import { HindsightClient } from "./memory/hindsightClient.ts";
+import { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { MemoryService } from "./memory/service.ts";
+import { GitHubRepositoryFetcher } from "./repos/github.ts";
+import { GitLabRepositoryProvider } from "./repos/gitlab.ts";
+import { RepositoryService } from "./repos/service.ts";
 import { createServer } from "./server.ts";
 import { Logger } from "./shared/logger.ts";
 import { ModelService } from "./shared/modelService.ts";
@@ -29,6 +35,8 @@ import {
   type MagpieLibrarySnapshot,
 } from "./skills/targets.ts";
 import { isRecord } from "./util.ts";
+import { WorktreeAddBranchService } from "./worktree/addBranch.ts";
+import { WorktreeRemovalService } from "./worktree/service.ts";
 
 if (process.argv[2] === "--read-thread-launches") {
   if (!process.send || !process.argv[3]) process.exit(1);
@@ -127,10 +135,42 @@ const modelService = new ModelService({
   getSettings: () => settingsStore.read(),
   ...(config.geminiTestOrigin ? { getTestOrigin: async () => config.geminiTestOrigin } : {}),
 });
+const hindsightClient = new HindsightClient({
+  configPath: config.hindsightConfigPath,
+  apiUrl: config.hindsightApiUrl,
+  apiToken: config.hindsightApiToken,
+  homeDir: config.homeDir,
+});
 const memoryService = new MemoryService({
-  magpie,
-  magpieWrites,
+  hindsight: hindsightClient,
   model: modelService,
+  logger,
+});
+const projectMemoryService = new ProjectMemoryService({
+  hindsightClient,
+  configPath: config.hindsightConfigPath,
+  homeDir: config.homeDir,
+  t3StateDir: config.t3StateDir,
+});
+const githubRepoFetcher = new GitHubRepositoryFetcher({
+  githubToken: config.githubToken,
+  timeoutMs: Math.max(config.fetchTimeoutMs, 20_000),
+});
+const gitlabRepoProvider = new GitLabRepositoryProvider({
+  dataDir: config.workbenchDataDir,
+  homeDir: config.homeDir,
+  secrets,
+  logger,
+  getSettings: async () => {
+    const s = await settingsStore.read();
+    return { baseUrl: s.gitlabBaseUrl, sshHost: s.gitlabSshHost };
+  },
+  timeoutMs: Math.max(config.fetchTimeoutMs, 20_000),
+});
+const repositoryService = new RepositoryService({
+  github: githubRepoFetcher,
+  gitlab: gitlabRepoProvider,
+  settingsStore,
   logger,
 });
 const jarvisService = new JarvisService({
@@ -195,6 +235,18 @@ const dingtalkMentions = new DingTalkMentionService({
   client: dingtalkClient,
   getDwsCommand: async () => (await dingtalkClient.executable()) ?? "dws",
 });
+const worktreeRemovalService = new WorktreeRemovalService({
+  databasePath: config.t3DatabasePath,
+  workbenchDataDir: config.workbenchDataDir,
+});
+const worktreeAddBranchService = new WorktreeAddBranchService({
+  databasePath: config.t3DatabasePath,
+});
+const fsPickerService = new FsPickerService({
+  homeDir: config.homeDir,
+  modelService,
+  logger,
+});
 
 const server = createServer({
   config,
@@ -221,6 +273,11 @@ const server = createServer({
     mentions: dingtalkMentions,
   },
   memory: memoryService,
+  projectMemory: projectMemoryService,
+  repos: repositoryService,
+  worktree: worktreeRemovalService,
+  worktreeAddBranch: worktreeAddBranchService,
+  fsPicker: fsPickerService,
 });
 
 server.listen(config.port, config.host, () => {
@@ -233,6 +290,8 @@ server.listen(config.port, config.host, () => {
 
 const shutdown = (signal: NodeJS.Signals) => {
   process.stdout.write(`workbench-sidecar stopping (${signal})\n`);
+  repositoryService.dispose();
+  projectMemoryService.dispose();
   jarvisMentions.dispose();
   jarvisService.dispose();
   dingtalkMentions.dispose();
