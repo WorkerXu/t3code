@@ -141,7 +141,7 @@ export function MyRepositoriesToolbar({
       {gitlabNeedsToken && sourceFilter !== "github" ? (
         <div className="mt-2 flex items-center justify-between gap-2 rounded-md border border-warning/35 bg-warning/10 px-2.5 py-1.5 text-xs text-foreground">
           <span className="min-w-0 flex-1 text-muted-foreground">
-            {gitlabStatus?.host ?? "gitlab.xianghuanji.com"} 未配置只读 Token
+            {gitlabStatus?.host || "内网 GitLab"} 未配置只读 Token
           </span>
           <Button
             type="button"

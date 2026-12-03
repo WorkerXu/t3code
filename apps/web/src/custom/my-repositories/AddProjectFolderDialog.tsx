@@ -736,9 +736,17 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
               {activeTab === "my-repositories" ? (
                 showingGitLabConfig ? (
                   <GitLabConfigPanel
+                    embedded
                     environmentId={props.environmentId}
                     onBack={() => setShowingGitLabConfig(false)}
-                    onChanged={() => setMyRepoRefreshNonce((n) => n + 1)}
+                    onChanged={() => {
+                      setMyRepoRefreshNonce((n) => n + 1);
+                      void fetchGitLabConfigStatus(props.environmentId)
+                        .then((status) => {
+                          setGitlabHost(status.host || null);
+                        })
+                        .catch(() => undefined);
+                    }}
                   />
                 ) : (
                   <div className="mb-3 overflow-hidden rounded-lg border border-border">
@@ -921,26 +929,38 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
 
           {!useMacLocalPicker ? (
             <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={isCloning ? cloneProgress === null || isCancellingClone : false}
-                onClick={isCloning && cloneProgress !== null ? handleCancelClone : props.onClose}
-              >
-                {isCancellingClone ? "取消中…" : "取消"}
-              </Button>
-              {!showingGitLabConfig ? (
-                <Button type="submit" disabled={!canSubmit}>
-                  {isCloning ? <Spinner className="size-3.5" /> : null}
-                  {activeTab === "local"
-                    ? "添加文件夹"
-                    : isCloning
-                      ? cloneProgress !== null && cloneProgress.overallPercent > 0
-                        ? `正在克隆… ${String(cloneProgress.overallPercent)}%`
-                        : "正在克隆…"
-                      : "克隆并添加"}
+              {showingGitLabConfig ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setShowingGitLabConfig(false)}
+                >
+                  返回仓库列表
                 </Button>
-              ) : null}
+              ) : (
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={isCloning ? cloneProgress === null || isCancellingClone : false}
+                    onClick={
+                      isCloning && cloneProgress !== null ? handleCancelClone : props.onClose
+                    }
+                  >
+                    {isCancellingClone ? "取消中…" : "取消"}
+                  </Button>
+                  <Button type="submit" disabled={!canSubmit}>
+                    {isCloning ? <Spinner className="size-3.5" /> : null}
+                    {activeTab === "local"
+                      ? "添加文件夹"
+                      : isCloning
+                        ? cloneProgress !== null && cloneProgress.overallPercent > 0
+                          ? `正在克隆… ${String(cloneProgress.overallPercent)}%`
+                          : "正在克隆…"
+                        : "克隆并添加"}
+                  </Button>
+                </>
+              )}
             </DialogFooter>
           ) : null}
         </form>

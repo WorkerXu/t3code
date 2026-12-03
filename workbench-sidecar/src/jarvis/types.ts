@@ -16,6 +16,7 @@ export interface JarvisInstallJob {
   received: number;
   total: number | null;
   errorCode: string | null;
+  errorMessage: string | null;
 }
 
 export interface JarvisProject {

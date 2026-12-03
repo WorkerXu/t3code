@@ -114,25 +114,41 @@ describe("jarvis install & login helpers", () => {
     try {
       const payload = Buffer.from("#!/bin/sh\necho ok\n", "utf8");
       const sha256 = createHash("sha256").update(payload).digest("hex");
+      const seenRequests: Array<{ url: string; body: unknown }> = [];
       const releaseServer = await startFakeServer((req, res) => {
         if (req.url === "/releases") {
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify({
-              releases: [
-                {
-                  version: "0.26.0",
-                  platform: "linux-arm64",
-                  size: payload.byteLength,
-                  sha256,
-                  downloadUrl: `${releaseServer.origin}/bin/0.26.0`,
-                },
-              ],
-            }),
-          );
+          let raw = "";
+          req.setEncoding("utf8");
+          req.on("data", (chunk) => {
+            raw += chunk;
+          });
+          req.on("end", () => {
+            seenRequests.push({ url: req.url ?? "", body: JSON.parse(raw) });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                list: [
+                  {
+                    id: 243,
+                    channel: "stable",
+                    platform: "linux-arm64",
+                    versionName: "0.26.0",
+                    buildNumber: 26,
+                    downloadUrl:
+                      "https://gitlab.xianghuanji.com/api/v4/projects/jarvis2%2Fjarvis-cli/packages/generic/jarvis-cli/0.26.0/jarvis-linux-arm64",
+                    published: true,
+                    appId: "jarvis-cli",
+                    sha256,
+                    artifactSize: String(payload.byteLength),
+                  },
+                ],
+              }),
+            );
+          });
           return;
         }
-        if (req.url === "/bin/0.26.0") {
+        if (req.url === "/bin/243/download?appId=jarvis-cli") {
+          seenRequests.push({ url: req.url, body: null });
           res.writeHead(200, { "content-type": "application/octet-stream" });
           res.end(payload);
           return;
@@ -145,7 +161,16 @@ describe("jarvis install & login helpers", () => {
           releaseApiUrl: `${releaseServer.origin}/releases`,
           downloadBaseUrl: `${releaseServer.origin}/bin`,
         });
+        assert.deepEqual(seenRequests[0], {
+          url: "/releases",
+          body: { appId: "jarvis-cli", platform: "linux-arm64", channel: "stable" },
+        });
+        assert.equal(
+          release.downloadUrl,
+          `${releaseServer.origin}/bin/243/download?appId=jarvis-cli`,
+        );
         const installedPath = await installJarvisRelease({ dataDir: tmp.path, release });
+        assert.equal(seenRequests[1]?.url, "/bin/243/download?appId=jarvis-cli");
         const content = await readFile(installedPath);
         assert.deepEqual(content, payload);
         const info = await stat(installedPath);
@@ -176,11 +201,57 @@ describe("jarvis install & login helpers", () => {
       callbackPort: 43210,
     });
 
+    const withLogPrefix = extractAuthUrl(
+      '{"api_environment":"https://jarvis.eshetang.com","event":"login.start"}\n' +
+        "https://oauth2.eshetang.com/public/login/authorize?app_id=jarvis-cli&callback_url=http%3A%2F%2F127.0.0.1%3A51234%2Fcallback\n",
+    );
+    assert.deepEqual(withLogPrefix, {
+      authUrl:
+        "https://oauth2.eshetang.com/public/login/authorize?app_id=jarvis-cli&callback_url=http%3A%2F%2F127.0.0.1%3A51234%2Fcallback",
+      callbackPort: 51234,
+    });
+
     const valid = validateLoopbackCallbackUrl("http://localhost:43210/cb?code=abc", 43210);
     assert.equal(valid.toString(), "http://127.0.0.1:43210/cb?code=abc");
 
     assert.throws(() => validateLoopbackCallbackUrl("http://127.0.0.1:9999/cb?code=abc", 43210));
     assert.throws(() => validateLoopbackCallbackUrl("https://evil.example:43210/cb", 43210));
+  });
+
+  it("parses real multi-line jarvis CLI JSON output with snake_case user_id and preserves user HOME", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const scriptPath = path.join(tmp.path, "real-shape-jarvis.mjs");
+      await writeFile(
+        scriptPath,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === "auth" && args[1] === "status") {
+  process.stderr.write(JSON.stringify({ event: "auth.status", level: "INFO" }) + "\\n");
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    data: { authenticated: true, user: { user_id: 10058, name: "许涛" } },
+  }) + "\\n");
+} else if (args[0] === "version") {
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    data: { app_id: "jarvis-cli", version: "0.26.0", platform: "linux-arm64" },
+  }) + "\\n");
+}
+`,
+        { mode: 0o755 },
+      );
+      await chmod(scriptPath, 0o755);
+      const cli = new JarvisCli(tmp.path, {
+        executable: scriptPath,
+        env: { HOME: "/home/example-user", PATH: process.env.PATH },
+      });
+      assert.equal(cli.environment.HOME, "/home/example-user");
+      const auth = await cli.auth();
+      assert.deepEqual(auth, { user: { id: 10058, name: "许涛" }, errorCode: null });
+    } finally {
+      await tmp.cleanup();
+    }
   });
 });
 

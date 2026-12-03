@@ -982,7 +982,10 @@ describe("RepositoryService & HTTP routes", () => {
       const logger = new Logger(tmp.path);
       const secrets = new SecretStore(tmp.path);
       const settingsStore = new WorkbenchSettingsStore(tmp.path);
-      const cloneStarted = Promise.withResolvers<() => void>();
+      let markCloneStarted!: () => void;
+      const cloneStarted = new Promise<void>((resolve) => {
+        markCloneStarted = resolve;
+      });
 
       const runner: ExecCommandRunner = (input) => {
         if (input.command === "git" && input.args[0] === "clone") {
@@ -1004,7 +1007,7 @@ describe("RepositoryService & HTTP routes", () => {
                 },
                 { once: true },
               );
-              cloneStarted.resolve(() => resolve(okExec("")));
+              markCloneStarted();
             });
           });
         }
@@ -1095,7 +1098,7 @@ describe("RepositoryService & HTTP routes", () => {
         assert.equal(startBody.state, "running");
         assert.ok(startBody.jobId.length > 0);
 
-        await cloneStarted.promise;
+        await cloneStarted;
 
         // Read-only session can poll status -> 200
         const statusRes = await fetch(

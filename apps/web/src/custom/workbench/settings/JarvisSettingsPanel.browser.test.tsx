@@ -263,5 +263,6 @@ describe("JarvisSettingsPanel", () => {
       geminiModel: "gemini-2.5-flash",
       geminiTimeoutMs: 35000,
     });
+    expect(document.querySelector("h1")).toBeNull();
   });
 });

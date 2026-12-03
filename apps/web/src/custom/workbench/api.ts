@@ -284,6 +284,7 @@ export interface JarvisInstallJobData {
   readonly received: number;
   readonly total: number | null;
   readonly errorCode: string | null;
+  readonly errorMessage?: string | null;
 }
 
 export interface JarvisLoginSessionData {

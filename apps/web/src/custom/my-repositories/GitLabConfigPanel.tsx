@@ -3,12 +3,23 @@ import {
   AlertCircleIcon,
   ArrowLeftIcon,
   CheckCircle2Icon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   KeyRoundIcon,
   PlugIcon,
   Trash2Icon,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../../components/ui/alert-dialog";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
@@ -27,14 +38,22 @@ export interface GitLabConfigPanelProps {
   readonly environmentId: string;
   readonly onBack: () => void;
   readonly onChanged: () => void;
+  readonly embedded?: boolean;
 }
 
-export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabConfigPanelProps) {
+export function GitLabConfigPanel({
+  environmentId,
+  onBack,
+  onChanged,
+  embedded = false,
+}: GitLabConfigPanelProps) {
   const [status, setStatus] = useState<GitLabConfigStatusData | null>(null);
   const [loadedEnvironmentId, setLoadedEnvironmentId] = useState<string | null>(null);
-  const [baseUrl, setBaseUrl] = useState("https://gitlab.xianghuanji.com");
-  const [sshHost, setSshHost] = useState("mac");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [sshHost, setSshHost] = useState("");
   const [tokenInput, setTokenInput] = useState("");
+  const [manualTokenOpen, setManualTokenOpen] = useState(false);
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<
     "mint" | "save-token" | "clear-token" | "save-config" | "test" | null
   >(null);
@@ -54,11 +73,17 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
         setStatus(loaded);
         setBaseUrl(loaded.baseUrl);
         setSshHost(loaded.sshHost);
+        setFeedback(null);
+        setTestResult(null);
         setLoadedEnvironmentId(environmentId);
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
         if (error instanceof DOMException && error.name === "AbortError") return;
+        setStatus(null);
+        setBaseUrl("");
+        setSshHost("");
+        setTestResult(null);
         setLoadedEnvironmentId(environmentId);
         setFeedback({
           kind: "error",
@@ -70,16 +95,24 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
     };
   }, [environmentId]);
 
+  const trimmedBaseUrl = baseUrl.trim();
+  const trimmedSshHost = sshHost.trim();
+  const isConfigDirty =
+    status !== null && (trimmedBaseUrl !== status.baseUrl || trimmedSshHost !== status.sshHost);
+  const canSaveConfig =
+    busyAction === null && isConfigDirty && trimmedBaseUrl.length > 0 && trimmedSshHost.length > 0;
+
   const handleMintViaSsh = async () => {
     if (busyAction !== null) return;
     setBusyAction("mint");
     setFeedback(null);
+    setTestResult(null);
     try {
       const minted = await mintGitLabTokenViaSsh(environmentId);
       setStatus((prev) => (prev ? { ...prev, token: minted.token } : prev));
       setFeedback({
         kind: "success",
-        text: `${minted.expiresNote}${minted.username ? `（@${minted.username}）` : ""}，已保存到本机凭据文件。`,
+        text: `${minted.expiresNote}${minted.username ? `（@${minted.username}）` : ""}`,
       });
       onChanged();
     } catch (error) {
@@ -96,13 +129,15 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
     if (!trimmed || busyAction !== null) return;
     setBusyAction("save-token");
     setFeedback(null);
+    setTestResult(null);
     try {
       const saved = await saveGitLabToken(environmentId, trimmed);
       setTokenInput("");
+      setManualTokenOpen(false);
       setStatus((prev) => (prev ? { ...prev, token: saved.token } : prev));
       setFeedback({
         kind: "success",
-        text: `Token 校验通过并已保存${saved.username ? `（@${saved.username}）` : ""}。`,
+        text: `Token 已保存${saved.username ? `（@${saved.username}）` : ""}`,
       });
       onChanged();
     } catch (error) {
@@ -118,12 +153,15 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
     if (busyAction !== null) return;
     setBusyAction("clear-token");
     setFeedback(null);
+    setTestResult(null);
     try {
       const cleared = await clearGitLabToken(environmentId);
+      setClearConfirmOpen(false);
       setStatus((prev) => (prev ? { ...prev, token: cleared.token } : prev));
-      setFeedback({ kind: "success", text: "已清除已保存的 GitLab Token。" });
+      setFeedback({ kind: "success", text: "已清除 GitLab Token" });
       onChanged();
     } catch (error) {
+      setClearConfirmOpen(false);
       setFeedback({
         kind: "error",
         text: error instanceof Error ? error.message : "清除 Token 失败。",
@@ -133,18 +171,19 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
   };
 
   const handleSaveConfig = async () => {
-    if (busyAction !== null) return;
+    if (!canSaveConfig) return;
     setBusyAction("save-config");
     setFeedback(null);
+    setTestResult(null);
     try {
       const updated = await saveGitLabConfig(environmentId, {
-        baseUrl: baseUrl.trim(),
-        sshHost: sshHost.trim(),
+        baseUrl: trimmedBaseUrl,
+        sshHost: trimmedSshHost,
       });
       setStatus(updated);
       setBaseUrl(updated.baseUrl);
       setSshHost(updated.sshHost);
-      setFeedback({ kind: "success", text: "GitLab 地址与 Mac SSH 别名已保存。" });
+      setFeedback({ kind: "success", text: "连接参数已保存" });
       onChanged();
     } catch (error) {
       setFeedback({
@@ -157,10 +196,24 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
 
   const handleTest = async () => {
     if (busyAction !== null) return;
+    if (isConfigDirty && (trimmedBaseUrl.length === 0 || trimmedSshHost.length === 0)) {
+      setFeedback({ kind: "error", text: "请先填写完整的 GitLab 地址和 SSH 别名。" });
+      return;
+    }
     setBusyAction("test");
     setFeedback(null);
     setTestResult(null);
     try {
+      if (isConfigDirty) {
+        const updated = await saveGitLabConfig(environmentId, {
+          baseUrl: trimmedBaseUrl,
+          sshHost: trimmedSshHost,
+        });
+        setStatus(updated);
+        setBaseUrl(updated.baseUrl);
+        setSshHost(updated.sshHost);
+        onChanged();
+      }
       const result = await testGitLabConnection(environmentId);
       setTestResult(result);
     } catch (error) {
@@ -173,36 +226,34 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
   };
 
   return (
-    <div className="flex max-h-[min(40rem,84vh)] flex-col">
-      <div className="flex items-center justify-between gap-2 border-b border-border px-3.5 py-2.5">
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            onClick={onBack}
-            aria-label="返回我的仓库"
-          >
-            <ArrowLeftIcon className="size-3.5" />
-            <span>返回</span>
-          </Button>
+    <div className={embedded ? "flex flex-col" : "flex max-h-[min(40rem,84vh)] flex-col"}>
+      {!embedded ? (
+        <div className="flex items-center justify-between gap-2 border-b border-border px-3.5 py-2.5">
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={onBack}
+              aria-label="返回我的仓库"
+            >
+              <ArrowLeftIcon className="size-3.5" />
+              <span>返回</span>
+            </Button>
+            <span className="font-medium text-sm text-foreground">内网 GitLab 配置</span>
+          </div>
+        </div>
+      ) : (
+        <div className="mb-2 flex items-center justify-between gap-2">
           <span className="font-medium text-sm text-foreground">内网 GitLab 配置</span>
         </div>
-        {status ? (
-          <span className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-            {status.token.configured ? (
-              <CheckCircle2Icon className="size-3.5 shrink-0 text-success" />
-            ) : null}
-            <span>
-              {status.token.configured
-                ? `Token 已配置 (${status.token.masked ?? "***"})`
-                : "Token 未配置"}
-            </span>
-          </span>
-        ) : null}
-      </div>
+      )}
 
-      <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3 text-sm">
+      <div
+        className={
+          embedded ? "space-y-3 text-sm" : "flex-1 space-y-3 overflow-y-auto px-4 py-3 text-sm"
+        }
+      >
         {loading ? (
           <div className="flex items-center gap-2 py-6 text-muted-foreground text-sm">
             <Spinner className="size-4" />
@@ -227,73 +278,102 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
                 <span>{feedback.text}</span>
               </div>
             ) : null}
-            <section className="rounded-lg border border-border bg-card/50 p-3">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="font-medium text-sm text-foreground">
-                    通过 Mac SSH 生成只读 Token
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    经 {sshHost} 签发 read_api Token 并存到本机
-                  </p>
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="default"
-                  disabled={busyAction !== null}
-                  onClick={() => {
-                    void handleMintViaSsh();
-                  }}
-                >
-                  {busyAction === "mint" ? (
-                    <Spinner className="size-3.5" />
-                  ) : (
-                    <KeyRoundIcon className="size-3.5" />
-                  )}
-                  <span>一键生成</span>
-                </Button>
-              </div>
-            </section>
 
-            <section className="space-y-2 rounded-lg border border-border bg-card/50 p-3">
-              <div className="font-medium text-sm text-foreground">手动输入 Token</div>
-              <div className="flex items-center gap-2">
-                <Input
-                  type="password"
-                  name="gitlab-read-api-token"
-                  value={tokenInput}
-                  onChange={(event) => {
-                    setTokenInput(event.target.value);
-                  }}
-                  placeholder="粘贴 read_api Token"
-                  autoComplete="new-password"
-                />
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={busyAction !== null || tokenInput.trim().length < 8}
-                  onClick={() => {
-                    void handleSaveToken();
-                  }}
-                >
-                  {busyAction === "save-token" ? <Spinner className="size-3.5" /> : null}
-                  <span>保存</span>
-                </Button>
-                {status?.token.configured ? (
+            <section className="space-y-3 rounded-lg border border-border bg-card/50 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="font-medium text-sm text-foreground">访问 Token</span>
+                  {status ? (
+                    <span className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+                      {status.token.configured ? (
+                        <CheckCircle2Icon className="size-3.5 shrink-0 text-success" />
+                      ) : null}
+                      <span>
+                        {status.token.configured
+                          ? `Token 已配置 (${status.token.masked ?? "***"})`
+                          : "Token 未配置"}
+                      </span>
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
                   <Button
                     type="button"
                     size="sm"
-                    variant="ghost"
+                    variant="default"
                     disabled={busyAction !== null}
                     onClick={() => {
-                      void handleClearToken();
+                      void handleMintViaSsh();
                     }}
-                    aria-label="清除已保存 Token"
                   >
-                    <Trash2Icon className="size-3.5 text-destructive" />
+                    {busyAction === "mint" ? (
+                      <Spinner className="size-3.5" />
+                    ) : (
+                      <KeyRoundIcon className="size-3.5" />
+                    )}
+                    <span>一键生成</span>
                   </Button>
+                  {status?.token.configured ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost-destructive"
+                      disabled={busyAction !== null}
+                      onClick={() => setClearConfirmOpen(true)}
+                      aria-label="清除已保存 Token"
+                    >
+                      <Trash2Icon className="size-3.5" />
+                      <span>清除</span>
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="border-t border-border/60 pt-2">
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => setManualTokenOpen((open) => !open)}
+                  aria-expanded={manualTokenOpen}
+                >
+                  {manualTokenOpen ? (
+                    <ChevronDownIcon className="size-3.5" />
+                  ) : (
+                    <ChevronRightIcon className="size-3.5" />
+                  )}
+                  <span>手动输入 Token</span>
+                </button>
+                {manualTokenOpen ? (
+                  <div className="mt-2 flex items-center gap-2">
+                    <Input
+                      type="password"
+                      name="gitlab-read-api-token"
+                      value={tokenInput}
+                      onChange={(event) => {
+                        setTokenInput(event.target.value);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          void handleSaveToken();
+                        }
+                      }}
+                      placeholder="粘贴 read_api Token"
+                      autoComplete="new-password"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={busyAction !== null || tokenInput.trim().length < 8}
+                      onClick={() => {
+                        void handleSaveToken();
+                      }}
+                    >
+                      {busyAction === "save-token" ? <Spinner className="size-3.5" /> : null}
+                      <span>保存</span>
+                    </Button>
+                  </div>
                 ) : null}
               </div>
             </section>
@@ -307,8 +387,9 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
                     value={baseUrl}
                     onChange={(event) => {
                       setBaseUrl(event.target.value);
+                      setTestResult(null);
                     }}
-                    placeholder="https://gitlab.xianghuanji.com"
+                    placeholder="https://gitlab.example.com"
                   />
                 </label>
                 <label className="space-y-1">
@@ -317,6 +398,7 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
                     value={sshHost}
                     onChange={(event) => {
                       setSshHost(event.target.value);
+                      setTestResult(null);
                     }}
                     placeholder="mac"
                   />
@@ -327,7 +409,7 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
                   type="button"
                   size="xs"
                   variant="outline"
-                  disabled={busyAction !== null}
+                  disabled={!canSaveConfig}
                   onClick={() => {
                     void handleSaveConfig();
                   }}
@@ -353,7 +435,7 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
                   ) : (
                     <PlugIcon className="size-3" />
                   )}
-                  <span>测试 SSH 与 API</span>
+                  <span>{isConfigDirty ? "保存并测试" : "测试 SSH 与 API"}</span>
                 </Button>
                 {testResult ? (
                   <span
@@ -377,6 +459,50 @@ export function GitLabConfigPanel({ environmentId, onBack, onChanged }: GitLabCo
           </>
         )}
       </div>
+
+      <AlertDialog
+        open={clearConfirmOpen}
+        onOpenChange={(open) => {
+          if (!open && busyAction !== "clear-token") {
+            setClearConfirmOpen(false);
+          }
+        }}
+      >
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>清除 GitLab Token</AlertDialogTitle>
+            <AlertDialogDescription>
+              确定清除已保存的只读 Token 吗？清除后需重新生成或输入才能搜索私有仓库。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose
+              render={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={busyAction === "clear-token"}
+                />
+              }
+            >
+              取消
+            </AlertDialogClose>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={busyAction === "clear-token"}
+              onClick={() => {
+                void handleClearToken();
+              }}
+            >
+              {busyAction === "clear-token" ? <Spinner className="size-3.5" /> : null}
+              <span>确认清除</span>
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
     </div>
   );
 }

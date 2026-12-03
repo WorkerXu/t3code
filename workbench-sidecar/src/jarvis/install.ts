@@ -6,9 +6,12 @@ import { SidecarError } from "../errors.ts";
 import { isRecord } from "../util.ts";
 import { jarvisBinaryPath } from "./cli.ts";
 
-const APP_CODE = "jarvis-cli";
+const APP_ID = "jarvis-cli";
 const PLATFORM_CODE = "linux-arm64";
+const RELEASE_CHANNEL = "stable";
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+const RELEASE_TIMEOUT_MS = 30_000;
+const DOWNLOAD_TIMEOUT_MS = 180_000;
 const ALLOWED_HOSTS = new Set(["jarvis.eshetang.com"]);
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
@@ -28,6 +31,10 @@ export function isJarvisDownloadUrl(url: URL): boolean {
   return ALLOWED_HOSTS.has(host) || host.endsWith(".eshetang.com");
 }
 
+function normalizeVersion(value: unknown): string {
+  return typeof value === "string" ? value.trim().replace(/^v/iu, "") : "";
+}
+
 export async function fetchJarvisRelease(options: {
   readonly version: string;
   readonly releaseApiUrl: string;
@@ -40,33 +47,69 @@ export async function fetchJarvisRelease(options: {
   if (!isJarvisDownloadUrl(apiUrl)) {
     throw new SidecarError("invalid_setting", "Jarvis 发布接口地址不被允许。", 400);
   }
-  const response = await fetchImpl(apiUrl, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ appCode: APP_CODE }),
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
+  const signal = options.signal
+    ? AbortSignal.any([AbortSignal.timeout(RELEASE_TIMEOUT_MS), options.signal])
+    : AbortSignal.timeout(RELEASE_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetchImpl(apiUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({
+        appId: APP_ID,
+        platform: PLATFORM_CODE,
+        channel: RELEASE_CHANNEL,
+      }),
+      redirect: "manual",
+      signal,
+    });
+  } catch (error) {
+    if (options.signal?.aborted) {
+      throw new SidecarError("cancelled", "已取消查询 Jarvis 发布列表。", 409);
+    }
+    throw new SidecarError(
+      error instanceof DOMException && error.name === "TimeoutError"
+        ? "timeout"
+        : "release_fetch_failed",
+      "无法连接 Jarvis 发布接口。",
+      502,
+    );
+  }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new SidecarError("redirect_rejected", "Jarvis 发布接口返回了重定向。", 502);
+  }
   if (!response.ok) {
+    const errBody: unknown = await response.json().catch(() => null);
+    const detail =
+      isRecord(errBody) && typeof errBody.message === "string" && errBody.message.trim()
+        ? `：${errBody.message.trim().slice(0, 200)}`
+        : "";
     throw new SidecarError(
       "release_fetch_failed",
-      `查询 Jarvis 发布列表失败（HTTP ${response.status}）。`,
+      `查询 Jarvis 发布列表失败（HTTP ${response.status}）${detail}`,
       502,
     );
   }
   const body: unknown = await response.json().catch(() => null);
-  const releases = isRecord(body) && Array.isArray(body.releases) ? body.releases : [];
-  const matched = releases.find(
-    (entry): entry is Record<string, unknown> =>
-      isRecord(entry) &&
-      entry.version === options.version &&
-      (entry.platform === PLATFORM_CODE ||
-        entry.platformCode === PLATFORM_CODE ||
-        entry.arch === PLATFORM_CODE),
-  );
+  const releases = isRecord(body)
+    ? Array.isArray(body.list)
+      ? body.list
+      : Array.isArray(body.releases)
+        ? body.releases
+        : []
+    : [];
+  const wanted = normalizeVersion(options.version);
+  const matched = releases.find((entry): entry is Record<string, unknown> => {
+    if (!isRecord(entry)) return false;
+    const entryVersion = normalizeVersion(entry.versionName ?? entry.version);
+    const entryPlatform = entry.platform ?? entry.platformCode ?? entry.arch;
+    return entryVersion === wanted && entryPlatform === PLATFORM_CODE;
+  });
   if (!matched) {
     throw new SidecarError(
       "release_not_found",
-      `未找到 Jarvis ${options.version}（${PLATFORM_CODE}）的发布包。`,
+      `未找到 Jarvis ${wanted}（${PLATFORM_CODE}）的发布包。`,
       404,
     );
   }
@@ -79,20 +122,29 @@ export async function fetchJarvisRelease(options: {
   if (!/^[a-f0-9]{64}$/u.test(sha256)) {
     throw new SidecarError("release_invalid", "Jarvis 发布包缺少合法的 SHA-256 校验值。", 502);
   }
-  const size = numeric(matched.size ?? matched.fileSize);
+  const size = numeric(matched.artifactSize ?? matched.size ?? matched.fileSize);
   if (size === null || size <= 0 || size > MAX_DOWNLOAD_BYTES) {
     throw new SidecarError("release_invalid", "Jarvis 发布包大小超出允许范围。", 502);
   }
+  const releaseId = numeric(matched.id);
+  const baseWithSlash = options.downloadBaseUrl.endsWith("/")
+    ? options.downloadBaseUrl
+    : `${options.downloadBaseUrl}/`;
   const directUrl =
-    typeof matched.downloadUrl === "string" && matched.downloadUrl.trim()
-      ? matched.downloadUrl.trim()
-      : `${options.downloadBaseUrl.replace(/\/+$/u, "")}/${encodeURIComponent(options.version)}/${encodeURIComponent(PLATFORM_CODE)}`;
-  const parsedUrl = new URL(directUrl, options.downloadBaseUrl);
+    releaseId !== null
+      ? new URL(
+          `${releaseId}/download?appId=${encodeURIComponent(APP_ID)}`,
+          baseWithSlash,
+        ).toString()
+      : typeof matched.downloadUrl === "string" && matched.downloadUrl.trim()
+        ? matched.downloadUrl.trim()
+        : `${options.downloadBaseUrl.replace(/\/+$/u, "")}/${encodeURIComponent(wanted)}/${encodeURIComponent(PLATFORM_CODE)}`;
+  const parsedUrl = new URL(directUrl, baseWithSlash);
   if (!isJarvisDownloadUrl(parsedUrl)) {
     throw new SidecarError("redirect_rejected", "Jarvis 下载地址不在允许域内。", 400);
   }
   return {
-    version: options.version,
+    version: wanted,
     platform: PLATFORM_CODE,
     downloadUrl: parsedUrl.toString(),
     sha256,
@@ -119,14 +171,13 @@ export async function installJarvisRelease(options: {
     throw new SidecarError("install_failed", "目标路径是符号链接，拒绝写入。", 500);
   }
 
-  const controller = new AbortController();
-  const onAbort = () => controller.abort();
-  options.signal?.addEventListener("abort", onAbort, { once: true });
-  if (options.signal?.aborted) controller.abort();
+  const downloadSignal = options.signal
+    ? AbortSignal.any([AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS), options.signal])
+    : AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
 
   const tempPath = path.join(binDir, `.jarvis-${randomUUID()}.download`);
   try {
-    const response = await fetchArtifact(options.release.downloadUrl, fetchImpl, controller.signal);
+    const response = await fetchArtifact(options.release.downloadUrl, fetchImpl, downloadSignal);
     if (!response.ok || !response.body) {
       throw new SidecarError(
         "download_failed",
@@ -168,7 +219,6 @@ export async function installJarvisRelease(options: {
     await syncDirectory(binDir);
     return destination;
   } finally {
-    options.signal?.removeEventListener("abort", onAbort);
     await rm(tempPath, { force: true }).catch(() => undefined);
   }
 }

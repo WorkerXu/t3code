@@ -220,6 +220,175 @@ describe("My Repositories UI", () => {
     }
   });
 
+  it("requires confirmation before clearing token, syncs save-and-test, clears stale test results, and avoids hardcoded defaults", async () => {
+    const calls: Array<{ method: string; url: string; body: string | null }> = [];
+    let currentBaseUrl = "https://gitlab.internal.test";
+    let currentSshHost = "mac";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      calls.push({ method, url, body: typeof init?.body === "string" ? init.body : null });
+      if (url.includes("/api/workbench/repos/gitlab/status")) {
+        return jsonResponse({
+          baseUrl: currentBaseUrl,
+          host: new URL(currentBaseUrl).hostname,
+          sshHost: currentSshHost,
+          token: { configured: true, masked: "glpa••••9999" },
+        });
+      }
+      if (url.includes("/api/workbench/repos/gitlab/config") && method === "PUT") {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          baseUrl?: string;
+          sshHost?: string;
+        };
+        if (parsed.baseUrl) currentBaseUrl = parsed.baseUrl;
+        if (parsed.sshHost) currentSshHost = parsed.sshHost;
+        return jsonResponse({
+          baseUrl: currentBaseUrl,
+          host: new URL(currentBaseUrl).hostname,
+          sshHost: currentSshHost,
+          token: { configured: true, masked: "glpa••••9999" },
+        });
+      }
+      if (url.includes("/api/workbench/repos/gitlab/test") && method === "POST") {
+        return jsonResponse({
+          ok: true,
+          sshOk: true,
+          apiOk: true,
+          username: "dev",
+          message: `连接正常（${currentSshHost}）`,
+        });
+      }
+      if (url.includes("/api/workbench/repos/gitlab/token") && method === "DELETE") {
+        return jsonResponse({ token: { configured: false, masked: null } });
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    try {
+      const onChanged = vi.fn();
+      await using _screen = await render(
+        <GitLabConfigPanel environmentId="env-local" onBack={vi.fn()} onChanged={onChanged} />,
+      );
+
+      // Save config button is disabled while pristine.
+      await expect.element(page.getByRole("button", { name: "保存连接参数" })).toBeDisabled();
+
+      // Run test while pristine -> shows result.
+      await page.getByRole("button", { name: "测试 SSH 与 API" }).click();
+      await expect.element(page.getByText("连接正常（mac）")).toBeVisible();
+
+      // Editing SSH alias enables save, switches test button to "保存并测试", and clears stale test result.
+      const sshInput = page.getByLabelText("Mac SSH 别名");
+      await sshInput.fill("mac-office");
+      await expect.element(page.getByRole("button", { name: "保存连接参数" })).toBeEnabled();
+      await expect.element(page.getByText("连接正常（mac）")).not.toBeInTheDocument();
+      await page.getByRole("button", { name: "保存并测试" }).click();
+      await expect.element(page.getByText("连接正常（mac-office）")).toBeVisible();
+
+      const putIndex = calls.findIndex(
+        (c) => c.method === "PUT" && c.url.includes("/gitlab/config"),
+      );
+      const lastTestIndex = calls.findLastIndex(
+        (c) => c.method === "POST" && c.url.includes("/gitlab/test"),
+      );
+      expect(putIndex).toBeGreaterThan(-1);
+      expect(lastTestIndex).toBeGreaterThan(putIndex);
+
+      // Clicking "清除" opens AlertDialog; cancelling does NOT call DELETE.
+      await page.getByRole("button", { name: "清除已保存 Token" }).click();
+      await expect.element(page.getByText("清除 GitLab Token")).toBeVisible();
+      await page.getByRole("button", { name: "取消" }).click();
+      expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+
+      // Confirming clears token and drops stale test result.
+      await page.getByRole("button", { name: "清除已保存 Token" }).click();
+      await page.getByRole("button", { name: "确认清除" }).click();
+      await expect.element(page.getByText("Token 未配置")).toBeVisible();
+      await expect.element(page.getByText("连接正常（mac-office）")).not.toBeInTheDocument();
+      expect(calls.some((c) => c.method === "DELETE" && c.url.includes("/gitlab/token"))).toBe(
+        true,
+      );
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("hides inner back button when GitLabConfigPanel is embedded inside AddProjectFolderDialog", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/repos/gitlab/status")) {
+        return jsonResponse({
+          baseUrl: "https://gitlab.internal.test",
+          host: "gitlab.internal.test",
+          sshHost: "mac",
+          token: { configured: false, masked: null },
+        });
+      }
+      if (url.includes("/api/workbench/repos/search")) {
+        return jsonResponse({
+          items: [],
+          totalMatched: 0,
+          sources: {
+            github: {
+              source: "github",
+              host: "github.com",
+              status: "ready",
+              account: "dev",
+              totalCached: 0,
+              errorCode: null,
+              errorMessage: null,
+            },
+            gitlab: {
+              source: "gitlab",
+              host: "gitlab.internal.test",
+              status: "unconfigured",
+              account: null,
+              totalCached: 0,
+              errorCode: "gitlab_token_missing",
+              errorMessage: "未配置",
+              needsToken: true,
+            },
+          },
+          fetchedAt: "2026-12-03T05:00:00Z",
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    try {
+      const onClose = vi.fn();
+      await using _screen = await render(
+        <AddProjectFolderDialog
+          environmentId={EnvironmentId.make("env-local")}
+          isLocalEnvironment
+          workspaceRoot="/home/ubuntu/agent"
+          workspaceRootIsGit={false}
+          platform="linux"
+          canBrowse
+          busy={false}
+          onAddLocal={vi.fn()}
+          onCloned={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+
+      await page.getByRole("tab", { name: "我的仓库" }).click();
+      await page.getByRole("button", { name: "配置", exact: true }).click();
+      await expect.element(page.getByText("内网 GitLab 配置")).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: "返回我的仓库" }))
+        .not.toBeInTheDocument();
+      await page.getByRole("button", { name: "返回仓库列表" }).click();
+      await expect.element(page.getByText("内网 GitLab 配置")).not.toBeInTheDocument();
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   it("polls async clone progress in AddProjectFolderDialog and calls onCloned on completion", async () => {
     const gitlabRepo = makeRepo({
       id: "gitlab:42",

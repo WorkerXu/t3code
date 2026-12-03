@@ -140,7 +140,9 @@ export function JarvisSettingsPanel() {
             setBusyInstall(false);
             setFeedback({
               tone: "error",
-              text: `Jarvis CLI 安装失败（${next.errorCode ?? "install_failed"}）。`,
+              text:
+                next.errorMessage?.trim() ||
+                `Jarvis CLI 安装失败（${next.errorCode ?? "install_failed"}）。`,
             });
           }
         } catch {
@@ -298,16 +300,6 @@ export function JarvisSettingsPanel() {
 
   return (
     <SettingsPageContainer>
-      <div className="flex items-center justify-between gap-2 px-3 sm:px-4">
-        <h1 className="text-lg font-semibold text-foreground">Jarvis</h1>
-        {resolvedEnvId ? (
-          <Button variant="outline" size="sm" onClick={() => void handleRefresh()}>
-            <RefreshCwIcon className="mr-1.5 size-3.5" />
-            刷新状态
-          </Button>
-        ) : null}
-      </div>
-
       {loading ? (
         <div className="rounded-lg border border-border bg-card p-6 text-sm text-muted-foreground">
           正在读取 Jarvis 状态…
@@ -333,7 +325,17 @@ export function JarvisSettingsPanel() {
             </div>
           ) : null}
 
-          <SettingsSection title="CLI 安装状态">
+          <SettingsSection
+            title="CLI 安装状态"
+            headerAction={
+              resolvedEnvId ? (
+                <Button variant="outline" size="xs" onClick={() => void handleRefresh()}>
+                  <RefreshCwIcon className="mr-1.5 size-3.5" />
+                  刷新状态
+                </Button>
+              ) : null
+            }
+          >
             <SettingsRow
               title="jarvis CLI"
               description={
@@ -411,13 +413,8 @@ export function JarvisSettingsPanel() {
 
                 <div className="flex flex-col gap-1.5">
                   <span className="text-sm font-medium text-foreground">
-                    2. 把浏览器跳转后的回环回调地址粘贴到这里（端口 {loginSession.callbackPort}）
+                    2. 粘贴回调地址（端口 {loginSession.callbackPort}）
                   </span>
-                  <p className="text-xs text-muted-foreground">
-                    如果是在 Mac 远程浏览器中打开，登录成功后浏览器可能会提示「无法连接
-                    localhost」，这属于正常现象，直接把地址栏里的完整 http://localhost:
-                    {loginSession.callbackPort}/... 地址复制并粘贴到下方即可完成登录。
-                  </p>
                   <div className="flex items-center gap-2">
                     <Input
                       value={callbackUrl}

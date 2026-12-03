@@ -1,4 +1,5 @@
 import type { spawn } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
 
 import { ManagedProcess } from "../shared/subprocess.ts";
@@ -7,7 +8,6 @@ import type { JarvisProject } from "./types.ts";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
-const MAX_PROJECT_PAGES = 20;
 const PROJECT_PAGE_SIZE = 100;
 
 export interface JarvisCommandResult {
@@ -64,21 +64,15 @@ export function jarvisBinaryPath(dataDir: string): string {
   return path.join(dataDir, "bin", "jarvis");
 }
 
-export function jarvisHomeDir(dataDir: string): string {
-  return path.join(dataDir, "jarvis-home");
-}
-
 export function jarvisEnvironment(
-  dataDir: string,
+  _dataDir: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  const home = jarvisHomeDir(dataDir);
+  const home = baseEnv.HOME?.trim() || os.homedir();
   return {
     ...baseEnv,
     HOME: home,
-    XDG_CONFIG_HOME: path.join(home, ".config"),
-    XDG_DATA_HOME: path.join(home, ".local", "share"),
-    XDG_CACHE_HOME: path.join(home, ".cache"),
+    PATH: baseEnv.PATH?.trim() || "/usr/local/bin:/usr/bin:/bin",
   };
 }
 
@@ -92,19 +86,16 @@ function classifyJarvisError(result: JarvisCommandResult): string {
   }
   const combined = `${result.errorCode ?? ""} ${result.errorMessage ?? ""}`.toLowerCase();
   if (
-    combined.includes("unauthenticated") ||
-    combined.includes("unauthorized") ||
-    combined.includes("not logged") ||
-    combined.includes("login required") ||
-    combined.includes("token") ||
-    combined.includes("401")
+    /尚未登录|未登录|unauthenticated|unauthorized|invalid_credentials|not logged|login required|请先运行\s*jarvis\s*login|token|401/iu.test(
+      combined,
+    )
   ) {
     return "not_logged_in";
   }
   if (
-    combined.includes("network") ||
-    combined.includes("econn") ||
-    combined.includes("enotfound")
+    /network|econn|enotfound|dial tcp|i\/o timeout|timed out|tls|handshake|proxy|eof|无法连接|网络|连接超时/iu.test(
+      combined,
+    )
   ) {
     return "network";
   }
@@ -112,37 +103,35 @@ function classifyJarvisError(result: JarvisCommandResult): string {
 }
 
 function parseJarvisOutput(stdout: string, stderr: string): JarvisCommandResult {
-  const trimmed = stdout.trim();
-  if (!trimmed) {
-    const errText = stderr.trim();
-    return {
-      ok: false,
-      data: null,
-      errorCode: "cli_failed",
-      errorMessage: errText ? errText.slice(0, 500) : "jarvis CLI produced no output",
-    };
+  const records: Record<string, unknown>[] = [];
+  for (const line of `${stdout}\n${stderr}`.split(/\r?\n/u)) {
+    const trimmedLine = line.trim();
+    if (!trimmedLine.startsWith("{") || !trimmedLine.endsWith("}")) continue;
+    try {
+      const value: unknown = JSON.parse(trimmedLine);
+      if (isRecord(value)) records.push(value);
+    } catch {
+      // Partial or non-JSON log line.
+    }
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return {
-      ok: false,
-      data: null,
-      errorCode: "invalid_response",
-      errorMessage: "jarvis CLI returned invalid JSON",
-    };
+  let terminal: Record<string, unknown> | null = null;
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const candidate = records[index];
+    if (candidate && typeof candidate.ok === "boolean") {
+      terminal = candidate;
+      break;
+    }
   }
-  if (isRecord(parsed) && typeof parsed.ok === "boolean") {
-    if (parsed.ok) {
+  if (terminal) {
+    if (terminal.ok === true) {
       return {
         ok: true,
-        data: parsed.data ?? null,
+        data: terminal.data ?? null,
         errorCode: null,
         errorMessage: null,
       };
     }
-    const err = isRecord(parsed.error) ? parsed.error : null;
+    const err = isRecord(terminal.error) ? terminal.error : null;
     return {
       ok: false,
       data: null,
@@ -153,12 +142,32 @@ function parseJarvisOutput(stdout: string, stderr: string): JarvisCommandResult 
           : "jarvis CLI returned an error",
     };
   }
-  return {
-    ok: true,
-    data: parsed,
-    errorCode: null,
-    errorMessage: null,
-  };
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    const errText = stderr.trim();
+    return {
+      ok: false,
+      data: null,
+      errorCode: "cli_failed",
+      errorMessage: errText ? errText.slice(0, 500) : "jarvis CLI produced no output",
+    };
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return {
+      ok: true,
+      data: parsed,
+      errorCode: null,
+      errorMessage: null,
+    };
+  } catch {
+    return {
+      ok: false,
+      data: null,
+      errorCode: "invalid_response",
+      errorMessage: "jarvis CLI returned invalid JSON",
+    };
+  }
 }
 
 function objectData(result: JarvisCommandResult): Record<string, unknown> | null {
@@ -237,7 +246,7 @@ export class JarvisCli {
       return { user: null, errorCode: "not_logged_in" };
     }
     const userSource = isRecord(data.user) ? data.user : data;
-    const id = positiveInt(userSource.id ?? userSource.userId);
+    const id = positiveInt(userSource.user_id ?? userSource.id ?? userSource.userId);
     const name =
       typeof userSource.name === "string" && userSource.name.trim()
         ? userSource.name.trim()
@@ -258,62 +267,52 @@ export class JarvisCli {
   ): Promise<{ projects: JarvisProject[]; complete: boolean; errorCode: string | null }> {
     const seen = new Set<number>();
     const projects: JarvisProject[] = [];
-    let complete = true;
     const trimmed = query?.trim() ?? "";
-
-    for (let page = 1; page <= MAX_PROJECT_PAGES; page += 1) {
-      const args = [
-        "project",
-        "list",
-        "--page",
-        String(page),
-        "--page-size",
-        String(PROJECT_PAGE_SIZE),
-        "--json",
-      ];
-      if (trimmed) args.push("--name", trimmed);
-      const result = await this.run(args, {
-        timeoutMs: 6_000,
-        ...(signal ? { signal } : {}),
-      });
-      const data = objectData(result);
-      if (!result.ok || !data) {
-        return {
-          projects,
-          complete: false,
-          errorCode: classifyJarvisError(result),
-        };
-      }
-      const list = Array.isArray(data.list)
-        ? data.list
-        : Array.isArray(data.projects)
-          ? data.projects
-          : [];
-      for (const row of list) {
-        if (!isRecord(row)) continue;
-        const id = positiveInt(row.id ?? row.projectId);
-        const name =
-          typeof row.name === "string" && row.name.trim()
-            ? row.name.trim()
-            : typeof row.projectName === "string" && row.projectName.trim()
-              ? row.projectName.trim()
-              : null;
-        if (id === null || name === null || seen.has(id)) continue;
-        seen.add(id);
-        projects.push({ id, name });
-      }
-      const total =
-        typeof data.total === "number" && Number.isFinite(data.total) ? data.total : null;
-      if (
-        list.length < PROJECT_PAGE_SIZE ||
-        (total !== null && page * PROJECT_PAGE_SIZE >= total)
-      ) {
-        break;
-      }
-      if (page === MAX_PROJECT_PAGES) {
-        complete = false;
-      }
+    const args = trimmed
+      ? [
+          "project",
+          "list",
+          "--scope",
+          "visible",
+          "--name",
+          trimmed,
+          "--page-size",
+          String(PROJECT_PAGE_SIZE),
+          "--json",
+        ]
+      : ["project", "list", "--json"];
+    const result = await this.run(args, {
+      timeoutMs: 15_000,
+      ...(signal ? { signal } : {}),
+    });
+    const data = objectData(result);
+    if (!result.ok || !data) {
+      return {
+        projects,
+        complete: false,
+        errorCode: classifyJarvisError(result),
+      };
     }
+    const list = Array.isArray(data.list)
+      ? data.list
+      : Array.isArray(data.projects)
+        ? data.projects
+        : [];
+    for (const row of list) {
+      if (!isRecord(row)) continue;
+      const id = positiveInt(row.id ?? row.projectId);
+      const name =
+        typeof row.name === "string" && row.name.trim()
+          ? row.name.trim()
+          : typeof row.projectName === "string" && row.projectName.trim()
+            ? row.projectName.trim()
+            : null;
+      if (id === null || name === null || seen.has(id)) continue;
+      seen.add(id);
+      projects.push({ id, name });
+    }
+    const total = typeof data.total === "number" && Number.isFinite(data.total) ? data.total : null;
+    const complete = data.complete !== false && (total === null || total <= projects.length);
     return { projects, complete, errorCode: null };
   }
 

@@ -5,7 +5,8 @@ import { ManagedProcess } from "../shared/subprocess.ts";
 import type { JarvisLoginSession } from "./types.ts";
 
 const START_TIMEOUT_MS = 10_000;
-const LOGIN_TTL_MS = 10 * 60_000;
+const LOGIN_TIMEOUT = "5m";
+const LOGIN_TTL_MS = 5 * 60_000;
 const CALLBACK_TIMEOUT_MS = 10_000;
 
 export interface JarvisLoginManagerOptions {
@@ -23,40 +24,43 @@ interface ActiveLogin {
 }
 
 export function extractAuthUrl(output: string): { authUrl: string; callbackPort: number } | null {
-  const match = /https?:\/\/[^\s"'<>]+/iu.exec(output);
-  if (!match) return null;
-  let url: URL;
-  try {
-    url = new URL(match[0]);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-  const redirect =
-    url.searchParams.get("redirect_uri") ??
-    url.searchParams.get("callback") ??
-    url.searchParams.get("redirect") ??
-    "";
-  let callbackPort = 0;
-  if (redirect) {
+  let firstUrl: URL | null = null;
+  for (const match of output.matchAll(/https?:\/\/[^\s"'<>]+/giu)) {
+    let url: URL;
+    try {
+      url = new URL(match[0]);
+    } catch {
+      continue;
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") continue;
+    firstUrl ??= url;
+    const redirect =
+      url.searchParams.get("callback_url") ??
+      url.searchParams.get("redirect_url") ??
+      url.searchParams.get("redirect_uri") ??
+      url.searchParams.get("callback") ??
+      url.searchParams.get("redirect") ??
+      "";
+    if (!redirect) continue;
     try {
       const parsedRedirect = new URL(redirect);
       const port = Number(parsedRedirect.port);
       if (Number.isInteger(port) && port > 0 && port <= 65535) {
-        callbackPort = port;
+        return { authUrl: url.toString(), callbackPort: port };
       }
     } catch {
-      callbackPort = 0;
+      // Try next URL in output.
     }
   }
-  if (callbackPort === 0) {
-    const portMatch = /(?:127\.0\.0\.1|localhost):(\d{2,5})/iu.exec(output);
-    if (portMatch?.[1]) {
-      const port = Number(portMatch[1]);
-      if (Number.isInteger(port) && port > 0 && port <= 65535) callbackPort = port;
+  if (!firstUrl) return null;
+  const portMatch = /(?:127\.0\.0\.1|localhost):(\d{2,5})/iu.exec(output);
+  if (portMatch?.[1]) {
+    const port = Number(portMatch[1]);
+    if (Number.isInteger(port) && port > 0 && port <= 65535) {
+      return { authUrl: firstUrl.toString(), callbackPort: port };
     }
   }
-  return callbackPort > 0 ? { authUrl: url.toString(), callbackPort } : null;
+  return null;
 }
 
 export function validateLoopbackCallbackUrl(rawUrl: string, expectedPort: number): URL {
@@ -105,7 +109,7 @@ export class JarvisLoginManager {
       try {
         proc = ManagedProcess.spawnOnce({
           command: executable,
-          args: ["auth", "login", "--no-open"],
+          args: ["login", "--no-browser", "--timeout", LOGIN_TIMEOUT],
           env: this.#options.environment,
           ...(this.#options.spawnImpl ? { spawnImpl: this.#options.spawnImpl } : {}),
         });

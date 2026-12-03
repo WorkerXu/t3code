@@ -53,6 +53,7 @@ export class JarvisService {
     received: 0,
     total: null,
     errorCode: null,
+    errorMessage: null,
   };
 
   constructor(options: JarvisServiceOptions) {
@@ -126,6 +127,7 @@ export class JarvisService {
       received: 0,
       total: null,
       errorCode: null,
+      errorMessage: null,
     };
     void this.#runInstall(settings);
     return { ...this.#installJob };
@@ -157,6 +159,8 @@ export class JarvisService {
       });
       this.#installJob.received = release.size;
       this.#installJob.state = "installed";
+      this.#installJob.errorCode = null;
+      this.#installJob.errorMessage = null;
       await this.#options.logger?.info("jarvis_install", {
         version: release.version,
         platform: release.platform,
@@ -165,6 +169,12 @@ export class JarvisService {
     } catch (error) {
       this.#installJob.state = "failed";
       this.#installJob.errorCode = error instanceof SidecarError ? error.code : "install_failed";
+      this.#installJob.errorMessage =
+        error instanceof SidecarError
+          ? error.message
+          : error instanceof Error && error.message.trim()
+            ? error.message.trim().slice(0, 300)
+            : "安装 Jarvis CLI 失败。";
       await this.#options.logger?.warn("jarvis_install_failed", {
         errorCode: this.#installJob.errorCode,
       });
