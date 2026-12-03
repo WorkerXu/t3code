@@ -1,6 +1,15 @@
-import type { PromptHistoryEntryData, PromptHistoryEntryKind } from "../workbench/api";
+import type {
+  KnowledgeCardSourceKind,
+  PromptHistoryEntryData,
+  PromptHistoryEntryKind,
+} from "../workbench/api";
 
-export type PromptAutocompleteMatchTier = "full-prefix" | "clause-prefix" | "substring";
+export type PromptAutocompleteMatchTier =
+  | "full-prefix"
+  | "clause-prefix"
+  | "substring"
+  | "knowledge"
+  | "rewrite";
 
 export interface PromptAutocompleteCandidate {
   readonly id: string;
@@ -15,6 +24,9 @@ export interface PromptAutocompleteCandidate {
   readonly score: number;
   readonly count: number;
   readonly lastUsedAt: string;
+  readonly sourceKind?: KnowledgeCardSourceKind;
+  readonly sourceLabel?: string;
+  readonly cardId?: string;
 }
 
 export interface MatchPromptAutocompleteInput {
@@ -29,7 +41,7 @@ export interface MatchPromptAutocompleteInput {
 
 const MIN_QUERY_CHARS = 2;
 const MAX_FULL_QUERY_CHARS = 180;
-const DEFAULT_MAX_RESULTS = 5;
+const DEFAULT_MAX_RESULTS = 10;
 const FRECENCY_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const PROJECT_MATCH_BOOST = 1.25;
 
@@ -45,7 +57,7 @@ function isInsideUrlToken(text: string, index: number): boolean {
   return /^https?:\/\//i.test(text.slice(start, index + 1));
 }
 
-function findClauseStart(beforeCaret: string): number {
+export function findPromptClauseStart(beforeCaret: string): number {
   let delimIndex = -1;
   for (let i = beforeCaret.length - 1; i >= 0; i -= 1) {
     const ch = beforeCaret[i]!;
@@ -159,7 +171,7 @@ export function matchPromptAutocomplete(
       ? beforeCaret
       : null;
 
-  const clauseStart = findClauseStart(beforeCaret);
+  const clauseStart = findPromptClauseStart(beforeCaret);
   const clauseQuery = beforeCaret.slice(clauseStart);
   if (clauseQuery.startsWith("/")) {
     return [];

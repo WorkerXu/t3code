@@ -31,6 +31,13 @@ export interface HindsightBankConfigResponse {
   readonly recallPreferObservations: boolean;
 }
 
+export interface HindsightMentalModelItem {
+  readonly id: string;
+  readonly name: string;
+  readonly content: string;
+  readonly lastRefreshedAt: string | null;
+}
+
 export interface HindsightTemporalWindow {
   readonly start: string;
   readonly end: string;

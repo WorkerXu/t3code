@@ -1,7 +1,10 @@
 import { create } from "zustand";
 
 import {
+  fetchPromptAutocompleteKnowledge,
   fetchPromptHistoryIndex,
+  type KnowledgeAutocompleteCardData,
+  type PromptAutocompleteRewriteSuggestionData,
   type PromptHistoryEntryData,
   type PromptHistoryEntryKind,
 } from "../workbench/api";
@@ -9,15 +12,34 @@ import { cleanClientPromptText, extractClientPromptEntries } from "./cleaner";
 
 export const PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY =
   "t3code:workbench:prompt-autocomplete-enabled-v1";
+export const PROMPT_AUTOCOMPLETE_KNOWLEDGE_ENABLED_STORAGE_KEY =
+  "t3code:workbench:prompt-autocomplete-knowledge-enabled-v1";
+export const PROMPT_AUTOCOMPLETE_REWRITE_ENABLED_STORAGE_KEY =
+  "t3code:workbench:prompt-autocomplete-rewrite-enabled-v1";
 
 const STALE_AFTER_MS = 60_000;
+const KNOWLEDGE_STALE_AFTER_MS = 60_000;
+const MAX_KNOWLEDGE_SCOPES = 16;
+const MAX_REWRITE_LRU_ENTRIES = 32;
 const MAX_FULL_ENTRIES = 2_000;
 const MAX_CLAUSE_ENTRIES = 3_000;
 const MAX_PROJECT_IDS = 10;
 
-function readStoredEnabled(): boolean {
+export interface KnowledgeAutocompleteBucket {
+  readonly cards: readonly KnowledgeAutocompleteCardData[];
+  readonly revision: number;
+  readonly updatedAt: string;
+  readonly modelAvailable: boolean;
+  readonly lastFetchedAt: number;
+}
+
+export function makeKnowledgeScopeKey(environmentId: string, projectCwd?: string | null): string {
+  return `${environmentId}\u0000${projectCwd?.trim() ?? ""}`;
+}
+
+function readStoredBoolean(storageKey: string): boolean {
   try {
-    const raw = window.localStorage.getItem(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY);
+    const raw = window.localStorage.getItem(storageKey);
     if (raw === null) return true;
     return raw !== "false" && raw !== "0";
   } catch {
@@ -25,12 +47,9 @@ function readStoredEnabled(): boolean {
   }
 }
 
-function writeStoredEnabled(enabled: boolean): void {
+function writeStoredBoolean(storageKey: string, enabled: boolean): void {
   try {
-    window.localStorage.setItem(
-      PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY,
-      enabled ? "true" : "false",
-    );
+    window.localStorage.setItem(storageKey, enabled ? "true" : "false");
   } catch {
     // Ignore storage failures in restricted environments.
   }
@@ -135,36 +154,77 @@ function boundEntries(
 }
 
 const inflightByEnv = new Map<string, Promise<void>>();
+const inflightKnowledgeByScope = new Map<string, Promise<void>>();
+
+function trimKnowledgeScopes(
+  scopes: Readonly<Record<string, KnowledgeAutocompleteBucket>>,
+): Readonly<Record<string, KnowledgeAutocompleteBucket>> {
+  const entries = Object.entries(scopes);
+  if (entries.length <= MAX_KNOWLEDGE_SCOPES) return scopes;
+  entries.sort((left, right) => right[1].lastFetchedAt - left[1].lastFetchedAt);
+  return Object.fromEntries(entries.slice(0, MAX_KNOWLEDGE_SCOPES));
+}
 
 interface PromptAutocompleteState {
   readonly enabled: boolean;
+  readonly knowledgeEnabled: boolean;
+  readonly rewriteEnabled: boolean;
   readonly entries: readonly PromptHistoryEntryData[];
   readonly localRecorded: readonly PromptHistoryEntryData[];
   readonly loadedEnvironmentId: string | null;
   readonly lastFetchedAt: number | null;
   readonly revision: number;
   readonly status: "idle" | "loading" | "ready" | "error";
+  readonly knowledgeByScope: Readonly<Record<string, KnowledgeAutocompleteBucket>>;
+  readonly rewriteCache: Readonly<
+    Record<string, readonly PromptAutocompleteRewriteSuggestionData[]>
+  >;
 
   setEnabled: (enabled: boolean) => void;
+  setKnowledgeEnabled: (enabled: boolean) => void;
+  setRewriteEnabled: (enabled: boolean) => void;
   ensureLoaded: (
     environmentId: string,
     options?: { readonly force?: boolean; readonly nowMs?: number },
   ) => Promise<void>;
+  ensureKnowledgeLoaded: (
+    environmentId: string,
+    projectCwd?: string | null,
+    options?: { readonly force?: boolean; readonly nowMs?: number },
+  ) => Promise<void>;
+  cacheRewriteSuggestions: (
+    key: string,
+    suggestions: readonly PromptAutocompleteRewriteSuggestionData[],
+  ) => void;
   recordSentPrompt: (text: string, projectId?: string | null, nowIso?: string) => void;
 }
 
 export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, get) => ({
-  enabled: readStoredEnabled(),
+  enabled: readStoredBoolean(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY),
+  knowledgeEnabled: readStoredBoolean(PROMPT_AUTOCOMPLETE_KNOWLEDGE_ENABLED_STORAGE_KEY),
+  rewriteEnabled: readStoredBoolean(PROMPT_AUTOCOMPLETE_REWRITE_ENABLED_STORAGE_KEY),
   entries: [],
   localRecorded: [],
   loadedEnvironmentId: null,
   lastFetchedAt: null,
   revision: 0,
   status: "idle",
+  knowledgeByScope: {},
+  rewriteCache: {},
 
   setEnabled: (enabled) => {
-    writeStoredEnabled(enabled);
+    writeStoredBoolean(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY, enabled);
     set({ enabled });
+  },
+
+  setKnowledgeEnabled: (knowledgeEnabled) => {
+    writeStoredBoolean(PROMPT_AUTOCOMPLETE_KNOWLEDGE_ENABLED_STORAGE_KEY, knowledgeEnabled);
+    set({ knowledgeEnabled });
+  },
+
+  setRewriteEnabled: (rewriteEnabled) => {
+    writeStoredBoolean(PROMPT_AUTOCOMPLETE_REWRITE_ENABLED_STORAGE_KEY, rewriteEnabled);
+    set({ rewriteEnabled });
   },
 
   ensureLoaded: async (environmentId, options = {}) => {
@@ -225,6 +285,66 @@ export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, 
 
     inflightByEnv.set(environmentId, request);
     return request;
+  },
+
+  ensureKnowledgeLoaded: async (environmentId, projectCwd = null, options = {}) => {
+    if (!environmentId) return;
+    const state = get();
+    if (!state.enabled || !state.knowledgeEnabled) return;
+
+    const scopeKey = makeKnowledgeScopeKey(environmentId, projectCwd);
+    const nowMs = options.nowMs ?? Date.now();
+    const existing = state.knowledgeByScope[scopeKey];
+    if (!options.force && existing && nowMs - existing.lastFetchedAt < KNOWLEDGE_STALE_AFTER_MS) {
+      return;
+    }
+
+    const inflight = inflightKnowledgeByScope.get(scopeKey);
+    if (inflight) {
+      return inflight;
+    }
+
+    const request = fetchPromptAutocompleteKnowledge(environmentId, projectCwd)
+      .then((index) => {
+        set((current) => ({
+          knowledgeByScope: trimKnowledgeScopes({
+            ...current.knowledgeByScope,
+            [scopeKey]: {
+              cards: index.cards,
+              revision: index.revision,
+              updatedAt: index.updatedAt,
+              modelAvailable: index.modelAvailable,
+              lastFetchedAt: Date.now(),
+            },
+          }),
+        }));
+      })
+      .catch(() => {
+        // Silent degradation: keep existing cached cards if any.
+      })
+      .finally(() => {
+        inflightKnowledgeByScope.delete(scopeKey);
+      });
+
+    inflightKnowledgeByScope.set(scopeKey, request);
+    return request;
+  },
+
+  cacheRewriteSuggestions: (key, suggestions) => {
+    if (!key) return;
+    set((state) => {
+      const next: Record<string, readonly PromptAutocompleteRewriteSuggestionData[]> = {};
+      const entries = Object.entries(state.rewriteCache).filter(([entryKey]) => entryKey !== key);
+      const kept =
+        entries.length >= MAX_REWRITE_LRU_ENTRIES
+          ? entries.slice(entries.length - MAX_REWRITE_LRU_ENTRIES + 1)
+          : entries;
+      for (const [entryKey, entryValue] of kept) {
+        next[entryKey] = entryValue;
+      }
+      next[key] = suggestions;
+      return { rewriteCache: next };
+    });
   },
 
   recordSentPrompt: (text, projectId = null, nowIso) => {

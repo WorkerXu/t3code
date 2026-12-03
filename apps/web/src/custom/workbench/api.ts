@@ -1363,3 +1363,78 @@ export async function fetchPromptHistoryIndex(
   );
   return response.data;
 }
+
+export type KnowledgeCardSourceKind = "learn-doc" | "skill" | "hindsight-page";
+
+export interface KnowledgeAutocompleteCardData {
+  readonly id: string;
+  readonly docKey: string;
+  readonly sourceKind: KnowledgeCardSourceKind;
+  readonly sourceLabel: string;
+  readonly sourceRef: string;
+  readonly bankId: string | null;
+  readonly triggers: readonly string[];
+  readonly checklist: readonly string[];
+  readonly templatePrompt: string;
+  readonly updatedAt: string;
+}
+
+export interface KnowledgeAutocompleteIndexData {
+  readonly cards: readonly KnowledgeAutocompleteCardData[];
+  readonly revision: number;
+  readonly updatedAt: string;
+  readonly modelAvailable: boolean;
+}
+
+export interface PromptAutocompleteRewriteSuggestionData {
+  readonly text: string;
+  readonly cardId: string;
+}
+
+export interface PromptAutocompleteRewriteData {
+  readonly suggestions: readonly PromptAutocompleteRewriteSuggestionData[];
+}
+
+export async function fetchPromptAutocompleteKnowledge(
+  environmentId: string,
+  projectCwd?: string | null,
+  signal?: AbortSignal,
+): Promise<KnowledgeAutocompleteIndexData> {
+  const params = new URLSearchParams({ environmentId });
+  if (projectCwd && projectCwd.trim().length > 0) {
+    params.set("projectCwd", projectCwd.trim());
+  }
+  const response = await requestJson<{
+    readonly ok: true;
+    readonly data: KnowledgeAutocompleteIndexData;
+  }>(`/prompt-autocomplete/knowledge?${params.toString()}`, {
+    method: "GET",
+    ...(signal ? { signal } : {}),
+  });
+  return response.data;
+}
+
+export async function requestPromptAutocompleteRewrite(
+  environmentId: string,
+  input: {
+    readonly prompt: string;
+    readonly matchedCardIds: readonly string[];
+    readonly projectCwd?: string | null;
+  },
+  signal?: AbortSignal,
+): Promise<PromptAutocompleteRewriteData> {
+  const response = await requestJson<{
+    readonly ok: true;
+    readonly data: PromptAutocompleteRewriteData;
+  }>("/prompt-autocomplete/rewrite", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      prompt: input.prompt,
+      matchedCardIds: [...input.matchedCardIds],
+      ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  return response.data;
+}

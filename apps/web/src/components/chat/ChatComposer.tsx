@@ -2816,6 +2816,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const promptAutocomplete = usePromptAutocomplete({
     environmentId,
     currentProjectId: activeProjectId,
+    currentProjectCwd: gitCwd ?? null,
     isLocalWorkbenchEnv,
     environmentUnavailable: environmentUnavailable !== null,
     prompt,
@@ -4281,6 +4282,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     listId={promptAutocompleteListId}
                     candidates={promptAutocomplete.candidates}
                     activeIndex={promptAutocomplete.activeIndex}
+                    isRewriting={promptAutocomplete.isRewriting}
                     onHighlight={promptAutocomplete.highlightIndex}
                     onAccept={promptAutocomplete.acceptCandidate}
                   />

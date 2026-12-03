@@ -7,6 +7,7 @@ import { isRecord } from "../util.ts";
 import type {
   HindsightBankConfigResponse,
   HindsightBankInfo,
+  HindsightMentalModelItem,
   HindsightRecallItem,
   HindsightRecallRequest,
   HindsightReflectBasedOnDirective,
@@ -285,6 +286,53 @@ export class HindsightClient {
       apiHeaders: raw.apiHeaders ?? {},
       raw,
     };
+  }
+
+  /**
+   * Resolves the Hindsight bank ID configured for a given working directory,
+   * using `mapPathToBank`, fixed `bankId`, or `bankIdTemplate` from
+   * `coding-agent.json`. Returns null when `projectCwd` is empty or Hindsight
+   * is not configured.
+   */
+  resolveBankForCwd(projectCwd: string | null | undefined): string | null {
+    const trimmed = projectCwd?.trim();
+    if (!trimmed) return null;
+    const { raw } = this.#resolveConnection();
+    const resolveWorktrees = raw.resolveWorktrees ?? true;
+    const expandedCwd = expandHomeDir(trimmed, this.#homeDir);
+    const gitRoot = resolveWorktrees ? resolveGitProjectRoot(expandedCwd) : null;
+    const lookupDirs = [path.normalize(expandedCwd)];
+    if (gitRoot && path.normalize(gitRoot) !== lookupDirs[0]) {
+      lookupDirs.push(path.normalize(gitRoot));
+    }
+
+    const mapped = lookupMappedBank(raw.mapPathToBank, lookupDirs, this.#homeDir);
+    if (mapped) return mapped;
+
+    const dynamic = raw.dynamicBankId ?? !raw.bankId;
+    if (!dynamic) {
+      return raw.bankId ?? "coding";
+    }
+
+    const hasExplicitConfig =
+      this.#overrideApiUrl !== null ||
+      raw.apiUrl !== undefined ||
+      raw.bankId !== undefined ||
+      raw.dynamicBankId !== undefined ||
+      raw.bankIdTemplate !== undefined ||
+      Object.keys(raw.mapPathToBank ?? {}).length > 0;
+    if (!hasExplicitConfig) {
+      return null;
+    }
+
+    const template = raw.bankIdTemplate ?? DEFAULT_BANK_TEMPLATE;
+    const gitProject = gitRoot ? path.basename(gitRoot) : path.basename(expandedCwd) || "unknown";
+    const candidate = template
+      .replace(/\{gitProject\}/gu, gitProject)
+      .replace(/\{project\}/gu, path.basename(expandedCwd) || "unknown")
+      .replace(/\{harness\}/gu, "coding")
+      .trim();
+    return candidate.length > 0 ? candidate : null;
   }
 
   /**
@@ -736,6 +784,49 @@ export class HindsightClient {
       text: raw.text,
       context: readOptionalString(raw.context),
     };
+  }
+
+  async listMentalModels(
+    bankId: string,
+    signal?: AbortSignal,
+  ): Promise<readonly HindsightMentalModelItem[]> {
+    const trimmedBankId = bankId.trim();
+    if (!trimmedBankId) return [];
+    const raw = await this.#requestJson<unknown>(
+      "GET",
+      `/v1/default/banks/${encodeURIComponent(trimmedBankId)}/mental-models`,
+      { signal, allow404: true, timeoutMs: 8_000 },
+    );
+    if (raw === null) return [];
+    const entries = Array.isArray(raw)
+      ? raw
+      : isRecord(raw) && Array.isArray(raw.items)
+        ? raw.items
+        : isRecord(raw) && Array.isArray(raw.mental_models)
+          ? raw.mental_models
+          : [];
+    const items: HindsightMentalModelItem[] = [];
+    for (const entry of entries) {
+      if (!isRecord(entry)) continue;
+      const id = readOptionalString(entry.id);
+      const content =
+        typeof entry.content === "string"
+          ? entry.content.trim()
+          : typeof entry.text === "string"
+            ? entry.text.trim()
+            : "";
+      if (!id || content.length === 0) continue;
+      items.push({
+        id,
+        name: readOptionalString(entry.name) ?? id,
+        content,
+        lastRefreshedAt:
+          readOptionalString(entry.last_refreshed_at) ??
+          readOptionalString(entry.lastRefreshedAt) ??
+          readOptionalString(entry.updated_at),
+      });
+    }
+    return items;
   }
 
   async getMentalModel(

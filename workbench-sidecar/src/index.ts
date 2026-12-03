@@ -18,6 +18,7 @@ import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
 import { HindsightClient } from "./memory/hindsightClient.ts";
 import { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { MemoryService } from "./memory/service.ts";
+import { KnowledgeAutocompleteService } from "./prompt-autocomplete/service.ts";
 import { PromptHistoryService } from "./prompt-history/service.ts";
 import { GitHubRepositoryFetcher } from "./repos/github.ts";
 import { GitLabRepositoryProvider } from "./repos/gitlab.ts";
@@ -251,6 +252,13 @@ const fsPickerService = new FsPickerService({
 const promptHistoryService = new PromptHistoryService({
   databasePath: config.t3DatabasePath,
 });
+const knowledgeAutocompleteService = new KnowledgeAutocompleteService({
+  workbenchDataDir: config.workbenchDataDir,
+  magpieLibraryDir: config.magpieLibraryDir,
+  hindsightClient,
+  modelService,
+  logger,
+});
 
 const server = createServer({
   config,
@@ -283,6 +291,7 @@ const server = createServer({
   worktreeAddBranch: worktreeAddBranchService,
   fsPicker: fsPickerService,
   promptHistory: promptHistoryService,
+  knowledgeAutocomplete: knowledgeAutocompleteService,
 });
 
 server.listen(config.port, config.host, () => {
@@ -292,6 +301,7 @@ server.listen(config.port, config.host, () => {
   void dingtalkService.warmUp();
   void dingtalkDispatcher.recover();
   jarvisService.warmUpProjects();
+  void knowledgeAutocompleteService.warmUp();
 });
 
 const shutdown = (signal: NodeJS.Signals) => {
@@ -303,6 +313,7 @@ const shutdown = (signal: NodeJS.Signals) => {
   dingtalkMentions.dispose();
   dingtalkDispatcher.dispose();
   promptHistoryService.close();
+  knowledgeAutocompleteService.dispose();
   server.close(async () => {
     await Promise.all([
       dingtalkService.dispose(),
