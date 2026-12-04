@@ -6,16 +6,25 @@ import { decodeMentionItem, encodeMentionItem, type MentionInput } from "../shar
 import { isRecord } from "../util.ts";
 import type { HindsightClient } from "./hindsightClient.ts";
 import { buildHindsightMemoryInjection } from "./memoryPrompt.ts";
+import { isReservedCustomPageName } from "./projectMemory.ts";
 import {
   HINDSIGHT_BUDGETS,
   HINDSIGHT_FACT_TYPES,
+  HINDSIGHT_TAGS_MATCHES,
+  type HindsightAggregatedTagItem,
   type HindsightBankConfigResponse,
+  type HindsightBankOptionsResponse,
   type HindsightBanksResponse,
   type HindsightBudget,
   type HindsightFactType,
+  type HindsightPageNode,
   type HindsightReflectRequest,
   type HindsightReflectResponse,
   type HindsightSelectedItemRef,
+  type HindsightTagsMatch,
+  type MemoryPageDetailResponse,
+  type MemoryPageSearchItem,
+  type MemoryPagesResponse,
 } from "./types.ts";
 
 const CACHE_TTL_MS = 4 * 60 * 60_000;
@@ -101,6 +110,81 @@ export function isValidBudget(value: unknown): value is HindsightBudget {
   return typeof value === "string" && (HINDSIGHT_BUDGETS as readonly string[]).includes(value);
 }
 
+export function isValidTagsMatch(value: unknown): value is HindsightTagsMatch {
+  return typeof value === "string" && (HINDSIGHT_TAGS_MATCHES as readonly string[]).includes(value);
+}
+
+const INITIATIVES_FOLDER_NAME_LOWER = "initiatives";
+const REFLECT_MIN_TOKENS = 256;
+const REFLECT_MAX_TOKENS = 32_768;
+
+interface IndexedTreePageMeta {
+  readonly pageId: string;
+  readonly mentalModelId: string | null;
+  readonly name: string;
+  readonly folderPath: string;
+  readonly isCustom: boolean;
+  readonly updatedAt: string | null;
+}
+
+function indexAllTreePages(
+  nodes: readonly HindsightPageNode[],
+  depth = 0,
+  parentFolderPath = "",
+  insideInitiatives = false,
+  outList: IndexedTreePageMeta[] = [],
+  outById = new Map<string, IndexedTreePageMeta>(),
+): {
+  readonly list: readonly IndexedTreePageMeta[];
+  readonly byId: ReadonlyMap<string, IndexedTreePageMeta>;
+} {
+  for (const node of nodes) {
+    if (node.kind === "folder") {
+      const nextFolderPath = parentFolderPath ? `${parentFolderPath}/${node.name}` : node.name;
+      const nextInitiatives =
+        insideInitiatives || node.name.trim().toLowerCase() === INITIATIVES_FOLDER_NAME_LOWER;
+      indexAllTreePages(
+        node.children,
+        depth + 1,
+        nextFolderPath,
+        nextInitiatives,
+        outList,
+        outById,
+      );
+      continue;
+    }
+    const lowerName = node.name.trim().toLowerCase();
+    const isCustom =
+      !insideInitiatives &&
+      !(depth === 0 && isReservedCustomPageName(node.name)) &&
+      lowerName !== INITIATIVES_FOLDER_NAME_LOWER;
+    const meta: IndexedTreePageMeta = {
+      pageId: node.id,
+      mentalModelId: node.mentalModelId,
+      name: node.name,
+      folderPath: parentFolderPath,
+      isCustom,
+      updatedAt: node.timestamp,
+    };
+    outList.push(meta);
+    outById.set(node.id, meta);
+  }
+  return { list: outList, byId: outById };
+}
+
+function normalizeStringList(values: readonly string[] | undefined): string[] | undefined {
+  if (values === undefined) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 export interface MemoryServiceOptions {
   readonly hindsight: HindsightClient;
   readonly logger: Logger;
@@ -151,6 +235,168 @@ export class MemoryService {
     return this.#hindsight.getBankConfig(trimmed, signal);
   }
 
+  async getBankOptions(
+    bankId: string,
+    signal?: AbortSignal,
+  ): Promise<HindsightBankOptionsResponse> {
+    const trimmed = bankId.trim();
+    if (!trimmed) {
+      throw new SidecarError("invalid_request", '"bankId" is required.', 400);
+    }
+    const [memoryTags, mentalModelTags, mentalModels] = await Promise.all([
+      this.#hindsight.listTags(trimmed, { source: "memories", limit: 500 }, signal),
+      this.#hindsight.listTags(trimmed, { source: "mental_models", limit: 500 }, signal),
+      this.#hindsight.listMentalModels(trimmed, signal),
+    ]);
+
+    const tagMap = new Map<string, { memoryCount: number; mentalModelCount: number }>();
+    for (const item of memoryTags) {
+      const existing = tagMap.get(item.tag) ?? { memoryCount: 0, mentalModelCount: 0 };
+      existing.memoryCount += item.count;
+      tagMap.set(item.tag, existing);
+    }
+    for (const item of mentalModelTags) {
+      const existing = tagMap.get(item.tag) ?? { memoryCount: 0, mentalModelCount: 0 };
+      existing.mentalModelCount += item.count;
+      tagMap.set(item.tag, existing);
+    }
+
+    const tags: HindsightAggregatedTagItem[] = [...tagMap.entries()]
+      .map(([tag, counts]) => ({
+        tag,
+        memoryCount: counts.memoryCount,
+        mentalModelCount: counts.mentalModelCount,
+        count: counts.memoryCount + counts.mentalModelCount,
+      }))
+      .toSorted((left, right) => right.count - left.count || left.tag.localeCompare(right.tag));
+
+    return {
+      bankId: trimmed,
+      tags,
+      mentalModels,
+    };
+  }
+
+  async searchOrListPages(input: {
+    readonly bankId?: string | null;
+    readonly projectCwd?: string | null;
+    readonly q?: string | null;
+    readonly customOnly?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<MemoryPagesResponse> {
+    const explicitBankId = input.bankId?.trim() || null;
+    const projectCwd = input.projectCwd?.trim() || null;
+    if (!explicitBankId && !projectCwd) {
+      throw new SidecarError("invalid_request", '"bankId" or "projectCwd" is required.', 400);
+    }
+    const bankId = explicitBankId ?? this.#hindsight.resolveBankForCwd(projectCwd);
+    const query = input.q?.trim() ?? "";
+    if (!bankId) {
+      return {
+        bankId: null,
+        query,
+        mode: query.length > 0 ? "search" : "list",
+        items: [],
+      };
+    }
+
+    if (query.length === 0) {
+      const roots = await this.#hindsight.getPageTree(bankId, input.signal);
+      const indexed = indexAllTreePages(roots);
+      const items: MemoryPageSearchItem[] = indexed.list
+        .filter((meta) => meta.isCustom)
+        .map((meta) => ({
+          pageId: meta.pageId,
+          mentalModelId: meta.mentalModelId,
+          name: meta.name,
+          folderPath: meta.folderPath,
+          isCustom: true,
+          score: null,
+          snippet: "",
+          updatedAt: meta.updatedAt,
+        }));
+      return {
+        bankId,
+        query: "",
+        mode: "list",
+        items,
+      };
+    }
+
+    const [hits, roots] = await Promise.all([
+      this.#hindsight.searchPages(bankId, query, 20, input.signal),
+      this.#hindsight.getPageTree(bankId, input.signal),
+    ]);
+    const indexed = indexAllTreePages(roots);
+    const items: MemoryPageSearchItem[] = [];
+    for (const hit of hits) {
+      const meta = indexed.byId.get(hit.id);
+      const isCustom = meta ? meta.isCustom : !isReservedCustomPageName(hit.name);
+      if (input.customOnly === true && !isCustom) continue;
+      items.push({
+        pageId: hit.id,
+        mentalModelId: meta?.mentalModelId ?? hit.mentalModelId,
+        name: meta?.name ?? hit.name,
+        folderPath: meta?.folderPath ?? "",
+        isCustom,
+        score: hit.score,
+        snippet: hit.snippet,
+        updatedAt: hit.updatedAt ?? meta?.updatedAt ?? null,
+      });
+    }
+
+    return {
+      bankId,
+      query,
+      mode: "search",
+      items,
+    };
+  }
+
+  async getMemoryPage(input: {
+    readonly bankId: string;
+    readonly pageId: string;
+    readonly signal?: AbortSignal;
+  }): Promise<MemoryPageDetailResponse> {
+    const bankId = input.bankId.trim();
+    const pageId = input.pageId.trim();
+    if (!bankId) {
+      throw new SidecarError("invalid_request", '"bankId" is required.', 400);
+    }
+    if (!pageId) {
+      throw new SidecarError("invalid_request", '"pageId" is required.', 400);
+    }
+    const page = await this.#hindsight.getPage(bankId, pageId, input.signal);
+    if (page) {
+      return {
+        bankId,
+        pageId: page.id,
+        name: page.name,
+        body: page.body,
+        markdown: page.markdown,
+        description: page.description,
+        tags: page.tags,
+        updatedAt: page.timestamp,
+      };
+    }
+    if (pageId.startsWith("mm-")) {
+      const mm = await this.#hindsight.getMentalModel(bankId, pageId, input.signal);
+      if (mm) {
+        return {
+          bankId,
+          pageId: mm.id,
+          name: mm.name,
+          body: mm.content,
+          markdown: mm.content,
+          description: mm.sourceQuery,
+          tags: mm.tags,
+          updatedAt: mm.lastRefreshedAt,
+        };
+      }
+    }
+    throw new SidecarError("hindsight_not_found", "知识页不存在。", 404);
+  }
+
   async reflect(
     input: HindsightReflectRequest,
     signal?: AbortSignal,
@@ -166,6 +412,31 @@ export class MemoryService {
     if (input.factTypes !== undefined && input.factTypes.length === 0) {
       throw new SidecarError("invalid_request", "请至少选择一种事实类型。", 400);
     }
+    if (
+      input.maxTokens !== undefined &&
+      (!Number.isInteger(input.maxTokens) ||
+        input.maxTokens < REFLECT_MIN_TOKENS ||
+        input.maxTokens > REFLECT_MAX_TOKENS)
+    ) {
+      throw new SidecarError(
+        "invalid_request",
+        `maxTokens 必须是 ${String(REFLECT_MIN_TOKENS)} 到 ${String(REFLECT_MAX_TOKENS)} 之间的整数。`,
+        400,
+      );
+    }
+    if (input.tagsMatch !== undefined && !isValidTagsMatch(input.tagsMatch)) {
+      throw new SidecarError("invalid_request", 'Invalid "tagsMatch".', 400);
+    }
+    if (
+      input.responseSchema !== undefined &&
+      input.responseSchema !== null &&
+      !isRecord(input.responseSchema)
+    ) {
+      throw new SidecarError("invalid_request", '"responseSchema" must be a JSON object.', 400);
+    }
+
+    const tags = normalizeStringList(input.tags);
+    const excludeMentalModelIds = normalizeStringList(input.excludeMentalModelIds);
 
     const res = await this.#hindsight.reflect(
       {
@@ -173,6 +444,20 @@ export class MemoryService {
         query,
         ...(input.budget !== undefined ? { budget: input.budget } : {}),
         ...(input.factTypes !== undefined ? { factTypes: input.factTypes } : {}),
+        ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+        ...(input.includeFacts !== undefined ? { includeFacts: input.includeFacts } : {}),
+        ...(input.includeToolCalls !== undefined
+          ? { includeToolCalls: input.includeToolCalls }
+          : {}),
+        ...(tags && tags.length > 0 ? { tags } : {}),
+        ...(input.tagsMatch !== undefined ? { tagsMatch: input.tagsMatch } : {}),
+        ...(input.excludeMentalModels !== undefined
+          ? { excludeMentalModels: input.excludeMentalModels }
+          : {}),
+        ...(excludeMentalModelIds && excludeMentalModelIds.length > 0
+          ? { excludeMentalModelIds }
+          : {}),
+        ...(input.responseSchema ? { responseSchema: input.responseSchema } : {}),
       },
       signal,
     );
@@ -211,6 +496,7 @@ export class MemoryService {
       basedOn: res.basedOn,
       usage: res.usage,
       trace: res.trace,
+      structuredOutput: res.structuredOutput,
     };
   }
 

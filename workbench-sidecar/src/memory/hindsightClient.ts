@@ -4,26 +4,36 @@ import path from "node:path";
 
 import { SidecarError } from "../errors.ts";
 import { isRecord } from "../util.ts";
-import type {
-  HindsightBankConfigResponse,
-  HindsightBankInfo,
-  HindsightCreateFolderPayload,
-  HindsightCreatePagePayload,
-  HindsightCreatePageResult,
-  HindsightDryRunRefreshResult,
-  HindsightMentalModelDetail,
-  HindsightPageDetailRaw,
-  HindsightPageNode,
-  HindsightPageSearchHit,
-  HindsightPageTrigger,
-  HindsightReflectDirectiveItem,
-  HindsightReflectMemoryItem,
-  HindsightReflectMentalModelItem,
-  HindsightReflectRequest,
-  HindsightReflectTraceSummary,
-  HindsightRefreshMentalModelResult,
-  HindsightTokenUsage,
-  HindsightUpdatePageNodePayload,
+import {
+  HINDSIGHT_BUDGETS,
+  HINDSIGHT_FACT_TYPES,
+  HINDSIGHT_PAGE_TRIGGER_MODES,
+  HINDSIGHT_TAGS_MATCHES,
+  type HindsightBankConfigResponse,
+  type HindsightBankInfo,
+  type HindsightBudget,
+  type HindsightCreateFolderPayload,
+  type HindsightCreatePagePayload,
+  type HindsightCreatePageResult,
+  type HindsightDryRunRefreshResult,
+  type HindsightFactType,
+  type HindsightMentalModelDetail,
+  type HindsightMentalModelSummary,
+  type HindsightPageDetailRaw,
+  type HindsightPageNode,
+  type HindsightPageSearchHit,
+  type HindsightPageTrigger,
+  type HindsightPageTriggerMode,
+  type HindsightReflectDirectiveItem,
+  type HindsightReflectMemoryItem,
+  type HindsightReflectMentalModelItem,
+  type HindsightReflectRequest,
+  type HindsightReflectTraceSummary,
+  type HindsightRefreshMentalModelResult,
+  type HindsightTagItem,
+  type HindsightTagsMatch,
+  type HindsightTokenUsage,
+  type HindsightUpdatePageNodePayload,
 } from "./types.ts";
 
 const DEFAULT_API_URL = "http://127.0.0.1:8888";
@@ -64,16 +74,59 @@ function readNumber(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
+function readOptionalInt(value: unknown, min = 0): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const rounded = Math.round(value);
+  return rounded >= min ? rounded : null;
+}
+
+function isFactType(value: unknown): value is HindsightFactType {
+  return typeof value === "string" && (HINDSIGHT_FACT_TYPES as readonly string[]).includes(value);
+}
+
+function isBudget(value: unknown): value is HindsightBudget {
+  return typeof value === "string" && (HINDSIGHT_BUDGETS as readonly string[]).includes(value);
+}
+
+function isTagsMatch(value: unknown): value is HindsightTagsMatch {
+  return typeof value === "string" && (HINDSIGHT_TAGS_MATCHES as readonly string[]).includes(value);
+}
+
+function isTriggerMode(value: unknown): value is HindsightPageTriggerMode {
+  return (
+    typeof value === "string" && (HINDSIGHT_PAGE_TRIGGER_MODES as readonly string[]).includes(value)
+  );
+}
+
 function parsePageTrigger(raw: unknown): HindsightPageTrigger | null {
   if (!isRecord(raw)) return null;
   return {
-    mode: readOptionalString(raw.mode),
+    mode: isTriggerMode(raw.mode) ? raw.mode : null,
     refreshAfterConsolidation:
       typeof raw.refresh_after_consolidation === "boolean" ? raw.refresh_after_consolidation : null,
     refreshCron: readOptionalString(raw.refresh_cron),
     fullRefreshCron: readOptionalString(raw.full_refresh_cron),
-    factTypes: Array.isArray(raw.fact_types) ? readStringArray(raw.fact_types) : null,
-    tagsMatch: readOptionalString(raw.tags_match),
+    minRefreshIntervalSeconds: readOptionalInt(raw.min_refresh_interval_seconds, 0),
+    factTypes: Array.isArray(raw.fact_types) ? raw.fact_types.filter(isFactType) : null,
+    excludeMentalModels:
+      typeof raw.exclude_mental_models === "boolean" ? raw.exclude_mental_models : null,
+    excludeMentalModelIds: Array.isArray(raw.exclude_mental_model_ids)
+      ? readStringArray(raw.exclude_mental_model_ids)
+      : null,
+    tagsMatch: isTagsMatch(raw.tags_match) ? raw.tags_match : null,
+    includeChunks: typeof raw.include_chunks === "boolean" ? raw.include_chunks : null,
+    recallMaxTokens: readOptionalInt(raw.recall_max_tokens, 1),
+    recallChunksMaxTokens: readOptionalInt(raw.recall_chunks_max_tokens, 1),
+    reflectSearchObservationsMaxTokens: readOptionalInt(
+      raw.reflect_search_observations_max_tokens,
+      1,
+    ),
+    reflectSearchObservationsIncludeEntities:
+      typeof raw.reflect_search_observations_include_entities === "boolean"
+        ? raw.reflect_search_observations_include_entities
+        : null,
+    budget: isBudget(raw.budget) ? raw.budget : null,
+    keepTrace: typeof raw.keep_trace === "boolean" ? raw.keep_trace : null,
   };
 }
 
@@ -548,6 +601,83 @@ export class HindsightClient {
     };
   }
 
+  async listTags(
+    bankId: string,
+    options: {
+      readonly source?: "memories" | "mental_models";
+      readonly q?: string;
+      readonly limit?: number;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<readonly HindsightTagItem[]> {
+    const params = new URLSearchParams();
+    if (options.source) params.set("source", options.source);
+    if (options.q?.trim()) params.set("q", options.q.trim());
+    if (typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0) {
+      params.set("limit", String(Math.min(1000, Math.round(options.limit))));
+    }
+    const qs = params.toString();
+    const raw = await this.#requestJson<unknown>(
+      "GET",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/tags${qs ? `?${qs}` : ""}`,
+      { signal, allow404: true },
+    );
+    const rawList = Array.isArray(raw)
+      ? raw
+      : isRecord(raw) && Array.isArray(raw.items)
+        ? raw.items
+        : isRecord(raw) && Array.isArray(raw.tags)
+          ? raw.tags
+          : [];
+    const items: HindsightTagItem[] = [];
+    for (const entry of rawList) {
+      if (!isRecord(entry)) continue;
+      const tag = readOptionalString(entry.tag);
+      if (!tag) continue;
+      items.push({
+        tag,
+        count: Math.max(0, Math.round(readNumber(entry.count, 0))),
+      });
+    }
+    return items;
+  }
+
+  async listMentalModels(
+    bankId: string,
+    signal?: AbortSignal,
+  ): Promise<readonly HindsightMentalModelSummary[]> {
+    const raw = await this.#requestJson<unknown>(
+      "GET",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/mental-models`,
+      { signal, allow404: true },
+    );
+    const rawList = Array.isArray(raw)
+      ? raw
+      : isRecord(raw) && Array.isArray(raw.items)
+        ? raw.items
+        : isRecord(raw) && Array.isArray(raw.mental_models)
+          ? raw.mental_models
+          : [];
+    const models: HindsightMentalModelSummary[] = [];
+    for (const entry of rawList) {
+      if (!isRecord(entry)) continue;
+      const id = readOptionalString(entry.id);
+      if (!id) continue;
+      models.push({
+        id,
+        name: readOptionalString(entry.name) ?? id,
+        isPage: entry.is_page === true,
+        tags: readStringArray(entry.tags),
+        maxTokens:
+          typeof entry.max_tokens === "number" && Number.isInteger(entry.max_tokens)
+            ? entry.max_tokens
+            : null,
+        lastRefreshedAt: readOptionalString(entry.last_refreshed_at),
+      });
+    }
+    return models;
+  }
+
   async reflect(
     input: HindsightReflectRequest,
     signal?: AbortSignal,
@@ -560,18 +690,22 @@ export class HindsightClient {
     };
     readonly usage: HindsightTokenUsage | null;
     readonly trace: HindsightReflectTraceSummary | null;
+    readonly structuredOutput: unknown | null;
   }> {
     const body: Record<string, unknown> = {
       query: input.query,
       budget: input.budget ?? "mid",
-      include:
-        input.includeToolCalls === false
-          ? { facts: {} }
-          : {
-              facts: {},
-              tool_calls: {},
-            },
     };
+    const include: Record<string, unknown> = {};
+    if (input.includeFacts !== false) {
+      include.facts = {};
+    }
+    if (input.includeToolCalls !== false) {
+      include.tool_calls = {};
+    }
+    if (Object.keys(include).length > 0) {
+      body.include = include;
+    }
     if (input.factTypes && input.factTypes.length > 0) {
       body.fact_types = [...input.factTypes];
     }
@@ -584,6 +718,12 @@ export class HindsightClient {
     }
     if (input.excludeMentalModels === true) {
       body.exclude_mental_models = true;
+    }
+    if (input.excludeMentalModelIds && input.excludeMentalModelIds.length > 0) {
+      body.exclude_mental_model_ids = [...input.excludeMentalModelIds];
+    }
+    if (input.responseSchema && isRecord(input.responseSchema)) {
+      body.response_schema = input.responseSchema;
     }
 
     const raw = await this.#requestJson<unknown>(
@@ -694,11 +834,14 @@ export class HindsightClient {
       };
     }
 
+    const structuredOutput = raw.structured_output !== undefined ? raw.structured_output : null;
+
     return {
       text: raw.text,
       basedOn: { memories, mentalModels, directives },
       usage,
       trace,
+      structuredOutput,
     };
   }
 
@@ -946,6 +1089,8 @@ export class HindsightClient {
       hits.push({
         id,
         name,
+        mentalModelId: readOptionalString(entry.mental_model_id),
+        sourceQuery: typeof entry.source_query === "string" ? entry.source_query : null,
         snippet: typeof entry.snippet === "string" ? entry.snippet : "",
         score: readNumber(entry.score, 0),
         updatedAt: readOptionalString(entry.updated_at),

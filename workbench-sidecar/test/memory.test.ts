@@ -508,4 +508,513 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("supports bank-options aggregation, extended reflect parameters + structuredOutput, and native memory/pages search & preview", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "t3-hindsight-v2-test-"));
+    const reflectBodies: Array<Record<string, unknown>> = [];
+    const tagRequests: string[] = [];
+
+    const fakeHindsight = http.createServer(async (req, res) => {
+      const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const pathname = parsedUrl.pathname;
+      const body = (await readBodyJson(req)) as Record<string, unknown> | null;
+      const bankPrefix = `/v1/default/banks/${encodeURIComponent("主工作区")}`;
+
+      if (req.method === "GET" && pathname === `${bankPrefix}/tags`) {
+        const source = parsedUrl.searchParams.get("source") ?? "";
+        tagRequests.push(`${source}:${parsedUrl.searchParams.get("limit") ?? ""}`);
+        if (source === "memories") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              items: [
+                { tag: "ops", count: 120 },
+                { tag: "beta", count: 5 },
+                { tag: "alpha", count: 5 },
+              ],
+            }),
+          );
+          return;
+        }
+        if (source === "mental_models") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              items: [
+                { tag: "ops", count: 3 },
+                { tag: "model-only", count: 10 },
+              ],
+            }),
+          );
+          return;
+        }
+      }
+
+      if (req.method === "GET" && pathname === `${bankPrefix}/mental-models`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                id: "mm-page-1",
+                name: "部署约定",
+                is_page: true,
+                tags: ["ops"],
+                max_tokens: 4096,
+                last_refreshed_at: "2026-12-04T10:00:00Z",
+              },
+              {
+                id: "mm-plain-2",
+                name: "纯心智模型",
+                is_page: false,
+                tags: [],
+                max_tokens: 2048,
+                last_refreshed_at: null,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && pathname === `${bankPrefix}/reflect`) {
+        reflectBodies.push(body ?? {});
+        const hasSchema = Boolean(body?.response_schema);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            text: "综合反思回答。",
+            based_on: { memories: [], mental_models: [], directives: [] },
+            ...(hasSchema ? { structured_output: { port: 3880, restartMainService: false } } : {}),
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === `${bankPrefix}/pages/tree`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            roots: [
+              {
+                id: "kp-builtin-1",
+                kind: "page",
+                name: "Component map",
+                parent_id: null,
+                mental_model_id: "mm-b1",
+                managed: false,
+                description: "built-in",
+                tags: [],
+                timestamp: "2026-12-04T09:00:00Z",
+                is_stale: false,
+                last_refresh_failed_at: null,
+                trigger: null,
+                children: [],
+              },
+              {
+                id: "kf-init",
+                kind: "folder",
+                name: "Initiatives",
+                parent_id: null,
+                mental_model_id: null,
+                managed: false,
+                description: null,
+                tags: [],
+                timestamp: "2026-12-04T09:00:00Z",
+                is_stale: false,
+                last_refresh_failed_at: null,
+                trigger: null,
+                children: [
+                  {
+                    id: "kp-init-1",
+                    kind: "page",
+                    name: "Hindsight 集成",
+                    parent_id: "kf-init",
+                    mental_model_id: "mm-i1",
+                    managed: false,
+                    description: "init",
+                    tags: [],
+                    timestamp: "2026-12-04T09:30:00Z",
+                    is_stale: false,
+                    last_refresh_failed_at: null,
+                    trigger: null,
+                    children: [],
+                  },
+                ],
+              },
+              {
+                id: "kf-docs",
+                kind: "folder",
+                name: "工程规范",
+                parent_id: null,
+                mental_model_id: null,
+                managed: false,
+                description: null,
+                tags: [],
+                timestamp: "2026-12-04T09:00:00Z",
+                is_stale: false,
+                last_refresh_failed_at: null,
+                trigger: null,
+                children: [
+                  {
+                    id: "kp-custom-nested",
+                    kind: "page",
+                    name: "部署手册",
+                    parent_id: "kf-docs",
+                    mental_model_id: "mm-c1",
+                    managed: false,
+                    description: "custom",
+                    tags: ["ops"],
+                    timestamp: "2026-12-04T10:15:00Z",
+                    is_stale: false,
+                    last_refresh_failed_at: null,
+                    trigger: null,
+                    children: [],
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === `${bankPrefix}/pages/search`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            results: [
+              {
+                id: "kp-builtin-1",
+                name: "Component map",
+                mental_model_id: "mm-b1",
+                source_query: "map",
+                snippet: "Built-in architecture overview",
+                score: 0.98,
+                updated_at: "2026-12-04T09:00:00Z",
+              },
+              {
+                id: "kp-custom-nested",
+                name: "部署手册",
+                mental_model_id: "mm-c1",
+                source_query: "deploy",
+                snippet: "Sidecar 运行在 3880 端口",
+                score: 0.92,
+                updated_at: "2026-12-04T10:15:00Z",
+              },
+              {
+                id: "kp-init-1",
+                name: "Hindsight 集成",
+                mental_model_id: "mm-i1",
+                source_query: "init",
+                snippet: "Initiative page snippet",
+                score: 0.85,
+                updated_at: "2026-12-04T09:30:00Z",
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === `${bankPrefix}/pages/kp-builtin-1`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "kp-builtin-1",
+            name: "Component map",
+            type: "page",
+            description: "Architecture map",
+            tags: ["arch"],
+            timestamp: "2026-12-04T09:00:00Z",
+            body: "# Component map\n\nFull built-in content.",
+            markdown: "---\ntitle: Component map\n---\n\n# Component map\n\nFull built-in content.",
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ detail: "not found" }));
+    });
+
+    const hindsightListener = await listen(fakeHindsight);
+    const configPath = path.join(tmpDir, "coding-agent.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        apiUrl: `http://127.0.0.1:${hindsightListener.port}`,
+        apiToken: "synthetic-test-token",
+        mapPathToBank: {
+          "/home/ubuntu/agent": "主工作区",
+        },
+      }),
+      "utf8",
+    );
+
+    const logger = new Logger(tmpDir);
+    const hindsightClient = new HindsightClient({ configPath, homeDir: tmpDir });
+    const memoryService = new MemoryService({ hindsight: hindsightClient, logger });
+    const sidecarConfig: SidecarConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      t3ServerOrigin: "http://127.0.0.1:5733",
+      t3StateDir: tmpDir,
+      t3DatabasePath: path.join(tmpDir, "statev2.sqlite"),
+      workbenchDataDir: tmpDir,
+      homeDir: tmpDir,
+      magpieBaseUrl: "http://127.0.0.1:3430",
+      magpieWebKey: null,
+      magpieConfigDir: tmpDir,
+      magpieLibraryDir: tmpDir,
+      allowedOrigins: [],
+      trustedProxyProto: false,
+      githubToken: null,
+      geminiTestOrigin: null,
+      hindsightConfigPath: configPath,
+      hindsightApiUrl: null,
+      hindsightApiToken: null,
+      fetchTimeoutMs: 5_000,
+    };
+
+    const server = createServer({
+      config: sidecarConfig,
+      skills: {} as never,
+      installer: {} as never,
+      auth: {
+        isAuthenticated: async () => true,
+        readSessionAccess: async () => ({ authenticated: true, permissions: null }),
+      } as never,
+      localEnvironment: { get: async () => "env-local" } as never,
+      threadLaunchRelations: {
+        listForThread: async () => ({ threadId: "", children: [], parent: null }),
+      } as never,
+      memory: memoryService,
+    });
+
+    const sidecar = await listen(server);
+    const base = `http://127.0.0.1:${sidecar.port}`;
+    const headers = {
+      cookie: "t3_session=ok",
+      origin: base,
+      "content-type": "application/json",
+    };
+
+    try {
+      // 1. GET /api/workbench/memory/bank-options merges & sorts tags and parses mentalModels
+      const optsRes = await fetch(
+        `${base}/api/workbench/memory/bank-options?environmentId=env-local&bankId=${encodeURIComponent("主工作区")}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(optsRes.status, 200);
+      const optsJson = (await optsRes.json()) as {
+        bankId: string;
+        tags: Array<{ tag: string; memoryCount: number; mentalModelCount: number; count: number }>;
+        mentalModels: Array<{
+          id: string;
+          name: string;
+          isPage: boolean;
+          maxTokens: number | null;
+        }>;
+      };
+      assert.equal(optsJson.bankId, "主工作区");
+      assert.deepEqual(tagRequests.toSorted(), ["memories:500", "mental_models:500"]);
+      assert.deepEqual(optsJson.tags, [
+        { tag: "ops", memoryCount: 120, mentalModelCount: 3, count: 123 },
+        { tag: "model-only", memoryCount: 0, mentalModelCount: 10, count: 10 },
+        { tag: "alpha", memoryCount: 5, mentalModelCount: 0, count: 5 },
+        { tag: "beta", memoryCount: 5, mentalModelCount: 0, count: 5 },
+      ]);
+      assert.deepEqual(optsJson.mentalModels, [
+        {
+          id: "mm-page-1",
+          name: "部署约定",
+          isPage: true,
+          tags: ["ops"],
+          maxTokens: 4096,
+          lastRefreshedAt: "2026-12-04T10:00:00Z",
+        },
+        {
+          id: "mm-plain-2",
+          name: "纯心智模型",
+          isPage: false,
+          tags: [],
+          maxTokens: 2048,
+          lastRefreshedAt: null,
+        },
+      ]);
+
+      // 2. POST /api/workbench/memory/reflect forwards extended options + returns structuredOutput
+      const reflectExtRes = await fetch(`${base}/api/workbench/memory/reflect`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          query: "提取端口",
+          budget: "low",
+          factTypes: ["world"],
+          maxTokens: 2048,
+          includeFacts: false,
+          includeToolCalls: false,
+          tags: ["ops", "ops"],
+          tagsMatch: "all_strict",
+          excludeMentalModels: false,
+          excludeMentalModelIds: ["mm-plain-2", "mm-plain-2"],
+          responseSchema: { type: "object", properties: { port: { type: "number" } } },
+        }),
+      });
+      assert.equal(reflectExtRes.status, 200);
+      const reflectExtJson = (await reflectExtRes.json()) as { structuredOutput: unknown };
+      assert.deepEqual(reflectExtJson.structuredOutput, { port: 3880, restartMainService: false });
+      assert.deepEqual(reflectBodies[0], {
+        query: "提取端口",
+        budget: "low",
+        fact_types: ["world"],
+        max_tokens: 2048,
+        tags: ["ops"],
+        tags_match: "all_strict",
+        exclude_mental_model_ids: ["mm-plain-2"],
+        response_schema: { type: "object", properties: { port: { type: "number" } } },
+      });
+
+      // Validation errors on reflect
+      const badTokensRes = await fetch(`${base}/api/workbench/memory/reflect`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          query: "test",
+          maxTokens: 64,
+        }),
+      });
+      assert.equal(badTokensRes.status, 400);
+
+      const badSchemaRes = await fetch(`${base}/api/workbench/memory/reflect`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          query: "test",
+          responseSchema: ["not-an-object"],
+        }),
+      });
+      assert.equal(badSchemaRes.status, 400);
+
+      // 3. GET /api/workbench/memory/pages (empty q -> custom list; non-empty q -> native hybrid search + customOnly)
+      const listRes = await fetch(
+        `${base}/api/workbench/memory/pages?environmentId=env-local&projectCwd=${encodeURIComponent("/home/ubuntu/agent")}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(listRes.status, 200);
+      const listJson = (await listRes.json()) as {
+        bankId: string;
+        mode: string;
+        items: Array<{
+          pageId: string;
+          name: string;
+          folderPath: string;
+          isCustom: boolean;
+          score: number | null;
+          snippet: string;
+        }>;
+      };
+      assert.equal(listJson.bankId, "主工作区");
+      assert.equal(listJson.mode, "list");
+      assert.deepEqual(listJson.items, [
+        {
+          pageId: "kp-custom-nested",
+          mentalModelId: "mm-c1",
+          name: "部署手册",
+          folderPath: "工程规范",
+          isCustom: true,
+          score: null,
+          snippet: "",
+          updatedAt: "2026-12-04T10:15:00Z",
+        },
+      ]);
+
+      const searchAllRes = await fetch(
+        `${base}/api/workbench/memory/pages?environmentId=env-local&bankId=${encodeURIComponent("主工作区")}&q=${encodeURIComponent("部署")}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(searchAllRes.status, 200);
+      const searchAllJson = (await searchAllRes.json()) as {
+        mode: string;
+        items: Array<{
+          pageId: string;
+          folderPath: string;
+          isCustom: boolean;
+          snippet: string;
+          score: number;
+        }>;
+      };
+      assert.equal(searchAllJson.mode, "search");
+      assert.deepEqual(
+        searchAllJson.items.map((item) => ({
+          pageId: item.pageId,
+          folderPath: item.folderPath,
+          isCustom: item.isCustom,
+          snippet: item.snippet,
+        })),
+        [
+          {
+            pageId: "kp-builtin-1",
+            folderPath: "",
+            isCustom: false,
+            snippet: "Built-in architecture overview",
+          },
+          {
+            pageId: "kp-custom-nested",
+            folderPath: "工程规范",
+            isCustom: true,
+            snippet: "Sidecar 运行在 3880 端口",
+          },
+          {
+            pageId: "kp-init-1",
+            folderPath: "Initiatives",
+            isCustom: false,
+            snippet: "Initiative page snippet",
+          },
+        ],
+      );
+
+      const searchCustomOnlyRes = await fetch(
+        `${base}/api/workbench/memory/pages?environmentId=env-local&bankId=${encodeURIComponent("主工作区")}&q=${encodeURIComponent("部署")}&customOnly=true`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(searchCustomOnlyRes.status, 200);
+      const searchCustomOnlyJson = (await searchCustomOnlyRes.json()) as {
+        items: Array<{ pageId: string }>;
+      };
+      assert.deepEqual(
+        searchCustomOnlyJson.items.map((i) => i.pageId),
+        ["kp-custom-nested"],
+      );
+
+      // 4. GET /api/workbench/memory/page returns full content even for built-in pages
+      const pageDetailRes = await fetch(
+        `${base}/api/workbench/memory/page?environmentId=env-local&bankId=${encodeURIComponent("主工作区")}&pageId=kp-builtin-1`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(pageDetailRes.status, 200);
+      const pageDetailJson = (await pageDetailRes.json()) as {
+        pageId: string;
+        name: string;
+        body: string;
+        tags: string[];
+      };
+      assert.equal(pageDetailJson.pageId, "kp-builtin-1");
+      assert.equal(pageDetailJson.name, "Component map");
+      assert.ok(pageDetailJson.body.includes("Full built-in content"));
+      assert.deepEqual(pageDetailJson.tags, ["arch"]);
+    } finally {
+      await sidecar.close();
+      await hindsightListener.close();
+      await logger.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -14,7 +14,20 @@ import path from "node:path";
 import { SidecarError } from "../errors.ts";
 import { isRecord } from "../util.ts";
 import type { HindsightClient } from "./hindsightClient.ts";
-import type { HindsightMentalModelDetail, HindsightPageNode } from "./types.ts";
+import {
+  HINDSIGHT_BUDGETS,
+  HINDSIGHT_FACT_TYPES,
+  HINDSIGHT_PAGE_TRIGGER_MODES,
+  HINDSIGHT_TAGS_MATCHES,
+  type HindsightBudget,
+  type HindsightFactType,
+  type HindsightMentalModelDetail,
+  type HindsightPageNode,
+  type HindsightPageTrigger,
+  type HindsightPageTriggerMode,
+  type HindsightPageTriggerWirePayload,
+  type HindsightTagsMatch,
+} from "./types.ts";
 
 const PROJECT_RETAIN_TAG = "project:{gitProject}";
 const BANK_ID_MAX_LEN = 128;
@@ -84,6 +97,7 @@ export interface ProjectCustomPageSummary {
   readonly lastRefreshedAt: string | null;
   readonly lastRefreshFailedAt: string | null;
   readonly refreshCron: string | null;
+  readonly trigger: HindsightPageTrigger | null;
   readonly documentTokens: number | null;
   readonly maxTokens: number | null;
   readonly capacityRatio: number | null;
@@ -121,6 +135,8 @@ export interface ProjectCustomPageDetail extends ProjectCustomPageSummary {
   readonly lastFullRefreshedAt: string | null;
 }
 
+export type ProjectCustomPageTriggerInput = HindsightPageTrigger;
+
 export interface ProjectCustomPageCreateInput {
   readonly bankId?: string | null;
   readonly workspaceRoot?: string | null;
@@ -130,6 +146,7 @@ export interface ProjectCustomPageCreateInput {
   readonly consultScenario?: string;
   readonly tags?: readonly string[];
   readonly maxTokens?: number;
+  readonly trigger?: ProjectCustomPageTriggerInput | null;
 }
 
 export interface ProjectCustomPageUpdateInput {
@@ -143,6 +160,7 @@ export interface ProjectCustomPageUpdateInput {
   readonly consultScenario?: string;
   readonly tags?: readonly string[];
   readonly maxTokens?: number;
+  readonly trigger?: ProjectCustomPageTriggerInput | null;
 }
 
 export interface ProjectCustomPageDeleteInput {
@@ -157,7 +175,7 @@ export interface ProjectCustomPageRefreshInput {
   readonly workspaceRoot?: string | null;
   readonly pageId?: string;
   readonly mentalModelId?: string;
-  readonly mode?: "full" | null;
+  readonly mode?: "full" | "default" | null;
 }
 
 export interface ProjectCustomFolderCreateInput {
@@ -187,6 +205,8 @@ export interface ProjectCustomPageSearchHit {
   readonly folderPath: string;
   readonly score: number;
   readonly rank: number;
+  readonly snippet: string;
+  readonly updatedAt: string | null;
 }
 
 export interface ProjectCustomPageSearchResponse {
@@ -200,10 +220,12 @@ export interface ProjectCustomPagePreviewInput {
   readonly workspaceRoot?: string | null;
   readonly pageId?: string | null;
   readonly mentalModelId?: string | null;
-  readonly name: string;
-  readonly sourceQuery: string;
+  readonly name?: string;
+  readonly sourceQuery?: string;
   readonly tags?: readonly string[];
   readonly maxTokens?: number;
+  readonly dryRunOnly?: boolean;
+  readonly trigger?: ProjectCustomPageTriggerInput | null;
 }
 
 export interface ProjectCustomPagePreviewOverlap {
@@ -396,6 +418,399 @@ export function resolveHourlyHashedCron(bankId: string, pageName: string): strin
   const digest = createHash("sha256").update(`${bankId}\u0000${pageName}\u00000`).digest();
   const minute = digest.readUInt32BE(0) % 60;
   return `${String(minute)} * * * *`;
+}
+
+const CRON_MONTH_NAMES: Readonly<Record<string, number>> = {
+  jan: 1,
+  feb: 2,
+  mar: 3,
+  apr: 4,
+  may: 5,
+  jun: 6,
+  jul: 7,
+  aug: 8,
+  sep: 9,
+  oct: 10,
+  nov: 11,
+  dec: 12,
+};
+
+const CRON_DOW_NAMES: Readonly<Record<string, number>> = {
+  sun: 0,
+  mon: 1,
+  tue: 2,
+  wed: 3,
+  thu: 4,
+  fri: 5,
+  sat: 6,
+};
+
+function parseCronAtom(
+  raw: string,
+  min: number,
+  max: number,
+  names?: Readonly<Record<string, number>>,
+): number | null {
+  const lower = raw.toLowerCase();
+  if (names && lower in names) {
+    return names[lower] ?? null;
+  }
+  if (!/^\d+$/u.test(raw)) return null;
+  const num = Number.parseInt(raw, 10);
+  if (!Number.isInteger(num) || num < min || num > max) return null;
+  return num;
+}
+
+function isValidCronField(
+  field: string,
+  min: number,
+  max: number,
+  names?: Readonly<Record<string, number>>,
+): boolean {
+  if (!field) return false;
+  const segments = field.split(",");
+  for (const segment of segments) {
+    if (!segment) return false;
+    const slashParts = segment.split("/");
+    if (slashParts.length > 2) return false;
+    const base = slashParts[0] ?? "";
+    const stepStr = slashParts[1];
+    if (stepStr !== undefined) {
+      if (!/^[1-9]\d*$/u.test(stepStr)) return false;
+      const step = Number.parseInt(stepStr, 10);
+      if (!Number.isInteger(step) || step <= 0 || step > max - min + 1) return false;
+    }
+    if (base === "*") continue;
+    const dashParts = base.split("-");
+    if (dashParts.length === 1) {
+      if (parseCronAtom(base, min, max, names) === null) return false;
+      continue;
+    }
+    if (dashParts.length === 2) {
+      const start = parseCronAtom(dashParts[0] ?? "", min, max, names);
+      const end = parseCronAtom(dashParts[1] ?? "", min, max, names);
+      if (start === null || end === null || start > end) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+export function validateCronExpression(raw: string, fieldName = "cron"): string {
+  const trimmed = raw.trim();
+  const parts = trimmed.split(/\s+/u);
+  if (parts.length !== 5) {
+    throw new SidecarError(
+      "invalid_request",
+      `${fieldName} 必须是 5 段 Cron 表达式（分 时 日 月 周）。`,
+      400,
+    );
+  }
+  const [minute, hour, dom, month, dow] = parts;
+  const valid =
+    isValidCronField(minute ?? "", 0, 59) &&
+    isValidCronField(hour ?? "", 0, 23) &&
+    isValidCronField(dom ?? "", 1, 31) &&
+    isValidCronField(month ?? "", 1, 12, CRON_MONTH_NAMES) &&
+    isValidCronField(dow ?? "", 0, 7, CRON_DOW_NAMES);
+  if (!valid) {
+    throw new SidecarError("invalid_request", `${fieldName} 不是有效的 5 段 Cron 表达式。`, 400);
+  }
+  return parts.join(" ");
+}
+
+function isValidFactTypeValue(value: unknown): value is HindsightFactType {
+  return typeof value === "string" && (HINDSIGHT_FACT_TYPES as readonly string[]).includes(value);
+}
+
+function isValidBudgetValue(value: unknown): value is HindsightBudget {
+  return typeof value === "string" && (HINDSIGHT_BUDGETS as readonly string[]).includes(value);
+}
+
+function isValidTagsMatchValue(value: unknown): value is HindsightTagsMatch {
+  return typeof value === "string" && (HINDSIGHT_TAGS_MATCHES as readonly string[]).includes(value);
+}
+
+function isValidTriggerModeValue(value: unknown): value is HindsightPageTriggerMode {
+  return (
+    typeof value === "string" && (HINDSIGHT_PAGE_TRIGGER_MODES as readonly string[]).includes(value)
+  );
+}
+
+function normalizeUniqueIdList(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of values) {
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function validateNonNegOrPosInt(
+  value: unknown,
+  fieldName: string,
+  min: number,
+  max = 1_000_000,
+): number | null {
+  if (value === null) return null;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new SidecarError(
+      "invalid_request",
+      `${fieldName} 必须是 ${String(min)} 到 ${String(max)} 之间的整数或 null。`,
+      400,
+    );
+  }
+  return value;
+}
+
+function buildValidatedTrigger(
+  input: ProjectCustomPageTriggerInput | null | undefined,
+  options:
+    | { readonly kind: "create"; readonly bankId: string; readonly name: string }
+    | { readonly kind: "update" },
+): {
+  readonly wire: HindsightPageTriggerWirePayload;
+  readonly normalized: HindsightPageTrigger;
+} {
+  const wire: Record<string, unknown> = {};
+  const normalized: Record<string, unknown> = {};
+  const src = input ?? {};
+
+  const hasScheduleField =
+    src.refreshAfterConsolidation !== undefined || src.refreshCron !== undefined;
+  if (hasScheduleField) {
+    if (src.refreshAfterConsolidation === true) {
+      wire.refresh_after_consolidation = true;
+      wire.refresh_cron = null;
+      normalized.refreshAfterConsolidation = true;
+      normalized.refreshCron = null;
+    } else if (typeof src.refreshCron === "string" && src.refreshCron.trim().length > 0) {
+      const cron = validateCronExpression(src.refreshCron, "refreshCron");
+      wire.refresh_after_consolidation = false;
+      wire.refresh_cron = cron;
+      normalized.refreshAfterConsolidation = false;
+      normalized.refreshCron = cron;
+    } else {
+      wire.refresh_after_consolidation = false;
+      wire.refresh_cron = null;
+      normalized.refreshAfterConsolidation = false;
+      normalized.refreshCron = null;
+    }
+  } else if (options.kind === "create") {
+    const defaultCron = resolveHourlyHashedCron(options.bankId, options.name);
+    wire.refresh_after_consolidation = false;
+    wire.refresh_cron = defaultCron;
+    normalized.refreshAfterConsolidation = false;
+    normalized.refreshCron = defaultCron;
+  }
+
+  if (src.mode !== undefined) {
+    if (src.mode === null) {
+      wire.mode = null;
+      normalized.mode = null;
+    } else if (isValidTriggerModeValue(src.mode)) {
+      wire.mode = src.mode;
+      normalized.mode = src.mode;
+    } else {
+      throw new SidecarError("invalid_request", 'trigger.mode 必须是 "delta" 或 "full"。', 400);
+    }
+  }
+
+  if (src.fullRefreshCron !== undefined) {
+    if (src.fullRefreshCron === null || src.fullRefreshCron.trim().length === 0) {
+      wire.full_refresh_cron = null;
+      normalized.fullRefreshCron = null;
+    } else {
+      const cron = validateCronExpression(src.fullRefreshCron, "fullRefreshCron");
+      wire.full_refresh_cron = cron;
+      normalized.fullRefreshCron = cron;
+    }
+  }
+
+  if (src.minRefreshIntervalSeconds !== undefined) {
+    const val = validateNonNegOrPosInt(
+      src.minRefreshIntervalSeconds,
+      "minRefreshIntervalSeconds",
+      0,
+      31_536_000,
+    );
+    wire.min_refresh_interval_seconds = val;
+    normalized.minRefreshIntervalSeconds = val;
+  }
+
+  if (src.factTypes !== undefined) {
+    if (src.factTypes === null) {
+      wire.fact_types = null;
+      normalized.factTypes = null;
+    } else {
+      const parsed: HindsightFactType[] = [];
+      for (const ft of src.factTypes) {
+        if (!isValidFactTypeValue(ft)) {
+          throw new SidecarError("invalid_request", `不支持的事实类型：${String(ft)}`, 400);
+        }
+        if (!parsed.includes(ft)) parsed.push(ft);
+      }
+      if (parsed.length === 0) {
+        throw new SidecarError("invalid_request", "请至少选择一种事实类型。", 400);
+      }
+      wire.fact_types = parsed;
+      normalized.factTypes = parsed;
+    }
+  } else if (options.kind === "create") {
+    wire.fact_types = [...HINDSIGHT_FACT_TYPES];
+    normalized.factTypes = [...HINDSIGHT_FACT_TYPES];
+  }
+
+  if (src.tagsMatch !== undefined) {
+    if (src.tagsMatch === null) {
+      wire.tags_match = null;
+      normalized.tagsMatch = null;
+    } else if (isValidTagsMatchValue(src.tagsMatch)) {
+      wire.tags_match = src.tagsMatch;
+      normalized.tagsMatch = src.tagsMatch;
+    } else {
+      throw new SidecarError(
+        "invalid_request",
+        `不支持的标签匹配模式：${String(src.tagsMatch)}`,
+        400,
+      );
+    }
+  } else if (options.kind === "create") {
+    wire.tags_match = "all";
+    normalized.tagsMatch = "all";
+  }
+
+  if (src.excludeMentalModels !== undefined) {
+    const val = src.excludeMentalModels === true;
+    wire.exclude_mental_models = val;
+    normalized.excludeMentalModels = val;
+  }
+
+  if (src.excludeMentalModelIds !== undefined) {
+    if (src.excludeMentalModelIds === null) {
+      wire.exclude_mental_model_ids = null;
+      normalized.excludeMentalModelIds = null;
+    } else {
+      const ids = normalizeUniqueIdList(src.excludeMentalModelIds);
+      wire.exclude_mental_model_ids = ids.length > 0 ? ids : null;
+      normalized.excludeMentalModelIds = ids.length > 0 ? ids : null;
+    }
+  }
+
+  if (src.includeChunks !== undefined) {
+    if (src.includeChunks !== null && typeof src.includeChunks !== "boolean") {
+      throw new SidecarError("invalid_request", "includeChunks 必须是布尔值或 null。", 400);
+    }
+    wire.include_chunks = src.includeChunks;
+    normalized.includeChunks = src.includeChunks;
+  }
+
+  if (src.recallMaxTokens !== undefined) {
+    const val = validateNonNegOrPosInt(src.recallMaxTokens, "recallMaxTokens", 1);
+    wire.recall_max_tokens = val;
+    normalized.recallMaxTokens = val;
+  }
+
+  if (src.recallChunksMaxTokens !== undefined) {
+    const val = validateNonNegOrPosInt(src.recallChunksMaxTokens, "recallChunksMaxTokens", 1);
+    wire.recall_chunks_max_tokens = val;
+    normalized.recallChunksMaxTokens = val;
+  }
+
+  if (src.reflectSearchObservationsMaxTokens !== undefined) {
+    const val = validateNonNegOrPosInt(
+      src.reflectSearchObservationsMaxTokens,
+      "reflectSearchObservationsMaxTokens",
+      1,
+    );
+    wire.reflect_search_observations_max_tokens = val;
+    normalized.reflectSearchObservationsMaxTokens = val;
+  }
+
+  if (src.reflectSearchObservationsIncludeEntities !== undefined) {
+    if (
+      src.reflectSearchObservationsIncludeEntities !== null &&
+      typeof src.reflectSearchObservationsIncludeEntities !== "boolean"
+    ) {
+      throw new SidecarError(
+        "invalid_request",
+        "reflectSearchObservationsIncludeEntities 必须是布尔值或 null。",
+        400,
+      );
+    }
+    wire.reflect_search_observations_include_entities =
+      src.reflectSearchObservationsIncludeEntities;
+    normalized.reflectSearchObservationsIncludeEntities =
+      src.reflectSearchObservationsIncludeEntities;
+  }
+
+  if (src.budget !== undefined) {
+    if (src.budget === null) {
+      wire.budget = null;
+      normalized.budget = null;
+    } else if (isValidBudgetValue(src.budget)) {
+      wire.budget = src.budget;
+      normalized.budget = src.budget;
+    } else {
+      throw new SidecarError("invalid_request", `不支持的刷新预算：${String(src.budget)}`, 400);
+    }
+  }
+
+  if (src.keepTrace !== undefined) {
+    const val = src.keepTrace === true;
+    wire.keep_trace = val;
+    normalized.keepTrace = val;
+  }
+
+  return {
+    wire: wire as HindsightPageTriggerWirePayload,
+    normalized: normalized as HindsightPageTrigger,
+  };
+}
+
+function mergePageTrigger(
+  base: HindsightPageTrigger | null | undefined,
+  patch: HindsightPageTrigger | null | undefined,
+): HindsightPageTrigger {
+  const result: Record<string, unknown> = { ...base };
+  if (patch) {
+    for (const [key, value] of Object.entries(patch)) {
+      if (value !== undefined) {
+        result[key] = value;
+      }
+    }
+  }
+  return result as HindsightPageTrigger;
+}
+
+export function isPluginDefaultTrigger(
+  trigger: HindsightPageTrigger | null | undefined,
+  bankId: string,
+  pageName: string,
+): boolean {
+  if (!trigger) return false;
+  if (trigger.refreshAfterConsolidation === true) return false;
+  const expectedCron = resolveHourlyHashedCron(bankId, pageName);
+  if ((trigger.refreshCron ?? null) !== expectedCron) return false;
+  const tagsMatch = trigger.tagsMatch ?? "all";
+  if (tagsMatch !== "all") return false;
+  const factTypes = trigger.factTypes;
+  if (Array.isArray(factTypes)) {
+    if (!HINDSIGHT_FACT_TYPES.every((ft) => factTypes.includes(ft))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameStringSet(left: readonly string[], right: readonly string[]): boolean {
+  const a = [...new Set(left)].toSorted();
+  const b = [...new Set(right)].toSorted();
+  return a.length === b.length && a.every((value, idx) => value === b[idx]);
 }
 
 function isInitiativesFolder(node: HindsightPageNode): boolean {
@@ -1114,6 +1529,8 @@ function summarizeCustomPageNode(
     fallbackMaxTokens: fallbackMaxTokens ?? null,
   });
 
+  const trigger = mentalModel?.trigger ?? node.trigger ?? null;
+
   return {
     id: node.id,
     mentalModelId: node.mentalModelId,
@@ -1126,7 +1543,8 @@ function summarizeCustomPageNode(
     isStale: node.isStale,
     lastRefreshedAt: node.timestamp,
     lastRefreshFailedAt: node.lastRefreshFailedAt,
-    refreshCron: node.trigger?.refreshCron ?? null,
+    refreshCron: trigger?.refreshCron ?? null,
+    trigger,
     ...capacity,
   };
 }
@@ -1458,6 +1876,7 @@ export class ProjectMemoryService {
       mentalModel,
       fallbackBody: page.body,
     });
+    const trigger = mentalModel?.trigger ?? treeNode?.trigger ?? null;
 
     return {
       bankId,
@@ -1473,7 +1892,8 @@ export class ProjectMemoryService {
       lastRefreshedAt: mentalModel?.lastRefreshedAt ?? treeNode?.timestamp ?? page.timestamp,
       lastRefreshFailedAt:
         mentalModel?.lastRefreshFailedAt ?? treeNode?.lastRefreshFailedAt ?? null,
-      refreshCron: mentalModel?.trigger?.refreshCron ?? treeNode?.trigger?.refreshCron ?? null,
+      refreshCron: trigger?.refreshCron ?? null,
+      trigger,
       ...capacity,
       body: page.body,
       markdown: page.markdown,
@@ -1519,7 +1939,11 @@ export class ProjectMemoryService {
 
     const scopeSuffix = resolveConfiguredPageScope(previewConfig, bankId);
     const scopedSourceQuery = `${sourceQuery}${scopeSuffix}`;
-    const refreshCron = resolveHourlyHashedCron(bankId, name);
+    const builtTrigger = buildValidatedTrigger(input.trigger, {
+      kind: "create",
+      bankId,
+      name,
+    });
 
     const created = await hindsight.createPage(
       bankId,
@@ -1529,17 +1953,15 @@ export class ProjectMemoryService {
         ...(parentId !== null ? { parent_id: parentId } : {}),
         tags,
         max_tokens: maxTokens,
-        trigger: {
-          fact_types: ["world", "experience", "observation"],
-          tags_match: "all",
-          refresh_cron: refreshCron,
-        },
+        trigger: builtTrigger.wire,
       },
       signal,
     );
 
-    const writeCustomPages = parentId === null;
-    if (writeCustomPages || consultScenario.length > 0) {
+    const writeCustomPages =
+      parentId === null && isPluginDefaultTrigger(builtTrigger.normalized, bankId, name);
+    const shouldCheckConfigCleanup = parentId === null && !writeCustomPages;
+    if (writeCustomPages || shouldCheckConfigCleanup || consultScenario.length > 0) {
       await this.#withConfigLock(() => {
         const rawConfig = readConfigObject(this.#configPath);
         const banks: Record<string, unknown> = isRecord(rawConfig.banks)
@@ -1549,8 +1971,10 @@ export class ProjectMemoryService {
           ? { ...banks[bankId] }
           : {};
 
-        // Only root-level custom pages belong in coding-agent.json customPages;
-        // deepen.js seedPages only inspects root nodes and would duplicate folder-nested pages.
+        let configDirty = false;
+
+        // Only root-level custom pages with plugin-default trigger belong in coding-agent.json customPages;
+        // deepen.js seedPages only inspects root nodes and would overwrite custom refresh_cron/refresh_after_consolidation/tags_match.
         if (writeCustomPages) {
           const customPages: Record<string, unknown> = isRecord(bankEntry.customPages)
             ? { ...bankEntry.customPages }
@@ -1564,6 +1988,19 @@ export class ProjectMemoryService {
             ...(tags.length > 0 ? { tags } : {}),
           };
           bankEntry.customPages = customPages;
+          configDirty = true;
+        } else if (shouldCheckConfigCleanup && isRecord(bankEntry.customPages)) {
+          const existingCfg = findCustomPageConfigEntry(bankEntry, name);
+          if (existingCfg) {
+            const customPages: Record<string, unknown> = { ...bankEntry.customPages };
+            delete customPages[existingCfg.key];
+            if (Object.keys(customPages).length === 0) {
+              delete bankEntry.customPages;
+            } else {
+              bankEntry.customPages = customPages;
+            }
+            configDirty = true;
+          }
         }
 
         if (consultScenario.length > 0) {
@@ -1575,12 +2012,15 @@ export class ProjectMemoryService {
           });
           if (nextGuide !== undefined) {
             bankEntry.toolGuideExtra = nextGuide;
+            configDirty = true;
           }
         }
 
-        banks[bankId] = bankEntry;
-        rawConfig.banks = banks;
-        writeConfigObjectAtomic(this.#configPath, rawConfig);
+        if (configDirty) {
+          banks[bankId] = bankEntry;
+          rawConfig.banks = banks;
+          writeConfigObjectAtomic(this.#configPath, rawConfig);
+        }
       });
     }
 
@@ -1597,7 +2037,8 @@ export class ProjectMemoryService {
         isStale: false,
         lastRefreshedAt: null,
         lastRefreshFailedAt: null,
-        refreshCron,
+        refreshCron: builtTrigger.normalized.refreshCron ?? null,
+        trigger: builtTrigger.normalized,
         documentTokens: null,
         maxTokens,
         capacityRatio: null,
@@ -1683,9 +2124,34 @@ export class ProjectMemoryService {
     const nextMaxTokens =
       input.maxTokens !== undefined ? validatePageMaxTokens(input.maxTokens) : undefined;
 
+    const existingMentalModel = currentNode.mentalModelId
+      ? await hindsight.getMentalModel(bankId, currentNode.mentalModelId, signal).catch(() => null)
+      : null;
+    const existingTrigger = existingMentalModel?.trigger ?? currentNode.trigger ?? null;
+
     const scopedSourceQuery = `${nextSourceQuery}${scopeSuffix}`;
     const renamed = nextName !== oldName;
-    const nextRefreshCron = renamed ? resolveHourlyHashedCron(bankId, nextName) : undefined;
+
+    let triggerWire: HindsightPageTriggerWirePayload | undefined;
+    let triggerPatch: HindsightPageTrigger | undefined;
+    if (input.trigger !== undefined && input.trigger !== null) {
+      const built = buildValidatedTrigger(input.trigger, { kind: "update" });
+      if (Object.keys(built.wire).length > 0) {
+        triggerWire = built.wire;
+        triggerPatch = built.normalized;
+      }
+    } else if (renamed) {
+      const oldDefaultCron = resolveHourlyHashedCron(bankId, oldName);
+      const usesOldDefaultCron =
+        existingTrigger?.refreshAfterConsolidation !== true &&
+        (existingTrigger?.refreshCron ?? null) === oldDefaultCron;
+      if (usesOldDefaultCron) {
+        const nextDefaultCron = resolveHourlyHashedCron(bankId, nextName);
+        triggerWire = { refresh_cron: nextDefaultCron };
+        triggerPatch = { refreshCron: nextDefaultCron };
+      }
+    }
+
     const isNowAtRoot = requestedParentId === null;
 
     const updatedNode = await hindsight.updatePageNode(
@@ -1697,10 +2163,30 @@ export class ProjectMemoryService {
         tags: nextTags,
         ...(input.parentId !== undefined ? { parent_id: requestedParentId } : {}),
         ...(nextMaxTokens !== undefined ? { max_tokens: nextMaxTokens } : {}),
-        ...(nextRefreshCron !== undefined ? { trigger: { refresh_cron: nextRefreshCron } } : {}),
+        ...(triggerWire !== undefined ? { trigger: triggerWire } : {}),
       },
       signal,
     );
+
+    let updatedMentalModel: HindsightMentalModelDetail | null = null;
+    if (updatedNode.mentalModelId) {
+      try {
+        updatedMentalModel = await hindsight.getMentalModel(
+          bankId,
+          updatedNode.mentalModelId,
+          signal,
+        );
+      } catch {
+        // Ignore non-critical metadata refresh errors.
+      }
+    }
+
+    const effectiveTrigger = mergePageTrigger(
+      existingTrigger,
+      mergePageTrigger(updatedMentalModel?.trigger ?? updatedNode.trigger, triggerPatch),
+    );
+    const keepInCustomPages =
+      isNowAtRoot && isPluginDefaultTrigger(effectiveTrigger, bankId, nextName);
 
     const finalConfig = await this.#withConfigLock(() => {
       const rawConfig = readConfigObject(this.#configPath);
@@ -1711,8 +2197,9 @@ export class ProjectMemoryService {
         ? { ...banks[bankId] }
         : {};
 
-      // Maintain coding-agent.json customPages strictly for root-level pages.
-      if (isNowAtRoot) {
+      // Maintain coding-agent.json customPages strictly for root-level pages whose trigger matches plugin defaults.
+      // Custom trigger schedules/match modes are removed from customPages so deepen.js won't reset them on session start.
+      if (keepInCustomPages) {
         const customPages: Record<string, unknown> = isRecord(bankEntry.customPages)
           ? { ...bankEntry.customPages }
           : {};
@@ -1738,8 +2225,7 @@ export class ProjectMemoryService {
         }
         customPages[nextName] = baseEntry;
         bankEntry.customPages = customPages;
-      } else if (wasAtRoot && isRecord(bankEntry.customPages)) {
-        // Moved from root into a folder: remove from customPages so plugin won't recreate at root.
+      } else if (isRecord(bankEntry.customPages)) {
         const customPages: Record<string, unknown> = { ...bankEntry.customPages };
         const existingOldCfg = findCustomPageConfigEntry(bankEntry, oldName);
         if (existingOldCfg) delete customPages[existingOldCfg.key];
@@ -1747,6 +2233,8 @@ export class ProjectMemoryService {
           const existingPrevCfg = findCustomPageConfigEntry(bankEntry, input.previousName);
           if (existingPrevCfg) delete customPages[existingPrevCfg.key];
         }
+        const existingNewCfg = findCustomPageConfigEntry(bankEntry, nextName);
+        if (existingNewCfg) delete customPages[existingNewCfg.key];
         if (Object.keys(customPages).length === 0) {
           delete bankEntry.customPages;
         } else {
@@ -1773,29 +2261,21 @@ export class ProjectMemoryService {
       return rawConfig;
     });
 
-    let updatedMentalModel: HindsightMentalModelDetail | null = null;
-    if (updatedNode.mentalModelId) {
-      try {
-        updatedMentalModel = await hindsight.getMentalModel(
-          bankId,
-          updatedNode.mentalModelId,
-          signal,
-        );
-      } catch {
-        // Ignore non-critical metadata refresh errors.
-      }
-    }
+    const mergedUpdatedModel = updatedMentalModel
+      ? { ...updatedMentalModel, trigger: effectiveTrigger }
+      : null;
 
     return {
       page: summarizeCustomPageNode(
         {
           ...updatedNode,
           parentId: requestedParentId,
+          trigger: effectiveTrigger,
         },
         finalConfig,
         bankId,
         nextFolderPath,
-        updatedMentalModel,
+        mergedUpdatedModel,
         nextMaxTokens ?? null,
       ),
     };
@@ -1917,7 +2397,7 @@ export class ProjectMemoryService {
       mentalModelId = found.node.mentalModelId;
     }
 
-    const mode = input.mode === undefined ? "full" : input.mode;
+    const mode: "full" | null = input.mode === "full" ? "full" : null;
     const result = await hindsight.refreshMentalModel(bankId, mentalModelId, mode, signal);
     return {
       operationId: result.operationId,
@@ -2161,6 +2641,8 @@ export class ProjectMemoryService {
         folderPath: meta.folderPath,
         score: hit.score,
         rank: hits.length + 1,
+        snippet: hit.snippet,
+        updatedAt: hit.updatedAt,
       });
     }
     return { bankId, query, hits };
@@ -2171,11 +2653,6 @@ export class ProjectMemoryService {
     signal?: AbortSignal,
   ): Promise<ProjectCustomPagePreviewResponse> {
     const hindsight = this.#requireHindsight();
-    const sourceQuery = validateSourceQuery(input.sourceQuery);
-    const name = input.name.trim();
-    const tags = normalizePageTags(input.tags);
-    const maxTokens = validatePageMaxTokens(input.maxTokens);
-
     const rawConfig = readConfigObject(this.#configPath);
     const bankId = this.#resolveBankId(input, rawConfig);
     if (!bankId) {
@@ -2183,6 +2660,74 @@ export class ProjectMemoryService {
     }
     const scopeSuffix = resolveConfiguredPageScope(rawConfig, bankId);
     const pageId = input.pageId?.trim() || null;
+
+    if (input.dryRunOnly === true) {
+      let resolvedMentalModelId = input.mentalModelId?.trim() || null;
+      let pageBody = "";
+      let resolvedMaxTokens =
+        input.maxTokens !== undefined ? validatePageMaxTokens(input.maxTokens) : null;
+
+      if (pageId) {
+        const [page, roots] = await Promise.all([
+          hindsight.getPage(bankId, pageId, signal).catch(() => null),
+          hindsight.getPageTree(bankId, signal).catch(() => []),
+        ]);
+        pageBody = page?.body ?? "";
+        const foundNode = findCustomNodeById(filterCustomRawTree(roots), pageId, "page");
+        if (!resolvedMentalModelId) {
+          resolvedMentalModelId = foundNode?.node.mentalModelId ?? null;
+        }
+      }
+      if (!resolvedMentalModelId) {
+        throw new SidecarError(
+          "hindsight_not_found",
+          "自定义知识页不存在或缺少底层心智模型。",
+          404,
+        );
+      }
+      if (resolvedMaxTokens === null) {
+        const existingModel = await hindsight
+          .getMentalModel(bankId, resolvedMentalModelId, signal)
+          .catch(() => null);
+        resolvedMaxTokens =
+          existingModel?.documentBudget ?? existingModel?.maxTokens ?? DEFAULT_PAGE_MAX_TOKENS;
+      }
+
+      const dryRun = await hindsight.dryRunRefreshMentalModel(
+        bankId,
+        resolvedMentalModelId,
+        signal,
+      );
+      const currentContent = dryRun.currentContent || pageBody;
+      const candidateContent = dryRun.previewContent || dryRun.candidateContent;
+      const diff = dryRun.diff || computeUnifiedDiff(currentContent, candidateContent);
+      const documentTokens =
+        dryRun.documentTokens ??
+        (candidateContent.trim().length > 0 ? estimateTokensFromText(candidateContent) : 0);
+      const capacityRatio = resolvedMaxTokens > 0 ? documentTokens / resolvedMaxTokens : null;
+      return {
+        mode: "edit-diff",
+        bankId,
+        currentContent,
+        candidateContent,
+        diff,
+        basedOnCount: dryRun.basedOnCount,
+        documentTokens,
+        maxTokens: resolvedMaxTokens,
+        capacityRatio,
+        capacityLevel: capacityLevelFromRatio(capacityRatio),
+        warnings: dryRun.warnings,
+      };
+    }
+
+    const sourceQuery = validateSourceQuery(input.sourceQuery ?? "");
+    const name = (input.name ?? "").trim();
+    const tags = normalizePageTags(input.tags);
+    const maxTokens = validatePageMaxTokens(input.maxTokens);
+    const validatedPreviewTrigger =
+      input.trigger !== undefined && input.trigger !== null
+        ? buildValidatedTrigger(input.trigger, { kind: "update" }).normalized
+        : null;
 
     if (pageId) {
       const [page, roots] = await Promise.all([
@@ -2194,28 +2739,75 @@ export class ProjectMemoryService {
       const resolvedMentalModelId =
         input.mentalModelId?.trim() || foundNode?.node.mentalModelId || null;
 
+      const existingModel = resolvedMentalModelId
+        ? await hindsight.getMentalModel(bankId, resolvedMentalModelId, signal).catch(() => null)
+        : null;
+
       const bankEntry = readBankEntry(rawConfig, bankId);
       const cfgPage =
         foundNode && foundNode.node.parentId === null
           ? findCustomPageConfigEntry(bankEntry, foundNode.node.name)
           : null;
-      let existingCleanQuery =
+      const existingCleanQuery =
         (cfgPage && typeof cfgPage.value.source_query === "string"
           ? cfgPage.value.source_query.trim()
           : "") ||
-        stripPageScopeSuffix(foundNode?.node.description ?? page?.description ?? null, scopeSuffix);
+        stripPageScopeSuffix(
+          existingModel?.sourceQuery ?? foundNode?.node.description ?? page?.description ?? null,
+          scopeSuffix,
+        );
 
-      if (!existingCleanQuery && resolvedMentalModelId) {
-        const existingModel = await hindsight
-          .getMentalModel(bankId, resolvedMentalModelId, signal)
-          .catch(() => null);
-        existingCleanQuery = stripPageScopeSuffix(existingModel?.sourceQuery ?? null, scopeSuffix);
-      }
+      const savedTags = normalizePageTags(existingModel?.tags ?? foundNode?.node.tags);
+      const savedMaxTokens = existingModel?.maxTokens ?? DEFAULT_PAGE_MAX_TOKENS;
+      const savedTrigger = existingModel?.trigger ?? foundNode?.node.trigger ?? null;
 
       const sourceQueryUnchanged =
         existingCleanQuery.length > 0 && sourceQuery.trim() === existingCleanQuery.trim();
+      const tagsUnchanged = input.tags === undefined || sameStringSet(tags, savedTags);
+      const maxTokensUnchanged = input.maxTokens === undefined || maxTokens === savedMaxTokens;
 
-      if (sourceQueryUnchanged && resolvedMentalModelId) {
+      let triggerReadUnchanged = true;
+      if (validatedPreviewTrigger) {
+        if (validatedPreviewTrigger.tagsMatch !== undefined) {
+          const nextTagsMatch = validatedPreviewTrigger.tagsMatch ?? "all";
+          const savedTagsMatch = savedTrigger?.tagsMatch ?? "all";
+          if (nextTagsMatch !== savedTagsMatch) triggerReadUnchanged = false;
+        }
+        if (validatedPreviewTrigger.factTypes !== undefined) {
+          const nextFacts = validatedPreviewTrigger.factTypes ?? [...HINDSIGHT_FACT_TYPES];
+          const savedFacts =
+            savedTrigger?.factTypes && savedTrigger.factTypes.length > 0
+              ? savedTrigger.factTypes
+              : [...HINDSIGHT_FACT_TYPES];
+          if (!sameStringSet(nextFacts, savedFacts)) triggerReadUnchanged = false;
+        }
+        if (validatedPreviewTrigger.excludeMentalModels !== undefined) {
+          if (
+            Boolean(validatedPreviewTrigger.excludeMentalModels) !==
+            Boolean(savedTrigger?.excludeMentalModels)
+          ) {
+            triggerReadUnchanged = false;
+          }
+        }
+        if (validatedPreviewTrigger.excludeMentalModelIds !== undefined) {
+          const nextIds = validatedPreviewTrigger.excludeMentalModelIds ?? [];
+          const savedIds = savedTrigger?.excludeMentalModelIds ?? [];
+          if (!sameStringSet(nextIds, savedIds)) triggerReadUnchanged = false;
+        }
+        if (validatedPreviewTrigger.budget !== undefined) {
+          const nextBudget = validatedPreviewTrigger.budget ?? "mid";
+          const savedBudget = savedTrigger?.budget ?? "mid";
+          if (nextBudget !== savedBudget) triggerReadUnchanged = false;
+        }
+      }
+
+      if (
+        sourceQueryUnchanged &&
+        tagsUnchanged &&
+        maxTokensUnchanged &&
+        triggerReadUnchanged &&
+        resolvedMentalModelId
+      ) {
         const dryRun = await hindsight.dryRunRefreshMentalModel(
           bankId,
           resolvedMentalModelId,
@@ -2243,16 +2835,41 @@ export class ProjectMemoryService {
         };
       }
 
+      const effectiveFactTypes =
+        validatedPreviewTrigger?.factTypes && validatedPreviewTrigger.factTypes.length > 0
+          ? validatedPreviewTrigger.factTypes
+          : savedTrigger?.factTypes && savedTrigger.factTypes.length > 0
+            ? savedTrigger.factTypes
+            : [...HINDSIGHT_FACT_TYPES];
+      const effectiveTagsMatch =
+        validatedPreviewTrigger?.tagsMatch ?? savedTrigger?.tagsMatch ?? "all";
+      const effectiveExcludeAll =
+        validatedPreviewTrigger?.excludeMentalModels !== undefined
+          ? Boolean(validatedPreviewTrigger.excludeMentalModels)
+          : savedTrigger?.excludeMentalModels !== undefined &&
+              savedTrigger.excludeMentalModels !== null
+            ? savedTrigger.excludeMentalModels
+            : true;
+      const effectiveExcludeIds =
+        validatedPreviewTrigger?.excludeMentalModelIds !== undefined
+          ? (validatedPreviewTrigger.excludeMentalModelIds ?? [])
+          : (savedTrigger?.excludeMentalModelIds ?? []);
+      const effectiveBudget = validatedPreviewTrigger?.budget ?? savedTrigger?.budget ?? "mid";
+
       const currentContent = page?.body ?? "";
       const reflected = await hindsight.reflect(
         {
           bankId,
           query: `${sourceQuery}${scopeSuffix}`,
-          budget: "mid",
-          factTypes: ["world", "experience", "observation"],
+          budget: effectiveBudget,
+          factTypes: effectiveFactTypes,
           maxTokens,
-          ...(tags.length > 0 ? { tags, tagsMatch: "all" as const } : {}),
-          excludeMentalModels: true,
+          ...(tags.length > 0 ? { tags, tagsMatch: effectiveTagsMatch } : {}),
+          excludeMentalModels: effectiveExcludeAll,
+          ...(!effectiveExcludeAll && effectiveExcludeIds.length > 0
+            ? { excludeMentalModelIds: effectiveExcludeIds }
+            : {}),
+          includeFacts: true,
           includeToolCalls: false,
         },
         signal,
@@ -2292,16 +2909,32 @@ export class ProjectMemoryService {
       .join(" ")
       .slice(0, 300);
 
+    const createFactTypes =
+      validatedPreviewTrigger?.factTypes && validatedPreviewTrigger.factTypes.length > 0
+        ? validatedPreviewTrigger.factTypes
+        : [...HINDSIGHT_FACT_TYPES];
+    const createTagsMatch = validatedPreviewTrigger?.tagsMatch ?? "all";
+    const createExcludeAll =
+      validatedPreviewTrigger?.excludeMentalModels !== undefined
+        ? Boolean(validatedPreviewTrigger.excludeMentalModels)
+        : true;
+    const createExcludeIds = validatedPreviewTrigger?.excludeMentalModelIds ?? [];
+    const createBudget = validatedPreviewTrigger?.budget ?? "mid";
+
     const [reflected, overlapBundle] = await Promise.all([
       hindsight.reflect(
         {
           bankId,
           query: `${sourceQuery}${scopeSuffix}`,
-          budget: "mid",
-          factTypes: ["world", "experience", "observation"],
+          budget: createBudget,
+          factTypes: createFactTypes,
           maxTokens,
-          ...(tags.length > 0 ? { tags, tagsMatch: "all" as const } : {}),
-          excludeMentalModels: true,
+          ...(tags.length > 0 ? { tags, tagsMatch: createTagsMatch } : {}),
+          excludeMentalModels: createExcludeAll,
+          ...(!createExcludeAll && createExcludeIds.length > 0
+            ? { excludeMentalModelIds: createExcludeIds }
+            : {}),
+          includeFacts: true,
           includeToolCalls: false,
         },
         signal,

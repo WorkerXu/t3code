@@ -4,6 +4,12 @@ export type HindsightFactType = (typeof HINDSIGHT_FACT_TYPES)[number];
 export const HINDSIGHT_BUDGETS = ["low", "mid", "high"] as const;
 export type HindsightBudget = (typeof HINDSIGHT_BUDGETS)[number];
 
+export const HINDSIGHT_TAGS_MATCHES = ["any", "all", "any_strict", "all_strict", "exact"] as const;
+export type HindsightTagsMatch = (typeof HINDSIGHT_TAGS_MATCHES)[number];
+
+export const HINDSIGHT_PAGE_TRIGGER_MODES = ["delta", "full"] as const;
+export type HindsightPageTriggerMode = (typeof HINDSIGHT_PAGE_TRIGGER_MODES)[number];
+
 export interface HindsightBankInfo {
   readonly bankId: string;
   readonly name: string | null;
@@ -22,16 +28,46 @@ export interface HindsightBankConfigResponse {
   readonly recallPreferObservations: boolean;
 }
 
+export interface HindsightTagItem {
+  readonly tag: string;
+  readonly count: number;
+}
+
+export interface HindsightAggregatedTagItem {
+  readonly tag: string;
+  readonly memoryCount: number;
+  readonly mentalModelCount: number;
+  readonly count: number;
+}
+
+export interface HindsightMentalModelSummary {
+  readonly id: string;
+  readonly name: string;
+  readonly isPage: boolean;
+  readonly tags: readonly string[];
+  readonly maxTokens: number | null;
+  readonly lastRefreshedAt: string | null;
+}
+
+export interface HindsightBankOptionsResponse {
+  readonly bankId: string;
+  readonly tags: readonly HindsightAggregatedTagItem[];
+  readonly mentalModels: readonly HindsightMentalModelSummary[];
+}
+
 export interface HindsightReflectRequest {
   readonly bankId: string;
   readonly query: string;
   readonly budget?: HindsightBudget;
   readonly factTypes?: readonly HindsightFactType[];
   readonly maxTokens?: number;
-  readonly tags?: readonly string[];
-  readonly tagsMatch?: "any" | "all" | "any_strict" | "all_strict" | "exact";
-  readonly excludeMentalModels?: boolean;
+  readonly includeFacts?: boolean;
   readonly includeToolCalls?: boolean;
+  readonly tags?: readonly string[];
+  readonly tagsMatch?: HindsightTagsMatch;
+  readonly excludeMentalModels?: boolean;
+  readonly excludeMentalModelIds?: readonly string[];
+  readonly responseSchema?: Readonly<Record<string, unknown>> | null;
 }
 
 export interface HindsightReflectMemoryItem {
@@ -89,6 +125,7 @@ export interface HindsightReflectResponse {
   };
   readonly usage: HindsightTokenUsage | null;
   readonly trace: HindsightReflectTraceSummary | null;
+  readonly structuredOutput: unknown | null;
 }
 
 export type HindsightSelectedItemKind = "reflect" | "memory" | "page";
@@ -100,12 +137,41 @@ export interface HindsightSelectedItemRef {
 }
 
 export interface HindsightPageTrigger {
-  readonly mode?: string | null;
+  readonly mode?: HindsightPageTriggerMode | null;
   readonly refreshAfterConsolidation?: boolean | null;
   readonly refreshCron?: string | null;
   readonly fullRefreshCron?: string | null;
-  readonly factTypes?: readonly string[] | null;
-  readonly tagsMatch?: string | null;
+  readonly minRefreshIntervalSeconds?: number | null;
+  readonly factTypes?: readonly HindsightFactType[] | null;
+  readonly excludeMentalModels?: boolean | null;
+  readonly excludeMentalModelIds?: readonly string[] | null;
+  readonly tagsMatch?: HindsightTagsMatch | null;
+  readonly includeChunks?: boolean | null;
+  readonly recallMaxTokens?: number | null;
+  readonly recallChunksMaxTokens?: number | null;
+  readonly reflectSearchObservationsMaxTokens?: number | null;
+  readonly reflectSearchObservationsIncludeEntities?: boolean | null;
+  readonly budget?: HindsightBudget | null;
+  readonly keepTrace?: boolean | null;
+}
+
+export interface HindsightPageTriggerWirePayload {
+  readonly mode?: HindsightPageTriggerMode | null;
+  readonly refresh_after_consolidation?: boolean | null;
+  readonly refresh_cron?: string | null;
+  readonly full_refresh_cron?: string | null;
+  readonly min_refresh_interval_seconds?: number | null;
+  readonly fact_types?: readonly HindsightFactType[] | null;
+  readonly exclude_mental_models?: boolean | null;
+  readonly exclude_mental_model_ids?: readonly string[] | null;
+  readonly tags_match?: HindsightTagsMatch | null;
+  readonly include_chunks?: boolean | null;
+  readonly recall_max_tokens?: number | null;
+  readonly recall_chunks_max_tokens?: number | null;
+  readonly reflect_search_observations_max_tokens?: number | null;
+  readonly reflect_search_observations_include_entities?: boolean | null;
+  readonly budget?: HindsightBudget | null;
+  readonly keep_trace?: boolean | null;
 }
 
 export interface HindsightPageNode {
@@ -166,12 +232,7 @@ export interface HindsightCreatePagePayload {
   readonly parent_id?: string | null;
   readonly tags?: readonly string[];
   readonly max_tokens?: number;
-  readonly trigger?: {
-    readonly fact_types?: readonly HindsightFactType[];
-    readonly tags_match?: "all" | "any" | "all_strict" | "any_strict" | "exact";
-    readonly refresh_cron?: string | null;
-    readonly refresh_after_consolidation?: boolean;
-  };
+  readonly trigger?: HindsightPageTriggerWirePayload;
 }
 
 export interface HindsightCreatePageResult {
@@ -186,12 +247,7 @@ export interface HindsightUpdatePageNodePayload {
   readonly source_query?: string;
   readonly tags?: readonly string[];
   readonly max_tokens?: number;
-  readonly trigger?: {
-    readonly fact_types?: readonly HindsightFactType[];
-    readonly tags_match?: "all" | "any" | "all_strict" | "any_strict" | "exact";
-    readonly refresh_cron?: string | null;
-    readonly refresh_after_consolidation?: boolean;
-  };
+  readonly trigger?: HindsightPageTriggerWirePayload;
 }
 
 export interface HindsightRefreshMentalModelResult {
@@ -202,8 +258,39 @@ export interface HindsightRefreshMentalModelResult {
 export interface HindsightPageSearchHit {
   readonly id: string;
   readonly name: string;
+  readonly mentalModelId: string | null;
+  readonly sourceQuery: string | null;
   readonly snippet: string;
   readonly score: number;
+  readonly updatedAt: string | null;
+}
+
+export interface MemoryPageSearchItem {
+  readonly pageId: string;
+  readonly mentalModelId: string | null;
+  readonly name: string;
+  readonly folderPath: string;
+  readonly isCustom: boolean;
+  readonly score: number | null;
+  readonly snippet: string;
+  readonly updatedAt: string | null;
+}
+
+export interface MemoryPagesResponse {
+  readonly bankId: string | null;
+  readonly query: string;
+  readonly mode: "list" | "search";
+  readonly items: readonly MemoryPageSearchItem[];
+}
+
+export interface MemoryPageDetailResponse {
+  readonly bankId: string;
+  readonly pageId: string;
+  readonly name: string;
+  readonly body: string;
+  readonly markdown: string;
+  readonly description: string | null;
+  readonly tags: readonly string[];
   readonly updatedAt: string | null;
 }
 

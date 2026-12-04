@@ -1025,7 +1025,24 @@ describe("ProjectMemoryService", () => {
       });
       assert.equal(cycleMoveRes.status, 400);
 
-      // 9. Manual full refresh
+      // 9. Manual refresh (default/null) vs immediate full refresh
+      const defaultRefreshRes = await fetch(
+        `${base}/api/workbench/hindsight/project/pages/refresh`,
+        {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            bankId: "主工作区",
+            pageId: rootPageId,
+            mode: null,
+          }),
+        },
+      );
+      assert.equal(defaultRefreshRes.status, 200);
+      assert.equal(refreshCalls.length, 1);
+      assert.deepEqual(refreshCalls[0]?.body, {});
+
       const refreshRes = await fetch(`${base}/api/workbench/hindsight/project/pages/refresh`, {
         method: "POST",
         headers: postHeaders,
@@ -1037,8 +1054,8 @@ describe("ProjectMemoryService", () => {
         }),
       });
       assert.equal(refreshRes.status, 200);
-      assert.equal(refreshCalls.length, 1);
-      assert.deepEqual(refreshCalls[0]?.body, { mode: "full" });
+      assert.equal(refreshCalls.length, 2);
+      assert.deepEqual(refreshCalls[1]?.body, { mode: "full" });
 
       // 10. Delete folder -> deletes subtree on Hindsight & removes child page routing lines from toolGuideExtra
       const deleteFolderRes = await fetch(`${base}/api/workbench/hindsight/project/folders`, {
@@ -1432,8 +1449,20 @@ describe("ProjectMemoryService", () => {
           : [
               { id: "kp-def-1", name: "Component map", snippet: "def", score: 1.0 },
               { id: "kp-init-1", name: "Init item", snippet: "init", score: 0.99 },
-              { id: "kp-ui", name: "页面与交互实现规范", snippet: "ui", score: 0.95 },
-              { id: "kp-deploy", name: "上线约定", snippet: "ops", score: 0.62 },
+              {
+                id: "kp-ui",
+                name: "页面与交互实现规范",
+                snippet: "ui",
+                score: 0.95,
+                updated_at: "2026-12-04T10:00:00Z",
+              },
+              {
+                id: "kp-deploy",
+                name: "上线约定",
+                snippet: "ops",
+                score: 0.62,
+                updated_at: "2026-12-03T08:00:00Z",
+              },
             ];
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ results, total: results.length }));
@@ -1588,7 +1617,14 @@ describe("ProjectMemoryService", () => {
       );
       assert.equal(searchRes.status, 200);
       const searchJson = (await searchRes.json()) as {
-        hits: Array<{ pageId: string; name: string; folderPath: string; rank: number }>;
+        hits: Array<{
+          pageId: string;
+          name: string;
+          folderPath: string;
+          rank: number;
+          snippet: string | null;
+          updatedAt: string | null;
+        }>;
       };
       assert.deepEqual(
         searchJson.hits.map((h) => ({
@@ -1596,10 +1632,26 @@ describe("ProjectMemoryService", () => {
           name: h.name,
           folderPath: h.folderPath,
           rank: h.rank,
+          snippet: h.snippet,
+          updatedAt: h.updatedAt,
         })),
         [
-          { pageId: "kp-ui", name: "页面与交互实现规范", folderPath: "", rank: 1 },
-          { pageId: "kp-deploy", name: "上线约定", folderPath: "运维", rank: 2 },
+          {
+            pageId: "kp-ui",
+            name: "页面与交互实现规范",
+            folderPath: "",
+            rank: 1,
+            snippet: "ui",
+            updatedAt: "2026-12-04T10:00:00Z",
+          },
+          {
+            pageId: "kp-deploy",
+            name: "上线约定",
+            folderPath: "运维",
+            rank: 2,
+            snippet: "ops",
+            updatedAt: "2026-12-03T08:00:00Z",
+          },
         ],
       );
 
@@ -1706,6 +1758,366 @@ describe("ProjectMemoryService", () => {
       assert.equal(readFileSync(configPath, "utf8"), initialConfigText);
     } finally {
       await sidecar.close();
+      await hindsightListener.close();
+    }
+  });
+
+  it("validates full 16-field triggers, removes custom-trigger root pages from customPages, preserves custom cron on rename, and supports dryRunOnly + trigger-aware preview", async () => {
+    const homeDir = createTempDir("t3-pm-trigger-");
+    const t3StateDir = path.join(homeDir, ".t3", "userdata");
+    const configPath = path.join(homeDir, ".hindsight", "coding-agent.json");
+    const workspaceRoot = path.join(homeDir, "agent");
+    mkdirSync(workspaceRoot, { recursive: true });
+    mkdirSync(path.dirname(configPath), { recursive: true });
+
+    let seq = 1;
+    const nodes = new Map<string, Record<string, unknown>>();
+    const createPayloads: Array<Record<string, unknown>> = [];
+    const patchPayloads: Array<Record<string, unknown>> = [];
+    const reflectPayloads: Array<Record<string, unknown>> = [];
+    const dryRunCalls: string[] = [];
+
+    const fakeHindsight = http.createServer(async (req, res) => {
+      const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const pathname = reqUrl.pathname;
+      const body = (await readBodyJson(req)) as Record<string, unknown> | null;
+      const bankPrefix = `/v1/default/banks/${encodeURIComponent("主工作区")}`;
+
+      if (req.method === "GET" && pathname === `${bankPrefix}/pages/tree`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            roots: [...nodes.values()].map((node) => ({ ...node, children: [] })),
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname.startsWith(`${bankPrefix}/pages/`)) {
+        const pageId = decodeURIComponent(pathname.slice(`${bankPrefix}/pages/`.length));
+        const node = nodes.get(pageId);
+        if (!node) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: node.id,
+            name: node.name,
+            type: "page",
+            description: node.description,
+            tags: node.tags,
+            timestamp: "2026-12-04T10:00:00Z",
+            body: "# 原正文\n\n旧内容",
+            markdown: "# 原正文\n\n旧内容",
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname.startsWith(`${bankPrefix}/mental-models/`)) {
+        const mmId = decodeURIComponent(pathname.slice(`${bankPrefix}/mental-models/`.length));
+        const node = [...nodes.values()].find((entry) => entry.mental_model_id === mmId);
+        if (!node) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: mmId,
+            bank_id: "主工作区",
+            name: node.name,
+            source_query: node.description,
+            content: "# 原正文\n\n旧内容",
+            tags: node.tags,
+            max_tokens: node.max_tokens ?? 4096,
+            trigger: node.trigger,
+            last_refreshed_at: "2026-12-04T10:00:00Z",
+            is_stale: false,
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && pathname === `${bankPrefix}/pages`) {
+        createPayloads.push(body ?? {});
+        seq += 1;
+        const page = {
+          id: `kp-${seq}`,
+          kind: "page",
+          name: body?.name,
+          parent_id: body?.parent_id ?? null,
+          mental_model_id: `mm-${seq}`,
+          managed: false,
+          description: body?.source_query,
+          tags: body?.tags ?? [],
+          timestamp: "2026-12-04T10:00:00Z",
+          is_stale: false,
+          last_refresh_failed_at: null,
+          trigger: body?.trigger ?? null,
+          max_tokens: body?.max_tokens ?? 4096,
+        };
+        nodes.set(page.id, page);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            page_id: page.id,
+            mental_model_id: page.mental_model_id,
+            operation_id: `op-${seq}`,
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "PATCH" && pathname.startsWith(`${bankPrefix}/pages/nodes/`)) {
+        const nodeId = decodeURIComponent(pathname.slice(`${bankPrefix}/pages/nodes/`.length));
+        const node = nodes.get(nodeId);
+        if (!node) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        patchPayloads.push(body ?? {});
+        if (typeof body?.name === "string") node.name = body.name;
+        if (typeof body?.source_query === "string") node.description = body.source_query;
+        if (Array.isArray(body?.tags)) node.tags = body.tags;
+        if (typeof body?.max_tokens === "number") node.max_tokens = body.max_tokens;
+        if (body?.trigger && typeof body.trigger === "object") {
+          node.trigger = {
+            ...(node.trigger as Record<string, unknown> | null),
+            ...(body.trigger as Record<string, unknown>),
+          };
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ...node, children: [] }));
+        return;
+      }
+
+      if (
+        req.method === "POST" &&
+        pathname.startsWith(`${bankPrefix}/mental-models/`) &&
+        pathname.endsWith("/dry-run-refresh")
+      ) {
+        const mmId = decodeURIComponent(
+          pathname.slice(`${bankPrefix}/mental-models/`.length, -"/dry-run-refresh".length),
+        );
+        dryRunCalls.push(mmId);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            mental_model_id: mmId,
+            name: "测试页",
+            outcome: "content_written",
+            would_persist: true,
+            current_content: "# 原正文\n\n旧内容",
+            candidate_content: "# 原正文\n\n演练新内容",
+            preview_content: "# 原正文\n\n演练新内容",
+            diff: "@@ -1,3 +1,3 @@\n # 原正文\n \n-旧内容\n+演练新内容",
+            based_on: { world: [{ id: "m1" }] },
+            warnings: [],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && pathname === `${bankPrefix}/reflect`) {
+        reflectPayloads.push(body ?? {});
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            text: "# 原正文\n\n按新筛选规则预览",
+            based_on: { memories: [{ id: "m1", type: "world", text: "fact" }] },
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    const hindsightListener = await listen(fakeHindsight);
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        apiUrl: `http://127.0.0.1:${hindsightListener.port}`,
+        apiToken: "synthetic-token",
+        mapPathToBank: { [workspaceRoot]: "主工作区" },
+      }),
+      "utf8",
+    );
+
+    const hindsight = new HindsightClient({ configPath, homeDir });
+    const service = new ProjectMemoryService({ configPath, homeDir, t3StateDir, hindsight });
+
+    const readConfig = () =>
+      JSON.parse(readFileSync(configPath, "utf8")) as {
+        banks?: Record<
+          string,
+          {
+            customPages?: Record<string, unknown>;
+            toolGuideExtra?: string;
+          }
+        >;
+      };
+
+    try {
+      // 1. Reject invalid 4-field cron
+      await assert.rejects(
+        () =>
+          service.createCustomPage({
+            bankId: "主工作区",
+            name: "坏周期页",
+            sourceQuery: "测试",
+            trigger: { refreshCron: "0 3 * *" },
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+
+      // 2. Create root page with default trigger -> written into coding-agent.json customPages
+      const created = await service.createCustomPage({
+        bankId: "主工作区",
+        name: "运维指南",
+        sourceQuery: "总结运维约定",
+        consultScenario: "涉及运维变更",
+        tags: ["ops"],
+      });
+      const pageId = created.page.id;
+      assert.ok(readConfig().banks?.["主工作区"]?.customPages?.["运维指南"]);
+      assert.ok(readConfig().banks?.["主工作区"]?.toolGuideExtra?.includes("运维指南"));
+
+      // 3. Update root page with full custom trigger (refreshAfterConsolidation=true forces refresh_cron=null,
+      //    all 16 fields supported, and page MUST be removed from coding-agent.json customPages while keeping toolGuideExtra)
+      const updated = await service.updateCustomPage({
+        bankId: "主工作区",
+        pageId,
+        trigger: {
+          mode: "full",
+          refreshAfterConsolidation: true,
+          refreshCron: "0 3 * * *", // must be cleared because refreshAfterConsolidation is true
+          fullRefreshCron: "0 3 * * 0",
+          minRefreshIntervalSeconds: 600,
+          factTypes: ["world", "observation"],
+          excludeMentalModels: false,
+          excludeMentalModelIds: ["mm-a", " mm-a ", ""],
+          tagsMatch: "any_strict",
+          includeChunks: true,
+          recallMaxTokens: 2048,
+          recallChunksMaxTokens: 1024,
+          reflectSearchObservationsMaxTokens: 1536,
+          reflectSearchObservationsIncludeEntities: false,
+          budget: "high",
+          keepTrace: true,
+        },
+      });
+      assert.deepEqual(patchPayloads[0]?.trigger, {
+        mode: "full",
+        refresh_after_consolidation: true,
+        refresh_cron: null,
+        full_refresh_cron: "0 3 * * 0",
+        min_refresh_interval_seconds: 600,
+        fact_types: ["world", "observation"],
+        tags_match: "any_strict",
+        exclude_mental_models: false,
+        exclude_mental_model_ids: ["mm-a"],
+        include_chunks: true,
+        recall_max_tokens: 2048,
+        recall_chunks_max_tokens: 1024,
+        reflect_search_observations_max_tokens: 1536,
+        reflect_search_observations_include_entities: false,
+        budget: "high",
+        keep_trace: true,
+      });
+      assert.equal(updated.page.trigger?.mode, "full");
+      assert.equal(updated.page.trigger?.refreshAfterConsolidation, true);
+      assert.equal(updated.page.trigger?.refreshCron, null);
+      assert.equal(updated.page.trigger?.fullRefreshCron, "0 3 * * 0");
+      assert.equal(updated.page.trigger?.minRefreshIntervalSeconds, 600);
+      assert.deepEqual(updated.page.trigger?.excludeMentalModelIds, ["mm-a"]);
+      assert.equal(updated.page.trigger?.keepTrace, true);
+
+      // Must be removed from coding-agent.json customPages to prevent deepen.js reset, while preserving toolGuideExtra
+      assert.equal(readConfig().banks?.["主工作区"]?.customPages, undefined);
+      assert.ok(readConfig().banks?.["主工作区"]?.toolGuideExtra?.includes("运维指南"));
+
+      // 4. Switch to custom cron schedule -> forces refresh_after_consolidation=false; then rename MUST NOT clobber custom cron
+      await service.updateCustomPage({
+        bankId: "主工作区",
+        pageId,
+        trigger: { refreshAfterConsolidation: false, refreshCron: "0 3 * * *" },
+      });
+      assert.deepEqual(patchPayloads[1]?.trigger, {
+        refresh_after_consolidation: false,
+        refresh_cron: "0 3 * * *",
+      });
+
+      const renamedCustom = await service.updateCustomPage({
+        bankId: "主工作区",
+        pageId,
+        name: "线上运维指南",
+      });
+      assert.equal(patchPayloads[2]?.trigger, undefined);
+      assert.equal(renamedCustom.page.trigger?.refreshCron, "0 3 * * *");
+      assert.equal(readConfig().banks?.["主工作区"]?.customPages, undefined);
+      assert.ok(readConfig().banks?.["主工作区"]?.toolGuideExtra?.includes("线上运维指南"));
+
+      // 5. dryRunOnly preview calls native dryRunRefreshMentalModel directly without sourceQuery
+      const dryRunRes = await service.previewCustomPage({
+        bankId: "主工作区",
+        pageId,
+        dryRunOnly: true,
+      });
+      assert.equal(dryRunRes.mode, "edit-diff");
+      assert.equal(dryRunCalls.length, 1);
+      assert.equal(reflectPayloads.length, 0);
+
+      // 6. Edit preview with modified trigger read params (e.g. tagsMatch changed) falls back to reflect forwarding those params
+      const previewChangedTrigger = await service.previewCustomPage({
+        bankId: "主工作区",
+        pageId,
+        name: "线上运维指南",
+        sourceQuery: "总结运维约定",
+        tags: ["ops"],
+        maxTokens: 4096,
+        trigger: {
+          tagsMatch: "exact",
+          factTypes: ["world"],
+          excludeMentalModels: false,
+          excludeMentalModelIds: ["mm-x"],
+          budget: "low",
+        },
+      });
+      assert.equal(previewChangedTrigger.mode, "edit-diff");
+      assert.equal(dryRunCalls.length, 1); // did NOT call dry-run-refresh
+      assert.deepEqual(reflectPayloads[0], {
+        query: "总结运维约定",
+        budget: "low",
+        fact_types: ["world"],
+        max_tokens: 4096,
+        tags: ["ops"],
+        tags_match: "exact",
+        exclude_mental_model_ids: ["mm-x"],
+        include: { facts: {} },
+      });
+
+      // 7. Restoring default trigger brings root page back into coding-agent.json customPages
+      await service.updateCustomPage({
+        bankId: "主工作区",
+        pageId,
+        trigger: {
+          refreshAfterConsolidation: false,
+          refreshCron: resolveHourlyHashedCron("主工作区", "线上运维指南"),
+          tagsMatch: "all",
+          factTypes: ["world", "experience", "observation"],
+        },
+      });
+      assert.ok(readConfig().banks?.["主工作区"]?.customPages?.["线上运维指南"]);
+      assert.equal(createPayloads.length, 1);
+    } finally {
       await hindsightListener.close();
     }
   });

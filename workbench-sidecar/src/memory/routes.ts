@@ -1,8 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { SidecarError } from "../errors.ts";
-import { readJsonBody, readString, sendJson } from "../util.ts";
-import { isValidBudget, isValidFactType, type MemoryService } from "./service.ts";
+import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
+import { isValidBudget, isValidFactType, isValidTagsMatch, type MemoryService } from "./service.ts";
 import type { HindsightFactType } from "./types.ts";
 
 export interface MemoryRouteHelpers {
@@ -32,6 +32,41 @@ function readFactTypes(
   return parsed;
 }
 
+function readOptionalStringArray(body: Record<string, unknown>, key: string): string[] | undefined {
+  const value = body[key];
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    throw new SidecarError("invalid_request", `"${key}" must be an array of strings.`, 400);
+  }
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") {
+      throw new SidecarError("invalid_request", `"${key}" must contain only strings.`, 400);
+    }
+    const trimmed = item.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
+function readOptionalInt(body: Record<string, unknown>, key: string): number | undefined {
+  const value = body[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new SidecarError("invalid_request", `"${key}" must be an integer.`, 400);
+  }
+  return value;
+}
+
+function readOptionalBoolean(body: Record<string, unknown>, key: string): boolean | undefined {
+  const value = body[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "boolean") {
+    throw new SidecarError("invalid_request", `"${key}" must be a boolean.`, 400);
+  }
+  return value;
+}
+
 function watchDisconnect(response: ServerResponse): {
   readonly signal: AbortSignal;
   readonly cleanup: () => void;
@@ -57,7 +92,13 @@ export async function handleMemoryRoute(
   memoryService: MemoryService,
   helpers: MemoryRouteHelpers,
 ): Promise<void> {
-  if (action === "banks" || action === "bank-config") {
+  if (
+    action === "banks" ||
+    action === "bank-config" ||
+    action === "bank-options" ||
+    action === "pages" ||
+    action === "page"
+  ) {
     if (request.method !== "GET") {
       throw new SidecarError("method_not_allowed", `Use GET for memory ${action}.`, 405);
     }
@@ -79,11 +120,49 @@ export async function handleMemoryRoute(
         sendJson(response, 200, result);
         return;
       }
-      const bankId = url.searchParams.get("bankId")?.trim();
-      if (!bankId) {
-        throw new SidecarError("invalid_request", '"bankId" is required.', 400);
+      if (action === "bank-config") {
+        const bankId = url.searchParams.get("bankId")?.trim();
+        if (!bankId) {
+          throw new SidecarError("invalid_request", '"bankId" is required.', 400);
+        }
+        const result = await memoryService.getBankConfig(bankId, disconnect.signal);
+        sendJson(response, 200, result);
+        return;
       }
-      const result = await memoryService.getBankConfig(bankId, disconnect.signal);
+      if (action === "bank-options") {
+        const bankId = url.searchParams.get("bankId")?.trim();
+        if (!bankId) {
+          throw new SidecarError("invalid_request", '"bankId" is required.', 400);
+        }
+        const result = await memoryService.getBankOptions(bankId, disconnect.signal);
+        sendJson(response, 200, result);
+        return;
+      }
+      if (action === "pages") {
+        const bankId = url.searchParams.get("bankId")?.trim() || null;
+        const projectCwd = url.searchParams.get("projectCwd")?.trim() || null;
+        const q = url.searchParams.get("q") ?? "";
+        const rawCustomOnly = url.searchParams.get("customOnly");
+        if (rawCustomOnly !== null && rawCustomOnly !== "true" && rawCustomOnly !== "false") {
+          throw new SidecarError("invalid_request", '"customOnly" must be "true" or "false".', 400);
+        }
+        const result = await memoryService.searchOrListPages({
+          bankId,
+          projectCwd,
+          q,
+          customOnly: rawCustomOnly === "true",
+          signal: disconnect.signal,
+        });
+        sendJson(response, 200, result);
+        return;
+      }
+      const bankId = url.searchParams.get("bankId")?.trim() ?? "";
+      const pageId = url.searchParams.get("pageId")?.trim() ?? "";
+      const result = await memoryService.getMemoryPage({
+        bankId,
+        pageId,
+        signal: disconnect.signal,
+      });
       sendJson(response, 200, result);
       return;
     } finally {
@@ -114,6 +193,31 @@ export async function handleMemoryRoute(
     throw new SidecarError("invalid_request", 'Invalid "budget".', 400);
   }
   const factTypes = readFactTypes(body, "factTypes");
+  const maxTokens = readOptionalInt(body, "maxTokens");
+  const includeFacts = readOptionalBoolean(body, "includeFacts");
+  const includeToolCalls = readOptionalBoolean(body, "includeToolCalls");
+  const tags = readOptionalStringArray(body, "tags");
+  const rawTagsMatch = body.tagsMatch;
+  if (rawTagsMatch !== undefined && rawTagsMatch !== null && !isValidTagsMatch(rawTagsMatch)) {
+    throw new SidecarError("invalid_request", 'Invalid "tagsMatch".', 400);
+  }
+  const excludeMentalModels = readOptionalBoolean(body, "excludeMentalModels");
+  const excludeMentalModelIds = readOptionalStringArray(body, "excludeMentalModelIds");
+  const rawResponseSchema = body.responseSchema;
+  let responseSchema: Readonly<Record<string, unknown>> | null | undefined;
+  if (rawResponseSchema !== undefined) {
+    if (rawResponseSchema === null) {
+      responseSchema = null;
+    } else if (isRecord(rawResponseSchema)) {
+      responseSchema = rawResponseSchema;
+    } else {
+      throw new SidecarError(
+        "invalid_request",
+        '"responseSchema" must be a plain JSON object or null.',
+        400,
+      );
+    }
+  }
 
   const disconnect = watchDisconnect(response);
   try {
@@ -123,6 +227,14 @@ export async function handleMemoryRoute(
         query,
         ...(rawBudget !== undefined ? { budget: rawBudget } : {}),
         ...(factTypes !== undefined ? { factTypes } : {}),
+        ...(maxTokens !== undefined ? { maxTokens } : {}),
+        ...(includeFacts !== undefined ? { includeFacts } : {}),
+        ...(includeToolCalls !== undefined ? { includeToolCalls } : {}),
+        ...(tags !== undefined ? { tags } : {}),
+        ...(rawTagsMatch !== undefined && rawTagsMatch !== null ? { tagsMatch: rawTagsMatch } : {}),
+        ...(excludeMentalModels !== undefined ? { excludeMentalModels } : {}),
+        ...(excludeMentalModelIds !== undefined ? { excludeMentalModelIds } : {}),
+        ...(responseSchema !== undefined ? { responseSchema } : {}),
       },
       disconnect.signal,
     );

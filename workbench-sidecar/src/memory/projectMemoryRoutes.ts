@@ -1,9 +1,15 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { SidecarError } from "../errors.ts";
-import { readJsonBody, readString, sendJson } from "../util.ts";
+import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
 import { resolveProjectPageDraftPayload, type HindsightPageDraftStore } from "./pageDrafts.ts";
-import type { ProjectMemoryService } from "./projectMemory.ts";
+import type { ProjectCustomPageTriggerInput, ProjectMemoryService } from "./projectMemory.ts";
+import type {
+  HindsightBudget,
+  HindsightFactType,
+  HindsightPageTriggerMode,
+  HindsightTagsMatch,
+} from "./types.ts";
 
 export interface ProjectMemoryRouteHelpers {
   readonly requireSessionScope: (
@@ -46,6 +52,142 @@ function readOptionalNullableId(
     return trimmed.length > 0 ? trimmed : null;
   }
   throw new SidecarError("invalid_request", `"${key}" must be a string or null.`, 400);
+}
+
+function readOptionalTrigger(
+  body: Record<string, unknown>,
+  key = "trigger",
+): ProjectCustomPageTriggerInput | null | undefined {
+  if (!(key in body)) return undefined;
+  const raw = body[key];
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!isRecord(raw)) {
+    throw new SidecarError("invalid_request", `"${key}" must be an object or null.`, 400);
+  }
+  const out: Record<string, unknown> = {};
+
+  if ("mode" in raw && raw.mode !== undefined) {
+    if (raw.mode !== null && typeof raw.mode !== "string") {
+      throw new SidecarError("invalid_request", '"trigger.mode" must be a string or null.', 400);
+    }
+    out.mode = raw.mode as HindsightPageTriggerMode | null;
+  }
+  if ("refreshAfterConsolidation" in raw && raw.refreshAfterConsolidation !== undefined) {
+    if (
+      raw.refreshAfterConsolidation !== null &&
+      typeof raw.refreshAfterConsolidation !== "boolean"
+    ) {
+      throw new SidecarError(
+        "invalid_request",
+        '"trigger.refreshAfterConsolidation" must be a boolean or null.',
+        400,
+      );
+    }
+    out.refreshAfterConsolidation = raw.refreshAfterConsolidation;
+  }
+  if ("refreshCron" in raw && raw.refreshCron !== undefined) {
+    if (raw.refreshCron !== null && typeof raw.refreshCron !== "string") {
+      throw new SidecarError(
+        "invalid_request",
+        '"trigger.refreshCron" must be a string or null.',
+        400,
+      );
+    }
+    out.refreshCron = raw.refreshCron;
+  }
+  if ("fullRefreshCron" in raw && raw.fullRefreshCron !== undefined) {
+    if (raw.fullRefreshCron !== null && typeof raw.fullRefreshCron !== "string") {
+      throw new SidecarError(
+        "invalid_request",
+        '"trigger.fullRefreshCron" must be a string or null.',
+        400,
+      );
+    }
+    out.fullRefreshCron = raw.fullRefreshCron;
+  }
+  for (const numKey of [
+    "minRefreshIntervalSeconds",
+    "recallMaxTokens",
+    "recallChunksMaxTokens",
+    "reflectSearchObservationsMaxTokens",
+  ] as const) {
+    if (numKey in raw && raw[numKey] !== undefined) {
+      const val = raw[numKey];
+      if (val !== null && (typeof val !== "number" || !Number.isInteger(val))) {
+        throw new SidecarError(
+          "invalid_request",
+          `"trigger.${numKey}" must be an integer or null.`,
+          400,
+        );
+      }
+      out[numKey] = val;
+    }
+  }
+  if ("factTypes" in raw && raw.factTypes !== undefined) {
+    if (raw.factTypes === null) {
+      out.factTypes = null;
+    } else if (!Array.isArray(raw.factTypes)) {
+      throw new SidecarError(
+        "invalid_request",
+        '"trigger.factTypes" must be an array or null.',
+        400,
+      );
+    } else {
+      out.factTypes = raw.factTypes as HindsightFactType[];
+    }
+  }
+  if ("tagsMatch" in raw && raw.tagsMatch !== undefined) {
+    if (raw.tagsMatch !== null && typeof raw.tagsMatch !== "string") {
+      throw new SidecarError(
+        "invalid_request",
+        '"trigger.tagsMatch" must be a string or null.',
+        400,
+      );
+    }
+    out.tagsMatch = raw.tagsMatch as HindsightTagsMatch | null;
+  }
+  for (const boolKey of [
+    "excludeMentalModels",
+    "includeChunks",
+    "reflectSearchObservationsIncludeEntities",
+    "keepTrace",
+  ] as const) {
+    if (boolKey in raw && raw[boolKey] !== undefined) {
+      const val = raw[boolKey];
+      if (val !== null && typeof val !== "boolean") {
+        throw new SidecarError(
+          "invalid_request",
+          `"trigger.${boolKey}" must be a boolean or null.`,
+          400,
+        );
+      }
+      out[boolKey] = val;
+    }
+  }
+  if ("excludeMentalModelIds" in raw && raw.excludeMentalModelIds !== undefined) {
+    if (raw.excludeMentalModelIds === null) {
+      out.excludeMentalModelIds = null;
+    } else if (!Array.isArray(raw.excludeMentalModelIds)) {
+      throw new SidecarError(
+        "invalid_request",
+        '"trigger.excludeMentalModelIds" must be an array of strings or null.',
+        400,
+      );
+    } else {
+      out.excludeMentalModelIds = raw.excludeMentalModelIds.filter(
+        (item): item is string => typeof item === "string",
+      );
+    }
+  }
+  if ("budget" in raw && raw.budget !== undefined) {
+    if (raw.budget !== null && typeof raw.budget !== "string") {
+      throw new SidecarError("invalid_request", '"trigger.budget" must be a string or null.', 400);
+    }
+    out.budget = raw.budget as HindsightBudget | null;
+  }
+
+  return out as ProjectCustomPageTriggerInput;
 }
 
 function watchDisconnect(response: ServerResponse): {
@@ -255,6 +397,7 @@ export async function handleProjectMemoryRoute(
         typeof body.consultScenario === "string" ? body.consultScenario : undefined;
       const tags = readOptionalStringArray(body, "tags");
       const maxTokens = readOptionalInt(body, "maxTokens");
+      const trigger = readOptionalTrigger(body);
       const disconnect = watchDisconnect(response);
       try {
         const result = await projectMemory.createCustomPage(
@@ -267,6 +410,7 @@ export async function handleProjectMemoryRoute(
             ...(consultScenario !== undefined ? { consultScenario } : {}),
             ...(tags !== undefined ? { tags } : {}),
             ...(maxTokens !== undefined ? { maxTokens } : {}),
+            ...(trigger !== undefined ? { trigger } : {}),
           },
           disconnect.signal,
         );
@@ -297,6 +441,7 @@ export async function handleProjectMemoryRoute(
         typeof body.consultScenario === "string" ? body.consultScenario : undefined;
       const tags = readOptionalStringArray(body, "tags");
       const maxTokens = readOptionalInt(body, "maxTokens");
+      const trigger = readOptionalTrigger(body);
       const disconnect = watchDisconnect(response);
       try {
         const result = await projectMemory.updateCustomPage(
@@ -311,6 +456,7 @@ export async function handleProjectMemoryRoute(
             ...(consultScenario !== undefined ? { consultScenario } : {}),
             ...(tags !== undefined ? { tags } : {}),
             ...(maxTokens !== undefined ? { maxTokens } : {}),
+            ...(trigger !== undefined ? { trigger } : {}),
           },
           disconnect.signal,
         );
@@ -540,6 +686,8 @@ export async function handleProjectMemoryRoute(
     const sourceQuery = readString(body, "sourceQuery") ?? "";
     const tags = readOptionalStringArray(body, "tags");
     const maxTokens = readOptionalInt(body, "maxTokens");
+    const dryRunOnly = body.dryRunOnly === true;
+    const trigger = readOptionalTrigger(body);
     const disconnect = watchDisconnect(response);
     try {
       const result = await projectMemory.previewCustomPage(
@@ -552,6 +700,8 @@ export async function handleProjectMemoryRoute(
           sourceQuery,
           ...(tags !== undefined ? { tags } : {}),
           ...(maxTokens !== undefined ? { maxTokens } : {}),
+          ...(dryRunOnly ? { dryRunOnly: true } : {}),
+          ...(trigger !== undefined ? { trigger } : {}),
         },
         disconnect.signal,
       );
@@ -583,9 +733,11 @@ export async function handleProjectMemoryRoute(
     const pageId = readString(body, "pageId") ?? undefined;
     const mentalModelId = readString(body, "mentalModelId") ?? undefined;
     const rawMode = body.mode;
-    if (rawMode !== undefined && rawMode !== null && rawMode !== "full") {
-      throw new SidecarError("invalid_request", '"mode" must be "full" or null.', 400);
+    if (rawMode !== undefined && rawMode !== null && rawMode !== "full" && rawMode !== "default") {
+      throw new SidecarError("invalid_request", '"mode" must be "full", "default", or null.', 400);
     }
+    const normalizedMode: "full" | "default" | null | undefined =
+      rawMode === "full" || rawMode === "default" || rawMode === null ? rawMode : undefined;
     const disconnect = watchDisconnect(response);
     try {
       const result = await projectMemory.refreshCustomPage(
@@ -594,7 +746,7 @@ export async function handleProjectMemoryRoute(
           ...(workspaceRoot !== null ? { workspaceRoot } : {}),
           ...(pageId !== undefined ? { pageId } : {}),
           ...(mentalModelId !== undefined ? { mentalModelId } : {}),
-          ...(rawMode !== undefined ? { mode: rawMode } : {}),
+          ...(normalizedMode !== undefined ? { mode: normalizedMode } : {}),
         },
         disconnect.signal,
       );
