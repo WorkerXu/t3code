@@ -47,7 +47,6 @@ import { useEffect, useId, useRef, useState } from "react";
 import { resolveTrackedFolderInput } from "../../components/settings/trackedFolders.logic";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
-import { Checkbox } from "../../components/ui/checkbox";
 import {
   Dialog,
   DialogFooter,
@@ -106,7 +105,6 @@ export interface ClonedProjectFolderResult {
   readonly path: string;
   readonly name: string;
   readonly autoDiscovered: boolean;
-  readonly seedAfterClone: boolean;
 }
 
 export interface AddProjectFolderDialogProps {
@@ -131,7 +129,6 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
   const githubInputId = useId();
   const myRepoSearchId = useId();
   const destinationInputId = useId();
-  const seedCheckboxId = useId();
 
   const [activeTab, setActiveTab] = useState<FolderSourceTab>("local");
   const [cloneError, setCloneError] = useState<string | null>(null);
@@ -164,10 +161,9 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
   const [selectedMyRepo, setSelectedMyRepo] = useState<RepositoryEntryData | null>(null);
   const [showingGitLabConfig, setShowingGitLabConfig] = useState(false);
 
-  // Shared clone destination & Hindsight seed toggle
+  // Shared clone destination
   const [destinationPath, setDestinationPath] = useState("");
   const [destinationEdited, setDestinationEdited] = useState(false);
-  const [seedAfterClone, setSeedAfterClone] = useState(true);
   const [cloneDestPickerOpen, setCloneDestPickerOpen] = useState(false);
 
   const canWriteSourceControl = useEnvironmentScope(
@@ -454,7 +450,6 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
       path: clonedPath,
       name: inferProjectTitleFromPath(clonedPath),
       autoDiscovered,
-      seedAfterClone: props.isLocalEnvironment && seedAfterClone,
     });
   };
 
@@ -901,21 +896,6 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                       <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
                       <span>项目根目录已是 Git 仓库，建议选上级目录避免嵌套</span>
                     </p>
-                  ) : null}
-
-                  {props.isLocalEnvironment ? (
-                    <label
-                      htmlFor={seedCheckboxId}
-                      className="flex cursor-pointer items-center gap-2 pt-0.5 text-xs text-foreground"
-                    >
-                      <Checkbox
-                        id={seedCheckboxId}
-                        checked={seedAfterClone}
-                        disabled={isCloning}
-                        onCheckedChange={(checked) => setSeedAfterClone(checked === true)}
-                      />
-                      <span>克隆后导入提交历史到项目记忆库</span>
-                    </label>
                   ) : null}
                 </div>
               ) : null}

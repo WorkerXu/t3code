@@ -150,7 +150,6 @@ const memoryService = new MemoryService({
   logger,
 });
 const projectMemoryService = new ProjectMemoryService({
-  hindsightClient,
   configPath: config.hindsightConfigPath,
   homeDir: config.homeDir,
   t3StateDir: config.t3StateDir,
@@ -313,7 +312,6 @@ server.listen(config.port, config.host, () => {
 const shutdown = (signal: NodeJS.Signals) => {
   process.stdout.write(`workbench-sidecar stopping (${signal})\n`);
   repositoryService.dispose();
-  projectMemoryService.dispose();
   jarvisMentions.dispose();
   jarvisService.dispose();
   dingtalkMentions.dispose();

@@ -2,32 +2,6 @@ import { WorkbenchApiError, describeWorkbenchError } from "../workbench/api";
 
 const HINDSIGHT_BASE = "/api/workbench/hindsight";
 
-export type ProjectRepoSyncStatus =
-  | "up_to_date"
-  | "outdated"
-  | "not_seeded"
-  | "no_commits"
-  | "unbound"
-  | "unknown";
-
-export type ProjectRepoSeedJobState = "idle" | "queued" | "running" | "done" | "error";
-
-export interface ProjectMemoryRepoStatusData {
-  readonly path: string;
-  readonly name: string;
-  readonly isWorkspaceRoot: boolean;
-  readonly isExternal: boolean;
-  readonly branch: string | null;
-  readonly currentHead: string | null;
-  readonly seededHead: string | null;
-  readonly commitsBehind: number | null;
-  readonly syncStatus: ProjectRepoSyncStatus;
-  readonly jobState: ProjectRepoSeedJobState;
-  readonly jobMessage: string | null;
-  readonly jobError: string | null;
-  readonly jobUpdatedAt: string | null;
-}
-
 export interface ProjectMemoryStatusData {
   readonly workspaceRoot: string;
   readonly isScratch: boolean;
@@ -39,10 +13,6 @@ export interface ProjectMemoryStatusData {
   readonly retainTags: readonly string[];
   readonly hasExternalFolders: boolean;
   readonly externalFolderPaths: readonly string[];
-  readonly deepenAvailable: boolean;
-  readonly hindsightReachable: boolean;
-  readonly hindsightError: string | null;
-  readonly repos: readonly ProjectMemoryRepoStatusData[];
 }
 
 export interface ProjectMemoryBindResultData {
@@ -54,20 +24,6 @@ export interface ProjectMemoryBindResultData {
 export interface ProjectMemoryUnbindResultData {
   readonly changed: boolean;
   readonly removedBankId: string | null;
-  readonly status: ProjectMemoryStatusData;
-}
-
-export interface ProjectMemorySeedRange {
-  readonly maxCommits?: number;
-  readonly sinceDays?: number;
-  readonly sinceDate?: string;
-  readonly allCommits?: boolean;
-}
-
-export interface ProjectMemorySeedResultData {
-  readonly bankId: string;
-  readonly started: readonly string[];
-  readonly skipped: ReadonlyArray<{ readonly path: string; readonly reason: string }>;
   readonly status: ProjectMemoryStatusData;
 }
 
@@ -192,35 +148,6 @@ export async function unbindProjectMemory(input: {
       environmentId: input.environmentId,
       workspaceRoot: input.workspaceRoot,
       ...(input.repoPaths !== undefined ? { repoPaths: input.repoPaths } : {}),
-    }),
-  });
-  notifyProjectMemoryChanged(input.workspaceRoot);
-  return result;
-}
-
-export async function seedProjectMemory(
-  input: {
-    readonly environmentId: string;
-    readonly workspaceRoot: string;
-    readonly repoPaths?: readonly string[];
-    readonly extraRepoPaths?: readonly string[];
-    readonly bankId?: string;
-    readonly force?: boolean;
-  } & ProjectMemorySeedRange,
-): Promise<ProjectMemorySeedResultData> {
-  const result = await requestHindsightJson<ProjectMemorySeedResultData>("/project/seed", {
-    method: "POST",
-    body: JSON.stringify({
-      environmentId: input.environmentId,
-      workspaceRoot: input.workspaceRoot,
-      ...(input.repoPaths !== undefined ? { repoPaths: input.repoPaths } : {}),
-      ...(input.extraRepoPaths !== undefined ? { extraRepoPaths: input.extraRepoPaths } : {}),
-      ...(input.bankId !== undefined ? { bankId: input.bankId } : {}),
-      ...(input.force !== undefined ? { force: input.force } : {}),
-      ...(input.maxCommits !== undefined ? { maxCommits: input.maxCommits } : {}),
-      ...(input.sinceDays !== undefined ? { sinceDays: input.sinceDays } : {}),
-      ...(input.sinceDate !== undefined ? { sinceDate: input.sinceDate } : {}),
-      ...(input.allCommits !== undefined ? { allCommits: input.allCommits } : {}),
     }),
   });
   notifyProjectMemoryChanged(input.workspaceRoot);

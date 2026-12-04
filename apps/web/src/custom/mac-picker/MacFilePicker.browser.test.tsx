@@ -584,7 +584,6 @@ describe("MacFilePicker", () => {
     // Switch to Git URL tab and pick clone target parent folder via MacFilePickerDialog
     await page.getByRole("tab", { name: "Git URL" }).click();
     await page.getByLabelText("远程 Git URL").fill("https://github.com/acme/widget.git");
-    await expect.element(page.getByText("克隆后导入提交历史到项目记忆库")).toBeVisible();
 
     await page.getByRole("button", { name: "选择目录" }).click();
     await expect.element(page.getByText("选择目标目录")).toBeVisible();

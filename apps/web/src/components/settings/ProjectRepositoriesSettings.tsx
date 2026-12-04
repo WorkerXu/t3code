@@ -10,7 +10,7 @@ import { PlusIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 
-import { notifyProjectMemoryChanged, seedProjectMemory } from "../../custom/hindsight-project/api";
+import { notifyProjectMemoryChanged } from "../../custom/hindsight-project/api";
 import {
   AddProjectFolderDialog,
   type ClonedProjectFolderResult,
@@ -137,16 +137,6 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
       );
       if (!ok) return;
       setIsAddingFolder(false);
-    }
-    if (cloned.seedAfterClone && isLocalEnvironment) {
-      void seedProjectMemory({
-        environmentId,
-        workspaceRoot: member.workspaceRoot,
-        repoPaths: [cloned.path],
-        ...(cloned.autoDiscovered ? {} : { extraRepoPaths: [cloned.path] }),
-      }).catch(() => {
-        // Non-fatal: users can always trigger incremental seed from the Project Memory section.
-      });
     }
   };
 

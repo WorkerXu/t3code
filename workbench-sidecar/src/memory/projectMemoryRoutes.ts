@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { SidecarError } from "../errors.ts";
 import { readJsonBody, readString, sendJson } from "../util.ts";
-import { parseSeedRangeInput, type ProjectMemoryService } from "./projectMemory.ts";
+import type { ProjectMemoryService } from "./projectMemory.ts";
 
 export interface ProjectMemoryRouteHelpers {
   readonly requireSessionScope: (
@@ -22,23 +22,6 @@ function readOptionalStringArray(body: Record<string, unknown>, key: string): st
     .filter((entry): entry is string => typeof entry === "string")
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
-}
-
-function watchDisconnect(response: ServerResponse): {
-  readonly signal: AbortSignal;
-  readonly cleanup: () => void;
-} {
-  const controller = new AbortController();
-  const onClose = () => {
-    if (!response.writableEnded) {
-      controller.abort();
-    }
-  };
-  response.on("close", onClose);
-  return {
-    signal: controller.signal,
-    cleanup: () => response.off("close", onClose),
-  };
 }
 
 export async function handleProjectMemoryRoute(
@@ -67,18 +50,12 @@ export async function handleProjectMemoryRoute(
       .getAll("repoPath")
       .map((entry) => entry.trim())
       .filter((entry) => entry.length > 0);
-    const disconnect = watchDisconnect(response);
-    try {
-      const status = await projectMemory.getProjectStatus({
-        workspaceRoot,
-        repoPaths,
-        signal: disconnect.signal,
-      });
-      sendJson(response, 200, status);
-      return;
-    } finally {
-      disconnect.cleanup();
-    }
+    const status = await projectMemory.getProjectStatus({
+      workspaceRoot,
+      repoPaths,
+    });
+    sendJson(response, 200, status);
+    return;
   }
 
   if (request.method !== "POST") {
@@ -97,66 +74,30 @@ export async function handleProjectMemoryRoute(
     throw new SidecarError("invalid_request", '"workspaceRoot" is required.', 400);
   }
 
-  const disconnect = watchDisconnect(response);
-  try {
-    switch (action) {
-      case "project/bind": {
-        const bankId = readString(body, "bankId");
-        const ensureMode = body.ensureMode === true;
-        const repoPaths = readOptionalStringArray(body, "repoPaths");
-        const result = await projectMemory.bindProject(
-          {
-            workspaceRoot,
-            ...(bankId !== null ? { bankId } : {}),
-            ensureMode,
-            ...(repoPaths !== undefined ? { repoPaths } : {}),
-          },
-          disconnect.signal,
-        );
-        sendJson(response, 200, result);
-        return;
-      }
-      case "project/unbind": {
-        const repoPaths = readOptionalStringArray(body, "repoPaths");
-        const result = await projectMemory.unbindProject(
-          {
-            workspaceRoot,
-            ...(repoPaths !== undefined ? { repoPaths } : {}),
-          },
-          disconnect.signal,
-        );
-        sendJson(response, 200, result);
-        return;
-      }
-      case "project/seed": {
-        const repoPaths = readOptionalStringArray(body, "repoPaths");
-        const extraRepoPaths = readOptionalStringArray(body, "extraRepoPaths");
-        const bankId = readString(body, "bankId");
-        const force = body.force === true;
-        const range = parseSeedRangeInput({
-          maxCommits: body.maxCommits,
-          sinceDays: body.sinceDays,
-          sinceDate: body.sinceDate,
-          allCommits: body.allCommits,
-        });
-        const result = await projectMemory.triggerSeed(
-          {
-            workspaceRoot,
-            ...(repoPaths !== undefined ? { repoPaths } : {}),
-            ...(extraRepoPaths !== undefined ? { extraRepoPaths } : {}),
-            ...(bankId !== null ? { bankId } : {}),
-            force,
-            ...(range !== null ? range : undefined),
-          },
-          disconnect.signal,
-        );
-        sendJson(response, 200, result);
-        return;
-      }
-      default:
-        throw new SidecarError("not_found", "Unknown hindsight route.", 404);
+  switch (action) {
+    case "project/bind": {
+      const bankId = readString(body, "bankId");
+      const ensureMode = body.ensureMode === true;
+      const repoPaths = readOptionalStringArray(body, "repoPaths");
+      const result = await projectMemory.bindProject({
+        workspaceRoot,
+        ...(bankId !== null ? { bankId } : {}),
+        ensureMode,
+        ...(repoPaths !== undefined ? { repoPaths } : {}),
+      });
+      sendJson(response, 200, result);
+      return;
     }
-  } finally {
-    disconnect.cleanup();
+    case "project/unbind": {
+      const repoPaths = readOptionalStringArray(body, "repoPaths");
+      const result = await projectMemory.unbindProject({
+        workspaceRoot,
+        ...(repoPaths !== undefined ? { repoPaths } : {}),
+      });
+      sendJson(response, 200, result);
+      return;
+    }
+    default:
+      throw new SidecarError("not_found", "Unknown hindsight route.", 404);
   }
 }

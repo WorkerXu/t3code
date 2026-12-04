@@ -538,7 +538,6 @@ describe("My Repositories UI", () => {
         path: "/home/ubuntu/agent/service.stock.java",
         name: "service.stock.java",
         autoDiscovered: true,
-        seedAfterClone: true,
       });
       expect(calls.some((c) => c.startsWith("POST /api/workbench/repos/clone/start"))).toBe(true);
       expect(calls.some((c) => c.startsWith("GET /api/workbench/repos/clone/status"))).toBe(true);
