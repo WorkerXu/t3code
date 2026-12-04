@@ -441,6 +441,65 @@ describe("matchKnowledgeCards", () => {
       ).toEqual([]);
     }
   });
+
+  it("strips URLs before matching so URL path segments like /status/ do not falsely match stats or auth-status cards", () => {
+    const urlRegressionCards: KnowledgeAutocompleteCardData[] = [
+      {
+        id: "learn-doc:video-extract#1",
+        docKey: "learn-doc:video-extract",
+        sourceKind: "learn-doc",
+        sourceLabel: "经验 · video-extract",
+        sourceRef: "learn-doc/references/video-extract.md",
+        bankId: null,
+        triggers: ["视频提取", "video-extract", "ydt", "下载视频"],
+        checklist: ["使用 /home/ubuntu/ydt/bin/ydt 离线链路"],
+        templatePrompt: "用 /home/ubuntu/ydt/bin/ydt 下载视频并完成抽帧与本地转写",
+        updatedAt: "2026-12-03T12:00:00.000Z",
+      },
+      {
+        id: "skill:hindsight-coding-agent-setup#1",
+        docKey: "skill:hindsight-coding-agent-setup",
+        sourceKind: "skill",
+        sourceLabel: "技能 · hindsight-coding-agent-setup",
+        sourceRef: "skills/hindsight-coding-agent-setup/SKILL.md",
+        bankId: null,
+        triggers: ["install", "update", "uninstall", "stats", "hindsight-coding-agent-setup"],
+        checklist: ["npx @vectorize-io/hindsight-coding-agents install all"],
+        templatePrompt: "安装或更新 Hindsight 插件",
+        updatedAt: "2026-12-03T11:50:00.000Z",
+      },
+      {
+        id: "hindsight-page:main:decisions#1",
+        docKey: "hindsight-page:main:decisions",
+        sourceKind: "hindsight-page",
+        sourceLabel: "知识页 · Key decisions",
+        sourceRef: "Key decisions",
+        bankId: "主工作区",
+        triggers: ["Jarvis", "auth-status", "缓存优化"],
+        checklist: ["保留 60 秒 auth-status TTL"],
+        templatePrompt: "修改 Jarvis 项目页缓存时保留 60 秒 auth-status TTL",
+        updatedAt: "2026-12-03T11:40:00.000Z",
+      },
+    ];
+
+    const withUrl = "提取视频https://x.com/Zen_with_AI/status/2128555459162603988.";
+    const matched = matchKnowledgeCards({
+      prompt: withUrl,
+      cursor: withUrl.length,
+      cards: urlRegressionCards,
+    });
+    expect(matched.map((m) => m.card.id)).toEqual(["learn-doc:video-extract#1"]);
+    expect(matched[0]?.candidate.replaceEnd).toBe(withUrl.length);
+
+    const pureUrl = "https://x.com/Zen_with_AI/status/2128555459162603988";
+    expect(
+      matchKnowledgeCards({
+        prompt: pureUrl,
+        cursor: pureUrl.length,
+        cards: urlRegressionCards,
+      }),
+    ).toEqual([]);
+  });
 });
 
 describe("mergeAutocompleteCandidates (10-item cap & confirmed 3-layer ranking)", () => {

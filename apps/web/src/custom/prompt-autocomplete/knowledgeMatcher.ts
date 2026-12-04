@@ -38,6 +38,7 @@ const TOP_SCORE_PRUNE_RATIO = 0.55;
 const MAX_RESULTS_PER_DOC_KEY = 3;
 const TEMPLATE_SIMILARITY_THRESHOLD = 0.72;
 const MAX_PARTIAL_CJK_QUERY_CHARS = 16;
+const MATCH_URL_RE = /(?:https?:\/\/|www\.)[^\s<>"'()（）【】]+/giu;
 
 const GENERIC_COMPOUND_LATIN_WORDS = new Set([
   "agent",
@@ -111,6 +112,10 @@ const GENERIC_LATIN_STOPWORDS = new Set([
   "what",
   "when",
   "where",
+  "status",
+  "stats",
+  "install",
+  "uninstall",
 ]);
 
 const GENERIC_CJK_STOPWORDS = new Set([
@@ -242,6 +247,10 @@ const ACTION_CJK_VERBS = new Set([
 
 function normalizeTextKey(text: string): string {
   return text.trim().replace(/\s+/gu, " ").toLowerCase();
+}
+
+function stripUrlsForMatching(text: string): string {
+  return text.replace(MATCH_URL_RE, " ").replace(/\s+/gu, " ").trim();
 }
 
 function damerauLevenshtein(left: string, right: string, maxDistance: number): number {
@@ -874,10 +883,16 @@ export function matchKnowledgeCards(input: MatchKnowledgeCardsInput): MatchedKno
     return [];
   }
 
-  const queryLower = lineQuery.toLowerCase();
-  const clauseLower = clauseQuery.toLowerCase();
-  const queryLatinTokens = extractLatinTokens(lineQuery);
-  const queryCjkRuns = extractCjkRuns(lineQuery);
+  const matchingLineQuery = stripUrlsForMatching(lineQuery);
+  if (matchingLineQuery.length < MIN_QUERY_CHARS) {
+    return [];
+  }
+  const matchingClauseQuery = stripUrlsForMatching(clauseQuery);
+
+  const queryLower = matchingLineQuery.toLowerCase();
+  const clauseLower = matchingClauseQuery.toLowerCase();
+  const queryLatinTokens = extractLatinTokens(matchingLineQuery);
+  const queryCjkRuns = extractCjkRuns(matchingLineQuery);
   const queryCjkBigrams = extractCjkBigrams(queryCjkRuns);
   const queryActionVerbs = queryCjkBigrams.filter((bg) => ACTION_CJK_VERBS.has(bg));
   const currentPromptKey = normalizeTextKey(prompt);

@@ -9,11 +9,7 @@ import type { Logger } from "../shared/logger.ts";
 import type { ModelService } from "../shared/modelService.ts";
 import { isRecord } from "../util.ts";
 import { compileDocumentHeuristically, compileDocumentWithModel } from "./compiler.ts";
-import {
-  HindsightPageKnowledgeSource,
-  LearnDocKnowledgeSource,
-  MagpieSkillKnowledgeSource,
-} from "./sources.ts";
+import { HindsightPageKnowledgeSource, LearnDocKnowledgeSource } from "./sources.ts";
 import type {
   KnowledgeAutocompleteCard,
   KnowledgeAutocompleteIndexData,
@@ -366,6 +362,7 @@ export class KnowledgeAutocompleteService implements KnowledgeAutocompleteServic
   readonly #hindsight: KnowledgeAutocompleteHindsightClient | null;
   readonly #model: KnowledgeAutocompleteModelClient | null;
   readonly #sources: readonly KnowledgeSource[];
+  readonly #enabledSourceKinds: ReadonlySet<KnowledgeCardSourceKind>;
   readonly #logger: Logger | undefined;
   readonly #now: () => number;
   readonly #refreshTtlMs: number;
@@ -389,6 +386,7 @@ export class KnowledgeAutocompleteService implements KnowledgeAutocompleteServic
   readonly #disposeController = new AbortController();
 
   #cacheLoaded = false;
+  #prunedLegacyCacheOnLoad = false;
   #lastGlobalRefreshAt = 0;
   #revision = 0;
   #updatedAt: string;
@@ -421,15 +419,13 @@ export class KnowledgeAutocompleteService implements KnowledgeAutocompleteServic
     if (options.sources) {
       this.#sources = [...options.sources];
     } else {
-      const builtIn: KnowledgeSource[] = [
-        new LearnDocKnowledgeSource(options.magpieLibraryDir),
-        new MagpieSkillKnowledgeSource(options.magpieLibraryDir),
-      ];
+      const builtIn: KnowledgeSource[] = [new LearnDocKnowledgeSource(options.magpieLibraryDir)];
       if (this.#hindsight) {
         builtIn.push(new HindsightPageKnowledgeSource(this.#hindsight));
       }
       this.#sources = builtIn;
     }
+    this.#enabledSourceKinds = new Set(this.#sources.map((source) => source.kind));
   }
 
   async warmUp(): Promise<void> {
@@ -660,6 +656,10 @@ export class KnowledgeAutocompleteService implements KnowledgeAutocompleteServic
       for (const [docKey, rawRecord] of Object.entries(parsed.documents)) {
         const record = parsePersistedRecord(rawRecord);
         if (!record || record.docKey !== docKey) continue;
+        if (!this.#enabledSourceKinds.has(record.sourceKind)) {
+          this.#prunedLegacyCacheOnLoad = true;
+          continue;
+        }
         this.#documents.set(docKey, record);
       }
       if (typeof parsed.updatedAt === "string" && parsed.updatedAt.trim().length > 0) {
@@ -678,6 +678,7 @@ export class KnowledgeAutocompleteService implements KnowledgeAutocompleteServic
   #collectCardsForBank(bankId: string | null): readonly KnowledgeAutocompleteCard[] {
     const cards: KnowledgeAutocompleteCard[] = [];
     for (const record of this.#documents.values()) {
+      if (!this.#enabledSourceKinds.has(record.sourceKind)) continue;
       if (record.bankId === null || (bankId !== null && record.bankId === bankId)) {
         for (const card of record.cards) {
           cards.push(card);
@@ -761,8 +762,14 @@ export class KnowledgeAutocompleteService implements KnowledgeAutocompleteServic
 
       if (this.#disposed) return;
       const scannedKeys = new Set(scannedDocs.map((doc) => doc.docKey));
-      let mutated = false;
+      let mutated = this.#prunedLegacyCacheOnLoad;
+      this.#prunedLegacyCacheOnLoad = false;
       for (const [docKey, record] of this.#documents.entries()) {
+        if (!this.#enabledSourceKinds.has(record.sourceKind)) {
+          this.#documents.delete(docKey);
+          mutated = true;
+          continue;
+        }
         if (
           record.bankId === null &&
           activeKinds.has(record.sourceKind) &&

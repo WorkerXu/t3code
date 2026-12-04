@@ -97,6 +97,7 @@ async function seedMagpieLibrary(magpieLibraryDir: string): Promise<void> {
       "| Topic | Reference File | When to Read |",
       "| :--- | :--- | :--- |",
       "| Hindsight 部署与升级 (`hindsight-deploy`) | [references/hindsight-deploy.md](./references/hindsight-deploy.md) | 升级或维护 Hindsight 插件与本地补丁时读取。 |",
+      "| 视频提取 (`video-extract`) | [references/video-extract.md](./references/video-extract.md) | 下载在线视频并本地转写字幕时读取。 |",
     ].join("\n"),
     "utf8",
   );
@@ -112,8 +113,19 @@ async function seedMagpieLibrary(magpieLibraryDir: string): Promise<void> {
     ].join("\n"),
     "utf8",
   );
+  await fs.writeFile(
+    path.join(refsDir, "video-extract.md"),
+    [
+      "# 视频提取与解析流程",
+      "",
+      "## 1. 离线链路",
+      "- 默认使用 /home/ubuntu/ydt/bin/ydt 下载视频并抽帧转写。",
+      "- 产物落在 /home/ubuntu/ydt/items/ 目录。",
+    ].join("\n"),
+    "utf8",
+  );
 
-  // Regular skill
+  // Regular skill (must be ignored by default — only learn-doc is indexed)
   const videoSkillDir = path.join(magpieLibraryDir, "skills", "video-extract");
   await fs.mkdir(videoSkillDir, { recursive: true });
   await fs.writeFile(
@@ -233,17 +245,53 @@ describe("HindsightClient.resolveBankForCwd & listMentalModels", () => {
 });
 
 describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
-  it("loads learn-doc, skills (including symlinks), and Hindsight pages, persists cache, and increments only on contentHash change", async () => {
+  it("loads only learn-doc and Hindsight pages (excluding regular skills), prunes legacy skill cache entries, uses constraint-oriented prompt for Hindsight pages, and increments only on contentHash change", async () => {
     const tmp = await makeTempDir();
     try {
       const workbenchDataDir = path.join(tmp.path, "wb");
       const magpieLibraryDir = path.join(tmp.path, "magpie", "library");
       await seedMagpieLibrary(magpieLibraryDir);
 
+      // Seed a legacy persisted cache containing an obsolete regular `skill` record to verify auto-pruning.
+      await fs.mkdir(workbenchDataDir, { recursive: true });
+      const cachePath = path.join(workbenchDataDir, "knowledge-autocomplete-cards.json");
+      await fs.writeFile(
+        cachePath,
+        JSON.stringify({
+          version: 1,
+          updatedAt: "2026-12-03T10:00:00.000Z",
+          documents: {
+            "skill:quarkclouddrive": {
+              docKey: "skill:quarkclouddrive",
+              sourceKind: "skill",
+              bankId: null,
+              contentHash: "legacy-hash",
+              compiledBy: "model",
+              updatedAt: "2026-12-03T10:00:00.000Z",
+              cards: [
+                {
+                  id: "skill:quarkclouddrive#1",
+                  docKey: "skill:quarkclouddrive",
+                  sourceKind: "skill",
+                  sourceLabel: "技能 · quarkclouddrive",
+                  sourceRef: "skills/quarkclouddrive/SKILL.md",
+                  bankId: null,
+                  triggers: ["夸克网盘", "quarkclouddrive"],
+                  checklist: ["支持断点续传"],
+                  templatePrompt: "使用 quarkclouddrive 上传下载",
+                  updatedAt: "2026-12-03T10:00:00.000Z",
+                },
+              ],
+            },
+          },
+        }),
+        "utf8",
+      );
+
       let nowMs = Date.parse("2026-12-03T12:00:00.000Z");
       let activeModelCalls = 0;
       let maxConcurrentModelCalls = 0;
-      const compiledPrompts: string[] = [];
+      const compiledInputs: Array<Omit<GeminiGenerateInput, "model">> = [];
       const firstBatchGate = deferred<void>();
       let firstBatchOpened = false;
 
@@ -252,8 +300,8 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
         generateContent: async (input: Omit<GeminiGenerateInput, "model">) => {
           activeModelCalls += 1;
           maxConcurrentModelCalls = Math.max(maxConcurrentModelCalls, activeModelCalls);
-          compiledPrompts.push(input.prompt);
-          if (!firstBatchOpened && compiledPrompts.length <= 2) {
+          compiledInputs.push(input);
+          if (!firstBatchOpened && compiledInputs.length <= 2) {
             if (activeModelCalls === 2) {
               firstBatchOpened = true;
               queueMicrotask(() => firstBatchGate.resolve());
@@ -272,30 +320,18 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
                     "重跑 strip-t3-instructions.sh 与 skip-t3-child-retain.sh",
                   ],
                   templatePrompt:
-                    "更新 hindsight 插件，完成后从 ~/.gemini/config 同步 Antigravity 的 hooks.json 和 mcp_config.json，并重跑 strip-t3-instructions.sh 与 skip-t3-child-retain.sh",
+                    "更新 hindsight 插件，完成后同步 hooks.json 和 mcp_config.json，并重跑两个补丁脚本",
                 },
               ],
             });
           }
-          if (input.prompt.includes("skills/video-extract/SKILL.md")) {
+          if (input.prompt.includes("learn-doc/references/video-extract.md")) {
             return geminiTextResponse({
               cards: [
                 {
-                  triggers: ["提取视频", "视频提取", "video-extract", "whisper"],
-                  checklist: ["使用 yt-dlp 下载视频", "Whisper 转写字幕保存到 /home/ubuntu/ydt"],
-                  templatePrompt:
-                    "按 video-extract 流程下载视频并用 Whisper 转写字幕整理到 /home/ubuntu/ydt",
-                },
-              ],
-            });
-          }
-          if (input.prompt.includes("skills/quarkclouddrive/SKILL.md")) {
-            return geminiTextResponse({
-              cards: [
-                {
-                  triggers: ["夸克网盘", "quarkclouddrive", "转存分享"],
-                  checklist: ["支持断点续传与批量重命名"],
-                  templatePrompt: "使用 quarkclouddrive 处理夸克网盘上传下载与分享转存",
+                  triggers: ["提取视频", "视频提取", "video-extract", "ydt"],
+                  checklist: ["使用 /home/ubuntu/ydt/bin/ydt 离线链路"],
+                  templatePrompt: "用 /home/ubuntu/ydt/bin/ydt 下载视频并完成抽帧和本地转写",
                 },
               ],
             });
@@ -305,7 +341,7 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
               {
                 triggers: ["代码规范", "Conventions", "vp fmt"],
                 checklist: ["提交前运行 vp fmt --check 与 vp lint"],
-                templatePrompt: "按项目 Conventions 规范检查格式并运行 vp fmt --check 与 vp lint",
+                templatePrompt: "修改代码提交前记得跑 vp fmt --check 和 vp lint",
               },
             ],
           });
@@ -339,21 +375,34 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
       await service.warmUp();
       await service.waitForIdle();
       assert.ok(maxConcurrentModelCalls <= 2, "must cap concurrent compilations to 2");
-      assert.equal(compiledPrompts.length, 3); // 1 learn-doc + 2 skills (learn-doc excluded from skills)
+      assert.equal(compiledInputs.length, 2); // Only 2 learn-doc refs (regular skills excluded)
+      assert.ok(compiledInputs.every((call) => call.thinkingLevel === "minimal"));
+      assert.ok(
+        compiledInputs.every((call) => !call.prompt.includes("skills/quarkclouddrive/SKILL.md")),
+      );
+
+      // Legacy persisted `skill` cache entry must be purged from memory and persisted disk file.
+      const persistedAfterWarmup = JSON.parse(await fs.readFile(cachePath, "utf8")) as {
+        documents: Record<string, unknown>;
+      };
+      assert.equal("skill:quarkclouddrive" in persistedAfterWarmup.documents, false);
 
       // Trigger bank load for projectCwd (non-blocking first call + wait for background)
       const beforeBank = await service.getKnowledge({ projectCwd: "/work/t3code" });
       assert.equal(beforeBank.modelAvailable, true);
-      assert.equal(beforeBank.cards.length, 3);
+      assert.equal(beforeBank.cards.length, 2);
+      assert.equal(
+        beforeBank.cards.some((c) => c.sourceKind === "skill"),
+        false,
+      );
 
       await service.waitForIdle();
       const withBank = await service.getKnowledge({ projectCwd: "/work/t3code" });
-      assert.equal(withBank.cards.length, 4);
+      assert.equal(withBank.cards.length, 3);
       assert.ok(withBank.cards.some((c) => c.sourceKind === "learn-doc" && c.bankId === null));
-      assert.ok(
-        withBank.cards.some(
-          (c) => c.sourceKind === "skill" && c.sourceLabel === "技能 · quarkclouddrive",
-        ),
+      assert.equal(
+        withBank.cards.some((c) => c.sourceKind === "skill"),
+        false,
       );
       assert.ok(
         withBank.cards.some(
@@ -363,22 +412,27 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
             c.sourceLabel === "知识页 · Conventions",
         ),
       );
+      const pageCompileCall = compiledInputs.find((call) =>
+        call.prompt.includes("来源类型：hindsight-page"),
+      );
+      assert.ok(pageCompileCall, "expected hindsight-page compile call");
+      assert.equal(pageCompileCall.thinkingLevel, "minimal");
+      assert.match(pageCompileCall.systemInstruction ?? "", /禁止写成重复开发旧功能/);
 
       // Other project without matching bank should NOT see t3code's hindsight-page cards
       const otherProject = await service.getKnowledge({ projectCwd: "/work/unrelated" });
-      assert.equal(otherProject.cards.length, 3);
+      assert.equal(otherProject.cards.length, 2);
       assert.equal(
         otherProject.cards.some((c) => c.sourceKind === "hindsight-page"),
         false,
       );
 
       // Verify persisted file mode 0o600
-      const cachePath = path.join(workbenchDataDir, "knowledge-autocomplete-cards.json");
       const stat = await fs.stat(cachePath);
       assert.equal(stat.mode & 0o777, 0o600);
 
       // Reload from disk in a brand-new instance -> ZERO LLM calls for unchanged docs!
-      const callsBeforeReload = compiledPrompts.length;
+      const callsBeforeReload = compiledInputs.length;
       const service2 = new KnowledgeAutocompleteService({
         workbenchDataDir,
         magpieLibraryDir,
@@ -388,26 +442,28 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
         refreshTtlMs: 1_000,
       });
       const instant = await service2.getKnowledge({ projectCwd: "/work/t3code" });
-      assert.equal(instant.cards.length, 4);
+      assert.equal(instant.cards.length, 3);
       await service2.waitForIdle();
-      assert.equal(compiledPrompts.length, callsBeforeReload);
+      assert.equal(compiledInputs.length, callsBeforeReload);
 
-      // Modify ONLY hindsight-deploy.md and remove quarkclouddrive -> only 1 recompile + deleted card pruned
+      // Modify ONLY hindsight-deploy.md and remove video-extract.md -> only 1 recompile + deleted card pruned
       nowMs += 5_000;
       await fs.appendFile(
         path.join(magpieLibraryDir, "skills", "learn-doc", "references", "hindsight-deploy.md"),
         "\n- 新增检查 cron 状态。\n",
         "utf8",
       );
-      await fs.unlink(path.join(magpieLibraryDir, "skills", "quarkclouddrive"));
+      await fs.unlink(
+        path.join(magpieLibraryDir, "skills", "learn-doc", "references", "video-extract.md"),
+      );
 
       await service2.getKnowledge({ projectCwd: "/work/t3code" });
       await service2.waitForIdle();
-      assert.equal(compiledPrompts.length, callsBeforeReload + 1);
+      assert.equal(compiledInputs.length, callsBeforeReload + 1);
       const afterEdit = await service2.getKnowledge({ projectCwd: "/work/t3code" });
-      assert.equal(afterEdit.cards.length, 3);
+      assert.equal(afterEdit.cards.length, 2);
       assert.equal(
-        afterEdit.cards.some((c) => c.sourceRef.includes("quarkclouddrive")),
+        afterEdit.cards.some((c) => c.sourceRef.includes("video-extract.md")),
         false,
       );
 
@@ -464,7 +520,7 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
       assert.equal(modelCalls, 0);
       const heuristicIndex = await service.getKnowledge();
       assert.equal(heuristicIndex.modelAvailable, false);
-      assert.ok(heuristicIndex.cards.length >= 3);
+      assert.ok(heuristicIndex.cards.length >= 2);
       assert.ok(heuristicIndex.cards.some((c) => c.sourceRef.includes("hindsight-deploy.md")));
 
       // Step 2: Key configured, but model fails -> falls back and enters 10-min cooldown
@@ -574,7 +630,7 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
       status: async () => makeModelStatus(true),
       generateContent: async (input: Omit<GeminiGenerateInput, "model">) => {
         // Card compilation vs rewrite
-        if (input.systemInstruction?.includes("知识卡片编译器")) {
+        if (input.systemInstruction?.includes("卡片编译器")) {
           return geminiTextResponse({
             cards: [
               {

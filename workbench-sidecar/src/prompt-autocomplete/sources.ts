@@ -226,67 +226,6 @@ export class LearnDocKnowledgeSource implements KnowledgeSource {
   }
 }
 
-export class MagpieSkillKnowledgeSource implements KnowledgeSource {
-  readonly kind = "skill" as const;
-  readonly scope = "global" as const;
-  readonly #magpieLibraryDir: string;
-
-  constructor(magpieLibraryDir: string) {
-    this.#magpieLibraryDir = magpieLibraryDir;
-  }
-
-  async loadDocuments(): Promise<KnowledgeSourceLoadResult> {
-    const skillsDir = path.join(this.#magpieLibraryDir, "skills");
-    let skillDirs: readonly string[];
-    try {
-      const dirents = await fs.readdir(skillsDir, { withFileTypes: true });
-      skillDirs = dirents
-        .filter(
-          (entry) =>
-            !entry.name.startsWith(".") &&
-            entry.name !== "learn-doc" &&
-            (entry.isDirectory() || entry.isSymbolicLink()),
-        )
-        .map((entry) => entry.name)
-        .toSorted();
-    } catch {
-      return { status: "ok", documents: [] };
-    }
-
-    const documents: KnowledgeDocument[] = [];
-    for (const dirName of skillDirs) {
-      const skillFile = path.join(skillsDir, dirName, "SKILL.md");
-      const read = await readBoundedMarkdownFile(skillFile);
-      if (!read) continue;
-
-      const parsed = parseSkillFrontmatter(read.text);
-      const skillName = parsed.name?.trim() || dirName;
-      const body = parsed.body || read.text;
-      const title = extractMarkdownTitle(body, skillName);
-      const headerLines = [`技能名：${skillName}`];
-      if (parsed.description) {
-        headerLines.push(`技能说明：${parsed.description}`);
-      }
-      const content = `${headerLines.join("\n")}\n\n${body}`.slice(0, MAX_DOC_CONTENT_CHARS);
-
-      documents.push({
-        docKey: `skill:${dirName}`,
-        sourceKind: "skill",
-        sourceLabel: `技能 · ${compactTail(skillName)}`,
-        sourceRef: `skills/${dirName}/SKILL.md`,
-        bankId: null,
-        title,
-        description: parsed.description,
-        content,
-        contentHash: hashKnowledgeContent(["skill", dirName, read.text]),
-        updatedAt: read.mtimeIso,
-      });
-    }
-
-    return { status: "ok", documents };
-  }
-}
-
 export type HindsightPageClient = Pick<HindsightClient, "listMentalModels">;
 
 export class HindsightPageKnowledgeSource implements KnowledgeSource {
@@ -324,7 +263,7 @@ export class HindsightPageKnowledgeSource implements KnowledgeSource {
           description: null,
           content: trimmedContent.slice(0, MAX_DOC_CONTENT_CHARS),
           contentHash: hashKnowledgeContent([
-            "hindsight-page",
+            "hindsight-page:v2",
             bankId,
             item.id,
             pageName,

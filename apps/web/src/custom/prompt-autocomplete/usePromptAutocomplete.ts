@@ -295,9 +295,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
 
   const skillCards =
     eligible && knowledgeEnabled && knowledgeCards.length > 0
-      ? knowledgeCards.filter(
-          (card) => card.sourceKind === "skill" || card.sourceKind === "learn-doc",
-        )
+      ? knowledgeCards.filter((card) => card.sourceKind === "learn-doc")
       : EMPTY_KNOWLEDGE_CARDS;
   const hindsightPageCards =
     eligible && knowledgeEnabled && knowledgeCards.length > 0
