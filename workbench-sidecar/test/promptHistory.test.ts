@@ -13,6 +13,7 @@ import {
   extractHumanMessageText,
   extractPromptEntries,
   looksLikeStacktraceOrLogLine,
+  normalizePromptHistoryKey,
   splitLineIntoClauses,
 } from "../src/prompt-history/cleaner.ts";
 import { PromptHistoryService } from "../src/prompt-history/service.ts";
@@ -207,22 +208,24 @@ describe("prompt-history cleaner & clause splitter", () => {
     );
   });
 
-  it("extracts full + clause entries while excluding short noise, duplicate clauses, long dumps, code fences, and stacktraces", () => {
+  it("extracts full + clause + suffix entries while excluding short noise, duplicate clauses, long dumps, code fences, and stacktraces", () => {
     // Short noisy prompts (< 4 chars) are excluded
-    assert.deepEqual(extractPromptEntries("好的"), { full: null, clauses: [] });
-    assert.deepEqual(extractPromptEntries("继续"), { full: null, clauses: [] });
-    assert.deepEqual(extractPromptEntries("好的。"), { full: null, clauses: [] });
+    assert.deepEqual(extractPromptEntries("好的"), { full: null, clauses: [], suffixes: [] });
+    assert.deepEqual(extractPromptEntries("继续"), { full: null, clauses: [], suffixes: [] });
+    assert.deepEqual(extractPromptEntries("好的。"), { full: null, clauses: [], suffixes: [] });
 
-    // Single-sentence prompt should NOT duplicate itself as a clause
+    // Single-sentence prompt should NOT duplicate itself as a clause or suffix
     assert.deepEqual(extractPromptEntries("实现时注意说明书问题。"), {
       full: "实现时注意说明书问题。",
       clauses: [],
+      suffixes: [],
     });
 
-    // Multi-clause prompt extracts both full and distinct clauses
+    // Multi-clause prompt extracts full, distinct clauses, and trailing multi-clause suffix (skipping suffix identical to full)
     assert.deepEqual(extractPromptEntries("先排查构建报错，实现时注意说明书问题，最后跑完整测试"), {
       full: "先排查构建报错，实现时注意说明书问题，最后跑完整测试",
       clauses: ["先排查构建报错", "实现时注意说明书问题", "最后跑完整测试"],
+      suffixes: ["实现时注意说明书问题，最后跑完整测试"],
     });
 
     // Prompts with code fences or stacktraces skip full and skip code/stack lines for clauses
@@ -238,6 +241,7 @@ describe("prompt-history cleaner & clause splitter", () => {
     assert.deepEqual(extractPromptEntries(withStacktrace), {
       full: null,
       clauses: ["帮我看看为什么启动失败", "修复后补齐单测"],
+      suffixes: [],
     });
 
     // Prompts > 280 chars or > 5 lines skip full
@@ -252,11 +256,46 @@ describe("prompt-history cleaner & clause splitter", () => {
     const extractedSix = extractPromptEntries(sixLines);
     assert.equal(extractedSix.full, null);
     assert.equal(extractedSix.clauses.length, 6);
+    assert.deepEqual(extractedSix.suffixes, []);
 
     const longOneLine = `${"实现时注意接口兼容性，".repeat(30)}`;
     const extractedLong = extractPromptEntries(longOneLine);
     assert.equal(extractedLong.full, null);
     assert.deepEqual(extractedLong.clauses, ["实现时注意接口兼容性"]);
+    assert.deepEqual(extractedLong.suffixes, [
+      "实现时注意接口兼容性，实现时注意接口兼容性",
+      "实现时注意接口兼容性，实现时注意接口兼容性，实现时注意接口兼容性",
+    ]);
+  });
+
+  it("normalizes CJK/ASCII spacing and punctuation deterministically and extracts 2- and 3-clause suffixes preserving original delimiters", () => {
+    assert.equal(
+      normalizePromptHistoryKey("派发 high 子代理，做完回收工作树"),
+      normalizePromptHistoryKey("派发high子代理, 做完回收工作树"),
+    );
+    assert.equal(
+      normalizePromptHistoryKey("检查  API  和  v2 版本！是否需要重启？"),
+      normalizePromptHistoryKey("检查API和v2版本! 是否需要重启?"),
+    );
+    // Spaces between ASCII words remain intact
+    assert.notEqual(
+      normalizePromptHistoryKey("run full build"),
+      normalizePromptHistoryKey("runfullbuild"),
+    );
+
+    const fourClauses = "先修登录报错，再补齐单测, 派发 high 子代理实现; 做完回收工作树。";
+    const extracted = extractPromptEntries(fourClauses);
+    assert.equal(extracted.full, fourClauses);
+    assert.deepEqual(extracted.suffixes, [
+      "派发 high 子代理实现; 做完回收工作树",
+      "再补齐单测, 派发 high 子代理实现; 做完回收工作树",
+    ]);
+
+    // Suffix longer than 120 chars is skipped while shorter 2-clause tail is kept
+    const longMiddle = "这是一段非常长非常长的中间需求描述内容".repeat(7);
+    const withLongTail = `开头，${longMiddle}，派发 high 子代理，做完回收工作树`;
+    const longTailExtracted = extractPromptEntries(withLongTail);
+    assert.deepEqual(longTailExtracted.suffixes, ["派发 high 子代理，做完回收工作树"]);
   });
 
   it("filters pasted chat-log lines with optional bullet prefixes while keeping normal date/time questions", () => {
@@ -271,7 +310,7 @@ describe("prompt-history cleaner & clause splitter", () => {
     ];
     for (const line of chatLogLines) {
       assert.equal(looksLikeStacktraceOrLogLine(line), true, `should filter chat log: ${line}`);
-      assert.deepEqual(extractPromptEntries(line), { full: null, clauses: [] });
+      assert.deepEqual(extractPromptEntries(line), { full: null, clauses: [], suffixes: [] });
     }
 
     // Mixed prompt containing user instruction + pasted chat-log lines: keep only user instruction clause
@@ -283,6 +322,7 @@ describe("prompt-history cleaner & clause splitter", () => {
     assert.deepEqual(extractPromptEntries(mixed), {
       full: null,
       clauses: ["帮我根据下面聊天记录梳理待办"],
+      suffixes: [],
     });
 
     // Normal user prompts mentioning dates or times must NOT be filtered
@@ -458,6 +498,73 @@ describe("PromptHistoryService SQLite scanning & caching", () => {
       assert.equal(afterReplace.entries.length, 1);
       assert.equal(afterReplace.entries[0]?.text, "全新数据库中的唯一提示词");
       assert.deepEqual(afterReplace.entries[0]?.projectIds, ["proj-fresh"]);
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+
+  it("filters one-off suffixes, indexes suffixes with count >= 2, and merges CJK/ASCII spacing & punctuation variants keeping latest natural text", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const dbPath = path.join(tmp.path, "statev2.sqlite");
+      const db = createTempDb(dbPath);
+      const nowMs = Date.parse("2026-12-03T12:00:00.000Z");
+
+      insertThread(db, "t-1", "proj-1");
+      insertMessage(db, {
+        messageId: "m-1",
+        threadId: "t-1",
+        createdAt: "2026-12-03T10:00:00.000Z",
+        payload: { text: "实现需求A，派发high子代理实现, 做完回收工作树" },
+      });
+      insertMessage(db, {
+        messageId: "m-2",
+        threadId: "t-1",
+        createdAt: "2026-12-03T11:00:00.000Z",
+        payload: { text: "实现需求B，派发 high 子代理实现，做完回收工作树" },
+      });
+      insertMessage(db, {
+        messageId: "m-3",
+        threadId: "t-1",
+        createdAt: "2026-12-03T11:30:00.000Z",
+        payload: { text: "一次性需求C，临时检查一下脚本，别改配置" },
+      });
+      db.close();
+
+      const service = new PromptHistoryService({
+        databasePath: dbPath,
+        now: () => nowMs,
+      });
+
+      const snapshot = await service.getIndex();
+
+      // Repeated suffix merged across CJK/ASCII space & punctuation differences, keeping latest wording
+      const repeatedSuffix = snapshot.entries.find(
+        (e) =>
+          e.kind === "suffix" &&
+          normalizePromptHistoryKey(e.text) ===
+            normalizePromptHistoryKey("派发high子代理实现,做完回收工作树"),
+      );
+      assert.ok(repeatedSuffix);
+      assert.equal(repeatedSuffix.text, "派发 high 子代理实现，做完回收工作树");
+      assert.equal(repeatedSuffix.count, 2);
+      assert.equal(repeatedSuffix.lastUsedAt, "2026-12-03T11:00:00.000Z");
+
+      // Clauses also merge across CJK/ASCII space variants and keep latest wording
+      const repeatedClause = snapshot.entries.find(
+        (e) =>
+          e.kind === "clause" &&
+          normalizePromptHistoryKey(e.text) === normalizePromptHistoryKey("派发high子代理实现"),
+      );
+      assert.ok(repeatedClause);
+      assert.equal(repeatedClause.text, "派发 high 子代理实现");
+      assert.equal(repeatedClause.count, 2);
+
+      // Single-occurrence suffix must be filtered out of snapshot
+      assert.equal(
+        snapshot.entries.some((e) => e.kind === "suffix" && e.text.includes("临时检查一下脚本")),
+        false,
+      );
     } finally {
       await tmp.cleanup();
     }

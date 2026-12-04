@@ -1,4 +1,4 @@
-export type PromptHistoryEntryKind = "full" | "clause";
+export type PromptHistoryEntryKind = "full" | "clause" | "suffix";
 
 export interface PromptHistoryEntry {
   readonly text: string;

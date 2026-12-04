@@ -3,7 +3,12 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 import { isRecord } from "../util.ts";
-import { cleanPromptText, extractHumanMessageText, extractPromptEntries } from "./cleaner.ts";
+import {
+  cleanPromptText,
+  extractHumanMessageText,
+  extractPromptEntries,
+  normalizePromptHistoryKey,
+} from "./cleaner.ts";
 import type {
   PromptHistoryEntry,
   PromptHistoryEntryKind,
@@ -14,6 +19,7 @@ import type {
 export interface PromptHistoryServiceOptions {
   readonly databasePath: string;
   readonly maxFullEntries?: number;
+  readonly maxSuffixEntries?: number;
   readonly maxClauseEntries?: number;
   readonly maxStoredEntries?: number;
   readonly pruneTargetEntries?: number;
@@ -47,7 +53,9 @@ interface MessageRow {
 }
 
 const DEFAULT_MAX_FULL_ENTRIES = 2_000;
+const DEFAULT_MAX_SUFFIX_ENTRIES = 1_500;
 const DEFAULT_MAX_CLAUSE_ENTRIES = 3_000;
+const MIN_SUFFIX_COUNT = 2;
 const DEFAULT_MAX_STORED_ENTRIES = 40_000;
 const DEFAULT_PRUNE_TARGET_ENTRIES = 30_000;
 const DEFAULT_MAX_PROJECT_IDS = 10;
@@ -131,9 +139,19 @@ function computeFrecency(count: number, lastUsedMs: number, nowMs: number): numb
   return frequency * decay;
 }
 
+function mergeEntryKind(
+  existing: PromptHistoryEntryKind,
+  incoming: PromptHistoryEntryKind,
+): PromptHistoryEntryKind {
+  if (existing === "full" || incoming === "full") return "full";
+  if (existing === "suffix" || incoming === "suffix") return "suffix";
+  return "clause";
+}
+
 export class PromptHistoryService implements PromptHistoryServiceLike {
   readonly #databasePath: string;
   readonly #maxFullEntries: number;
+  readonly #maxSuffixEntries: number;
   readonly #maxClauseEntries: number;
   readonly #maxStoredEntries: number;
   readonly #pruneTargetEntries: number;
@@ -155,6 +173,10 @@ export class PromptHistoryService implements PromptHistoryServiceLike {
     this.#maxFullEntries = Math.max(
       1,
       Math.trunc(options.maxFullEntries ?? DEFAULT_MAX_FULL_ENTRIES),
+    );
+    this.#maxSuffixEntries = Math.max(
+      1,
+      Math.trunc(options.maxSuffixEntries ?? DEFAULT_MAX_SUFFIX_ENTRIES),
     );
     this.#maxClauseEntries = Math.max(
       1,
@@ -365,7 +387,13 @@ export class PromptHistoryService implements PromptHistoryServiceLike {
     if (cleaned.length === 0) return false;
 
     const extracted = extractPromptEntries(cleaned);
-    if (extracted.full === null && extracted.clauses.length === 0) return false;
+    if (
+      extracted.full === null &&
+      extracted.clauses.length === 0 &&
+      extracted.suffixes.length === 0
+    ) {
+      return false;
+    }
 
     const timestamp = parseTimestampMs(row.created_at, fallbackMs);
     let mutated = false;
@@ -385,6 +413,10 @@ export class PromptHistoryService implements PromptHistoryServiceLike {
       this.#upsertEntry(clause, "clause", timestamp.iso, timestamp.ms, row.project_id, fallbackMs);
       mutated = true;
     }
+    for (const suffix of extracted.suffixes) {
+      this.#upsertEntry(suffix, "suffix", timestamp.iso, timestamp.ms, row.project_id, fallbackMs);
+      mutated = true;
+    }
 
     return mutated;
   }
@@ -397,13 +429,12 @@ export class PromptHistoryService implements PromptHistoryServiceLike {
     projectId: string | null,
     nowMs: number,
   ): void {
-    const key = text.toLowerCase();
+    const key = normalizePromptHistoryKey(text);
+    if (key.length === 0) return;
     const existing = this.#entriesByKey.get(key);
     if (existing) {
       existing.count += 1;
-      if (kind === "full") {
-        existing.kind = "full";
-      }
+      existing.kind = mergeEntryKind(existing.kind, kind);
       if (timestampMs >= existing.lastUsedMs) {
         existing.text = text;
         existing.lastUsedAt = timestampIso;
@@ -463,12 +494,18 @@ export class PromptHistoryService implements PromptHistoryServiceLike {
   #buildSnapshot(): PromptHistoryIndexData {
     const nowMs = this.#now();
     const fullEntries: Array<{ readonly entry: MutableEntry; readonly score: number }> = [];
+    const suffixEntries: Array<{ readonly entry: MutableEntry; readonly score: number }> = [];
     const clauseEntries: Array<{ readonly entry: MutableEntry; readonly score: number }> = [];
 
     for (const entry of this.#entriesByKey.values()) {
+      if (entry.kind === "suffix" && entry.count < MIN_SUFFIX_COUNT) {
+        continue;
+      }
       const score = computeFrecency(entry.count, entry.lastUsedMs, nowMs);
       if (entry.kind === "full") {
         fullEntries.push({ entry, score });
+      } else if (entry.kind === "suffix") {
+        suffixEntries.push({ entry, score });
       } else {
         clauseEntries.push({ entry, score });
       }
@@ -483,10 +520,18 @@ export class PromptHistoryService implements PromptHistoryServiceLike {
       left.entry.text.localeCompare(right.entry.text);
 
     fullEntries.sort(compareRanked);
+    suffixEntries.sort(compareRanked);
     clauseEntries.sort(compareRanked);
 
     const bounded: PromptHistoryEntry[] = [
       ...fullEntries.slice(0, this.#maxFullEntries).map(({ entry }) => ({
+        text: entry.text,
+        kind: entry.kind,
+        count: entry.count,
+        lastUsedAt: entry.lastUsedAt,
+        projectIds: [...entry.projectIds],
+      })),
+      ...suffixEntries.slice(0, this.#maxSuffixEntries).map(({ entry }) => ({
         text: entry.text,
         kind: entry.kind,
         count: entry.count,

@@ -6,6 +6,7 @@ export const PROMPT_HISTORY_MAX_FULL_LINES = 3;
 export const PROMPT_HISTORY_MAX_PROMPT_CHARS = 280;
 export const PROMPT_HISTORY_MAX_PROMPT_LINES = 5;
 export const PROMPT_HISTORY_MAX_CLAUSE_CHARS = 100;
+export const PROMPT_HISTORY_MAX_SUFFIX_CHARS = 120;
 
 const MAX_CLAUSE_SCAN_CHARS = 4_000;
 const MAX_CLAUSE_SCAN_LINES = 60;
@@ -54,6 +55,30 @@ const CJK_CHAR_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\
 const CHINESE_CLAUSE_DELIMITERS = new Set(["，", "。", "；", "！", "？"]);
 const ASCII_CLAUSE_DELIMITERS = new Set([",", ";", "!", "?"]);
 const ABBREVIATION_BEFORE_DOT = /(?:^|\s)(?:e\.g|i\.e|etc|vs|mr|mrs|dr)$/i;
+const PUNCTUATION_NORMALIZATION_MAP: Readonly<Record<string, string>> = {
+  "，": ",",
+  "。": ".",
+  "；": ";",
+  "！": "!",
+  "？": "?",
+};
+const NORMALIZE_PUNCT_PATTERN = /[，。；！？]/g;
+const SPACE_AROUND_CLAUSE_PUNCT_PATTERN = /[ \t]*([,.;!?])[ \t]*/g;
+const CJK_THEN_ASCII_SPACE_PATTERN =
+  /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])[ \t]+([a-z0-9])/gu;
+const ASCII_THEN_CJK_SPACE_PATTERN =
+  /([a-z0-9])[ \t]+([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/gu;
+
+export function normalizePromptHistoryKey(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(NORMALIZE_PUNCT_PATTERN, (ch) => PUNCTUATION_NORMALIZATION_MAP[ch] ?? ch)
+    .replace(SPACE_AROUND_CLAUSE_PUNCT_PATTERN, "$1")
+    .replace(CJK_THEN_ASCII_SPACE_PATTERN, "$1$2")
+    .replace(ASCII_THEN_CJK_SPACE_PATTERN, "$1$2");
+}
 
 export interface HumanPromptRowInput {
   readonly role: string;
@@ -234,20 +259,47 @@ function isInsideUrlToken(line: string, index: number): boolean {
   return /^https?:\/\//i.test(prefix);
 }
 
-export function splitLineIntoClauses(line: string): string[] {
-  const clauses: string[] = [];
+interface ClauseSegment {
+  readonly text: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+function cleanClauseSlice(raw: string): string {
+  return raw
+    .replace(/^[，。；！？,;!?]+/u, "")
+    .replace(/[，。；！？,;!?]+$/u, "")
+    .replace(/(?<!\.)\.$/u, "")
+    .replace(/[ \t]+/g, " ")
+    .trim();
+}
+
+function splitLineIntoClauseSegments(line: string): ClauseSegment[] {
+  const segments: ClauseSegment[] = [];
   let start = 0;
 
   const pushSlice = (end: number) => {
-    const raw = line.slice(start, end).trim();
-    const cleaned = raw
-      .replace(/^[，。；！？,;!?]+/u, "")
-      .replace(/[，。；！？,;!?]+$/u, "")
-      .replace(/(?<!\.)\.$/u, "")
-      .replace(/[ \t]+/g, " ")
-      .trim();
-    if (cleaned.length > 0) {
-      clauses.push(cleaned);
+    let sliceStart = start;
+    let sliceEnd = end;
+    while (sliceStart < sliceEnd && /[ \t，。；！？,;!?]/u.test(line[sliceStart]!)) {
+      sliceStart += 1;
+    }
+    while (sliceEnd > sliceStart && /[ \t，。；！？,;!?]/u.test(line[sliceEnd - 1]!)) {
+      sliceEnd -= 1;
+    }
+    if (
+      sliceEnd > sliceStart &&
+      line[sliceEnd - 1] === "." &&
+      !(sliceEnd - 2 >= sliceStart && line[sliceEnd - 2] === ".")
+    ) {
+      sliceEnd -= 1;
+      while (sliceEnd > sliceStart && /[ \t]/u.test(line[sliceEnd - 1]!)) {
+        sliceEnd -= 1;
+      }
+    }
+    const cleaned = cleanClauseSlice(line.slice(start, end).trim());
+    if (cleaned.length > 0 && sliceStart < sliceEnd) {
+      segments.push({ text: cleaned, start: sliceStart, end: sliceEnd });
     }
   };
 
@@ -288,17 +340,22 @@ export function splitLineIntoClauses(line: string): string[] {
     pushSlice(line.length);
   }
 
-  return clauses;
+  return segments;
+}
+
+export function splitLineIntoClauses(line: string): string[] {
+  return splitLineIntoClauseSegments(line).map((segment) => segment.text);
 }
 
 export interface ExtractedPromptEntries {
   readonly full: string | null;
   readonly clauses: readonly string[];
+  readonly suffixes: readonly string[];
 }
 
 export function extractPromptEntries(cleanedPrompt: string): ExtractedPromptEntries {
   if (cleanedPrompt.length < PROMPT_HISTORY_MIN_CHARS || cleanedPrompt.startsWith("/")) {
-    return { full: null, clauses: [] };
+    return { full: null, clauses: [], suffixes: [] };
   }
 
   const rawLines = cleanedPrompt.split("\n");
@@ -346,21 +403,23 @@ export function extractPromptEntries(cleanedPrompt: string): ExtractedPromptEntr
 
   // Skip clause extraction on gigantic pasted dumps.
   if (cleanedPrompt.length > MAX_CLAUSE_SCAN_CHARS || rawLines.length > MAX_CLAUSE_SCAN_LINES) {
-    return { full, clauses: [] };
+    return { full, clauses: [], suffixes: [] };
   }
 
-  const fullKey = full?.toLowerCase() ?? null;
-  const fullWithoutTrailingPunctKey =
-    full
-      ?.replace(/[，。；！？,.;!?]+$/u, "")
-      .trim()
-      .toLowerCase() ?? null;
+  const fullKey = full ? normalizePromptHistoryKey(full) : null;
+  const fullWithoutTrailingPunctKey = full
+    ? normalizePromptHistoryKey(full.replace(/[，。；！？,.;!?]+$/u, "").trim())
+    : null;
 
   const clauses: string[] = [];
+  const suffixes: string[] = [];
   const seenClauseKeys = new Set<string>();
+  const seenSuffixKeys = new Set<string>();
 
   for (const line of nonCodeLines) {
-    for (const clause of splitLineIntoClauses(line)) {
+    const segments = splitLineIntoClauseSegments(line);
+    for (const segment of segments) {
+      const clause = segment.text;
       if (
         clause.length < PROMPT_HISTORY_MIN_CHARS ||
         clause.length > PROMPT_HISTORY_MAX_CLAUSE_CHARS
@@ -371,14 +430,39 @@ export function extractPromptEntries(cleanedPrompt: string): ExtractedPromptEntr
       if (looksLikeStacktraceOrLogLine(clause)) continue;
       if (!hasEnoughMeaningfulChars(clause)) continue;
 
-      const key = clause.toLowerCase();
-      if (key === fullKey || key === fullWithoutTrailingPunctKey) continue;
+      const key = normalizePromptHistoryKey(clause);
+      if (key.length === 0 || key === fullKey || key === fullWithoutTrailingPunctKey) continue;
       if (seenClauseKeys.has(key)) continue;
 
       seenClauseKeys.add(key);
       clauses.push(clause);
     }
+
+    if (segments.length >= 2) {
+      for (const tailLen of [2, 3] as const) {
+        if (segments.length < tailLen) continue;
+        const first = segments[segments.length - tailLen]!;
+        const last = segments[segments.length - 1]!;
+        const suffix = cleanClauseSlice(line.slice(first.start, last.end));
+        if (
+          suffix.length < PROMPT_HISTORY_MIN_CHARS ||
+          suffix.length > PROMPT_HISTORY_MAX_SUFFIX_CHARS
+        ) {
+          continue;
+        }
+        if (suffix.startsWith("/")) continue;
+        if (looksLikeStacktraceOrLogLine(suffix)) continue;
+        if (!hasEnoughMeaningfulChars(suffix)) continue;
+
+        const key = normalizePromptHistoryKey(suffix);
+        if (key.length === 0 || key === fullKey || key === fullWithoutTrailingPunctKey) continue;
+        if (seenClauseKeys.has(key) || seenSuffixKeys.has(key)) continue;
+
+        seenSuffixKeys.add(key);
+        suffixes.push(suffix);
+      }
+    }
   }
 
-  return { full, clauses };
+  return { full, clauses, suffixes };
 }
