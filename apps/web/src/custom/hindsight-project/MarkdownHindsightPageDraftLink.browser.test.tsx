@@ -381,4 +381,167 @@ describe("MarkdownHindsightPageDraftLink", () => {
       spy.mockRestore();
     }
   });
+
+  it("prefills merged trigger options from currentPage and draft.trigger, submitting trigger only when draft overrides it", async () => {
+    const updatedPages: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const urlStr =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(urlStr, "http://127.0.0.1");
+      const method = init?.method ?? "GET";
+      const payload =
+        typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+
+      if (url.pathname === "/api/workbench/memory/bank-options" && method === "GET") {
+        return jsonResponse({ bankId: "主工作区", tags: [], mentalModels: [] });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/page-draft" && method === "GET") {
+        const draftId = url.searchParams.get("draftId");
+        const baseCurrentPage = {
+          id: "kp-loc",
+          mentalModelId: "mm-loc",
+          name: "用户所在地与偏好",
+          parentId: null,
+          folderPath: "",
+          sourceQuery: "总结用户所在地与偏好",
+          consultScenario: "涉及所在地与时区",
+          tags: ["profile"],
+          maxTokens: 4096,
+          trigger: {
+            mode: "delta",
+            refreshAfterConsolidation: false,
+            refreshCron: "0 3 * * *",
+            factTypes: ["world", "observation"],
+            tagsMatch: "all_strict",
+            excludeMentalModels: true,
+          },
+          lastRefreshedAt: "2026-12-04T10:00:00Z",
+        };
+        if (draftId === "draft-trigger-override") {
+          return jsonResponse({
+            bankId: "主工作区",
+            workspaceRoot: "/work/suite",
+            folderOptions: [],
+            currentPage: baseCurrentPage,
+            draft: {
+              id: "draft-trigger-override",
+              mode: "edit",
+              bankId: "主工作区",
+              workspaceRoot: "/work/suite",
+              pageId: "kp-loc",
+              mentalModelId: "mm-loc",
+              name: "用户所在地与偏好",
+              parentId: null,
+              newFolderName: null,
+              sourceQuery: "总结用户所在地与偏好（更新）",
+              consultScenario: "涉及所在地与时区",
+              tags: ["profile"],
+              maxTokens: 4096,
+              trigger: { tagsMatch: "all" },
+              preview: null,
+              createdAt: "2026-12-04T12:00:00Z",
+              appliedAt: null,
+              appliedPageId: null,
+              summary: null,
+            },
+          });
+        }
+        if (draftId === "draft-trigger-inherit") {
+          return jsonResponse({
+            bankId: "主工作区",
+            workspaceRoot: "/work/suite",
+            folderOptions: [],
+            currentPage: baseCurrentPage,
+            draft: {
+              id: "draft-trigger-inherit",
+              mode: "edit",
+              bankId: "主工作区",
+              workspaceRoot: "/work/suite",
+              pageId: "kp-loc",
+              mentalModelId: "mm-loc",
+              name: "用户所在地与偏好",
+              parentId: null,
+              newFolderName: null,
+              sourceQuery: "仅改查询不动选项",
+              consultScenario: "涉及所在地与时区",
+              tags: ["profile"],
+              maxTokens: 4096,
+              trigger: null,
+              preview: null,
+              createdAt: "2026-12-04T12:05:00Z",
+              appliedAt: null,
+              appliedPageId: null,
+              summary: null,
+            },
+          });
+        }
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/pages" && method === "PATCH") {
+        updatedPages.push(payload);
+        return jsonResponse({ page: { id: "kp-loc", name: String(payload.name ?? "") } });
+      }
+
+      if (
+        url.pathname === "/api/workbench/hindsight/project/page-draft/apply" &&
+        method === "POST"
+      ) {
+        return jsonResponse({
+          draft: {
+            id: String(payload.draftId ?? ""),
+            appliedAt: "2026-12-04T12:20:00Z",
+            appliedPageId: "kp-loc",
+          },
+        });
+      }
+
+      return jsonResponse({ error: { code: "not_found", message: "Not found" } }, 404);
+    });
+
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+    try {
+      const markdown = [
+        "- [放宽标签筛选草稿](t3-hindsight-draft://draft-trigger-override)",
+        "- [仅改查询草稿](t3-hindsight-draft://draft-trigger-inherit)",
+      ].join("\n");
+
+      await using _screen = await render(
+        <ChatMarkdown text={markdown} cwd="/work/suite" environmentId={LOCAL_ENV_ID} />,
+      );
+
+      // 1. Partial draft.trigger overrides currentPage.trigger while preserving existing cron/factTypes, and submits immediately on Save
+      await userEvent.click(page.getByRole("button", { name: "放宽标签筛选草稿" }));
+      await expect.element(page.getByRole("dialog", { name: "编辑自定义知识页" })).toBeVisible();
+      await userEvent.click(page.getByRole("tab", { name: "选项" }));
+      await expect.element(page.getByLabelText("标签匹配")).toHaveValue("all");
+      await expect.element(page.getByLabelText("定时刷新 Cron 表达式")).toHaveValue("0 3 * * *");
+
+      await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
+      await vi.waitFor(() => expect(updatedPages).toHaveLength(1));
+      expect(updatedPages[0]).toMatchObject({
+        pageId: "kp-loc",
+        trigger: {
+          refreshAfterConsolidation: false,
+          refreshCron: "0 3 * * *",
+          factTypes: ["world", "observation"],
+          tagsMatch: "all",
+          excludeMentalModels: true,
+        },
+      });
+
+      // 2. When draft.trigger is null, Options tab still reflects currentPage.trigger, and saving does NOT resend trigger
+      await userEvent.click(page.getByRole("button", { name: "仅改查询草稿" }));
+      await expect.element(page.getByRole("dialog", { name: "编辑自定义知识页" })).toBeVisible();
+      await userEvent.click(page.getByRole("tab", { name: "选项" }));
+      await expect.element(page.getByLabelText("标签匹配")).toHaveValue("all_strict");
+
+      await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
+      await vi.waitFor(() => expect(updatedPages).toHaveLength(2));
+      expect(updatedPages[1]?.trigger).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

@@ -10,6 +10,7 @@ import { Spinner } from "../../components/ui/spinner";
 import { stackedThreadToast, toastManager } from "../../components/ui/toast";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { useEnvironmentScope } from "../../state/session";
+import type { HindsightPageTriggerData } from "../workbench/api";
 import { fetchProjectCustomPages, type ProjectCustomTreeNodeData } from "./api";
 import {
   fetchProjectPageDraft,
@@ -215,6 +216,8 @@ function HindsightPageDraftChip({
 
   const draft = activeDraft?.payload.draft ?? null;
   const currentPage = activeDraft?.payload.currentPage ?? null;
+  const mergedTrigger: HindsightPageTriggerData | null =
+    currentPage?.trigger || draft?.trigger ? { ...currentPage?.trigger, ...draft?.trigger } : null;
 
   return (
     <>
@@ -270,7 +273,9 @@ function HindsightPageDraftChip({
             consultScenario: draft.consultScenario || currentPage?.consultScenario || "",
             tags: draft.tags.length > 0 ? draft.tags : (currentPage?.tags ?? []),
             maxTokens: draft.maxTokens ?? currentPage?.maxTokens ?? 4096,
+            ...(mergedTrigger ? { trigger: mergedTrigger } : {}),
           }}
+          initialTriggerDirty={draft.trigger !== null}
           initialPreviewResult={draft.preview}
           initialNewFolderName={draft.parentId ? null : draft.newFolderName}
           onClose={() => setActiveDraft(null)}

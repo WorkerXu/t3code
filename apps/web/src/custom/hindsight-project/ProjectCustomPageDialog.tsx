@@ -960,6 +960,7 @@ interface ProjectCustomPageFormDialogProps {
     readonly trigger?: HindsightPageTriggerData | null;
   };
   readonly initialFocusMaxTokens?: boolean;
+  readonly initialTriggerDirty?: boolean;
   readonly initialPreviewResult?: ProjectCustomPagePreviewResponseData | null;
   readonly initialNewFolderName?: string | null;
   readonly onClose: () => void;
@@ -987,6 +988,7 @@ export function ProjectCustomPageFormDialog({
   folderOptions,
   initial,
   initialFocusMaxTokens = false,
+  initialTriggerDirty = false,
   initialPreviewResult = null,
   initialNewFolderName = null,
   onClose,
@@ -1007,7 +1009,7 @@ export function ProjectCustomPageFormDialog({
   const [maxTokensText, setMaxTokensText] = useState(String(initial?.maxTokens ?? 4096));
 
   // Trigger / Options state
-  const [triggerDirty, setTriggerDirty] = useState(false);
+  const [triggerDirty, setTriggerDirty] = useState(initialTriggerDirty);
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
     initialScheduleMode(mode, initialTrigger),
   );

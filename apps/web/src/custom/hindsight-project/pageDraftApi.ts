@@ -1,4 +1,8 @@
-import { WorkbenchApiError, describeWorkbenchError } from "../workbench/api";
+import {
+  WorkbenchApiError,
+  describeWorkbenchError,
+  type HindsightPageTriggerData,
+} from "../workbench/api";
 import type { ProjectCustomPagePreviewResponseData } from "./api";
 import type { FolderOption } from "./ProjectCustomPageDialog";
 
@@ -18,7 +22,7 @@ interface HindsightPageDraftData {
   readonly consultScenario: string;
   readonly tags: readonly string[];
   readonly maxTokens: number | null;
-  readonly trigger: Readonly<Record<string, unknown>> | null;
+  readonly trigger: HindsightPageTriggerData | null;
   readonly preview: ProjectCustomPagePreviewResponseData | null;
   readonly createdAt: string | null;
   readonly appliedAt: string | null;
@@ -36,6 +40,7 @@ interface ProjectPageDraftCurrentPageData {
   readonly consultScenario: string;
   readonly tags: readonly string[];
   readonly maxTokens: number | null;
+  readonly trigger?: HindsightPageTriggerData | null;
   readonly lastRefreshedAt: string | null;
 }
 
