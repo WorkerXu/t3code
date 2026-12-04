@@ -20,6 +20,7 @@ import { Spinner } from "../../components/ui/spinner";
 import { Textarea } from "../../components/ui/textarea";
 import { SkillMarkdownView } from "../skill-search/SkillMarkdownView";
 import {
+  createProjectCustomFolder,
   createProjectCustomPage,
   deleteProjectCustomPage,
   fetchProjectCustomPage,
@@ -501,6 +502,8 @@ export function ProjectCustomPageViewDialog({
   );
 }
 
+const CREATE_NEW_FOLDER_SENTINEL = "__create_folder__";
+
 interface ProjectCustomPageFormDialogProps {
   readonly mode: "create" | "edit";
   readonly environmentId: string;
@@ -518,8 +521,13 @@ interface ProjectCustomPageFormDialogProps {
     readonly maxTokens?: number;
   };
   readonly initialAdvancedOpen?: boolean;
+  readonly initialPreviewResult?: ProjectCustomPagePreviewResponseData | null;
+  readonly initialNewFolderName?: string | null;
   readonly onClose: () => void;
-  readonly onSaved: () => void;
+  readonly onSaved?: (result?: {
+    readonly pageId?: string;
+    readonly name?: string;
+  }) => void | Promise<void>;
 }
 
 function UnifiedDiffView({ diff }: { readonly diff: string }) {
@@ -582,11 +590,17 @@ export function ProjectCustomPageFormDialog({
   folderOptions,
   initial,
   initialAdvancedOpen = false,
+  initialPreviewResult = null,
+  initialNewFolderName = null,
   onClose,
   onSaved,
 }: ProjectCustomPageFormDialogProps) {
+  const trimmedNewFolderName =
+    !initial?.parentId && initialNewFolderName?.trim() ? initialNewFolderName.trim() : null;
   const [name, setName] = useState(initial?.name ?? "");
-  const [parentId, setParentId] = useState(initial?.parentId ?? "");
+  const [parentId, setParentId] = useState(
+    initial?.parentId ?? (trimmedNewFolderName ? CREATE_NEW_FOLDER_SENTINEL : ""),
+  );
   const [sourceQuery, setSourceQuery] = useState(initial?.sourceQuery ?? "");
   const [consultScenario, setConsultScenario] = useState(initial?.consultScenario ?? "");
   const [tagsText, setTagsText] = useState((initial?.tags ?? []).join(", "));
@@ -598,7 +612,7 @@ export function ProjectCustomPageFormDialog({
   const [previewing, setPreviewing] = useState(false);
   const [previewElapsedSec, setPreviewElapsedSec] = useState(0);
   const [previewResult, setPreviewResult] = useState<ProjectCustomPagePreviewResponseData | null>(
-    null,
+    initialPreviewResult,
   );
   const [previewError, setPreviewError] = useState<string | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
@@ -703,12 +717,27 @@ export function ProjectCustomPageFormDialog({
 
     setSaving(true);
     setError(null);
-    const normalizedParentId = parentId.trim().length > 0 ? parentId.trim() : null;
     const tags = parseCommaTags(tagsText);
 
     try {
+      let normalizedParentId: string | null;
+      if (parentId === CREATE_NEW_FOLDER_SENTINEL && trimmedNewFolderName) {
+        const createdFolder = await createProjectCustomFolder({
+          environmentId,
+          bankId,
+          workspaceRoot,
+          name: trimmedNewFolderName,
+          parentId: null,
+        });
+        normalizedParentId = createdFolder.folder.id;
+      } else {
+        normalizedParentId = parentId.trim().length > 0 ? parentId.trim() : null;
+      }
+
+      let savedPageId: string | undefined = initial?.pageId;
+      let savedName: string | undefined = trimmedName;
       if (mode === "create") {
-        await createProjectCustomPage({
+        const created = await createProjectCustomPage({
           environmentId,
           bankId,
           workspaceRoot,
@@ -719,8 +748,10 @@ export function ProjectCustomPageFormDialog({
           tags,
           maxTokens: parsedMaxTokens,
         });
+        savedPageId = created.page.id;
+        savedName = created.page.name;
       } else if (initial?.pageId) {
-        await updateProjectCustomPage({
+        const updated = await updateProjectCustomPage({
           environmentId,
           bankId,
           workspaceRoot,
@@ -733,8 +764,13 @@ export function ProjectCustomPageFormDialog({
           tags,
           maxTokens: parsedMaxTokens,
         });
+        savedPageId = updated.page.id;
+        savedName = updated.page.name;
       }
-      onSaved();
+      await onSaved?.({
+        ...(savedPageId ? { pageId: savedPageId } : {}),
+        ...(savedName ? { name: savedName } : {}),
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存页面失败。");
       setSaving(false);
@@ -812,6 +848,11 @@ export function ProjectCustomPageFormDialog({
               className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus:border-primary"
             >
               <option value="">根目录</option>
+              {trimmedNewFolderName ? (
+                <option value={CREATE_NEW_FOLDER_SENTINEL}>
+                  新建文件夹：{trimmedNewFolderName}
+                </option>
+              ) : null}
               {folderOptions.map((opt) => (
                 <option key={opt.id} value={opt.id}>
                   {opt.label}
