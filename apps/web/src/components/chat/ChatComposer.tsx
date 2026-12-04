@@ -275,6 +275,8 @@ import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import { ComposerMemoryBar } from "../../custom/memory-assist/ComposerMemoryBar";
 import { ComposerMemoryTriggerButton } from "../../custom/memory-assist/ComposerMemoryTriggerButton";
+import { ComposerPageSearchTriggerButton } from "../../custom/memory-assist/ComposerPageSearchTriggerButton";
+import { KnowledgePageSearchDialog } from "../../custom/memory-assist/KnowledgePageSearchDialog";
 import { MemoryPickerDialog } from "../../custom/memory-assist/MemoryPickerDialog";
 import { MacFilePickerDialog } from "../../custom/mac-picker/MacFilePickerDialog";
 import { PromptAutocompletePopup } from "../../custom/prompt-autocomplete/PromptAutocompletePopup";
@@ -1191,6 +1193,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     "dingtalk" | "jarvis" | null
   >(null);
   const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);
+  const [pageSearchOpen, setPageSearchOpen] = useState(false);
   const isLocalWorkbenchEnv = useWorkbenchLocalEnvironment(environmentId);
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
@@ -2800,10 +2803,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activePendingIsResponding ||
     speechInput.freezesEditor;
   const promptAutocomplete = usePromptAutocomplete({
-    draftKey: composerDraftTargetKey,
     environmentId,
     currentProjectId: activeProjectId,
-    currentProjectCwd: gitCwd ?? null,
     isLocalWorkbenchEnv,
     environmentUnavailable: environmentUnavailable !== null,
     prompt,
@@ -4264,11 +4265,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 <ComposerCommandMenuLayer anchor={composerMenuAnchor}>
                   <PromptAutocompletePopup
                     listId={promptAutocompleteListId}
-                    tabs={promptAutocomplete.tabs}
-                    activeTab={promptAutocomplete.activeTab}
                     candidates={promptAutocomplete.candidates}
                     activeIndex={promptAutocomplete.activeIndex}
-                    onSelectTab={promptAutocomplete.selectTab}
                     onHighlight={promptAutocomplete.highlightIndex}
                     onAccept={promptAutocomplete.acceptCandidate}
                   />
@@ -4488,6 +4486,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       }
                       onOpenPicker={() => setMemoryPickerOpen(true)}
                     />
+                    <ComposerPageSearchTriggerButton
+                      draftKey={composerDraftTargetKey}
+                      enabled={
+                        isLocalWorkbenchEnv &&
+                        !isLiteralPendingAnswer &&
+                        environmentUnavailable === null
+                      }
+                      onOpenSearch={() => setPageSearchOpen(true)}
+                    />
                     <PromptAutocompleteTriggerButton
                       visible={
                         promptAutocomplete.enabled &&
@@ -4499,7 +4506,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         composerEditorDisabled ||
                         composerMenuOpen ||
                         prompt.trimStart().startsWith("/") ||
-                        (prompt.trim().length === 0 && !promptAutocomplete.pagesEnabled)
+                        prompt.trim().length === 0
                       }
                       active={promptAutocomplete.popupOpen}
                       onTrigger={promptAutocomplete.triggerManual}
@@ -4676,6 +4683,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           environmentId={environmentId}
           projectCwd={gitCwd ?? null}
           onClose={() => setMemoryPickerOpen(false)}
+        />
+      ) : null}
+      {pageSearchOpen ? (
+        <KnowledgePageSearchDialog
+          draftKey={composerDraftTargetKey}
+          environmentId={environmentId}
+          projectCwd={gitCwd ?? null}
+          onClose={() => setPageSearchOpen(false)}
         />
       ) : null}
       {webFolderPickerDraftKey !== null ? (

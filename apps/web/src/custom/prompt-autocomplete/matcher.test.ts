@@ -1,15 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  notifyProjectPagesChanged,
-  type ProjectCustomPageSummaryData,
-} from "../hindsight-project/api";
 import type { PromptHistoryEntryData } from "../workbench/api";
-import { matchCustomPageCandidates, matchPromptAutocomplete } from "./matcher";
+import { matchPromptAutocomplete } from "./matcher";
 import {
   PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY,
-  PROMPT_AUTOCOMPLETE_PAGES_ENABLED_STORAGE_KEY,
-  makePagesScopeKey,
   usePromptAutocompleteStore,
 } from "./promptAutocompleteStore";
 
@@ -23,25 +17,6 @@ function makeEntry(
     count: 1,
     lastUsedAt: "2026-12-03T11:00:00.000Z",
     projectIds: [],
-    ...overrides,
-  };
-}
-
-function makeCustomPage(
-  overrides: Partial<ProjectCustomPageSummaryData> &
-    Pick<ProjectCustomPageSummaryData, "id" | "name">,
-): ProjectCustomPageSummaryData {
-  return {
-    mentalModelId: `mm-${overrides.id}`,
-    parentId: null,
-    folderPath: "",
-    sourceQuery: "",
-    consultScenario: "",
-    tags: [],
-    isStale: false,
-    lastRefreshedAt: "2026-12-04T10:00:00.000Z",
-    lastRefreshFailedAt: null,
-    refreshCron: "12 * * * *",
     ...overrides,
   };
 }
@@ -482,98 +457,16 @@ describe("matchPromptAutocomplete", () => {
   });
 });
 
-describe("matchCustomPageCandidates", () => {
-  const pages: readonly ProjectCustomPageSummaryData[] = [
-    makeCustomPage({
-      id: "kp-1",
-      name: "页面与交互实现规范",
-      consultScenario: "涉及前端页面、弹窗或样式改动",
-      sourceQuery: "总结前端 UI 与文案约定",
-    }),
-    makeCustomPage({
-      id: "kp-2",
-      name: "T3 工作台开发与上线约定",
-      consultScenario: "涉及 t3code / workbench-sidecar 二开",
-      sourceQuery: "总结 T3 二开与构建流程",
-    }),
-    makeCustomPage({
-      id: "kp-3",
-      name: "弹窗焦点管理",
-      parentId: "kf-ui",
-      folderPath: "前端规范/弹窗",
-      consultScenario: "涉及弹窗叠层 Esc 处理",
-    }),
-  ];
-
-  it("lists all custom pages on empty query, filters by keyword/folder/scenario, falls back to all on unmatched draft, and flags attached pages", () => {
-    const all = matchCustomPageCandidates({
-      prompt: "",
-      cursor: 0,
-      bankId: "主工作区",
-      pages,
-      attachedKeys: new Set(["page:主工作区:kp-3"]),
-    });
-    expect(all.map((c) => c.text)).toEqual([
-      "页面与交互实现规范",
-      "T3 工作台开发与上线约定",
-      "弹窗焦点管理",
-    ]);
-    expect(all[2]?.folderPath).toBe("前端规范/弹窗");
-    expect(all[2]?.attached).toBe(true);
-    expect(all[0]?.attached).toBe(false);
-    expect(all.every((c) => c.ghostSuffix === null)).toBe(true);
-
-    const byName = matchCustomPageCandidates({
-      prompt: "T3",
-      cursor: 2,
-      bankId: "主工作区",
-      pages,
-      attachedKeys: new Set(),
-    });
-    expect(byName.map((c) => c.text)).toEqual(["T3 工作台开发与上线约定"]);
-    expect(byName[0]?.matchStart).toBe(0);
-    expect(byName[0]?.matchLength).toBe(2);
-
-    const byFolder = matchCustomPageCandidates({
-      prompt: "前端规范",
-      cursor: 4,
-      bankId: "主工作区",
-      pages,
-      attachedKeys: new Set(),
-    });
-    expect(byFolder.map((c) => c.text)).toEqual(["弹窗焦点管理"]);
-
-    const fallbackAll = matchCustomPageCandidates({
-      prompt: "帮我修一下登录接口",
-      cursor: "帮我修一下登录接口".length,
-      bankId: "主工作区",
-      pages,
-      attachedKeys: new Set(),
-    });
-    expect(fallbackAll.length).toBe(3);
-  });
-});
-
-describe("usePromptAutocompleteStore local recording, pages cache invalidation & toggles", () => {
-  it("records newly sent prompts and invalidates pages cache on project page notifications", () => {
-    const scopeKey = makePagesScopeKey("env-local", "/work/agent");
+describe("usePromptAutocompleteStore local recording & toggles", () => {
+  it("records newly sent prompts and promotes repeated normalized suffixes", () => {
     usePromptAutocompleteStore.setState({
       enabled: true,
-      pagesEnabled: true,
       entries: [],
       localRecorded: [],
       loadedEnvironmentId: null,
       lastFetchedAt: null,
       revision: 0,
       status: "idle",
-      pagesByScope: {
-        [scopeKey]: {
-          bankId: "主工作区",
-          pages: [makeCustomPage({ id: "kp-1", name: "测试页" })],
-          lastFetchedAt: NOW,
-        },
-      },
-      pagesVersion: 0,
     });
 
     usePromptAutocompleteStore
@@ -618,12 +511,5 @@ describe("usePromptAutocompleteStore local recording, pages cache invalidation &
     expect(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY).toBe(
       "t3code:workbench:prompt-autocomplete-enabled-v1",
     );
-    expect(PROMPT_AUTOCOMPLETE_PAGES_ENABLED_STORAGE_KEY).toBe(
-      "t3code:workbench:prompt-autocomplete-pages-enabled-v1",
-    );
-
-    notifyProjectPagesChanged({ bankId: "主工作区" });
-    expect(usePromptAutocompleteStore.getState().pagesByScope).toEqual({});
-    expect(usePromptAutocompleteStore.getState().pagesVersion).toBe(1);
   });
 });

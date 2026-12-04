@@ -2,29 +2,38 @@
 import {
   BrainIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  CopyIcon,
   DatabaseIcon,
   FileTextIcon,
   RefreshCwIcon,
+  RotateCcwIcon,
   SearchIcon,
+  SlidersHorizontalIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
+import { Switch } from "../../components/ui/switch";
+import { Textarea } from "../../components/ui/textarea";
 import { SkillMarkdownView } from "../skill-search/SkillMarkdownView";
-import type { HindsightBudget, HindsightFactType } from "../workbench/api";
+import type { HindsightBudget, HindsightFactType, HindsightTagsMatch } from "../workbench/api";
 import {
   MemoryDetailDialog,
   detailFromReflectMemory,
   detailFromReflectMentalModel,
   type MemoryDetailRecord,
 } from "./MemoryDetailDialog";
+import { SearchableMultiSelect, type SearchableMultiSelectOption } from "./SearchableMultiSelect";
 import {
   HINDSIGHT_BUDGET_LABELS,
   HINDSIGHT_FACT_TYPE_LABELS,
+  countActiveReflectAdvancedOptions,
   formatMemorySummary,
   formatMemoryTimestamp,
   parseMemoryText,
@@ -39,13 +48,29 @@ import {
   useMemoryPrefs,
 } from "./memoryAssistStore";
 import { useElapsedSeconds } from "./useElapsedSeconds";
+import { useMemoryBankOptions } from "./useMemoryBankOptions";
 
 const FACT_TYPES: readonly HindsightFactType[] = ["world", "experience", "observation"];
 const BUDGETS: readonly HindsightBudget[] = ["low", "mid", "high"];
+const TOKEN_PRESETS = [1024, 2048, 4096, 8192] as const;
 
 function formatDurationMs(ms: number): string {
   if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
   return `${String(Math.round(ms))}ms`;
+}
+
+function validateSchemaText(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return '必须是一个 JSON 对象（例如 {"type": "object", ...}）';
+    }
+    return null;
+  } catch {
+    return "JSON 语法无效，请检查引号与括号";
+  }
 }
 
 export interface MemoryPickerDialogProps {
@@ -67,6 +92,9 @@ export function MemoryPickerDialog({
   const selectedItems = useDraftSelectedMemories(draftKey);
   const setBankId = useMemoryAssistStore((state) => state.setBankId);
   const updateReflectParams = useMemoryAssistStore((state) => state.updateReflectParams);
+  const resetReflectAdvancedParams = useMemoryAssistStore(
+    (state) => state.resetReflectAdvancedParams,
+  );
   const ensureBanks = useMemoryAssistStore((state) => state.ensureBanks);
   const toggleItem = useMemoryAssistStore((state) => state.toggleItem);
   const selectAllItems = useMemoryAssistStore((state) => state.selectAllItems);
@@ -76,16 +104,57 @@ export function MemoryPickerDialog({
 
   const [query, setQuery] = useState(() => draftReflect.query);
   const [detailTarget, setDetailTarget] = useState<MemoryDetailRecord | null>(null);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [maxTokensInput, setMaxTokensInput] = useState(() => String(prefs.reflect.maxTokens));
+  const [schemaOpen, setSchemaOpen] = useState(
+    () => prefs.reflect.responseSchemaText.trim().length > 0,
+  );
+  const [copiedJson, setCopiedJson] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads available Hindsight banks and defaults to current project's bound bank when dialog mounts
   useEffect(() => {
     void ensureBanks(environmentId, { projectCwd });
   }, [environmentId, projectCwd, ensureBanks]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cleans up structured JSON copy timer on unmount
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const { data: bankOptions, loading: bankOptionsLoading } = useMemoryBankOptions(
+    environmentId,
+    prefs.bankId,
+    optionsOpen,
+  );
+
+  const tagSelectOptions: SearchableMultiSelectOption[] = (bankOptions?.tags ?? []).map((item) => ({
+    value: item.tag,
+    label: item.tag,
+    count: item.count,
+  }));
+
+  const mentalModelSelectOptions: SearchableMultiSelectOption[] = (
+    bankOptions?.mentalModels ?? []
+  ).map((model) => ({
+    value: model.id,
+    label: model.name,
+    sublabel: model.id,
+    badge: model.isPage ? "页面" : "心智模型",
+  }));
+
   const running = draftReflect.status === "loading";
   const runError = draftReflect.status === "error" ? draftReflect.error : null;
   const elapsedSeconds = useElapsedSeconds(running ? draftReflect.startedAt : null);
   const result = draftReflect.result;
+
+  const activeAdvancedCount = countActiveReflectAdvancedOptions(prefs.reflect);
+  const schemaError = validateSchemaText(prefs.reflect.responseSchemaText);
 
   const selectedKeys = new Set(selectedItems.map((item) => item.key));
   const answerItem = result ? selectItemFromReflectAnswer(result) : null;
@@ -111,6 +180,11 @@ export function MemoryPickerDialog({
     ...mentalModelEntries.map((entry) => entry.item),
   ];
 
+  const structuredOutputText =
+    result && result.structuredOutput !== undefined && result.structuredOutput !== null
+      ? JSON.stringify(result.structuredOutput, null, 2)
+      : null;
+
   const toggleFactType = (type: HindsightFactType) => {
     const current = prefs.reflect.factTypes;
     if (current.includes(type)) {
@@ -121,7 +195,8 @@ export function MemoryPickerDialog({
     }
   };
 
-  const submitDisabled = running || !query.trim() || prefs.reflect.factTypes.length === 0;
+  const submitDisabled =
+    running || !query.trim() || prefs.reflect.factTypes.length === 0 || schemaError !== null;
 
   const handleSubmitReflect = () => {
     if (submitDisabled) return;
@@ -130,6 +205,23 @@ export function MemoryPickerDialog({
       query,
       projectCwd,
     });
+  };
+
+  const handleCopyStructuredOutput = async () => {
+    if (!structuredOutputText) return;
+    try {
+      await navigator.clipboard.writeText(structuredOutputText);
+      setCopiedJson(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedJson(false);
+        copyTimerRef.current = null;
+      }, 1500);
+    } catch {
+      // Ignore clipboard failures in restricted environments.
+    }
   };
 
   return createPortal(
@@ -156,24 +248,24 @@ export function MemoryPickerDialog({
         role="dialog"
         aria-modal="true"
         aria-label="记忆反思"
-        className="flex h-[min(86dvh,760px)] w-full max-w-3xl animate-step-in flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+        className="flex h-[min(88dvh,780px)] w-full max-w-3xl animate-step-in flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xl"
       >
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
-          <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3">
+          <div className="flex items-center gap-2">
             <BrainIcon className="size-4 text-primary" />
-            <h2 className="text-sm font-semibold">记忆反思</h2>
+            <h2 className="text-base font-semibold">记忆反思</h2>
           </div>
           <Button type="button" size="icon-xs" variant="ghost" onClick={onClose} aria-label="关闭">
             <XIcon className="size-4" />
           </Button>
         </div>
 
-        <div className="shrink-0 space-y-2 border-b border-border/70 px-4 py-2.5">
-          <div className="flex items-center gap-1.5">
+        <div className="shrink-0 space-y-2.5 border-b border-border/70 px-4 py-3">
+          <div className="flex items-center gap-2">
             {running ? (
-              <Spinner className="size-3.5 shrink-0" />
+              <Spinner className="size-4 shrink-0" />
             ) : (
-              <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
+              <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
             )}
             <Input
               autoFocus
@@ -226,14 +318,14 @@ export function MemoryPickerDialog({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
               <DatabaseIcon className="size-3.5 shrink-0 text-muted-foreground" />
               <select
                 aria-label="选择记忆库"
                 value={prefs.bankId ?? ""}
                 onChange={(event) => setBankId(event.target.value || null)}
-                className="h-7 min-w-36 max-w-60 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-primary"
+                className="h-8 min-w-36 max-w-60 flex-1 rounded-md border border-border bg-background px-2.5 text-sm text-foreground outline-none focus:border-primary"
               >
                 {banks.length === 0 ? (
                   <option value="">
@@ -255,16 +347,16 @@ export function MemoryPickerDialog({
                 aria-label="刷新记忆库列表"
               >
                 {banksStatus === "loading" ? (
-                  <Spinner className="size-3" />
+                  <Spinner className="size-3.5" />
                 ) : (
-                  <RefreshCwIcon className="size-3" />
+                  <RefreshCwIcon className="size-3.5" />
                 )}
               </Button>
             </div>
 
             <div className="flex shrink-0 flex-wrap items-center gap-3">
               <div className="flex items-center gap-1.5">
-                <span className="text-2xs text-muted-foreground">预算</span>
+                <span className="text-xs font-medium text-muted-foreground">预算</span>
                 <div className="flex items-center gap-0.5 rounded-md border border-border bg-secondary/40 p-0.5">
                   {BUDGETS.map((budget) => (
                     <button
@@ -274,8 +366,8 @@ export function MemoryPickerDialog({
                       onClick={() => updateReflectParams({ budget })}
                       className={
                         prefs.reflect.budget === budget
-                          ? "rounded bg-background px-2 py-0.5 text-2xs font-medium text-foreground shadow-2xs"
-                          : "rounded px-2 py-0.5 text-2xs text-muted-foreground hover:text-foreground"
+                          ? "rounded bg-background px-2.5 py-0.5 text-xs font-medium text-foreground shadow-2xs"
+                          : "rounded px-2.5 py-0.5 text-xs text-muted-foreground hover:text-foreground"
                       }
                     >
                       {HINDSIGHT_BUDGET_LABELS[budget]}
@@ -285,7 +377,7 @@ export function MemoryPickerDialog({
               </div>
 
               <div className="flex items-center gap-1.5">
-                <span className="text-2xs text-muted-foreground">事实类型</span>
+                <span className="text-xs font-medium text-muted-foreground">事实类型</span>
                 <div className="flex items-center gap-1">
                   {FACT_TYPES.map((type) => {
                     const active = prefs.reflect.factTypes.includes(type);
@@ -295,7 +387,7 @@ export function MemoryPickerDialog({
                         type="button"
                         aria-pressed={active}
                         onClick={() => toggleFactType(type)}
-                        className={`rounded-full border px-2 py-0.5 text-2xs transition-colors ${
+                        className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors ${
                           active
                             ? "border-primary/45 bg-primary/12 font-medium text-primary"
                             : "border-border bg-secondary/40 text-muted-foreground hover:text-foreground"
@@ -307,17 +399,271 @@ export function MemoryPickerDialog({
                   })}
                 </div>
               </div>
+
+              <button
+                type="button"
+                aria-expanded={optionsOpen}
+                data-reflect-options-toggle="true"
+                onClick={() => setOptionsOpen((prev) => !prev)}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors ${
+                  optionsOpen || activeAdvancedCount > 0
+                    ? "border-primary/45 bg-primary/10 text-primary"
+                    : "border-border bg-background text-foreground/85 hover:bg-accent"
+                }`}
+              >
+                <SlidersHorizontalIcon className="size-3.5" />
+                选项
+                {activeAdvancedCount > 0 ? (
+                  <span
+                    data-reflect-options-badge="true"
+                    className="rounded-full bg-primary px-1.5 text-xs font-semibold tabular-nums text-primary-foreground"
+                  >
+                    {activeAdvancedCount}
+                  </span>
+                ) : null}
+                {optionsOpen ? (
+                  <ChevronUpIcon className="size-3.5" />
+                ) : (
+                  <ChevronDownIcon className="size-3.5" />
+                )}
+              </button>
             </div>
           </div>
 
+          {optionsOpen ? (
+            <div
+              data-reflect-options-panel="true"
+              className="space-y-3 rounded-lg border border-border/80 bg-secondary/20 p-3.5 text-sm"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-border/50 pb-2">
+                <span className="text-xs font-semibold text-foreground">高级选项</span>
+                <button
+                  type="button"
+                  disabled={activeAdvancedCount === 0}
+                  onClick={() => {
+                    resetReflectAdvancedParams();
+                    setMaxTokensInput("4096");
+                    setSchemaOpen(false);
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground disabled:opacity-45"
+                >
+                  <RotateCcwIcon className="size-3" />
+                  重置默认
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                {/* 左栏：回答 */}
+                <div className="space-y-3">
+                  <div className="text-xs font-semibold text-foreground/80">回答</div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="reflect-max-tokens"
+                      className="block text-sm font-medium text-foreground"
+                    >
+                      最大令牌数
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="w-28">
+                        <Input
+                          id="reflect-max-tokens"
+                          type="number"
+                          min={256}
+                          max={32768}
+                          size="sm"
+                          value={maxTokensInput}
+                          onChange={(event) => {
+                            const raw = event.currentTarget.value;
+                            setMaxTokensInput(raw);
+                            const parsed = Number.parseInt(raw, 10);
+                            if (Number.isInteger(parsed) && parsed >= 256 && parsed <= 32_768) {
+                              updateReflectParams({ maxTokens: parsed });
+                            }
+                          }}
+                          onBlur={() => {
+                            setMaxTokensInput(String(prefs.reflect.maxTokens));
+                          }}
+                        />
+                      </div>
+                      {TOKEN_PRESETS.map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => {
+                            updateReflectParams({ maxTokens: preset });
+                            setMaxTokensInput(String(preset));
+                          }}
+                          className={
+                            prefs.reflect.maxTokens === preset
+                              ? "rounded border border-primary/50 bg-primary/12 px-2 py-0.5 font-mono text-xs font-medium text-primary"
+                              : "rounded border border-border bg-background px-2 py-0.5 font-mono text-xs text-muted-foreground hover:text-foreground"
+                          }
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-sm font-medium text-foreground">包含来源</span>
+                    <Switch
+                      checked={prefs.reflect.includeFacts}
+                      aria-label="包含来源"
+                      onCheckedChange={(checked) =>
+                        updateReflectParams({ includeFacts: Boolean(checked) })
+                      }
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-sm font-medium text-foreground">包含工具</span>
+                    <Switch
+                      checked={prefs.reflect.includeToolCalls}
+                      aria-label="包含工具"
+                      onCheckedChange={(checked) =>
+                        updateReflectParams({ includeToolCalls: Boolean(checked) })
+                      }
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      aria-expanded={schemaOpen}
+                      onClick={() => setSchemaOpen((prev) => !prev)}
+                      className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"
+                    >
+                      结构化输出模式
+                      {schemaOpen ? (
+                        <ChevronUpIcon className="size-3.5" />
+                      ) : (
+                        <ChevronDownIcon className="size-3.5" />
+                      )}
+                    </button>
+                    {schemaOpen ? (
+                      <div className="space-y-1">
+                        <Textarea
+                          id="reflect-response-schema"
+                          aria-label="结构化输出模式 JSON Schema"
+                          rows={3}
+                          value={prefs.reflect.responseSchemaText}
+                          onChange={(event) =>
+                            updateReflectParams({
+                              responseSchemaText: event.currentTarget.value,
+                            })
+                          }
+                          placeholder='{"type":"object","properties":{"summary":{"type":"string"}}}'
+                        />
+                        {schemaError ? (
+                          <div className="text-xs text-destructive">{schemaError}</div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+
+                {/* 右栏：范围 */}
+                <div className="space-y-3">
+                  <div className="text-xs font-semibold text-foreground/80">范围</div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="reflect-tags-select"
+                      className="block text-sm font-medium text-foreground"
+                    >
+                      标签
+                    </label>
+                    <SearchableMultiSelect
+                      id="reflect-tags-select"
+                      ariaLabel="反思标签"
+                      dataTestId="reflect-tags"
+                      values={prefs.reflect.tags}
+                      options={tagSelectOptions}
+                      allowCustom
+                      loading={bankOptionsLoading}
+                      placeholder="搜索或输入标签…"
+                      emptyText="暂无已有标签，可直接输入添加"
+                      onChange={(next) => updateReflectParams({ tags: next })}
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="reflect-tags-match"
+                      className="block text-sm font-medium text-foreground"
+                    >
+                      标签匹配
+                    </label>
+                    <select
+                      id="reflect-tags-match"
+                      aria-label="标签匹配"
+                      value={prefs.reflect.tagsMatch}
+                      onChange={(event) =>
+                        updateReflectParams({
+                          tagsMatch: event.currentTarget.value as HindsightTagsMatch,
+                        })
+                      }
+                      className="h-9 w-full rounded-md border border-border bg-background px-2.5 text-sm text-foreground outline-none focus:border-primary"
+                    >
+                      <option value="any">任意（含未标记）</option>
+                      <option value="all">全部（含未标记）</option>
+                      <option value="any_strict">任意（严格）</option>
+                      <option value="all_strict">全部（严格）</option>
+                      <option value="exact">精确匹配</option>
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-sm font-medium text-foreground">排除心智模型</span>
+                    <Switch
+                      checked={prefs.reflect.excludeMentalModels}
+                      aria-label="排除心智模型"
+                      onCheckedChange={(checked) =>
+                        updateReflectParams({ excludeMentalModels: Boolean(checked) })
+                      }
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="reflect-exclude-models"
+                      className="block text-sm font-medium text-foreground"
+                    >
+                      排除的心智模型
+                    </label>
+                    <SearchableMultiSelect
+                      id="reflect-exclude-models"
+                      ariaLabel="排除的心智模型"
+                      dataTestId="reflect-exclude-models"
+                      values={prefs.reflect.excludeMentalModelIds}
+                      options={mentalModelSelectOptions}
+                      allowCustom={false}
+                      disabled={prefs.reflect.excludeMentalModels}
+                      loading={bankOptionsLoading}
+                      placeholder={
+                        prefs.reflect.excludeMentalModels
+                          ? "已排除全部心智模型"
+                          : "按名称搜索要排除的模型…"
+                      }
+                      emptyText="暂无可选心智模型"
+                      onChange={(next) => updateReflectParams({ excludeMentalModelIds: next })}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : null}
+
           {banksError ? (
-            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-2xs text-destructive">
+            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
               {banksError}
             </div>
           ) : null}
 
           {runError ? (
-            <div className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-2xs text-destructive">
+            <div className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
               <span className="truncate">{runError}</span>
               <button
                 type="button"
@@ -330,9 +676,9 @@ export function MemoryPickerDialog({
           ) : null}
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
           {running ? (
-            <div className="flex flex-col items-center justify-center gap-2.5 py-16 text-xs text-muted-foreground">
+            <div className="flex flex-col items-center justify-center gap-2.5 py-16 text-sm text-muted-foreground">
               <div className="inline-flex items-center gap-2 tabular-nums text-foreground">
                 <Spinner className="size-4" />
                 <span>反思中 {String(elapsedSeconds)}s</span>
@@ -347,13 +693,13 @@ export function MemoryPickerDialog({
               </Button>
             </div>
           ) : !result ? (
-            <div className="py-16 text-center text-xs text-muted-foreground">输入问题开始反思</div>
+            <div className="py-16 text-center text-sm text-muted-foreground">输入问题开始反思</div>
           ) : (
             <div className="space-y-4">
               {result.usage || result.trace ? (
                 <div
                   data-reflect-metrics="true"
-                  className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-border/60 bg-secondary/25 px-3 py-1.5 text-2xs tabular-nums text-muted-foreground"
+                  className="flex flex-wrap items-center gap-x-3.5 gap-y-1 rounded-md border border-border/60 bg-secondary/25 px-3 py-2 text-xs tabular-nums text-foreground/80"
                 >
                   {result.usage ? (
                     <>
@@ -378,13 +724,13 @@ export function MemoryPickerDialog({
 
               <section className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-xs font-semibold text-foreground">回答</h3>
+                  <h3 className="text-sm font-semibold text-foreground">回答</h3>
                   {answerItem ? (
                     <button
                       type="button"
                       aria-pressed={answerSelected}
                       onClick={() => toggleItem(draftKey, answerItem)}
-                      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-2xs font-medium transition-colors ${
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
                         answerSelected
                           ? "border-primary/45 bg-primary/12 text-primary"
                           : "border-border bg-background text-foreground hover:bg-accent"
@@ -405,17 +751,46 @@ export function MemoryPickerDialog({
                 </div>
                 <div
                   data-reflect-answer="true"
-                  className="rounded-lg border border-border/70 bg-background/60 px-3.5 py-3"
+                  className="rounded-lg border border-border/70 bg-background/60 px-4 py-3"
                 >
                   <SkillMarkdownView markdown={result.text} />
                 </div>
               </section>
 
+              {structuredOutputText ? (
+                <section data-reflect-structured-output="true" className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-foreground">结构化输出</h3>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => void handleCopyStructuredOutput()}
+                    >
+                      {copiedJson ? (
+                        <>
+                          <CheckIcon className="size-3.5 text-primary" />
+                          已复制
+                        </>
+                      ) : (
+                        <>
+                          <CopyIcon className="size-3.5" />
+                          复制 JSON
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                  <pre className="max-h-60 overflow-auto rounded-lg border border-border/70 bg-background px-3.5 py-3 font-mono text-sm leading-6 text-foreground">
+                    <code>{structuredOutputText}</code>
+                  </pre>
+                </section>
+              ) : null}
+
               <section className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <h3 className="text-xs font-semibold text-foreground">依据记忆</h3>
-                    <span className="rounded bg-secondary px-1.5 py-0.5 text-3xs tabular-nums text-muted-foreground">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-sm font-semibold text-foreground">依据记忆</h3>
+                    <span className="rounded bg-secondary px-2 py-0.5 text-xs tabular-nums text-foreground/80">
                       {allEvidenceItems.length}
                     </span>
                   </div>
@@ -423,7 +798,7 @@ export function MemoryPickerDialog({
                     <button
                       type="button"
                       onClick={() => selectAllItems(draftKey, allEvidenceItems)}
-                      className="text-2xs font-medium text-primary hover:underline"
+                      className="text-xs font-medium text-primary hover:underline"
                     >
                       全选
                     </button>
@@ -431,15 +806,19 @@ export function MemoryPickerDialog({
                 </div>
 
                 {allEvidenceItems.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">无引用依据</p>
+                  <p className="text-sm text-muted-foreground">
+                    {!prefs.reflect.includeFacts
+                      ? "无引用依据（已关闭「包含来源」，可开启以查看依据记忆）"
+                      : "无引用依据"}
+                  </p>
                 ) : (
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     {mentalModelEntries.map(({ raw, item }) => {
                       const checked = selectedKeys.has(item.key);
                       return (
                         <div
                           key={item.key}
-                          className={`rounded-lg border px-3 py-2 transition-colors ${
+                          className={`rounded-lg border px-3.5 py-2.5 transition-colors ${
                             checked
                               ? "border-primary/45 bg-primary/8"
                               : "border-border/70 bg-background/60 hover:bg-accent/30"
@@ -463,14 +842,14 @@ export function MemoryPickerDialog({
                               onClick={() => setDetailTarget(detailFromReflectMentalModel(raw))}
                               className="min-w-0 flex-1 text-left"
                             >
-                              <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                              <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
                                 <FileTextIcon className="size-3.5 shrink-0 text-primary" />
                                 <span className="truncate">{raw.name}</span>
-                                <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-3xs font-normal text-muted-foreground">
+                                <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-xs font-normal text-muted-foreground">
                                   知识页
                                 </span>
                               </div>
-                              <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">
+                              <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">
                                 {formatMemorySummary(raw.text, 100)}
                               </p>
                             </button>
@@ -487,7 +866,7 @@ export function MemoryPickerDialog({
                       return (
                         <div
                           key={item.key}
-                          className={`rounded-lg border px-3 py-2 transition-colors ${
+                          className={`rounded-lg border px-3.5 py-2.5 transition-colors ${
                             checked
                               ? "border-primary/45 bg-primary/8"
                               : "border-border/70 bg-background/60 hover:bg-accent/30"
@@ -514,7 +893,7 @@ export function MemoryPickerDialog({
                               <p className="line-clamp-3 whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
                                 {parsed.body}
                               </p>
-                              <div className="mt-1.5 flex items-center gap-1.5 text-2xs">
+                              <div className="mt-1.5 flex items-center gap-1.5 text-xs">
                                 <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 font-medium text-foreground">
                                   {HINDSIGHT_FACT_TYPE_LABELS[raw.type] ?? raw.type}
                                 </span>
@@ -544,7 +923,7 @@ export function MemoryPickerDialog({
           )}
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-xs">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3 text-sm">
           <span className="tabular-nums text-muted-foreground">
             已选 <strong className="text-foreground">{selectedItems.length}</strong> 项
           </span>

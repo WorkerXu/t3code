@@ -6,6 +6,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import { clearMemoryBankOptionsCache } from "../memory-assist/useMemoryBankOptions";
 import type {
   ProjectCustomFolderNodeData,
   ProjectCustomPageDetailData,
@@ -129,6 +130,8 @@ function stubHindsightFetch(
   const deletedPageIds: string[] = [];
   const deletedFolderIds: string[] = [];
   const refreshedPages: Array<Record<string, unknown>> = [];
+  const previewPayloads: Array<Record<string, unknown>> = [];
+  clearMemoryBankOptionsCache();
 
   const folderPathFor = (folderId: string | null): string => {
     if (!folderId) return "";
@@ -327,7 +330,21 @@ function stubHindsightFetch(
         hits,
       });
     }
+    if (url.pathname === "/api/workbench/memory/bank-options" && method === "GET") {
+      return jsonResponse({
+        bankId: url.searchParams.get("bankId") ?? currentStatus.bankId ?? "coding-agent::suite",
+        tags: [
+          { tag: "ops", count: 12 },
+          { tag: "ui", count: 7 },
+        ],
+        mentalModels: [
+          { id: "mm-guide-1", name: "上线约定", isPage: true },
+          { id: "mm-core-2", name: "核心记忆模型", isPage: false },
+        ],
+      });
+    }
     if (url.pathname === "/api/workbench/hindsight/project/pages/preview" && method === "POST") {
+      previewPayloads.push(payload);
       const isEdit = typeof payload.pageId === "string" && payload.pageId.length > 0;
       if (isEdit) {
         return jsonResponse({
@@ -396,8 +413,10 @@ function stubHindsightFetch(
     deletedPageIds,
     deletedFolderIds,
     refreshedPages,
+    previewPayloads,
     [Symbol.dispose]() {
       vi.unstubAllGlobals();
+      clearMemoryBankOptionsCache();
     },
   };
 }
@@ -514,13 +533,38 @@ describe("ProjectHindsightMemorySettings", () => {
     await userEvent.click(folderToggle);
     await expect.element(page.getByText("弹窗规范")).toBeVisible();
 
-    // 4. View page detail, regenerate, edit
+    // 4. View page detail, refresh dropdown menu (manual & full), download menu, dry-run, edit
     await userEvent.click(page.getByRole("button", { name: "查看 T3 开发约定" }));
     await expect.element(page.getByText("不要修改 apps/server。")).toBeVisible();
 
-    await userEvent.click(page.getByRole("button", { name: "重新生成" }));
+    // Refresh dropdown menu: 手动刷新 (mode: null) & 立即完整刷新 (mode: "full")
+    await userEvent.click(page.getByRole("button", { name: "刷新", exact: true }));
+    await userEvent.click(page.getByRole("menuitem", { name: /手动刷新/ }));
     await vi.waitFor(() => expect(env.refreshedPages).toHaveLength(1));
-    expect(env.refreshedPages[0]).toMatchObject({ pageId: "kp-root-1", mode: "full" });
+    expect(env.refreshedPages[0]).toMatchObject({ pageId: "kp-root-1", mode: null });
+
+    await userEvent.click(page.getByRole("button", { name: "刷新", exact: true }));
+    await userEvent.click(page.getByRole("menuitem", { name: /立即完整刷新/ }));
+    await vi.waitFor(() => expect(env.refreshedPages).toHaveLength(2));
+    expect(env.refreshedPages[1]).toMatchObject({ pageId: "kp-root-1", mode: "full" });
+
+    // Download dropdown menu offers both Markdown & PDF
+    await userEvent.click(page.getByRole("button", { name: "下载", exact: true }));
+    await expect.element(page.getByRole("menuitem", { name: "下载 Markdown" })).toBeVisible();
+    await expect.element(page.getByRole("menuitem", { name: "下载 PDF" })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+
+    // Dry-run rehearsal in view dialog calls preview with dryRunOnly: true and renders diff
+    await userEvent.click(page.getByRole("button", { name: "试运行演练" }));
+    await vi.waitFor(() => expect(env.previewPayloads).toHaveLength(1));
+    expect(env.previewPayloads[0]).toMatchObject({
+      pageId: "kp-root-1",
+      dryRunOnly: true,
+    });
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-custom-page-dry-run="true"]')).not.toBeNull();
+      expect(document.querySelector('[data-custom-page-preview-diff="true"]')).not.toBeNull();
+    });
 
     await userEvent.click(page.getByRole("button", { name: "编辑" }));
     await expect.element(page.getByRole("dialog", { name: "编辑自定义知识页" })).toBeVisible();
@@ -746,7 +790,7 @@ describe("ProjectHindsightMemorySettings", () => {
     expect(document.querySelector('[data-custom-pages-search-results="true"]')).toBeNull();
 
     // 2. Create dialog preview shows Markdown + 3 health badges without creating page
-    await userEvent.click(page.getByRole("button", { name: "新建页面" }));
+    await userEvent.click(page.getByRole("button", { name: "新建页面" }).first());
     await expect.element(page.getByRole("dialog", { name: "新建自定义知识页" })).toBeVisible();
     await userEvent.fill(page.getByLabelText("页面名称"), "样式草稿");
     await userEvent.fill(page.getByLabelText("源查询"), "整理前端弹窗样式");
@@ -779,5 +823,74 @@ describe("ProjectHindsightMemorySettings", () => {
       "候选容量 86%",
     );
     expect(env.updatedPages).toHaveLength(0);
+  });
+
+  it("configures 2-tab page form options (schedule mode, cron preview, rewrite mode, searchable tags & excluded models) and submits full trigger payload", async () => {
+    using env = stubHindsightFetch(makeStatus({ bound: true, bankId: "主工作区" }), { pages: [] });
+    await using _screen = await render(<ProjectHindsightMemorySettings members={[makeMember()]} />);
+
+    await userEvent.click(page.getByRole("button", { name: "新建页面" }).first());
+    await expect.element(page.getByRole("dialog", { name: "新建自定义知识页" })).toBeVisible();
+
+    // Tab 1: 概览
+    await userEvent.fill(page.getByLabelText("页面名称"), "全量选项验证页");
+    await userEvent.fill(page.getByLabelText("源查询"), "整理全部触发器选项");
+    await userEvent.click(page.getByRole("button", { name: "2048", exact: true }));
+
+    // Switch to Tab 2: 选项
+    await userEvent.click(page.getByRole("tab", { name: "选项" }));
+    // Schedule mode: 按计划 -> click 每天 03:00 preset -> sees UTC description & next run
+    await userEvent.click(page.getByRole("button", { name: /按计划/ }));
+    await userEvent.click(page.getByRole("button", { name: "每天 03:00" }));
+    await expect.element(page.getByText(/每天 03:00（UTC）/)).toBeVisible();
+    await expect.element(page.getByText(/下次：/)).toBeVisible();
+
+    // Rewrite mode: 完全重写
+    await userEvent.click(page.getByRole("button", { name: /完全重写/ }));
+    // Enable scheduled full refresh
+    await userEvent.click(page.getByRole("switch", { name: "定时完整刷新" }));
+    await userEvent.click(page.getByRole("button", { name: "每周日 03:00" }));
+
+    // Tags SearchableMultiSelect: pick existing tag "ops" and add custom tag "release"
+    const tagInput = page.getByLabelText("页面标签");
+    await userEvent.click(tagInput);
+    await expect.element(page.getByRole("option", { name: /ops/ })).toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /ops/ }));
+    await userEvent.fill(tagInput, "release");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByRole("button", { name: "移除 ops" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "移除 release" })).toBeVisible();
+
+    // Select tagsMatch = all_strict
+    await userEvent.selectOptions(page.getByLabelText("标签匹配"), "all_strict");
+
+    // Expand 高级选项 and select an excluded mental model, then verify excludeMentalModels disables it
+    await userEvent.click(page.getByRole("button", { name: "高级选项" }));
+    const excludeModelsInput = page.getByLabelText("排除心智模型");
+    await userEvent.click(excludeModelsInput);
+    await expect.element(page.getByRole("option", { name: /上线约定/ })).toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /上线约定/ }));
+    await expect.element(page.getByRole("button", { name: "移除 上线约定" })).toBeVisible();
+
+    await userEvent.click(page.getByRole("switch", { name: "保留刷新轨迹" }));
+
+    // Submit create form and verify full payload
+    await userEvent.click(page.getByRole("button", { name: "创建", exact: true }));
+    await vi.waitFor(() => expect(env.createdPages).toHaveLength(1));
+    expect(env.createdPages[0]).toMatchObject({
+      name: "全量选项验证页",
+      maxTokens: 2048,
+      tags: ["ops", "release"],
+      trigger: {
+        mode: "full",
+        refreshAfterConsolidation: false,
+        refreshCron: "0 3 * * *",
+        fullRefreshCron: "0 3 * * 0",
+        tagsMatch: "all_strict",
+        excludeMentalModels: false,
+        excludeMentalModelIds: ["mm-guide-1"],
+        keepTrace: true,
+      },
+    });
   });
 });

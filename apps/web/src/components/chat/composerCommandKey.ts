@@ -335,14 +335,6 @@ export function composerCommandKeyHandler(input: {
       if (key === "Enter" && promptAutocomplete.candidateCount() > 0) {
         return promptAutocomplete.acceptActive();
       }
-      if (key === "ArrowLeft") {
-        promptAutocomplete.switchTab("prev");
-        return true;
-      }
-      if (key === "ArrowRight") {
-        promptAutocomplete.switchTab("next");
-        return true;
-      }
       if (key === "ArrowDown" || key === "ArrowUp") {
         promptAutocomplete.cycle(key === "ArrowDown" ? "next" : "prev");
         return true;

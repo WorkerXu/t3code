@@ -148,7 +148,6 @@ describe("historical prompt autocomplete key priority", () => {
     const triggerManual = vi.fn(() => true);
     const acceptActive = vi.fn(() => true);
     const cycle = vi.fn();
-    const switchTab = vi.fn();
     const dismiss = vi.fn();
 
     const trigger = options.menuActive
@@ -242,7 +241,6 @@ describe("historical prompt autocomplete key priority", () => {
         triggerManual,
         acceptActive,
         cycle,
-        switchTab,
         dismiss,
       },
     };
@@ -257,12 +255,11 @@ describe("historical prompt autocomplete key priority", () => {
       triggerManual,
       acceptActive,
       cycle,
-      switchTab,
       dismiss,
     };
   }
 
-  it("handles Tab, Enter (accepting active candidate without submitting), ArrowLeft/ArrowRight tab switching, ArrowDown/Up, Escape, and Ctrl+Space", () => {
+  it("handles Tab, Enter (accepting active candidate without submitting), ArrowDown/Up, Escape, and Ctrl+Space while letting ArrowLeft/ArrowRight move caret", () => {
     const ctx = setupWithAutocomplete({ prompt: "实现时", candidateCount: 3 });
 
     expect(ctx.onKey("Tab", keyEvent("Tab", false))).toBe(true);
@@ -273,12 +270,10 @@ describe("historical prompt autocomplete key priority", () => {
     expect(ctx.acceptActive).toHaveBeenCalledTimes(2);
     expect(ctx.submitComposer).not.toHaveBeenCalled();
 
-    expect(ctx.onKey("ArrowRight", keyEvent("ArrowRight", false))).toBe(true);
-    expect(ctx.switchTab).toHaveBeenLastCalledWith("next");
+    // ArrowLeft / ArrowRight are NOT intercepted (caret moves naturally)
+    expect(ctx.onKey("ArrowRight", keyEvent("ArrowRight", false))).toBe(false);
+    expect(ctx.onKey("ArrowLeft", keyEvent("ArrowLeft", false))).toBe(false);
     expect(ctx.acceptActive).toHaveBeenCalledTimes(2);
-
-    expect(ctx.onKey("ArrowLeft", keyEvent("ArrowLeft", false))).toBe(true);
-    expect(ctx.switchTab).toHaveBeenLastCalledWith("prev");
 
     expect(ctx.onKey("ArrowDown", keyEvent("ArrowDown", false))).toBe(true);
     expect(ctx.cycle).toHaveBeenLastCalledWith("next");
@@ -301,10 +296,8 @@ describe("historical prompt autocomplete key priority", () => {
       candidateCount: 0,
     });
 
-    expect(emptyTab.onKey("ArrowRight", keyEvent("ArrowRight", false))).toBe(true);
-    expect(emptyTab.switchTab).toHaveBeenCalledWith("next");
-    expect(emptyTab.onKey("ArrowLeft", keyEvent("ArrowLeft", false))).toBe(true);
-    expect(emptyTab.switchTab).toHaveBeenCalledWith("prev");
+    expect(emptyTab.onKey("ArrowRight", keyEvent("ArrowRight", false))).toBe(false);
+    expect(emptyTab.onKey("ArrowLeft", keyEvent("ArrowLeft", false))).toBe(false);
     expect(emptyTab.onKey("ArrowDown", keyEvent("ArrowDown", false))).toBe(true);
     expect(emptyTab.onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(true);
     expect(emptyTab.onKey("Tab", keyEvent("Tab", false))).toBe(true);

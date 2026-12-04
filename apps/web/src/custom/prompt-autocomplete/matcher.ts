@@ -1,8 +1,7 @@
-import type { ProjectCustomPageSummaryData } from "../hindsight-project/api";
 import type { PromptHistoryEntryData, PromptHistoryEntryKind } from "../workbench/api";
 import { normalizePromptHistoryKey } from "./cleaner";
 
-export type PromptAutocompleteMatchTier = "full-prefix" | "clause-prefix" | "substring" | "page";
+export type PromptAutocompleteMatchTier = "full-prefix" | "clause-prefix" | "substring";
 
 export interface PromptAutocompleteCandidate {
   readonly id: string;
@@ -17,12 +16,6 @@ export interface PromptAutocompleteCandidate {
   readonly score: number;
   readonly count: number;
   readonly lastUsedAt: string;
-  readonly folderPath?: string;
-  readonly attached?: boolean;
-  readonly pageRef?: {
-    readonly bankId: string;
-    readonly page: ProjectCustomPageSummaryData;
-  };
 }
 
 export interface MatchPromptAutocompleteInput {
@@ -573,120 +566,4 @@ export function matchPromptAutocomplete(
   }
 
   return results;
-}
-
-function extractQueryTokens(raw: string): string[] {
-  const parts = raw
-    .toLowerCase()
-    .split(/[\s,，。；;！!？?、/|()（）[\]【】]+/u)
-    .map((part) => part.trim())
-    .filter((part) => part.length >= 2);
-  return [...new Set(parts)];
-}
-
-export function matchCustomPageCandidates(input: {
-  readonly prompt: string;
-  readonly cursor: number;
-  readonly bankId: string | null;
-  readonly pages: readonly ProjectCustomPageSummaryData[];
-  readonly attachedKeys: ReadonlySet<string>;
-}): PromptAutocompleteCandidate[] {
-  const { prompt, cursor, bankId, pages, attachedKeys } = input;
-  if (!bankId || pages.length === 0) return [];
-
-  const safeCursor = Math.max(0, Math.min(prompt.length, cursor));
-  const beforeCaret = prompt.slice(0, safeCursor);
-  const clauseStart = findPromptClauseStart(beforeCaret);
-  const rawQuery = (beforeCaret.slice(clauseStart).trim() || prompt.trim()).toLowerCase();
-
-  const toCandidate = (
-    page: ProjectCustomPageSummaryData,
-    score: number,
-    matchStart: number,
-    matchLength: number,
-  ): PromptAutocompleteCandidate => ({
-    id: `page:${bankId}:${page.id}`,
-    text: page.name,
-    entryKind: "full",
-    tier: "page",
-    replaceStart: safeCursor,
-    replaceEnd: safeCursor,
-    ghostSuffix: null,
-    matchStart,
-    matchLength,
-    score,
-    count: 0,
-    lastUsedAt: page.lastRefreshedAt ?? "",
-    ...(page.folderPath ? { folderPath: page.folderPath } : {}),
-    attached: attachedKeys.has(`page:${bankId}:${page.id}`),
-    pageRef: { bankId, page },
-  });
-
-  if (rawQuery.length === 0) {
-    return pages.map((page, index) => toCandidate(page, pages.length - index, 0, 0));
-  }
-
-  const tokens = extractQueryTokens(rawQuery);
-  const matched: PromptAutocompleteCandidate[] = [];
-
-  for (const page of pages) {
-    const nameLower = page.name.toLowerCase();
-    const folderLower = page.folderPath.toLowerCase();
-    const scenarioLower = page.consultScenario.toLowerCase();
-    const queryLower = page.sourceQuery.toLowerCase();
-    const tagsLower = page.tags.join(" ").toLowerCase();
-
-    let score = 0;
-    let matchStart = 0;
-    let matchLength = 0;
-
-    const directNameIdx = nameLower.indexOf(rawQuery);
-    if (directNameIdx >= 0) {
-      score += directNameIdx === 0 ? 120 : 90;
-      matchStart = directNameIdx;
-      matchLength = rawQuery.length;
-    } else if (folderLower.includes(rawQuery)) {
-      score += 65;
-    } else if (scenarioLower.includes(rawQuery)) {
-      score += 60;
-    } else if (tagsLower.includes(rawQuery)) {
-      score += 50;
-    } else if (queryLower.includes(rawQuery)) {
-      score += 35;
-    }
-
-    if (score === 0 && tokens.length > 0) {
-      for (const token of tokens) {
-        const idx = nameLower.indexOf(token);
-        if (idx >= 0) {
-          score += 30;
-          if (matchLength === 0) {
-            matchStart = idx;
-            matchLength = token.length;
-          }
-        } else if (folderLower.includes(token)) {
-          score += 20;
-        } else if (scenarioLower.includes(token)) {
-          score += 22;
-        } else if (tagsLower.includes(token)) {
-          score += 18;
-        } else if (queryLower.includes(token)) {
-          score += 10;
-        }
-      }
-    }
-
-    if (score > 0) {
-      matched.push(toCandidate(page, score, matchStart, matchLength));
-    }
-  }
-
-  if (matched.length > 0) {
-    matched.sort((left, right) => right.score - left.score || left.text.localeCompare(right.text));
-    return matched;
-  }
-
-  // Fallback when current draft text doesn't hit any page keywords: list all custom pages
-  // so users who trigger autocomplete and switch to the 知识页 tab can pick any page directly.
-  return pages.map((page, index) => toCandidate(page, pages.length - index, 0, 0));
 }

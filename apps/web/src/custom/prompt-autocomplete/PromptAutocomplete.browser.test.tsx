@@ -1,6 +1,6 @@
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import type { Editor } from "@tiptap/core";
-import { type CSSProperties, useRef, useState } from "react";
+import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -21,17 +21,12 @@ import {
 } from "../../composer-logic";
 import { DraftId } from "../../composerDraftStore";
 import { serializeEditorDoc } from "../../composer-rich-text-doc";
-import type { ProjectCustomPageSummaryData } from "../hindsight-project/api";
-import { ComposerMemoryBar } from "../memory-assist/ComposerMemoryBar";
-import { DEFAULT_MEMORY_PREFS, useMemoryAssistStore } from "../memory-assist/memoryAssistStore";
 import type { PromptHistoryEntryData } from "../workbench/api";
 import { PromptAutocompletePopup } from "./PromptAutocompletePopup";
 import { PromptAutocompleteSettingsRow } from "./PromptAutocompleteSettingsRow";
 import { PromptAutocompleteTriggerButton } from "./PromptAutocompleteTriggerButton";
 import {
   PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY,
-  PROMPT_AUTOCOMPLETE_PAGES_ENABLED_STORAGE_KEY,
-  makePagesScopeKey,
   usePromptAutocompleteStore,
 } from "./promptAutocompleteStore";
 import { usePromptAutocomplete } from "./usePromptAutocomplete";
@@ -60,88 +55,24 @@ const SAMPLE_ENTRIES: readonly PromptHistoryEntryData[] = [
   },
 ];
 
-const SAMPLE_CUSTOM_PAGES: readonly ProjectCustomPageSummaryData[] = [
-  {
-    id: "kp-page-1",
-    mentalModelId: "mm-1",
-    name: "页面与交互实现规范",
-    parentId: null,
-    folderPath: "",
-    sourceQuery: "总结前端规范",
-    consultScenario: "涉及前端页面、弹窗或样式改动",
-    tags: [],
-    isStale: false,
-    lastRefreshedAt: "2026-12-04T10:00:00Z",
-    lastRefreshFailedAt: null,
-    refreshCron: "15 * * * *",
-  },
-  {
-    id: "kp-page-2",
-    mentalModelId: "mm-2",
-    name: "弹窗焦点约定",
-    parentId: "kf-ui",
-    folderPath: "前端规范/弹窗",
-    sourceQuery: "总结弹窗 Esc 与焦点处理",
-    consultScenario: "涉及弹窗叠层交互",
-    tags: ["ui"],
-    isStale: false,
-    lastRefreshedAt: "2026-12-04T10:05:00Z",
-    lastRefreshFailedAt: null,
-    refreshCron: "25 * * * *",
-  },
-];
-
 function clearAutocompleteStorage() {
   try {
     window.localStorage.removeItem(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY);
-    window.localStorage.removeItem(PROMPT_AUTOCOMPLETE_PAGES_ENABLED_STORAGE_KEY);
   } catch {
     // Ignore storage unavailability
   }
 }
 
-function resetStores(
-  entries: readonly PromptHistoryEntryData[] = SAMPLE_ENTRIES,
-  options: {
-    readonly pages?: readonly ProjectCustomPageSummaryData[];
-    readonly bankId?: string | null;
-    readonly projectCwd?: string | null;
-    readonly pagesEnabled?: boolean;
-  } = {},
-) {
+function resetStores(entries: readonly PromptHistoryEntryData[] = SAMPLE_ENTRIES) {
   clearAutocompleteStorage();
-  const projectCwd = options.projectCwd ?? "/work/agent";
-  const scopeKey = makePagesScopeKey("env-local", projectCwd);
-  useMemoryAssistStore.setState({
-    prefs: DEFAULT_MEMORY_PREFS,
-    banks: [],
-    banksStatus: "idle",
-    banksError: null,
-    suggestedBankId: null,
-    lastProjectCwd: null,
-    selectedByDraft: {},
-    reflectByDraft: {},
-  });
   usePromptAutocompleteStore.setState({
     enabled: true,
-    pagesEnabled: options.pagesEnabled ?? true,
     entries,
     localRecorded: [],
     loadedEnvironmentId: "env-local",
     lastFetchedAt: Date.parse("2026-12-03T12:00:00.000Z"),
     revision: 1,
     status: "ready",
-    pagesByScope:
-      options.pages !== undefined
-        ? {
-            [scopeKey]: {
-              bankId: options.bankId ?? "主工作区",
-              pages: options.pages,
-              lastFetchedAt: Date.parse("2099-01-01T00:00:00.000Z"),
-            },
-          }
-        : {},
-    pagesVersion: 0,
   });
 
   return {
@@ -149,25 +80,12 @@ function resetStores(
       clearAutocompleteStorage();
       usePromptAutocompleteStore.setState({
         enabled: true,
-        pagesEnabled: true,
         entries: [],
         localRecorded: [],
         loadedEnvironmentId: null,
         lastFetchedAt: null,
         revision: 0,
         status: "idle",
-        pagesByScope: {},
-        pagesVersion: 0,
-      });
-      useMemoryAssistStore.setState({
-        prefs: DEFAULT_MEMORY_PREFS,
-        banks: [],
-        banksStatus: "idle",
-        banksError: null,
-        suggestedBankId: null,
-        lastProjectCwd: null,
-        selectedByDraft: {},
-        reflectByDraft: {},
       });
     },
   };
@@ -175,10 +93,14 @@ function resetStores(
 
 function PromptAutocompleteHarness({
   onSubmit,
-  projectCwd = "/work/agent",
+  onReady,
 }: {
   readonly onSubmit?: (prompt: string) => void;
-  readonly projectCwd?: string | null;
+  readonly onReady?: (api: {
+    readonly triggerCompositionStart: () => void;
+    readonly triggerCompositionEnd: () => void;
+    readonly insertText: (text: string) => void;
+  }) => void;
 }) {
   const [prompt, setPrompt] = useState("");
   const [cursor, setCursor] = useState(0);
@@ -239,10 +161,8 @@ function PromptAutocompleteHarness({
   };
 
   const autocomplete = usePromptAutocomplete({
-    draftKey: "draft-autocomplete-test",
     environmentId: "env-local",
     currentProjectId: "proj-1",
-    currentProjectCwd: projectCwd,
     isLocalWorkbenchEnv: true,
     environmentUnavailable: false,
     prompt,
@@ -255,6 +175,22 @@ function PromptAutocompleteHarness({
     composerEditorRef: editorRef,
     readComposerSnapshot,
     applyPromptReplacement,
+  });
+
+  useEffect(() => {
+    if (!onReady) return;
+    onReady({
+      triggerCompositionStart: () => autocomplete.onCompositionChange(true),
+      triggerCompositionEnd: () => autocomplete.onCompositionChange(false),
+      insertText: (text: string) => {
+        const snapshot = readComposerSnapshot();
+        const nextPrompt = snapshot.value + text;
+        promptRef.current = nextPrompt;
+        setPrompt(nextPrompt);
+        setCursor(nextPrompt.length);
+        autocomplete.handlePromptChange(nextPrompt, nextPrompt.length, true, false);
+      },
+    });
   });
 
   const onCommandKeyDown = (key: string, event: KeyboardEvent, isTaskItem?: boolean) =>
@@ -328,17 +264,13 @@ function PromptAutocompleteHarness({
     <SharedTooltipProvider>
       <div className="mx-auto max-w-2xl p-6" style={surfaceVars}>
         <div className="rounded-2xl border border-border bg-card">
-          <ComposerMemoryBar draftKey="draft-autocomplete-test" environmentId="env-local" enabled />
           <div ref={setMenuAnchor} className="relative px-4 pt-4 pb-2">
             {autocomplete.popupOpen ? (
               <ComposerCommandMenuLayer anchor={menuAnchor}>
                 <PromptAutocompletePopup
                   listId="test-prompt-autocomplete"
-                  tabs={autocomplete.tabs}
-                  activeTab={autocomplete.activeTab}
                   candidates={autocomplete.candidates}
                   activeIndex={autocomplete.activeIndex}
-                  onSelectTab={autocomplete.selectTab}
                   onHighlight={autocomplete.highlightIndex}
                   onAccept={autocomplete.acceptCandidate}
                 />
@@ -384,10 +316,7 @@ function PromptAutocompleteHarness({
           <div className="flex items-center gap-2 px-3 pb-2">
             <PromptAutocompleteTriggerButton
               visible={autocomplete.enabled}
-              disabled={
-                prompt.trimStart().startsWith("/") ||
-                (prompt.trim().length === 0 && !autocomplete.pagesEnabled)
-              }
+              disabled={prompt.trimStart().startsWith("/") || prompt.trim().length === 0}
               active={autocomplete.popupOpen}
               onTrigger={autocomplete.triggerManual}
             />
@@ -398,82 +327,9 @@ function PromptAutocompleteHarness({
   );
 }
 
-describe("PromptAutocomplete 2-tab (历史 + 知识页) UI", () => {
-  it("triggers on double-space with 2 tabs, shows inline ghost only on history, and accepts history via Tab", async () => {
-    using _stores = resetStores(SAMPLE_ENTRIES, { pages: SAMPLE_CUSTOM_PAGES });
-    await using _screen = await render(<PromptAutocompleteHarness />);
-
-    const editor = page.getByRole("textbox", { name: "测试提示词输入" });
-    await userEvent.click(editor);
-    await userEvent.type(editor, "实现时");
-
-    expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
-
-    // Double space triggers 2-tab popup
-    await userEvent.type(editor, "  ");
-    await vi.waitFor(() => {
-      const popup = document.querySelector('[data-prompt-autocomplete-popup="true"]');
-      expect(popup).not.toBeNull();
-      expect(popup?.getAttribute("data-prompt-autocomplete-active-tab")).toBe("history");
-      const tabs = [...(popup?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [])];
-      expect(tabs.map((tab) => tab.dataset.promptAutocompleteTab)).toEqual(["history", "page"]);
-    });
-
-    // Inline ghost suffix is visible on history tab
-    expect(document.querySelector('[data-composer-inline-autocomplete="true"]')).not.toBeNull();
-
-    // Tab accepts into composer
-    await userEvent.keyboard("{Tab}");
-    await vi.waitFor(() => {
-      expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
-      expect(editor.element().textContent).toBe("实现时注意说明书问题");
-    });
-  });
-
-  it("opens 知识页 tab on empty composer via Ctrl+Space, displays nested folder pages with folderPath, attaches/detaches chips without modifying prompt text, and hides inline ghost", async () => {
-    using _stores = resetStores(SAMPLE_ENTRIES, { pages: SAMPLE_CUSTOM_PAGES });
-    await using _screen = await render(<PromptAutocompleteHarness />);
-
-    const editor = page.getByRole("textbox", { name: "测试提示词输入" });
-    await userEvent.click(editor);
-
-    // Ctrl+Space on empty composer opens directly on 知识页 tab listing all custom pages
-    await userEvent.keyboard("{Control>} {/Control}");
-    await vi.waitFor(() => {
-      const popup = document.querySelector('[data-prompt-autocomplete-popup="true"]');
-      expect(popup).not.toBeNull();
-      expect(popup?.getAttribute("data-prompt-autocomplete-active-tab")).toBe("page");
-    });
-
-    // Inline ghost must NEVER appear on 知识页 tab
-    expect(document.querySelector('[data-composer-inline-autocomplete="true"]')).toBeNull();
-
-    // Both root and nested folder custom pages are visible, with nested folderPath badge
-    await expect.element(page.getByText("页面与交互实现规范")).toBeVisible();
-    await expect.element(page.getByText("弹窗焦点约定")).toBeVisible();
-    expect(
-      document.querySelector('[data-prompt-autocomplete-folder="前端规范/弹窗"]'),
-    ).not.toBeNull();
-
-    // Clicking nested page attaches chip in ComposerMemoryBar without changing composer text
-    await userEvent.click(page.getByRole("option", { name: /弹窗焦点约定/ }));
-    expect(editor.element().textContent).toBe("");
-    expect(
-      useMemoryAssistStore.getState().getSelectedItems("draft-autocomplete-test"),
-    ).toHaveLength(1);
-    expect(document.querySelector('[data-memory-chip-kind="page"]')).not.toBeNull();
-    expect(document.querySelector('[data-prompt-autocomplete-attached="true"]')).not.toBeNull();
-
-    // Clicking again detaches the chip
-    await userEvent.click(page.getByRole("option", { name: /弹窗焦点约定/ }));
-    expect(
-      useMemoryAssistStore.getState().getSelectedItems("draft-autocomplete-test"),
-    ).toHaveLength(0);
-    expect(document.querySelector('[data-prompt-autocomplete-attached="true"]')).toBeNull();
-  });
-
-  it("accepts active candidate on Enter without submitting, toggles page chip on Enter on 知识页 tab, and submits on Enter when empty or after Escape", async () => {
-    using _stores = resetStores(SAMPLE_ENTRIES, { pages: SAMPLE_CUSTOM_PAGES });
+describe("PromptAutocomplete pure-history auto-trigger UI", () => {
+  it("auto-opens on typing with inline ghost and zero tabs, accepts via Tab/Enter, and preserves normal double spaces", async () => {
+    using _stores = resetStores(SAMPLE_ENTRIES);
     const submitted: string[] = [];
     await using _screen = await render(
       <PromptAutocompleteHarness onSubmit={(value) => submitted.push(value)} />,
@@ -482,100 +338,134 @@ describe("PromptAutocomplete 2-tab (历史 + 知识页) UI", () => {
     const editor = page.getByRole("textbox", { name: "测试提示词输入" });
     await userEvent.click(editor);
     await userEvent.type(editor, "实现时");
-    await userEvent.keyboard("{Control>} {/Control}");
-    await vi.waitFor(() => {
-      expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).not.toBeNull();
-    });
 
-    // Enter with active history candidates accepts highlighted item instead of submitting
-    await userEvent.keyboard("{Enter}");
+    // Auto-opens immediately without needing double-space or Ctrl+Space
+    await vi.waitFor(() => {
+      const popup = document.querySelector('[data-prompt-autocomplete-popup="true"]');
+      expect(popup).not.toBeNull();
+      // Pure history popup has NO tablist/tabs
+      expect(popup?.querySelectorAll('[role="tab"]')).toHaveLength(0);
+    });
+    expect(document.querySelector('[data-composer-inline-autocomplete="true"]')).not.toBeNull();
+
+    // Tab accepts candidate into composer and closes popup without submitting
+    await userEvent.keyboard("{Tab}");
     await vi.waitFor(() => {
       expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
       expect(editor.element().textContent).toBe("实现时注意说明书问题");
     });
     expect(submitted).toEqual([]);
 
-    // Reopen on empty history (no matches for current text) -> Enter submits normally
-    await userEvent.type(editor, "无匹配尾部");
+    // Typing two spaces is NOT eaten (double-space trigger removed)
+    await userEvent.type(editor, "  ");
+    expect(editor.element().textContent).toBe("实现时注意说明书问题  ");
+    // No matches for trailing spaces -> no empty box in auto mode
+    expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
+  });
+
+  it("does not pop an empty box when typing unmatched text, supports Esc suppression + Enter submit + reopen on next real edit, and keeps Ctrl+Space manual trigger", async () => {
+    using _stores = resetStores(SAMPLE_ENTRIES);
+    const submitted: string[] = [];
+    await using _screen = await render(
+      <PromptAutocompleteHarness onSubmit={(value) => submitted.push(value)} />,
+    );
+
+    const editor = page.getByRole("textbox", { name: "测试提示词输入" });
+    await userEvent.click(editor);
+
+    // 1. Unmatched text in auto mode must NOT pop up an empty box
+    await userEvent.type(editor, "完全不匹配的历史内容");
+    expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
+
+    // Manual Ctrl+Space CAN still open popup and show empty hint
     await userEvent.keyboard("{Control>} {/Control}");
     await vi.waitFor(() => {
       expect(document.querySelector('[data-prompt-autocomplete-empty="true"]')).not.toBeNull();
     });
+    // Pressing Enter while empty popup is open dismisses and submits normally
     await userEvent.keyboard("{Enter}");
-    expect(submitted).toEqual(["实现时注意说明书问题无匹配尾部"]);
+    expect(submitted).toEqual(["完全不匹配的历史内容"]);
     await vi.waitFor(() => {
       expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
     });
 
-    // Open popup with candidates, dismiss via Escape, then Enter submits normally
+    // 2. Type matching text -> auto-opens -> Esc dismisses -> ArrowLeft/ArrowRight does NOT reopen -> Enter submits!
     await userEvent.keyboard("{Control>}a{/Control}{Backspace}");
     await userEvent.type(editor, "实现时");
-    await userEvent.keyboard("{Control>} {/Control}");
     await vi.waitFor(() => {
       expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).not.toBeNull();
     });
+
     await userEvent.keyboard("{Escape}");
     await vi.waitFor(() => {
       expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
     });
-    await userEvent.keyboard("{Enter}");
-    expect(submitted).toEqual(["实现时注意说明书问题无匹配尾部", "实现时"]);
 
-    // On 知识页 tab, Enter toggles the highlighted page chip without submitting or changing prompt text
-    await userEvent.keyboard("{Control>} {/Control}");
+    await userEvent.keyboard("{ArrowLeft}{ArrowRight}");
+    expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
+
+    await userEvent.keyboard("{Enter}");
+    expect(submitted).toEqual(["完全不匹配的历史内容", "实现时"]);
+
+    // 3. Typing a new matching character after Esc re-opens auto popup; Enter accepts candidate
+    await userEvent.type(editor, "注");
     await vi.waitFor(() => {
       expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).not.toBeNull();
     });
-    await userEvent.keyboard("{ArrowRight}");
-    await vi.waitFor(() => {
-      const popup = document.querySelector('[data-prompt-autocomplete-popup="true"]');
-      expect(popup?.getAttribute("data-prompt-autocomplete-active-tab")).toBe("page");
-    });
     await userEvent.keyboard("{Enter}");
     await vi.waitFor(() => {
-      expect(
-        useMemoryAssistStore.getState().getSelectedItems("draft-autocomplete-test"),
-      ).toHaveLength(1);
+      expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
+      expect(editor.element().textContent).toBe("实现时注意说明书问题");
     });
-    expect(submitted).toEqual(["实现时注意说明书问题无匹配尾部", "实现时"]);
-    expect(editor.element().textContent).toBe("实现时");
+    // Accepting via Enter did NOT submit
+    expect(submitted).toEqual(["完全不匹配的历史内容", "实现时"]);
 
-    // Pressing Enter again detaches the chip without submitting
+    // Exact match with history -> no popup -> Enter submits directly
     await userEvent.keyboard("{Enter}");
-    await vi.waitFor(() => {
-      expect(
-        useMemoryAssistStore.getState().getSelectedItems("draft-autocomplete-test"),
-      ).toHaveLength(0);
-    });
-    expect(submitted).toEqual(["实现时注意说明书问题无匹配尾部", "实现时"]);
+    expect(submitted).toEqual(["完全不匹配的历史内容", "实现时", "实现时注意说明书问题"]);
   });
 
-  it("renders only main switch and 知识页 sub-switch in settings and tolerates legacy localStorage keys", async () => {
-    using _stores = resetStores(SAMPLE_ENTRIES, { pages: [] });
-    window.localStorage.setItem("t3code:workbench:prompt-autocomplete-recall-enabled-v1", "false");
-    window.localStorage.setItem("t3code:workbench:prompt-autocomplete-rewrite-enabled-v1", "false");
-    window.localStorage.setItem(
-      "t3code:workbench:prompt-autocomplete-knowledge-enabled-v1",
-      "false",
+  it("auto-opens immediately after Chinese IME composition ends", async () => {
+    using _stores = resetStores(SAMPLE_ENTRIES);
+    let harnessApi: {
+      readonly triggerCompositionStart: () => void;
+      readonly triggerCompositionEnd: () => void;
+      readonly insertText: (text: string) => void;
+    } | null = null;
+    await using _screen = await render(
+      <PromptAutocompleteHarness
+        onReady={(api) => {
+          harnessApi = api;
+        }}
+      />,
     );
 
+    const editor = page.getByRole("textbox", { name: "测试提示词输入" });
+    await userEvent.click(editor);
+
+    // During IME composition, text changes do NOT prematurely open popup
+    harnessApi!.triggerCompositionStart();
+    harnessApi!.insertText("实现时");
+    expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
+
+    // Once composition ends, popup opens immediately for the committed text
+    harnessApi!.triggerCompositionEnd();
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).not.toBeNull();
+    });
+  });
+
+  it("renders single 提示词补全 switch with updated auto-trigger subtitle and no 知识页 sub-switch", async () => {
+    using _stores = resetStores(SAMPLE_ENTRIES);
     await using _screen = await render(<PromptAutocompleteSettingsRow />);
 
     const mainSwitch = page.getByRole("switch", { name: "提示词补全" });
-    const pagesSwitch = page.getByRole("switch", { name: "知识页" });
     await expect.element(mainSwitch).toBeChecked();
-    await expect.element(pagesSwitch).toBeChecked();
-
-    await expect.element(page.getByRole("switch", { name: "技能" })).not.toBeInTheDocument();
-    await expect.element(page.getByRole("switch", { name: "记忆召回" })).not.toBeInTheDocument();
-    await expect.element(page.getByRole("switch", { name: "智能改写" })).not.toBeInTheDocument();
-
-    await userEvent.click(pagesSwitch);
-    await expect.element(pagesSwitch).not.toBeChecked();
-    expect(usePromptAutocompleteStore.getState().pagesEnabled).toBe(false);
+    await expect.element(page.getByText("输入自动触发 · Ctrl+Space")).toBeVisible();
+    await expect.element(page.getByRole("switch", { name: "知识页" })).not.toBeInTheDocument();
 
     await userEvent.click(mainSwitch);
     await expect.element(mainSwitch).not.toBeChecked();
-    await expect.element(page.getByRole("switch", { name: "知识页" })).not.toBeInTheDocument();
+    expect(usePromptAutocompleteStore.getState().enabled).toBe(false);
   });
 });

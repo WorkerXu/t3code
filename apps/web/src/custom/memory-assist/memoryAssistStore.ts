@@ -1,7 +1,6 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench Hindsight reflect memory store */
 import { create } from "zustand";
 
-import type { ProjectCustomPageSummaryData } from "../hindsight-project/api";
 import {
   WorkbenchApiError,
   fetchMemoryBanks,
@@ -13,6 +12,8 @@ import {
   type HindsightReflectMentalModelItemData,
   type HindsightReflectResponseData,
   type HindsightSelectedItemRefData,
+  type HindsightTagsMatch,
+  type MemoryPageSearchItemData,
 } from "../workbench/api";
 
 export const MEMORY_PREFS_STORAGE_KEY = "t3code:workbench:hindsight-memory-prefs-v1";
@@ -20,6 +21,14 @@ export const MEMORY_PREFS_STORAGE_KEY = "t3code:workbench:hindsight-memory-prefs
 export interface HindsightReflectParams {
   readonly budget: HindsightBudget;
   readonly factTypes: readonly HindsightFactType[];
+  readonly maxTokens: number;
+  readonly includeFacts: boolean;
+  readonly includeToolCalls: boolean;
+  readonly tags: readonly string[];
+  readonly tagsMatch: HindsightTagsMatch;
+  readonly excludeMentalModels: boolean;
+  readonly excludeMentalModelIds: readonly string[];
+  readonly responseSchemaText: string;
 }
 
 export interface HindsightMemoryPrefs {
@@ -30,6 +39,14 @@ export interface HindsightMemoryPrefs {
 const DEFAULT_REFLECT_PARAMS: HindsightReflectParams = {
   budget: "mid",
   factTypes: ["world", "experience", "observation"],
+  maxTokens: 4096,
+  includeFacts: true,
+  includeToolCalls: true,
+  tags: [],
+  tagsMatch: "any",
+  excludeMentalModels: false,
+  excludeMentalModelIds: [],
+  responseSchemaText: "",
 };
 
 export const DEFAULT_MEMORY_PREFS: HindsightMemoryPrefs = {
@@ -57,6 +74,43 @@ function isBudget(value: unknown): value is HindsightBudget {
   return value === "low" || value === "mid" || value === "high";
 }
 
+function isTagsMatch(value: unknown): value is HindsightTagsMatch {
+  return (
+    value === "any" ||
+    value === "all" ||
+    value === "any_strict" ||
+    value === "all_strict" ||
+    value === "exact"
+  );
+}
+
+function readStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function countActiveReflectAdvancedOptions(params: HindsightReflectParams): number {
+  let count = 0;
+  if (params.maxTokens !== DEFAULT_REFLECT_PARAMS.maxTokens) count += 1;
+  if (!params.includeFacts) count += 1;
+  if (!params.includeToolCalls) count += 1;
+  if (params.tags.length > 0) count += 1;
+  if (params.tagsMatch !== DEFAULT_REFLECT_PARAMS.tagsMatch) count += 1;
+  if (params.excludeMentalModels) count += 1;
+  if (!params.excludeMentalModels && params.excludeMentalModelIds.length > 0) count += 1;
+  if (params.responseSchemaText.trim().length > 0) count += 1;
+  return count;
+}
+
 function readStoredPrefs(): HindsightMemoryPrefs {
   try {
     const raw = window.localStorage.getItem(MEMORY_PREFS_STORAGE_KEY);
@@ -74,12 +128,36 @@ function readStoredPrefs(): HindsightMemoryPrefs {
     const factTypes = Array.isArray(rawReflect.factTypes)
       ? rawReflect.factTypes.filter(isFactType)
       : [...DEFAULT_REFLECT_PARAMS.factTypes];
+    const maxTokens =
+      typeof rawReflect.maxTokens === "number" &&
+      Number.isInteger(rawReflect.maxTokens) &&
+      rawReflect.maxTokens >= 256 &&
+      rawReflect.maxTokens <= 32_768
+        ? rawReflect.maxTokens
+        : DEFAULT_REFLECT_PARAMS.maxTokens;
 
     return {
       bankId,
       reflect: {
         budget: isBudget(rawReflect.budget) ? rawReflect.budget : DEFAULT_REFLECT_PARAMS.budget,
         factTypes: factTypes.length > 0 ? factTypes : DEFAULT_REFLECT_PARAMS.factTypes,
+        maxTokens,
+        includeFacts:
+          typeof rawReflect.includeFacts === "boolean"
+            ? rawReflect.includeFacts
+            : DEFAULT_REFLECT_PARAMS.includeFacts,
+        includeToolCalls:
+          typeof rawReflect.includeToolCalls === "boolean"
+            ? rawReflect.includeToolCalls
+            : DEFAULT_REFLECT_PARAMS.includeToolCalls,
+        tags: readStringArray(rawReflect.tags),
+        tagsMatch: isTagsMatch(rawReflect.tagsMatch)
+          ? rawReflect.tagsMatch
+          : DEFAULT_REFLECT_PARAMS.tagsMatch,
+        excludeMentalModels: rawReflect.excludeMentalModels === true,
+        excludeMentalModelIds: readStringArray(rawReflect.excludeMentalModelIds),
+        responseSchemaText:
+          typeof rawReflect.responseSchemaText === "string" ? rawReflect.responseSchemaText : "",
       },
     };
   } catch {
@@ -269,14 +347,14 @@ export function selectItemFromReflectMentalModel(
   };
 }
 
-export function selectItemFromCustomPage(
+export function selectItemFromMemoryPage(
   bankId: string,
-  page: ProjectCustomPageSummaryData,
+  page: MemoryPageSearchItemData,
 ): SelectedMemoryItem {
   const ref: HindsightSelectedItemRefData = {
     kind: "page",
     bankId,
-    id: page.id,
+    id: page.pageId,
   };
   return {
     key: selectionKeyForRef(ref),
@@ -323,6 +401,7 @@ interface MemoryAssistState {
 
   setBankId: (bankId: string | null) => void;
   updateReflectParams: (patch: Partial<HindsightReflectParams>) => void;
+  resetReflectAdvancedParams: () => void;
 
   ensureBanks: (
     environmentId: string,
@@ -333,6 +412,7 @@ interface MemoryAssistState {
   selectAllItems: (draftKey: string, items: readonly SelectedMemoryItem[]) => void;
   setItems: (draftKey: string, items: readonly SelectedMemoryItem[]) => void;
   removeItem: (draftKey: string, itemKey: string) => void;
+  clearPagesFromDraft: (draftKey: string) => void;
   clearDraft: (draftKey: string) => void;
   getSelectedItems: (draftKey: string) => readonly SelectedMemoryItem[];
 
@@ -399,9 +479,12 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
 
   setBankId: (bankId) => {
     const trimmed = bankId?.trim() || null;
+    const current = get().prefs;
+    const bankChanged = trimmed !== current.bankId;
     const next: HindsightMemoryPrefs = {
-      ...get().prefs,
+      ...current,
       bankId: trimmed,
+      reflect: bankChanged ? { ...current.reflect, excludeMentalModelIds: [] } : current.reflect,
     };
     writeStoredPrefs(next);
     set({ prefs: next });
@@ -412,6 +495,20 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
     const next: HindsightMemoryPrefs = {
       ...current,
       reflect: { ...current.reflect, ...patch },
+    };
+    writeStoredPrefs(next);
+    set({ prefs: next });
+  },
+
+  resetReflectAdvancedParams: () => {
+    const current = get().prefs;
+    const next: HindsightMemoryPrefs = {
+      ...current,
+      reflect: {
+        ...DEFAULT_REFLECT_PARAMS,
+        budget: current.reflect.budget,
+        factTypes: current.reflect.factTypes,
+      },
     };
     writeStoredPrefs(next);
     set({ prefs: next });
@@ -446,7 +543,11 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
       );
       const nextPrefs =
         effective && effective !== get().prefs.bankId
-          ? { ...get().prefs, bankId: effective }
+          ? {
+              ...get().prefs,
+              bankId: effective,
+              reflect: { ...get().prefs.reflect, excludeMentalModelIds: [] },
+            }
           : get().prefs;
       if (nextPrefs !== get().prefs) {
         writeStoredPrefs(nextPrefs);
@@ -549,6 +650,25 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
     });
   },
 
+  clearPagesFromDraft: (draftKey) => {
+    set((state) => {
+      const current = state.selectedByDraft[draftKey];
+      if (!current) return state;
+      const next = current.filter((entry) => entry.ref.kind !== "page");
+      if (next.length === 0) {
+        const rest = { ...state.selectedByDraft };
+        delete rest[draftKey];
+        return { selectedByDraft: rest };
+      }
+      return {
+        selectedByDraft: {
+          ...state.selectedByDraft,
+          [draftKey]: next,
+        },
+      };
+    });
+  },
+
   clearDraft: (draftKey) => {
     abortDraftReflect(draftKey);
     set((state) => {
@@ -637,6 +757,40 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
       if (params.factTypes.length === 0) {
         throw new WorkbenchApiError("invalid_types", "请至少选择一种事实类型。", 400);
       }
+      if (
+        !Number.isInteger(params.maxTokens) ||
+        params.maxTokens < 256 ||
+        params.maxTokens > 32_768
+      ) {
+        throw new WorkbenchApiError(
+          "invalid_max_tokens",
+          "最大令牌数需在 256 到 32768 之间。",
+          400,
+        );
+      }
+
+      let parsedResponseSchema: Readonly<Record<string, unknown>> | null = null;
+      const trimmedSchema = params.responseSchemaText.trim();
+      if (trimmedSchema.length > 0) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmedSchema);
+        } catch {
+          throw new WorkbenchApiError(
+            "invalid_response_schema",
+            "结构化输出模式 JSON 语法无效，请检查后重试。",
+            400,
+          );
+        }
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          throw new WorkbenchApiError(
+            "invalid_response_schema",
+            "结构化输出模式必须是 JSON 对象。",
+            400,
+          );
+        }
+        parsedResponseSchema = parsed as Record<string, unknown>;
+      }
 
       const result = await reflectHindsightMemories(
         input.environmentId,
@@ -645,6 +799,21 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
           query,
           budget: params.budget,
           factTypes: params.factTypes,
+          ...(params.maxTokens !== DEFAULT_REFLECT_PARAMS.maxTokens
+            ? { maxTokens: params.maxTokens }
+            : {}),
+          ...(params.includeFacts !== DEFAULT_REFLECT_PARAMS.includeFacts
+            ? { includeFacts: params.includeFacts }
+            : {}),
+          ...(params.includeToolCalls !== DEFAULT_REFLECT_PARAMS.includeToolCalls
+            ? { includeToolCalls: params.includeToolCalls }
+            : {}),
+          ...(params.tags.length > 0 ? { tags: params.tags, tagsMatch: params.tagsMatch } : {}),
+          ...(params.excludeMentalModels ? { excludeMentalModels: true } : {}),
+          ...(!params.excludeMentalModels && params.excludeMentalModelIds.length > 0
+            ? { excludeMentalModelIds: params.excludeMentalModelIds }
+            : {}),
+          ...(parsedResponseSchema ? { responseSchema: parsedResponseSchema } : {}),
         },
         controller.signal,
       );

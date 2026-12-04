@@ -5,11 +5,11 @@ import { createPortal } from "react-dom";
 
 import { Button } from "../../components/ui/button";
 import { Spinner } from "../../components/ui/spinner";
-import { fetchProjectCustomPage } from "../hindsight-project/api";
 import { SkillMarkdownView } from "../skill-search/SkillMarkdownView";
-import type {
-  HindsightReflectMemoryItemData,
-  HindsightReflectMentalModelItemData,
+import {
+  fetchMemoryPageDetail,
+  type HindsightReflectMemoryItemData,
+  type HindsightReflectMentalModelItemData,
 } from "../workbench/api";
 import {
   HINDSIGHT_FACT_TYPE_LABELS,
@@ -177,16 +177,16 @@ export function MemoryDetailDialog({
   const remoteBody = fetchKey !== null && remoteState?.key === fetchKey ? remoteState.body : null;
   const remoteError = fetchKey !== null && remoteState?.key === fetchKey ? remoteState.error : null;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads full markdown body on demand when previewing a knowledge page chip attached from autocomplete
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads full markdown body on demand when previewing a knowledge page item
   useEffect(() => {
     if (!fetchKey || !environmentId) return;
     const controller = new AbortController();
-    void fetchProjectCustomPage({
+    void fetchMemoryPageDetail(
       environmentId,
-      bankId: detail.bankId,
-      pageId: detail.selectedItem.ref.id,
-      signal: controller.signal,
-    })
+      detail.bankId,
+      detail.selectedItem.ref.id,
+      controller.signal,
+    )
       .then((loaded) => {
         if (controller.signal.aborted) return;
         setRemoteState({
@@ -287,16 +287,16 @@ export function MemoryDetailDialog({
         aria-label="记忆详情"
         className="flex max-h-[min(78dvh,640px)] w-full max-w-xl animate-step-in flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-2xl outline-none"
       >
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-2xs font-medium text-foreground">
+            <span className="shrink-0 rounded bg-secondary px-2 py-0.5 text-xs font-medium text-foreground">
               {detail.badge}
             </span>
             {detail.title ? (
-              <span className="truncate text-xs font-medium text-foreground">{detail.title}</span>
+              <span className="truncate text-sm font-semibold text-foreground">{detail.title}</span>
             ) : null}
             {detail.timestamp ? (
-              <span className="truncate text-2xs tabular-nums text-muted-foreground">
+              <span className="truncate text-xs tabular-nums text-muted-foreground">
                 {detail.timestamp}
               </span>
             ) : null}
@@ -318,7 +318,7 @@ export function MemoryDetailDialog({
               <Spinner className="size-4" />
             </div>
           ) : remoteError ? (
-            <p className="text-xs text-destructive">{remoteError}</p>
+            <p className="text-sm text-destructive">{remoteError}</p>
           ) : effectiveBody.trim().length > 0 ? (
             detail.isMarkdown ? (
               <SkillMarkdownView markdown={effectiveBody} />
@@ -328,11 +328,11 @@ export function MemoryDetailDialog({
               </p>
             )
           ) : (
-            <p className="text-xs text-muted-foreground">暂无正文内容</p>
+            <p className="text-sm text-muted-foreground">暂无正文内容</p>
           )}
 
           {detail.context ? (
-            <p className="text-xs text-muted-foreground">
+            <p className="text-sm text-muted-foreground">
               {detail.selectedItem.ref.kind === "reflect"
                 ? `问题：${detail.context}`
                 : detail.selectedItem.ref.kind === "page"
@@ -342,11 +342,11 @@ export function MemoryDetailDialog({
           ) : null}
 
           {detail.displayTags.length > 0 ? (
-            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-2xs">
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
               {detail.displayTags.map((tag) => (
                 <span
                   key={tag}
-                  className="rounded border border-border/60 px-1.5 py-0.5 text-muted-foreground"
+                  className="rounded border border-border/60 px-2 py-0.5 text-foreground/80"
                 >
                   #{tag}
                 </span>
@@ -360,7 +360,7 @@ export function MemoryDetailDialog({
                 type="button"
                 aria-expanded={rawOpen}
                 onClick={() => setRawOpen((prev) => !prev)}
-                className="inline-flex items-center gap-1 text-2xs text-muted-foreground transition-colors hover:text-foreground"
+                className="inline-flex items-center gap-1 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground"
               >
                 {rawOpen ? (
                   <ChevronUpIcon className="size-3.5" />
@@ -371,7 +371,7 @@ export function MemoryDetailDialog({
               </button>
 
               {rawOpen ? (
-                <div className="mt-2 space-y-1.5 rounded-lg border border-border/60 bg-secondary/25 px-3 py-2 text-2xs text-muted-foreground">
+                <div className="mt-2 space-y-1.5 rounded-lg border border-border/60 bg-secondary/25 px-3 py-2.5 text-xs text-muted-foreground">
                   {detail.bankId ? (
                     <div>
                       记忆库：<span className="font-mono text-foreground/85">{detail.bankId}</span>

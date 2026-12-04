@@ -1,11 +1,6 @@
 import { create } from "zustand";
 
 import {
-  fetchProjectCustomPages,
-  subscribeProjectPagesChanged,
-  type ProjectCustomPageSummaryData,
-} from "../hindsight-project/api";
-import {
   fetchPromptHistoryIndex,
   type PromptHistoryEntryData,
   type PromptHistoryEntryKind,
@@ -18,27 +13,13 @@ import {
 
 export const PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY =
   "t3code:workbench:prompt-autocomplete-enabled-v1";
-export const PROMPT_AUTOCOMPLETE_PAGES_ENABLED_STORAGE_KEY =
-  "t3code:workbench:prompt-autocomplete-pages-enabled-v1";
 
 const STALE_AFTER_MS = 60_000;
-const PAGES_STALE_AFTER_MS = 60_000;
-const MAX_PAGE_SCOPES = 16;
 const MAX_FULL_ENTRIES = 2_000;
 const MAX_SUFFIX_ENTRIES = 1_500;
 const MAX_CLAUSE_ENTRIES = 3_000;
 const MIN_SUFFIX_COUNT = 2;
 const MAX_PROJECT_IDS = 10;
-
-export interface ProjectPagesAutocompleteBucket {
-  readonly bankId: string | null;
-  readonly pages: readonly ProjectCustomPageSummaryData[];
-  readonly lastFetchedAt: number;
-}
-
-export function makePagesScopeKey(environmentId: string, projectCwd?: string | null): string {
-  return `${environmentId}\u0000${projectCwd?.trim() ?? ""}`;
-}
 
 function readStoredBoolean(storageKey: string): boolean {
   try {
@@ -191,64 +172,36 @@ function boundEntries(
 }
 
 const inflightByEnv = new Map<string, Promise<void>>();
-const inflightPagesByScope = new Map<string, Promise<void>>();
-
-function trimPageScopes(
-  scopes: Readonly<Record<string, ProjectPagesAutocompleteBucket>>,
-): Readonly<Record<string, ProjectPagesAutocompleteBucket>> {
-  const entries = Object.entries(scopes);
-  if (entries.length <= MAX_PAGE_SCOPES) return scopes;
-  entries.sort((left, right) => right[1].lastFetchedAt - left[1].lastFetchedAt);
-  return Object.fromEntries(entries.slice(0, MAX_PAGE_SCOPES));
-}
 
 interface PromptAutocompleteState {
   readonly enabled: boolean;
-  readonly pagesEnabled: boolean;
   readonly entries: readonly PromptHistoryEntryData[];
   readonly localRecorded: readonly PromptHistoryEntryData[];
   readonly loadedEnvironmentId: string | null;
   readonly lastFetchedAt: number | null;
   readonly revision: number;
   readonly status: "idle" | "loading" | "ready" | "error";
-  readonly pagesByScope: Readonly<Record<string, ProjectPagesAutocompleteBucket>>;
-  readonly pagesVersion: number;
 
   setEnabled: (enabled: boolean) => void;
-  setPagesEnabled: (enabled: boolean) => void;
   ensureLoaded: (
     environmentId: string,
     options?: { readonly force?: boolean; readonly nowMs?: number },
   ) => Promise<void>;
-  ensurePagesLoaded: (
-    environmentId: string,
-    projectCwd?: string | null,
-    options?: { readonly force?: boolean; readonly nowMs?: number },
-  ) => Promise<void>;
-  invalidatePagesCache: () => void;
   recordSentPrompt: (text: string, projectId?: string | null, nowIso?: string) => void;
 }
 
 export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, get) => ({
   enabled: readStoredBoolean(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY),
-  pagesEnabled: readStoredBoolean(PROMPT_AUTOCOMPLETE_PAGES_ENABLED_STORAGE_KEY),
   entries: [],
   localRecorded: [],
   loadedEnvironmentId: null,
   lastFetchedAt: null,
   revision: 0,
   status: "idle",
-  pagesByScope: {},
-  pagesVersion: 0,
 
   setEnabled: (enabled) => {
     writeStoredBoolean(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY, enabled);
     set({ enabled });
-  },
-
-  setPagesEnabled: (pagesEnabled) => {
-    writeStoredBoolean(PROMPT_AUTOCOMPLETE_PAGES_ENABLED_STORAGE_KEY, pagesEnabled);
-    set({ pagesEnabled });
   },
 
   ensureLoaded: async (environmentId, options = {}) => {
@@ -311,73 +264,6 @@ export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, 
     return request;
   },
 
-  ensurePagesLoaded: async (environmentId, projectCwd = null, options = {}) => {
-    if (!environmentId) return;
-    const state = get();
-    if (!state.enabled || !state.pagesEnabled) return;
-
-    const trimmedCwd = projectCwd?.trim() ?? "";
-    const scopeKey = makePagesScopeKey(environmentId, trimmedCwd);
-    if (!trimmedCwd) {
-      set((current) => ({
-        pagesByScope: trimPageScopes({
-          ...current.pagesByScope,
-          [scopeKey]: {
-            bankId: null,
-            pages: [],
-            lastFetchedAt: Date.now(),
-          },
-        }),
-      }));
-      return;
-    }
-
-    const nowMs = options.nowMs ?? Date.now();
-    const existing = state.pagesByScope[scopeKey];
-    if (!options.force && existing && nowMs - existing.lastFetchedAt < PAGES_STALE_AFTER_MS) {
-      return;
-    }
-
-    const inflight = inflightPagesByScope.get(scopeKey);
-    if (inflight) {
-      return inflight;
-    }
-
-    const request = fetchProjectCustomPages({
-      environmentId,
-      workspaceRoot: trimmedCwd,
-    })
-      .then((res) => {
-        set((current) => ({
-          pagesByScope: trimPageScopes({
-            ...current.pagesByScope,
-            [scopeKey]: {
-              bankId: res.bankId,
-              pages: res.pages,
-              lastFetchedAt: Date.now(),
-            },
-          }),
-        }));
-      })
-      .catch(() => {
-        // Silent degradation: keep existing cached pages if any.
-      })
-      .finally(() => {
-        inflightPagesByScope.delete(scopeKey);
-      });
-
-    inflightPagesByScope.set(scopeKey, request);
-    return request;
-  },
-
-  invalidatePagesCache: () => {
-    inflightPagesByScope.clear();
-    set((state) => ({
-      pagesByScope: {},
-      pagesVersion: state.pagesVersion + 1,
-    }));
-  },
-
   recordSentPrompt: (text, projectId = null, nowIso) => {
     const cleaned = cleanClientPromptText(text);
     if (cleaned.length === 0) return;
@@ -433,8 +319,3 @@ export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, 
     });
   },
 }));
-
-// Automatically invalidate cached custom pages when Project Settings adds/edits/deletes pages or folders.
-subscribeProjectPagesChanged(() => {
-  usePromptAutocompleteStore.getState().invalidatePagesCache();
-});

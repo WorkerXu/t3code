@@ -5,15 +5,13 @@ import { usePromptAutocompleteStore } from "./promptAutocompleteStore";
 
 export function PromptAutocompleteSettingsRow() {
   const enabled = usePromptAutocompleteStore((state) => state.enabled);
-  const pagesEnabled = usePromptAutocompleteStore((state) => state.pagesEnabled);
   const setEnabled = usePromptAutocompleteStore((state) => state.setEnabled);
-  const setPagesEnabled = usePromptAutocompleteStore((state) => state.setPagesEnabled);
 
   return (
     <SettingsRow
       id="prompt-autocomplete"
       title="提示词补全"
-      description="双空格 / Ctrl+Space"
+      description="输入自动触发 · Ctrl+Space"
       devicePreference
       control={
         <Switch
@@ -22,19 +20,6 @@ export function PromptAutocompleteSettingsRow() {
           aria-label="提示词补全"
         />
       }
-    >
-      {enabled ? (
-        <div className="mt-2.5 ml-3 flex flex-col gap-2.5 border-l border-border/60 pl-3.5 pb-1.5">
-          <div className="flex items-center justify-between gap-4">
-            <span className="text-xs font-medium text-foreground/90">知识页</span>
-            <Switch
-              checked={pagesEnabled}
-              onCheckedChange={(checked) => setPagesEnabled(Boolean(checked))}
-              aria-label="知识页"
-            />
-          </div>
-        </div>
-      ) : null}
-    </SettingsRow>
+    />
   );
 }

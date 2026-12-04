@@ -1,4 +1,8 @@
-import { WorkbenchApiError, describeWorkbenchError } from "../workbench/api";
+import {
+  WorkbenchApiError,
+  describeWorkbenchError,
+  type HindsightPageTriggerData,
+} from "../workbench/api";
 
 const HINDSIGHT_BASE = "/api/workbench/hindsight";
 
@@ -42,6 +46,7 @@ export interface ProjectCustomPageSummaryData {
   readonly lastRefreshedAt: string | null;
   readonly lastRefreshFailedAt: string | null;
   readonly refreshCron: string | null;
+  readonly trigger?: HindsightPageTriggerData | null;
   readonly documentTokens?: number | null;
   readonly maxTokens?: number | null;
   readonly capacityRatio?: number | null;
@@ -86,6 +91,8 @@ export interface ProjectCustomPageSearchHitData {
   readonly folderPath: string;
   readonly score: number;
   readonly rank: number;
+  readonly snippet?: string;
+  readonly updatedAt?: string | null;
 }
 
 interface ProjectCustomPageSearchResponseData {
@@ -131,40 +138,17 @@ export type ProjectCustomPagePreviewResponseData =
 type ProjectMemoryChangeListener = (workspaceRoot: string) => void;
 const changeListeners = new Set<ProjectMemoryChangeListener>();
 
-type ProjectPagesChangeListener = (scope: {
-  readonly bankId?: string | null;
-  readonly workspaceRoot?: string | null;
-}) => void;
-const pagesChangeListeners = new Set<ProjectPagesChangeListener>();
-
 export function notifyProjectMemoryChanged(workspaceRoot: string): void {
   const normalized = workspaceRoot.trim().replace(/\/+$/u, "");
   for (const listener of changeListeners) {
     listener(normalized);
   }
-  notifyProjectPagesChanged({ workspaceRoot: normalized });
 }
 
 export function subscribeProjectMemoryChanged(listener: ProjectMemoryChangeListener): () => void {
   changeListeners.add(listener);
   return () => {
     changeListeners.delete(listener);
-  };
-}
-
-export function notifyProjectPagesChanged(scope: {
-  readonly bankId?: string | null;
-  readonly workspaceRoot?: string | null;
-}): void {
-  for (const listener of pagesChangeListeners) {
-    listener(scope);
-  }
-}
-
-export function subscribeProjectPagesChanged(listener: ProjectPagesChangeListener): () => void {
-  pagesChangeListeners.add(listener);
-  return () => {
-    pagesChangeListeners.delete(listener);
   };
 }
 
@@ -325,8 +309,9 @@ export async function createProjectCustomPage(input: {
   readonly consultScenario?: string;
   readonly tags?: readonly string[];
   readonly maxTokens?: number;
+  readonly trigger?: HindsightPageTriggerData | null;
 }): Promise<{ readonly page: ProjectCustomPageSummaryData; readonly operationId: string | null }> {
-  const result = await requestHindsightJson<{
+  return requestHindsightJson<{
     readonly page: ProjectCustomPageSummaryData;
     readonly operationId: string | null;
   }>("/project/pages", {
@@ -341,13 +326,9 @@ export async function createProjectCustomPage(input: {
       ...(input.consultScenario !== undefined ? { consultScenario: input.consultScenario } : {}),
       ...(input.tags !== undefined ? { tags: [...input.tags] } : {}),
       ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      ...(input.trigger !== undefined ? { trigger: input.trigger } : {}),
     }),
   });
-  notifyProjectPagesChanged({
-    bankId: input.bankId ?? null,
-    workspaceRoot: input.workspaceRoot ?? null,
-  });
-  return result;
 }
 
 export async function updateProjectCustomPage(input: {
@@ -362,31 +343,25 @@ export async function updateProjectCustomPage(input: {
   readonly consultScenario?: string;
   readonly tags?: readonly string[];
   readonly maxTokens?: number;
+  readonly trigger?: HindsightPageTriggerData | null;
 }): Promise<{ readonly page: ProjectCustomPageSummaryData }> {
-  const result = await requestHindsightJson<{ readonly page: ProjectCustomPageSummaryData }>(
-    "/project/pages",
-    {
-      method: "PATCH",
-      body: JSON.stringify({
-        environmentId: input.environmentId,
-        ...(input.bankId ? { bankId: input.bankId } : {}),
-        ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
-        pageId: input.pageId,
-        ...(input.previousName !== undefined ? { previousName: input.previousName } : {}),
-        ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
-        ...(input.sourceQuery !== undefined ? { sourceQuery: input.sourceQuery } : {}),
-        ...(input.consultScenario !== undefined ? { consultScenario: input.consultScenario } : {}),
-        ...(input.tags !== undefined ? { tags: [...input.tags] } : {}),
-        ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
-      }),
-    },
-  );
-  notifyProjectPagesChanged({
-    bankId: input.bankId ?? null,
-    workspaceRoot: input.workspaceRoot ?? null,
+  return requestHindsightJson<{ readonly page: ProjectCustomPageSummaryData }>("/project/pages", {
+    method: "PATCH",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      ...(input.bankId ? { bankId: input.bankId } : {}),
+      ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      pageId: input.pageId,
+      ...(input.previousName !== undefined ? { previousName: input.previousName } : {}),
+      ...(input.name !== undefined ? { name: input.name } : {}),
+      ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
+      ...(input.sourceQuery !== undefined ? { sourceQuery: input.sourceQuery } : {}),
+      ...(input.consultScenario !== undefined ? { consultScenario: input.consultScenario } : {}),
+      ...(input.tags !== undefined ? { tags: [...input.tags] } : {}),
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      ...(input.trigger !== undefined ? { trigger: input.trigger } : {}),
+    }),
   });
-  return result;
 }
 
 export async function deleteProjectCustomPage(input: {
@@ -396,7 +371,7 @@ export async function deleteProjectCustomPage(input: {
   readonly pageId: string;
   readonly name?: string;
 }): Promise<{ readonly deleted: true; readonly pageId: string; readonly name: string | null }> {
-  const result = await requestHindsightJson<{
+  return requestHindsightJson<{
     readonly deleted: true;
     readonly pageId: string;
     readonly name: string | null;
@@ -410,11 +385,6 @@ export async function deleteProjectCustomPage(input: {
       ...(input.name !== undefined ? { name: input.name } : {}),
     }),
   });
-  notifyProjectPagesChanged({
-    bankId: input.bankId ?? null,
-    workspaceRoot: input.workspaceRoot ?? null,
-  });
-  return result;
 }
 
 export async function refreshProjectCustomPage(input: {
@@ -423,7 +393,7 @@ export async function refreshProjectCustomPage(input: {
   readonly workspaceRoot?: string | null;
   readonly pageId?: string;
   readonly mentalModelId?: string;
-  readonly mode?: "full" | null;
+  readonly mode?: "full" | "default" | null;
 }): Promise<{
   readonly operationId: string;
   readonly status: string;
@@ -449,7 +419,7 @@ export async function createProjectCustomFolder(input: {
   readonly name: string;
   readonly parentId?: string | null;
 }): Promise<{ readonly folder: ProjectCustomFolderNodeData }> {
-  const result = await requestHindsightJson<{ readonly folder: ProjectCustomFolderNodeData }>(
+  return requestHindsightJson<{ readonly folder: ProjectCustomFolderNodeData }>(
     "/project/folders",
     {
       method: "POST",
@@ -462,11 +432,6 @@ export async function createProjectCustomFolder(input: {
       }),
     },
   );
-  notifyProjectPagesChanged({
-    bankId: input.bankId ?? null,
-    workspaceRoot: input.workspaceRoot ?? null,
-  });
-  return result;
 }
 
 export async function updateProjectCustomFolder(input: {
@@ -477,7 +442,7 @@ export async function updateProjectCustomFolder(input: {
   readonly name?: string;
   readonly parentId?: string | null;
 }): Promise<{ readonly folder: ProjectCustomFolderNodeData }> {
-  const result = await requestHindsightJson<{ readonly folder: ProjectCustomFolderNodeData }>(
+  return requestHindsightJson<{ readonly folder: ProjectCustomFolderNodeData }>(
     "/project/folders",
     {
       method: "PATCH",
@@ -491,11 +456,6 @@ export async function updateProjectCustomFolder(input: {
       }),
     },
   );
-  notifyProjectPagesChanged({
-    bankId: input.bankId ?? null,
-    workspaceRoot: input.workspaceRoot ?? null,
-  });
-  return result;
 }
 
 export async function deleteProjectCustomFolder(input: {
@@ -509,7 +469,7 @@ export async function deleteProjectCustomFolder(input: {
   readonly name: string;
   readonly deletedPageCount: number;
 }> {
-  const result = await requestHindsightJson<{
+  return requestHindsightJson<{
     readonly deleted: true;
     readonly folderId: string;
     readonly name: string;
@@ -523,11 +483,6 @@ export async function deleteProjectCustomFolder(input: {
       folderId: input.folderId,
     }),
   });
-  notifyProjectPagesChanged({
-    bankId: input.bankId ?? null,
-    workspaceRoot: input.workspaceRoot ?? null,
-  });
-  return result;
 }
 
 export async function searchProjectCustomPages(input: {
@@ -558,10 +513,12 @@ export async function previewProjectCustomPage(input: {
   readonly workspaceRoot?: string | null;
   readonly pageId?: string | null;
   readonly mentalModelId?: string | null;
-  readonly name: string;
-  readonly sourceQuery: string;
+  readonly name?: string;
+  readonly sourceQuery?: string;
   readonly tags?: readonly string[];
   readonly maxTokens?: number;
+  readonly dryRunOnly?: boolean;
+  readonly trigger?: HindsightPageTriggerData | null;
   readonly signal?: AbortSignal;
 }): Promise<ProjectCustomPagePreviewResponseData> {
   return requestHindsightJson<ProjectCustomPagePreviewResponseData>("/project/pages/preview", {
@@ -573,10 +530,12 @@ export async function previewProjectCustomPage(input: {
       ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
       ...(input.pageId ? { pageId: input.pageId } : {}),
       ...(input.mentalModelId ? { mentalModelId: input.mentalModelId } : {}),
-      name: input.name,
-      sourceQuery: input.sourceQuery,
+      ...(input.name !== undefined ? { name: input.name } : {}),
+      ...(input.sourceQuery !== undefined ? { sourceQuery: input.sourceQuery } : {}),
       ...(input.tags !== undefined ? { tags: [...input.tags] } : {}),
       ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      ...(input.dryRunOnly === true ? { dryRunOnly: true } : {}),
+      ...(input.trigger !== undefined ? { trigger: input.trigger } : {}),
     }),
   });
 }

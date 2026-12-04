@@ -328,7 +328,7 @@ export function ProjectCustomPagesSection({
                 type="button"
                 aria-expanded={!isCollapsed}
                 onClick={() => toggleFolder(node.id)}
-                className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-xs font-medium text-foreground"
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-medium text-foreground"
               >
                 {isCollapsed ? (
                   <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -337,7 +337,7 @@ export function ProjectCustomPagesSection({
                 )}
                 <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
                 <span className="truncate">{node.name}</span>
-                <span className="shrink-0 text-3xs tabular-nums text-muted-foreground">
+                <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                   {childCount}
                 </span>
               </button>
@@ -410,7 +410,7 @@ export function ProjectCustomPagesSection({
             {isDeletingThis ? (
               <div
                 style={{ marginLeft: `${String(paddingLeft + 16)}px` }}
-                className="my-1 mr-2 flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-2xs text-destructive"
+                className="my-1 mr-2 flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
               >
                 <span>
                   {childCount > 0
@@ -468,29 +468,29 @@ export function ProjectCustomPagesSection({
               className="flex min-w-0 flex-1 items-center gap-2 text-left"
             >
               <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="truncate text-xs font-medium text-foreground">{node.name}</span>
+              <span className="truncate text-sm font-medium text-foreground">{node.name}</span>
               {capacityLevel === "critical" && capacityPercent !== null ? (
                 <span
                   data-page-capacity-badge="critical"
-                  className="shrink-0 rounded bg-destructive/15 px-1.5 py-0.5 text-3xs font-medium tabular-nums text-destructive"
+                  className="shrink-0 rounded bg-destructive/15 px-1.5 py-0.5 text-xs font-medium tabular-nums text-destructive"
                 >
                   接近上限 {capacityPercent}%
                 </span>
               ) : capacityLevel === "warning" && capacityPercent !== null ? (
                 <span
                   data-page-capacity-badge="warning"
-                  className="shrink-0 rounded bg-warning/15 px-1.5 py-0.5 text-3xs font-medium tabular-nums text-warning-foreground"
+                  className="shrink-0 rounded bg-warning/15 px-1.5 py-0.5 text-xs font-medium tabular-nums text-warning-foreground"
                 >
                   容量 {capacityPercent}%
                 </span>
               ) : null}
               {node.isStale ? (
-                <span className="shrink-0 rounded bg-warning/15 px-1.5 py-0.5 text-3xs font-medium text-warning-foreground">
+                <span className="shrink-0 rounded bg-warning/15 px-1.5 py-0.5 text-xs font-medium text-warning-foreground">
                   已过期
                 </span>
               ) : null}
               {updated ? (
-                <span className="ml-auto hidden shrink-0 text-3xs tabular-nums text-muted-foreground sm:inline">
+                <span className="ml-auto hidden shrink-0 text-xs tabular-nums text-muted-foreground sm:inline">
                   {updated}
                 </span>
               ) : null}
@@ -544,7 +544,7 @@ export function ProjectCustomPagesSection({
           {isDeletingThis ? (
             <div
               style={{ marginLeft: `${String(paddingLeft + 16)}px` }}
-              className="my-1 mr-2 flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-2xs text-destructive"
+              className="my-1 mr-2 flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
             >
               <span>确认删除「{node.name}」？</span>
               <div className="flex shrink-0 items-center gap-1">
@@ -576,12 +576,12 @@ export function ProjectCustomPagesSection({
 
   return (
     <div data-project-custom-pages="true" className="border-t border-border/60 px-3 py-3 sm:px-4">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
-          <span className="text-xs font-medium text-foreground">自定义知识页</span>
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="text-sm font-medium text-foreground">自定义知识页</span>
           <span
             data-custom-pages-count="true"
-            className="rounded bg-secondary px-1.5 py-0.5 text-3xs font-medium tabular-nums text-muted-foreground"
+            className="rounded bg-secondary px-1.5 py-0.5 text-xs font-medium tabular-nums text-foreground/80"
           >
             {pages.length}
           </span>
@@ -627,7 +627,7 @@ export function ProjectCustomPagesSection({
       {actionError ? (
         <div
           role="alert"
-          className="mb-2 flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-2xs text-destructive"
+          className="mb-2 flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
         >
           <span className="truncate">{actionError}</span>
           <button
@@ -690,17 +690,17 @@ export function ProjectCustomPagesSection({
       {searchError ? (
         <div
           role="alert"
-          className="mb-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-2xs text-destructive"
+          className="mb-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
         >
           {searchError}
         </div>
       ) : searchResult ? (
         <div
           data-custom-pages-search-results="true"
-          className="mb-2 rounded-lg border border-border/60 bg-secondary/25 px-2.5 py-2"
+          className="mb-2 rounded-lg border border-border/60 bg-secondary/25 px-3 py-2.5"
         >
           {searchResult.hits.length === 0 ? (
-            <div data-custom-pages-search-empty="true" className="text-2xs text-muted-foreground">
+            <div data-custom-pages-search-empty="true" className="text-sm text-muted-foreground">
               未命中任何自定义知识页
             </div>
           ) : (
@@ -711,14 +711,14 @@ export function ProjectCustomPagesSection({
                   type="button"
                   data-custom-page-hit-rank={hit.rank}
                   onClick={() => setViewingPage({ id: hit.pageId, name: hit.name })}
-                  className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left text-xs transition-colors hover:bg-accent/50"
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm transition-colors hover:bg-accent/50"
                 >
-                  <span className="shrink-0 font-mono text-2xs font-medium tabular-nums text-primary">
+                  <span className="shrink-0 font-mono text-xs font-medium tabular-nums text-primary">
                     #{hit.rank}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-foreground">{hit.name}</span>
                   {hit.folderPath ? (
-                    <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-3xs text-muted-foreground">
+                    <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-xs text-muted-foreground">
                       {hit.folderPath}
                     </span>
                   ) : null}
@@ -840,18 +840,17 @@ export function ProjectCustomPagesSection({
                   </Button>
                 </div>
 
-                <div className="space-y-3 px-4 py-3.5 text-xs">
-                  <div className="space-y-1">
+                <div className="space-y-3.5 px-4 py-4 text-sm">
+                  <div className="space-y-1.5">
                     <label
                       htmlFor="custom-folder-name"
-                      className="block font-medium text-foreground"
+                      className="block text-sm font-medium text-foreground"
                     >
                       文件夹名称
                     </label>
                     <Input
                       id="custom-folder-name"
                       autoFocus
-                      size="sm"
                       value={folderModal.name}
                       disabled={folderModalSaving}
                       onChange={(event) =>
@@ -861,10 +860,10 @@ export function ProjectCustomPagesSection({
                     />
                   </div>
 
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     <label
                       htmlFor="custom-folder-parent"
-                      className="block font-medium text-foreground"
+                      className="block text-sm font-medium text-foreground"
                     >
                       上级目录
                     </label>
@@ -879,7 +878,7 @@ export function ProjectCustomPagesSection({
                           parentId: event.currentTarget.value || null,
                         })
                       }
-                      className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus:border-primary"
+                      className="h-9 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground outline-none focus:border-primary"
                     >
                       <option value="">根目录</option>
                       {collectFolderOptions(tree, folderModal.folderId).map((opt) => (
@@ -893,7 +892,7 @@ export function ProjectCustomPagesSection({
                   {folderModalError ? (
                     <div
                       role="alert"
-                      className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-2xs text-destructive"
+                      className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
                     >
                       {folderModalError}
                     </div>

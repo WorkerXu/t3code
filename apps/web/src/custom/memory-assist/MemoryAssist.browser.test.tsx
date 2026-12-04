@@ -1,3 +1,4 @@
+import "~/index.css";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -16,6 +17,7 @@ import {
   splitMemoryTags,
   useMemoryAssistStore,
 } from "./memoryAssistStore";
+import { clearMemoryBankOptionsCache } from "./useMemoryBankOptions";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -27,6 +29,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 function stubEnvironment() {
   const fetchMock = vi.fn<typeof fetch>();
   vi.stubGlobal("fetch", fetchMock);
+  clearMemoryBankOptionsCache();
   try {
     window.localStorage.removeItem(MEMORY_PREFS_STORAGE_KEY);
   } catch {
@@ -46,6 +49,7 @@ function stubEnvironment() {
     fetchMock,
     [Symbol.dispose]() {
       vi.unstubAllGlobals();
+      clearMemoryBankOptionsCache();
       try {
         window.localStorage.removeItem(MEMORY_PREFS_STORAGE_KEY);
       } catch {
@@ -255,10 +259,11 @@ describe("Hindsight Memory Reflect UI", () => {
     await expect.element(page.getByRole("dialog", { name: "记忆详情" })).not.toBeInTheDocument();
     await expect.element(page.getByRole("dialog", { name: "记忆反思" })).toBeVisible();
 
-    // 7. Close reflect dialog -> 3 chips (反思 / 记忆 / 知识页) appear in ComposerMemoryBar, badge shows 3
+    // 7. Close reflect dialog -> 3 chips (反思 / 记忆 / 知识页) appear in ComposerMemoryBar;
+    // reflect button badge counts ONLY non-page items (2), while page items belong to page search badge.
     await userEvent.click(page.getByRole("button", { name: "完成" }));
     await expect.element(page.getByRole("dialog", { name: "记忆反思" })).not.toBeInTheDocument();
-    expect(document.querySelector('[data-memory-selected-count="true"]')?.textContent).toBe("3");
+    expect(document.querySelector('[data-memory-selected-count="true"]')?.textContent).toBe("2");
     expect(document.querySelector('[data-memory-chip-kind="reflect"]')).not.toBeNull();
     expect(document.querySelector('[data-memory-chip-kind="memory"]')).not.toBeNull();
     expect(document.querySelector('[data-memory-chip-kind="page"]')).not.toBeNull();
@@ -269,5 +274,141 @@ describe("Hindsight Memory Reflect UI", () => {
     await userEvent.clear(composerInput);
     expect(useMemoryAssistStore.getState().getSelectedItems("draft-1")).toHaveLength(3);
     expect(document.querySelector('[data-composer-memory-bar="true"]')).not.toBeNull();
+  });
+
+  it("exposes collapsible 2-column reflect advanced options, sends extended payload, renders structuredOutput JSON card, and resets defaults", async () => {
+    using env = stubEnvironment();
+    const reflectRequests: Array<Record<string, unknown>> = [];
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/memory/banks")) {
+        return jsonResponse({ banks: SAMPLE_BANKS, suggestedBankId: "主工作区" });
+      }
+      if (url.includes("/api/workbench/memory/bank-options")) {
+        return jsonResponse({
+          bankId: "主工作区",
+          tags: [
+            { tag: "deploy", count: 9 },
+            { tag: "frontend", count: 4 },
+          ],
+          mentalModels: [
+            { id: "mm-guide-1", name: "T3 工作台开发与上线约定", isPage: true },
+            { id: "mm-core-2", name: "通用编码模型", isPage: false },
+          ],
+        });
+      }
+      if (url.includes("/api/workbench/memory/reflect")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        reflectRequests.push(body);
+        return jsonResponse({
+          reflectId: "ref-adv-1",
+          bankId: String(body.bankId),
+          query: String(body.query),
+          text: "结构化摘要已生成。",
+          structuredOutput: {
+            servicePort: 3880,
+            restartT3: false,
+          },
+          basedOn: { memories: [], mentalModels: [], directives: [] },
+          usage: {
+            inputTokens: 500,
+            outputTokens: 120,
+            totalTokens: 620,
+            cachedTokens: 0,
+            thoughtsTokens: 0,
+          },
+          trace: {
+            toolCallsCount: 1,
+            toolCallsDurationMs: 120,
+            llmCallsCount: 1,
+            llmCallsDurationMs: 600,
+          },
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    await using _screen = await render(<ComposerHarness initialPrompt="" />);
+    await userEvent.click(page.getByRole("button", { name: "记忆反思" }));
+    await vi.waitFor(() =>
+      expect(page.getByRole("combobox", { name: "选择记忆库" }).element()).toHaveValue("主工作区"),
+    );
+
+    // Expand 「选项」 panel
+    await userEvent.click(page.getByRole("button", { name: /选项/ }));
+    expect(document.querySelector('[data-reflect-options-panel="true"]')).not.toBeNull();
+
+    // Left column: change maxTokens to 2048, toggle off 包含来源 & 包含工具, input JSON Schema
+    await userEvent.click(page.getByRole("button", { name: "2048", exact: true }));
+    await userEvent.click(page.getByRole("switch", { name: "包含来源" }));
+    await userEvent.click(page.getByRole("switch", { name: "包含工具" }));
+    await userEvent.click(page.getByRole("button", { name: "结构化输出模式" }));
+    const schemaInput = page.getByLabelText("结构化输出模式 JSON Schema");
+    await userEvent.fill(schemaInput, "{invalid");
+    await expect.element(page.getByText(/JSON 语法无效/)).toBeVisible();
+    await userEvent.clear(schemaInput);
+    await userEvent.fill(
+      schemaInput,
+      '{"type":"object","properties":{"servicePort":{"type":"number"}}}',
+    );
+    await expect.element(page.getByText(/JSON 语法无效/)).not.toBeInTheDocument();
+
+    // Right column: select tag "deploy", change tagsMatch to all_strict, exclude model mm-guide-1
+    const tagInput = page.getByLabelText("反思标签");
+    await userEvent.click(tagInput);
+    await expect.element(page.getByRole("option", { name: /deploy/ })).toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /deploy/ }));
+    await userEvent.selectOptions(page.getByLabelText("标签匹配"), "all_strict");
+
+    const excludeInput = page.getByLabelText("排除的心智模型");
+    await userEvent.click(excludeInput);
+    await expect
+      .element(page.getByRole("option", { name: /T3 工作台开发与上线约定/ }))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /T3 工作台开发与上线约定/ }));
+
+    // Active advanced options badge reflects modified options
+    expect(Number(document.querySelector('[data-reflect-options-badge="true"]')?.textContent)).toBe(
+      7,
+    );
+
+    // Submit reflect and verify extended payload + structuredOutput JSON card
+    await userEvent.fill(page.getByPlaceholder("输入问题…"), "返回结构化部署配置");
+    await userEvent.click(page.getByRole("button", { name: "反思", exact: true }));
+
+    await vi.waitFor(() => expect(reflectRequests).toHaveLength(1));
+    expect(reflectRequests[0]).toEqual({
+      environmentId: "env-local",
+      bankId: "主工作区",
+      query: "返回结构化部署配置",
+      budget: "mid",
+      factTypes: ["world", "experience", "observation"],
+      maxTokens: 2048,
+      includeFacts: false,
+      includeToolCalls: false,
+      tags: ["deploy"],
+      tagsMatch: "all_strict",
+      excludeMentalModelIds: ["mm-guide-1"],
+      responseSchema: { type: "object", properties: { servicePort: { type: "number" } } },
+    });
+
+    await vi.waitFor(() => {
+      const card = document.querySelector('[data-reflect-structured-output="true"]');
+      expect(card).not.toBeNull();
+      expect(card?.textContent).toContain('"servicePort": 3880');
+      expect(card?.textContent).toContain('"restartT3": false');
+    });
+
+    // Toggling 「排除心智模型」 disables 「排除的心智模型」 multi-select
+    await userEvent.click(page.getByRole("switch", { name: "排除心智模型" }));
+    await expect.element(page.getByLabelText("排除的心智模型")).toBeDisabled();
+
+    // Reset defaults restores all advanced params and hides badge
+    await userEvent.click(page.getByRole("button", { name: "重置默认" }));
+    expect(document.querySelector('[data-reflect-options-badge="true"]')).toBeNull();
+    expect(useMemoryAssistStore.getState().prefs.reflect.maxTokens).toBe(4096);
+    expect(useMemoryAssistStore.getState().prefs.reflect.tags).toEqual([]);
+    expect(useMemoryAssistStore.getState().prefs.reflect.excludeMentalModels).toBe(false);
   });
 });

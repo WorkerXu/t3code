@@ -36,7 +36,7 @@ export function PromptAutocompleteTriggerButton({
           aria-label="提示词补全"
         />
       }
-      label="提示词补全 · 双空格 / Ctrl+Space"
+      label="提示词补全 · Ctrl+Space"
     >
       <TextCursorInputIcon className={cn("size-3.5", active && "text-primary")} />
     </SharedTooltipTrigger>
