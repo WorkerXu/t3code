@@ -55,6 +55,8 @@ export function ThreadDetailsMachineLoad({
   const diskTotal = hasServerDisk
     ? (snapshot.diskTotalBytes ?? null)
     : (fallbackDisk?.totalBytes ?? null);
+  const usedDisk =
+    diskFree !== null && diskTotal !== null ? Math.max(0, diskTotal - diskFree) : null;
   // CPU and storage stalls both slow work down, so the CPU row carries the worse of the two.
   const cpuTone =
     pressure === undefined
@@ -105,15 +107,16 @@ export function ThreadDetailsMachineLoad({
             </span>
           }
         />
-        {diskFree !== null && diskTotal !== null && diskTotal > 0 ? (
+        {diskFree !== null && diskTotal !== null && usedDisk !== null && diskTotal > 0 ? (
           <UsageRow
             label={gt("Disk", { $context: "machine load row label" })}
-            fill={percent((diskTotal - diskFree) / diskTotal)}
+            fill={percent(usedDisk / diskTotal)}
             tone={toneOf(pressure?.disk)}
             muted
-            value={gt("{free} free", { free: formatBytes(diskFree) })}
+            value={`${formatBytes(usedDisk)} / ${formatBytes(diskTotal)}`}
             tooltip={
               <span className="text-foreground">
+                {gt("{free} free", { free: formatBytes(diskFree) })} ·{" "}
                 {gt("Where T3 Code keeps its data and worktrees")}
               </span>
             }

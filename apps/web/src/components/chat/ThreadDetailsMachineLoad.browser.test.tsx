@@ -149,7 +149,7 @@ describe("ThreadDetailsMachineLoad", () => {
 
     await vi.waitFor(() => {
       expect(screen.container.textContent).toContain("Disk");
-      expect(screen.container.textContent).toContain("40.0 GB free");
+      expect(screen.container.textContent).toContain("160 GB / 200 GB");
     });
     expect(
       stub.fetchMock.mock.calls.some(([input]) =>
@@ -176,7 +176,7 @@ describe("ThreadDetailsMachineLoad", () => {
     await using screen = await render(<ThreadDetailsMachineLoad environmentId={environmentId} />);
 
     expect(screen.container.textContent).toContain("Disk");
-    expect(screen.container.textContent).toContain("120 GB free");
+    expect(screen.container.textContent).toContain("380 GB / 500 GB");
     await Promise.resolve();
     expect(
       stub.fetchMock.mock.calls.some(([input]) =>
