@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { SidecarError } from "../errors.ts";
 import { readJsonBody, readString, sendJson } from "../util.ts";
+import { resolveProjectPageDraftPayload, type HindsightPageDraftStore } from "./pageDrafts.ts";
 import type { ProjectMemoryService } from "./projectMemory.ts";
 
 export interface ProjectMemoryRouteHelpers {
@@ -77,6 +78,7 @@ export async function handleProjectMemoryRoute(
   url: URL,
   projectMemory: ProjectMemoryService,
   helpers: ProjectMemoryRouteHelpers,
+  pageDrafts?: HindsightPageDraftStore,
 ): Promise<void> {
   if (action === "project") {
     if (request.method !== "GET") {
@@ -101,6 +103,85 @@ export async function handleProjectMemoryRoute(
       repoPaths,
     });
     sendJson(response, 200, status);
+    return;
+  }
+
+  if (action === "project/page-draft") {
+    if (request.method !== "GET") {
+      throw new SidecarError(
+        "method_not_allowed",
+        "Use GET for hindsight project/page-draft.",
+        405,
+      );
+    }
+    if (!pageDrafts) {
+      throw new SidecarError(
+        "service_unavailable",
+        "Hindsight page drafts are not configured.",
+        503,
+      );
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    const environmentId = url.searchParams.get("environmentId")?.trim();
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+    const draftId = url.searchParams.get("draftId")?.trim() ?? "";
+    if (!draftId) {
+      throw new SidecarError("invalid_request", '"draftId" is required.', 400);
+    }
+    const workspaceRoot = url.searchParams.get("workspaceRoot")?.trim() || null;
+    const disconnect = watchDisconnect(response);
+    try {
+      const payload = await resolveProjectPageDraftPayload({
+        draftId,
+        workspaceRoot,
+        pageDrafts,
+        projectMemory,
+        signal: disconnect.signal,
+      });
+      sendJson(response, 200, payload);
+    } finally {
+      disconnect.cleanup();
+    }
+    return;
+  }
+
+  if (action === "project/page-draft/apply") {
+    if (request.method !== "POST") {
+      throw new SidecarError(
+        "method_not_allowed",
+        "Use POST for hindsight project/page-draft/apply.",
+        405,
+      );
+    }
+    if (!pageDrafts) {
+      throw new SidecarError(
+        "service_unavailable",
+        "Hindsight page drafts are not configured.",
+        503,
+      );
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId");
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+    const draftId = readString(body, "draftId") ?? "";
+    if (!draftId) {
+      throw new SidecarError("invalid_request", '"draftId" is required.', 400);
+    }
+    const pageId = readString(body, "pageId");
+    const name = readString(body, "name");
+    const draft = await pageDrafts.markApplied(draftId, {
+      ...(pageId !== null ? { pageId } : {}),
+      ...(name !== null ? { name } : {}),
+    });
+    sendJson(response, 200, { draft });
     return;
   }
 

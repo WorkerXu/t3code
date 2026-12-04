@@ -17,6 +17,7 @@ import { JarvisService } from "./jarvis/service.ts";
 import { MagpieClient, SerialQueue, readMagpieWebKey } from "./magpie.ts";
 import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
 import { HindsightClient } from "./memory/hindsightClient.ts";
+import { HindsightPageDraftStore } from "./memory/pageDrafts.ts";
 import { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { MemoryService } from "./memory/service.ts";
 import { PromptHistoryService } from "./prompt-history/service.ts";
@@ -153,6 +154,9 @@ const projectMemoryService = new ProjectMemoryService({
   t3StateDir: config.t3StateDir,
   hindsight: hindsightClient,
 });
+const pageDraftsStore = new HindsightPageDraftStore({
+  dataDir: config.workbenchDataDir,
+});
 const githubRepoFetcher = new GitHubRepositoryFetcher({
   githubToken: config.githubToken,
   timeoutMs: Math.max(config.fetchTimeoutMs, 20_000),
@@ -282,6 +286,7 @@ const server = createServer({
   },
   memory: memoryService,
   projectMemory: projectMemoryService,
+  pageDrafts: pageDraftsStore,
   repos: repositoryService,
   worktree: worktreeRemovalService,
   worktreeAddBranch: worktreeAddBranchService,

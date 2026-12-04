@@ -20,6 +20,7 @@ import { HostDiskService, type HostDiskServiceLike } from "./host-disk/service.t
 import type { JarvisRouteDeps } from "./jarvis/routes.ts";
 import { handleJarvisRoute } from "./jarvis/routes.ts";
 import { handleMemoryRoute } from "./memory/routes.ts";
+import { HindsightPageDraftStore } from "./memory/pageDrafts.ts";
 import type { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { handleProjectMemoryRoute } from "./memory/projectMemoryRoutes.ts";
 import type { MemoryService } from "./memory/service.ts";
@@ -49,6 +50,7 @@ export interface ServerDependencies {
   readonly dingtalk?: DingTalkRouteDeps;
   readonly memory?: MemoryService;
   readonly projectMemory?: ProjectMemoryService;
+  readonly pageDrafts?: HindsightPageDraftStore;
   readonly repos?: RepositoryService;
   readonly worktree?: WorktreeRemovalService;
   readonly worktreeAddBranch?: WorktreeAddBranchService;
@@ -355,6 +357,12 @@ export function createServer(dependencies: ServerDependencies): http.Server {
     new HostDiskService({
       t3StateDir: config.t3StateDir,
       homeDir: config.homeDir,
+      now,
+    });
+  const pageDrafts =
+    dependencies.pageDrafts ??
+    new HindsightPageDraftStore({
+      dataDir: config.workbenchDataDir,
       now,
     });
   const mentionController = new MentionExpandController();
@@ -724,6 +732,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
           },
           requireJsonContentType,
         },
+        pageDrafts,
       );
       return;
     }
