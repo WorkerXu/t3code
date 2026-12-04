@@ -2,7 +2,6 @@
 import { memo, useEffect, useRef } from "react";
 
 import { ComposerBanner } from "../../components/chat/ComposerBanner";
-import { Kbd } from "../../components/ui/kbd";
 import { Spinner } from "../../components/ui/spinner";
 import { cn } from "~/lib/utils";
 import type { PromptAutocompleteCandidate } from "./matcher";
@@ -86,57 +85,78 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
       data-prompt-autocomplete-popup="true"
       data-prompt-autocomplete-active-tab={activeTab}
     >
-      <div
-        role="tablist"
-        aria-label="补全分类"
-        className="flex items-center gap-1 border-b border-border/60 px-2 py-1.5"
-      >
-        {tabs.map((tab) => {
-          const isSelected = tab.id === activeTab;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={isSelected}
-              tabIndex={-1}
-              data-prompt-autocomplete-tab={tab.id}
-              className={cn(
-                "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors",
-                isSelected
-                  ? "bg-accent text-accent-foreground"
-                  : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-              )}
-              onPointerDown={(event) => {
-                // Keep editor focus intact when clicking tabs.
-                event.preventDefault();
-              }}
-              onClick={() => onSelectTab(tab.id)}
+      <div className="flex items-center gap-1 border-b border-border/60 px-2 py-1.5">
+        <div role="tablist" aria-label="补全分类" className="flex items-center gap-1">
+          {tabs.map((tab) => {
+            const isSelected = tab.id === activeTab;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                tabIndex={-1}
+                data-prompt-autocomplete-tab={tab.id}
+                className={cn(
+                  "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors",
+                  isSelected
+                    ? "bg-accent text-accent-foreground"
+                    : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                )}
+                onPointerDown={(event) => {
+                  // Keep editor focus intact when clicking tabs.
+                  event.preventDefault();
+                }}
+                onClick={() => onSelectTab(tab.id)}
+              >
+                <span>{tab.label}</span>
+                {tab.loading ? (
+                  <Spinner
+                    size="sm"
+                    className="size-3"
+                    data-prompt-autocomplete-tab-loading={tab.id}
+                    aria-hidden="true"
+                  />
+                ) : tab.count > 0 ? (
+                  <span
+                    data-prompt-autocomplete-tab-count={tab.id}
+                    className={cn(
+                      "rounded px-1 text-3xs leading-tight tabular-nums",
+                      isSelected
+                        ? "bg-background/70 text-foreground"
+                        : "bg-muted text-muted-foreground",
+                    )}
+                  >
+                    {tab.count}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+        <span
+          data-prompt-autocomplete-header-meta="true"
+          className="ml-auto inline-flex shrink-0 select-none items-center gap-2 pl-2 text-3xs text-muted-foreground/70"
+        >
+          {isRewriting ? (
+            <span data-prompt-autocomplete-rewriting="true" className="text-muted-foreground">
+              思考中…
+            </span>
+          ) : null}
+          {candidates.length > VISIBLE_ROW_CAP ? (
+            <span
+              data-prompt-autocomplete-counter="true"
+              className="tabular-nums text-muted-foreground"
             >
-              <span>{tab.label}</span>
-              {tab.loading ? (
-                <Spinner
-                  size="sm"
-                  className="size-3"
-                  data-prompt-autocomplete-tab-loading={tab.id}
-                  aria-hidden="true"
-                />
-              ) : tab.count > 0 ? (
-                <span
-                  data-prompt-autocomplete-tab-count={tab.id}
-                  className={cn(
-                    "rounded px-1 text-3xs leading-tight tabular-nums",
-                    isSelected
-                      ? "bg-background/70 text-foreground"
-                      : "bg-muted text-muted-foreground",
-                  )}
-                >
-                  {tab.count}
-                </span>
-              ) : null}
-            </button>
-          );
-        })}
+              {`${String(activeIndex + 1)}/${String(candidates.length)}`}
+            </span>
+          ) : null}
+          {!isRewriting && candidates.length <= VISIBLE_ROW_CAP ? (
+            <span data-prompt-autocomplete-key-hint="true" aria-hidden="true">
+              {hasMultipleTabs ? "←→ · Tab · Esc" : "Tab · Esc"}
+            </span>
+          ) : null}
+        </span>
       </div>
 
       {/* 5 rows × 32px (h-8) + 4 × 2px (gap-0.5) + 12px vertical padding = 180px */}
@@ -170,10 +190,10 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
             const isRewrite = candidate.tier === "rewrite";
             const isRecall = candidate.tier === "recall";
             const isKnowledge = candidate.tier === "knowledge";
-            const badgeText = isRewrite
-              ? (candidate.sourceLabel ?? "改写")
-              : isRecall
-                ? (candidate.sourceLabel ?? "记忆")
+            const badgeText = isRecall
+              ? null
+              : isRewrite
+                ? (candidate.sourceLabel ?? "改写")
                 : isKnowledge
                   ? (candidate.sourceLabel ?? "技能")
                   : null;
@@ -212,26 +232,17 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
                   ) : null}
                   {after}
                 </span>
-                <span className="flex shrink-0 items-center gap-1.5">
-                  {badgeText ? (
-                    <span
-                      data-prompt-autocomplete-badge={candidate.tier}
-                      className={cn(
-                        "max-w-36 truncate rounded px-1.5 py-0.5 text-3xs font-medium",
-                        isRewrite || isRecall
-                          ? "bg-primary/15 text-primary"
-                          : "bg-muted text-muted-foreground",
-                      )}
-                    >
-                      {badgeText}
-                    </span>
-                  ) : null}
-                  {isActive ? (
-                    <Kbd variant="outline" className="shrink-0">
-                      Tab
-                    </Kbd>
-                  ) : null}
-                </span>
+                {badgeText ? (
+                  <span
+                    data-prompt-autocomplete-badge={candidate.tier}
+                    className={cn(
+                      "max-w-36 shrink-0 truncate rounded px-1.5 py-0.5 text-3xs font-medium",
+                      isRewrite ? "bg-primary/15 text-primary" : "bg-muted text-muted-foreground",
+                    )}
+                  >
+                    {badgeText}
+                  </span>
+                ) : null}
               </button>
             );
           })
@@ -272,39 +283,6 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
             ) : null}
           </div>
         )}
-      </div>
-
-      <div className="flex items-center gap-3 border-t border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
-        <span className="inline-flex items-center gap-1">
-          <Kbd>Tab</Kbd>
-          <span>补全</span>
-        </span>
-        {hasMultipleTabs ? (
-          <span className="inline-flex items-center gap-1">
-            <Kbd>←→</Kbd>
-            <span>分类</span>
-          </span>
-        ) : null}
-        {candidates.length >= 2 ? (
-          <span className="inline-flex items-center gap-1">
-            <Kbd>↑↓</Kbd>
-            <span>切换</span>
-          </span>
-        ) : null}
-        <span className="inline-flex items-center gap-1">
-          <Kbd>Esc</Kbd>
-          <span>关闭</span>
-        </span>
-        {isRewriting || candidates.length > VISIBLE_ROW_CAP ? (
-          <span className="ml-auto inline-flex items-center gap-2 text-2xs text-muted-foreground">
-            {isRewriting ? <span data-prompt-autocomplete-rewriting="true">思考中…</span> : null}
-            {candidates.length > VISIBLE_ROW_CAP ? (
-              <span data-prompt-autocomplete-counter="true" className="tabular-nums">
-                {`${String(activeIndex + 1)}/${String(candidates.length)}`}
-              </span>
-            ) : null}
-          </span>
-        ) : null}
       </div>
     </ComposerBanner.Surface>
   );

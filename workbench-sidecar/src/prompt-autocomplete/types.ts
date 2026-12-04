@@ -59,6 +59,7 @@ export interface PromptAutocompleteRewriteSuggestion {
 
 export interface PromptAutocompleteRewriteResponse {
   readonly suggestions: readonly PromptAutocompleteRewriteSuggestion[];
+  readonly cacheable?: boolean;
 }
 
 export interface KnowledgeAutocompleteServiceLike {

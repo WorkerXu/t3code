@@ -11,6 +11,9 @@ import { SidecarError } from "../src/errors.ts";
 import { HindsightClient } from "../src/memory/hindsightClient.ts";
 import type { HindsightRecallRequest } from "../src/memory/types.ts";
 import {
+  DEFAULT_RECALL_REWRITE_TOTAL_TIMEOUT_MS,
+  DEFAULT_RECALL_TIMEOUT_MS,
+  DEFAULT_REWRITE_TIMEOUT_MS,
   isGenericActionOnlyPrompt,
   KnowledgeAutocompleteService,
   type KnowledgeAutocompleteHindsightClient,
@@ -876,6 +879,7 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
         ok: true;
         data: PromptAutocompleteRewriteResponse;
       };
+      assert.equal(rewriteBody1.data.cacheable, true);
       assert.equal(rewriteBody1.data.suggestions.length, 1);
       assert.equal(rewriteBody1.data.suggestions[0]?.cardId, "learn-doc:hindsight-deploy#1");
       assert.ok(rewriteBody1.data.suggestions[0]?.text.includes("0.9.5"));
@@ -981,6 +985,329 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
       knowledgeService.dispose();
       await running.close();
       await mockT3.close();
+      await tmp.cleanup();
+    }
+  });
+
+  it("enforces 6s recall / 8s end-to-end budget pass-through and strictly caches only normal results", async () => {
+    assert.equal(DEFAULT_RECALL_TIMEOUT_MS, 6_000);
+    assert.equal(DEFAULT_REWRITE_TIMEOUT_MS, 8_000);
+    assert.equal(DEFAULT_RECALL_REWRITE_TOTAL_TIMEOUT_MS, 8_000);
+
+    const tmp = await makeTempDir("wb-knowledge-budget-cache-");
+    const hangServer = http.createServer((_req, _res) => {
+      // Intentionally never responds so recallTotalTimeoutMs aborts the request.
+    });
+    const hanging = await listen(hangServer);
+    try {
+      const workbenchDataDir = path.join(tmp.path, "wb");
+      const magpieLibraryDir = path.join(tmp.path, "magpie", "library");
+      await seedMagpieLibrary(magpieLibraryDir);
+
+      let nowMs = Date.parse("2026-12-04T02:00:00.000Z");
+      let recallBehavior:
+        | "ok"
+        | "advance-2500"
+        | "advance-7800"
+        | "throw"
+        | "personal-fail"
+        | "hang" = "ok";
+      let modelBehavior: "ok" | "empty-valid" | "throw" | "invalid-json" | "empty-text" = "ok";
+      let modelConfigured = true;
+      let recallCount = 0;
+      let modelCount = 0;
+      let recallAbortedByTimeout = false;
+      const recordedModelTimeouts: Array<number | undefined> = [];
+
+      const makeItem = (id: string, text: string) => ({
+        id,
+        bankId: "coding-agent::t3code",
+        type: "observation",
+        text,
+        context: null,
+        entities: [],
+        tags: [],
+        occurredStart: null,
+        occurredEnd: null,
+        mentionedAt: null,
+        documentId: null,
+        chunkId: null,
+        chunkText: null,
+      });
+
+      const hindsightMock: KnowledgeAutocompleteHindsightClient = {
+        resolveBankForCwd: () => "coding-agent::t3code",
+        recall: async (req, signal) => {
+          recallCount += 1;
+          if (recallBehavior === "hang") {
+            try {
+              await fetch(`${hanging.origin}/hang`, { signal });
+            } catch (error) {
+              if (signal?.aborted) {
+                recallAbortedByTimeout = true;
+              }
+              throw error;
+            }
+            return { results: [], entitiesCount: 0, chunksCount: 0 };
+          }
+          if (recallBehavior === "throw") {
+            throw new SidecarError("hindsight_unreachable", "ECONNREFUSED", 502);
+          }
+          if (recallBehavior === "personal-fail" && req.query.includes("用户身份")) {
+            throw new SidecarError("hindsight_timeout", "personal timeout", 504);
+          }
+          if (recallBehavior === "advance-2500") {
+            nowMs += 2_500;
+          } else if (recallBehavior === "advance-7800") {
+            nowMs += 7_800;
+          }
+          return {
+            results: [makeItem("m1", "t3code 部署前需要先跑 web build 和 sidecar build")],
+            entitiesCount: 0,
+            chunksCount: 0,
+          };
+        },
+      };
+
+      const modelMock: KnowledgeAutocompleteModelClient = {
+        status: async () => makeModelStatus(modelConfigured),
+        generateContent: async (input: Omit<GeminiGenerateInput, "model">) => {
+          if (input.systemInstruction?.includes("卡片编译器")) {
+            return geminiTextResponse({
+              cards: [
+                {
+                  triggers: ["hindsight", "升级 hindsight"],
+                  checklist: ["重跑 strip-t3-instructions.sh"],
+                  templatePrompt: "升级 hindsight 后重跑 strip-t3-instructions.sh",
+                },
+              ],
+            });
+          }
+          modelCount += 1;
+          recordedModelTimeouts.push(input.timeoutMs);
+          if (modelBehavior === "throw") {
+            throw new SidecarError("timeout", "gemini timeout", 504);
+          }
+          if (modelBehavior === "invalid-json") {
+            return geminiTextResponse("not valid json {{{");
+          }
+          if (modelBehavior === "empty-text") {
+            return { candidates: [{ content: { parts: [{ text: "   " }] } }] };
+          }
+          if (modelBehavior === "empty-valid") {
+            return geminiTextResponse({ suggestions: [] });
+          }
+          if (input.systemInstruction?.includes("贴合原意改写助手")) {
+            return geminiTextResponse({
+              suggestions: [
+                {
+                  text: "升级 hindsight 到最新版本并重跑 strip-t3-instructions.sh",
+                  cardId: "learn-doc:hindsight-deploy#1",
+                },
+              ],
+            });
+          }
+          return geminiTextResponse({
+            suggestions: [{ text: "部署前先跑 web 和 sidecar build" }],
+          });
+        },
+      };
+
+      const service = new KnowledgeAutocompleteService({
+        workbenchDataDir,
+        magpieLibraryDir,
+        hindsightClient: hindsightMock,
+        modelService: modelMock,
+        now: () => nowMs,
+      });
+      await service.warmUp();
+      await service.waitForIdle();
+
+      // 1. Recall takes 2500ms of 8000ms total budget -> Gemini receives remaining 5500ms budget & caches
+      recallBehavior = "advance-2500";
+      modelBehavior = "ok";
+      const budgetRes = await service.rewritePrompt({
+        mode: "recall",
+        prompt: "检查部署流程",
+        projectCwd: "/work/t3code",
+      });
+      assert.equal(budgetRes.cacheable, true);
+      assert.equal(budgetRes.suggestions.length, 1);
+      assert.equal(recordedModelTimeouts.at(-1), 5_500);
+
+      const recallsAfterBudget = recallCount;
+      const modelsAfterBudget = modelCount;
+      const budgetCached = await service.rewritePrompt({
+        mode: "recall",
+        prompt: "检查部署流程",
+        projectCwd: "/work/t3code",
+      });
+      assert.deepEqual(budgetCached, budgetRes);
+      assert.equal(recallCount, recallsAfterBudget);
+      assert.equal(modelCount, modelsAfterBudget);
+
+      // 2. End-to-end budget exhausted (7800ms elapsed, only 200ms < 300ms remaining) -> skips Gemini, cacheable: false, NOT cached
+      recallBehavior = "advance-7800";
+      const modelsBeforeExhaust = modelCount;
+      const exhaustedRes = await service.rewritePrompt({
+        mode: "recall",
+        prompt: "预算耗尽测试",
+        projectCwd: "/work/t3code",
+      });
+      assert.deepEqual(exhaustedRes, { suggestions: [], cacheable: false });
+      assert.equal(modelCount, modelsBeforeExhaust, "must not call Gemini with <300ms left");
+
+      // Next identical call retries upstream because previous failure was NOT cached
+      recallBehavior = "ok";
+      const recoveredExhausted = await service.rewritePrompt({
+        mode: "recall",
+        prompt: "预算耗尽测试",
+        projectCwd: "/work/t3code",
+      });
+      assert.equal(recoveredExhausted.cacheable, true);
+      assert.equal(recoveredExhausted.suggestions.length, 1);
+      assert.equal(modelCount, modelsBeforeExhaust + 1);
+
+      // 3. Upstream recall failure -> cacheable: false, NOT cached, retries next time
+      recallBehavior = "throw";
+      const failedRecall = await service.rewritePrompt({
+        mode: "recall",
+        prompt: "召回失败重试测试",
+        projectCwd: "/work/t3code",
+      });
+      assert.deepEqual(failedRecall, { suggestions: [], cacheable: false });
+
+      recallBehavior = "ok";
+      const recoveredRecall = await service.rewritePrompt({
+        mode: "recall",
+        prompt: "召回失败重试测试",
+        projectCwd: "/work/t3code",
+      });
+      assert.equal(recoveredRecall.cacheable, true);
+      assert.equal(recoveredRecall.suggestions.length, 1);
+
+      // 4. Personal context recall failure while main recall succeeds -> degraded cacheable: false, NOT cached
+      recallBehavior = "personal-fail";
+      const degradedPersonal = await service.rewritePrompt({
+        mode: "recall",
+        prompt: "我这里的部署方案",
+        projectCwd: "/work/t3code",
+      });
+      assert.equal(degradedPersonal.cacheable, false);
+      const recallsBeforePersonalRetry = recallCount;
+      recallBehavior = "ok";
+      const recoveredPersonal = await service.rewritePrompt({
+        mode: "recall",
+        prompt: "我这里的部署方案",
+        projectCwd: "/work/t3code",
+      });
+      assert.equal(recoveredPersonal.cacheable, true);
+      assert.ok(recallCount > recallsBeforePersonalRetry);
+
+      // 5. Gemini failure, invalid JSON, and empty text in mode=recall -> cacheable: false, NOT cached
+      for (const badMode of ["throw", "invalid-json", "empty-text"] as const) {
+        modelBehavior = badMode;
+        const prompt = `召回模型异常-${badMode}`;
+        const badRes = await service.rewritePrompt({
+          mode: "recall",
+          prompt,
+          projectCwd: "/work/t3code",
+        });
+        assert.deepEqual(badRes, { suggestions: [], cacheable: false });
+
+        modelBehavior = "ok";
+        const retryRes = await service.rewritePrompt({
+          mode: "recall",
+          prompt,
+          projectCwd: "/work/t3code",
+        });
+        assert.equal(retryRes.cacheable, true);
+        assert.equal(retryRes.suggestions.length, 1);
+      }
+
+      // 6. mode=cards: Gemini failure / invalid JSON -> cacheable: false (not cached); normal empty JSON -> cacheable: true (cached)
+      modelBehavior = "invalid-json";
+      const badCards = await service.rewritePrompt({
+        mode: "cards",
+        prompt: "升级 hindsight 补丁",
+        matchedCardIds: ["learn-doc:hindsight-deploy#1"],
+      });
+      assert.deepEqual(badCards, { suggestions: [], cacheable: false });
+
+      modelBehavior = "throw";
+      const throwCards = await service.rewritePrompt({
+        mode: "cards",
+        prompt: "升级 hindsight 补丁",
+        matchedCardIds: ["learn-doc:hindsight-deploy#1"],
+      });
+      assert.deepEqual(throwCards, { suggestions: [], cacheable: false });
+
+      modelBehavior = "empty-valid";
+      const emptyCards = await service.rewritePrompt({
+        mode: "cards",
+        prompt: "升级 hindsight 补丁",
+        matchedCardIds: ["learn-doc:hindsight-deploy#1"],
+      });
+      assert.deepEqual(emptyCards, { suggestions: [], cacheable: true });
+      const modelsAfterEmptyCards = modelCount;
+      const emptyCardsCached = await service.rewritePrompt({
+        mode: "cards",
+        prompt: "升级 hindsight 补丁",
+        matchedCardIds: ["learn-doc:hindsight-deploy#1"],
+      });
+      assert.deepEqual(emptyCardsCached, { suggestions: [], cacheable: true });
+      assert.equal(modelCount, modelsAfterEmptyCards);
+
+      // 7. Model unconfigured -> cacheable: false, retries once configured
+      modelConfigured = false;
+      const unconfiguredRes = await service.rewritePrompt({
+        mode: "recall",
+        prompt: "未配置模型重试",
+        projectCwd: "/work/t3code",
+      });
+      assert.deepEqual(unconfiguredRes, { suggestions: [], cacheable: false });
+
+      modelConfigured = true;
+      modelBehavior = "ok";
+      const configuredRes = await service.rewritePrompt({
+        mode: "recall",
+        prompt: "未配置模型重试",
+        projectCwd: "/work/t3code",
+      });
+      assert.equal(configuredRes.cacheable, true);
+      assert.equal(configuredRes.suggestions.length, 1);
+
+      // 8. Stage 1 recall timeout is capped by recallTotalTimeoutMs (Math.min(6000, 500) = 500ms) and not cached
+      const shortBudgetService = new KnowledgeAutocompleteService({
+        workbenchDataDir,
+        magpieLibraryDir,
+        hindsightClient: hindsightMock,
+        modelService: modelMock,
+        recallTotalTimeoutMs: 500,
+      });
+      recallBehavior = "hang";
+      const timedOutRecall = await shortBudgetService.rewritePrompt({
+        mode: "recall",
+        prompt: "端到端超时中止测试",
+        projectCwd: "/work/t3code",
+      });
+      assert.deepEqual(timedOutRecall, { suggestions: [], cacheable: false });
+      assert.equal(recallAbortedByTimeout, true);
+
+      recallBehavior = "ok";
+      const retryShortBudget = await shortBudgetService.rewritePrompt({
+        mode: "recall",
+        prompt: "端到端超时中止测试",
+        projectCwd: "/work/t3code",
+      });
+      assert.equal(retryShortBudget.cacheable, true);
+      assert.equal(retryShortBudget.suggestions.length, 1);
+
+      shortBudgetService.dispose();
+      service.dispose();
+    } finally {
+      hangServer.closeAllConnections();
+      await hanging.close().catch(() => undefined);
       await tmp.cleanup();
     }
   });
@@ -1238,6 +1565,7 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
 
       // 2. Short 2-char Chinese prompt hits recall, cleans metadata/noise, dedupes, strips backticks, returns recall metadata
       const deployRes = await postRecall({ prompt: "部署", projectCwd: "/work/t3code" });
+      assert.equal(deployRes.cacheable, true);
       assert.deepEqual(deployRes.suggestions, [
         {
           text: "部署 t3code 前先跑 web 和 workbench-sidecar 构建，不要直接重启线上 systemd",
@@ -1274,8 +1602,18 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
 
       // 4. Zero-hit (and noise-only) recall -> zero-model short-circuit
       const emptyHits = await postRecall({ prompt: "零命中查询", projectCwd: "/work/t3code" });
+      assert.equal(emptyHits.cacheable, true);
       assert.deepEqual(emptyHits.suggestions, []);
+      const recallsAfterEmpty = recallCalls.length;
+      const emptyHitsCached = await postRecall({
+        prompt: "零命中查询",
+        projectCwd: "/work/t3code",
+      });
+      assert.equal(emptyHitsCached.cacheable, true);
+      assert.deepEqual(emptyHitsCached.suggestions, []);
+      assert.equal(recallCalls.length, recallsAfterEmpty);
       const noiseOnly = await postRecall({ prompt: "纯噪音查询", projectCwd: "/work/t3code" });
+      assert.equal(noiseOnly.cacheable, true);
       assert.deepEqual(noiseOnly.suggestions, []);
       assert.equal(
         modelPrompts.length,
@@ -1322,6 +1660,7 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
 
       // 6. Model returns empty suggestions when memories are unrelated
       const unrelatedRes = await postRecall({ prompt: "无关主题测试", projectCwd: "/work/t3code" });
+      assert.equal(unrelatedRes.cacheable, true);
       assert.deepEqual(unrelatedRes.suggestions, []);
 
       // 6b. Generic action-only prompts short-circuit at 0ms with 0 recall and 0 Gemini calls
@@ -1353,6 +1692,8 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
         projectCwd: "/work/scratch",
         noProject: true,
       });
+      assert.equal(generic1.cacheable, true);
+      assert.equal(generic2.cacheable, true);
       assert.deepEqual(generic1.suggestions, []);
       assert.deepEqual(generic2.suggestions, []);
       assert.equal(recallCalls.length, recallsBeforeGeneric);

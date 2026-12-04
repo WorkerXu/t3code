@@ -1299,6 +1299,7 @@ export interface PromptAutocompleteRewriteSuggestionData {
 
 export interface PromptAutocompleteRewriteData {
   readonly suggestions: readonly PromptAutocompleteRewriteSuggestionData[];
+  readonly cacheable?: boolean;
 }
 
 export async function fetchPromptAutocompleteKnowledge(

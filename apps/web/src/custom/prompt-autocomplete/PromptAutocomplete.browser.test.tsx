@@ -456,10 +456,16 @@ describe("PromptAutocomplete browser integration", () => {
         "recall",
         "skill",
       ]);
-      expect(popup?.textContent).toContain("补全");
-      expect(popup?.textContent).toContain("分类");
-      expect(popup?.textContent).toContain("切换");
-      expect(popup?.textContent).toContain("关闭");
+      // No bottom instructional toolbar; minimal key hint lives on the top header right
+      expect(popup?.textContent).not.toContain("补全");
+      expect(popup?.textContent).not.toContain("分类");
+      expect(popup?.textContent).not.toContain("切换");
+      expect(popup?.textContent).not.toContain("关闭");
+      expect(popup?.querySelector("[data-prompt-autocomplete-key-hint='true']")?.textContent).toBe(
+        "←→ · Tab · Esc",
+      );
+      // No redundant per-row Tab keycap inside candidate rows
+      expect(popup?.querySelectorAll("[role='option'] kbd").length).toBe(0);
       expect(
         popup?.querySelector("[data-prompt-autocomplete-tab-count='history']")?.textContent,
       ).toBe("3");
@@ -721,6 +727,7 @@ describe("PromptAutocomplete browser integration", () => {
       expect(popup?.querySelector("[data-prompt-autocomplete-counter='true']")?.textContent).toBe(
         "1/10",
       );
+      expect(popup?.querySelector("[data-prompt-autocomplete-key-hint='true']")).toBeNull();
     });
 
     const listbox = document.querySelector<HTMLElement>("[role='listbox']");
@@ -856,6 +863,9 @@ describe("PromptAutocomplete browser integration", () => {
         const option = popup?.querySelector<HTMLElement>("[role='option']");
         expect(option?.dataset.promptAutocompleteTier).toBe("recall");
         expect(option?.textContent).toContain("新加坡本地的最新新闻");
+        // Recall tab omits redundant "记忆" badge and per-row Tab keycap
+        expect(option?.querySelector("[data-prompt-autocomplete-badge]")).toBeNull();
+        expect(option?.querySelector("kbd")).toBeNull();
         expect(
           screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
         ).toBe(" → 帮我查一下今天新加坡本地的最新新闻");
@@ -945,11 +955,20 @@ describe("PromptAutocomplete browser integration", () => {
       });
 
       await rewriteRequested;
+      await vi.waitFor(() => {
+        const popup = document.querySelector("[data-prompt-autocomplete-popup='true']");
+        expect(
+          popup?.querySelector("[data-prompt-autocomplete-rewriting='true']")?.textContent,
+        ).toBe("思考中…");
+        expect(popup?.querySelector("[data-prompt-autocomplete-key-hint='true']")).toBeNull();
+      });
+
       resolveRewrite(
         new Response(
           JSON.stringify({
             ok: true,
             data: {
+              cacheable: true,
               suggestions: [
                 {
                   text: "更新 hindsight 插件，同步配置并跑离线单测",
@@ -963,9 +982,21 @@ describe("PromptAutocomplete browser integration", () => {
       );
 
       await vi.waitFor(() => {
+        const popup = document.querySelector("[data-prompt-autocomplete-popup='true']");
         const options = [...document.querySelectorAll<HTMLElement>("[role='option']")];
         expect(options.length).toBe(3);
         expect(options[0]?.dataset.promptAutocompleteTier).toBe("rewrite");
+        expect(
+          options[0]?.querySelector("[data-prompt-autocomplete-badge='rewrite']")?.textContent,
+        ).toBe("改写 · hindsight-deploy");
+        expect(
+          options[1]?.querySelector("[data-prompt-autocomplete-badge='knowledge']")?.textContent,
+        ).toBe("经验 · hindsight-deploy");
+        expect(popup?.querySelectorAll("[role='option'] kbd").length).toBe(0);
+        expect(popup?.querySelector("[data-prompt-autocomplete-rewriting='true']")).toBeNull();
+        expect(
+          popup?.querySelector("[data-prompt-autocomplete-key-hint='true']")?.textContent,
+        ).toBe("←→ · Tab · Esc");
         const active = document.querySelector<HTMLElement>(
           '[data-prompt-autocomplete-active="true"]',
         );
@@ -1045,12 +1076,15 @@ describe("PromptAutocomplete browser integration", () => {
       );
     });
 
-    // Re-opening via Ctrl+Space now shows only the 历史 tab
+    // Re-opening via Ctrl+Space now shows only the 历史 tab with single-tab key hint
     await focusEditorEnd(editor);
     await userEvent.keyboard("{Control>} {/Control}");
     await vi.waitFor(() => {
       const tabs = [...document.querySelectorAll<HTMLElement>("[role='tab']")];
       expect(tabs.map((tab) => tab.dataset.promptAutocompleteTab)).toEqual(["history"]);
+      expect(
+        document.querySelector("[data-prompt-autocomplete-key-hint='true']")?.textContent,
+      ).toBe("Tab · Esc");
     });
 
     // Turning off master switch hides all 3 sub-switches and persists
@@ -1142,6 +1176,214 @@ describe("PromptAutocomplete browser integration", () => {
         );
         expect(emptyHint?.textContent).toBe("未匹配到相关记忆");
       });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("does not cache cacheable:false responses or timed-out fetches, stops loading without looping, and retries on tab switch or reopen", async () => {
+    let recallAttempt = 0;
+    let cardsAttempt = 0;
+    let holdRecallForever = false;
+    const observedSignals: Array<AbortSignal | undefined> = [];
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/prompt-autocomplete/rewrite")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        if (body.mode === "recall") {
+          recallAttempt += 1;
+          observedSignals.push(init?.signal ?? undefined);
+          if (holdRecallForever) {
+            return await new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener(
+                "abort",
+                () => reject(new DOMException("Aborted", "AbortError")),
+                { once: true },
+              );
+            });
+          }
+          if (recallAttempt <= 2) {
+            return new Response(
+              JSON.stringify({ ok: true, data: { suggestions: [], cacheable: false } }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: {
+                cacheable: true,
+                suggestions: [
+                  {
+                    text: "更新 hindsight 插件后记得跑补丁单测",
+                    cardId: "recall",
+                    sourceKind: "recall",
+                    sourceLabel: "记忆",
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (body.mode === "cards") {
+          cardsAttempt += 1;
+          if (cardsAttempt === 1) {
+            return new Response(
+              JSON.stringify({ ok: true, data: { suggestions: [], cacheable: false } }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: {
+                cacheable: true,
+                suggestions: [
+                  {
+                    text: "升级 hindsight 后同步 hooks.json 并重跑补丁脚本",
+                    cardId: "learn-doc:hindsight-deploy#1",
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      using _store = resetAutocompleteStore([], {
+        knowledgeCards: SAMPLE_KNOWLEDGE_CARDS,
+        modelAvailable: true,
+        projectCwd: "/work/t3code",
+      });
+      await using screen = await render(
+        <PromptAutocompleteHarness
+          initialPrompt="更新 hidesight"
+          isLocalWorkbenchEnv
+          currentProjectCwd="/work/t3code"
+        />,
+      );
+      const editor = editorIn(screen.container);
+      await focusEditorEnd(editor);
+
+      // 1. Open popup and move to 记忆 tab -> receives cacheable: false (fakeTimers verify zero retry loop)
+      {
+        using _timers = fakeTimers();
+        await userEvent.keyboard("{Control>} {/Control}");
+        await userEvent.keyboard("{ArrowRight}");
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+        expect(recallAttempt).toBe(1);
+        expect(
+          document.querySelector("[data-prompt-autocomplete-recall-loading='true']"),
+        ).toBeNull();
+        expect(
+          document.querySelector("[data-prompt-autocomplete-tab-loading='recall']"),
+        ).toBeNull();
+        expect(
+          document.querySelector("[data-prompt-autocomplete-empty-hint='true']")?.textContent,
+        ).toBe("未匹配到相关记忆");
+        // Must NOT pollute rewriteCache and must NOT loop while staying on the tab
+        expect(Object.keys(usePromptAutocompleteStore.getState().rewriteCache)).toEqual([]);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(500);
+        });
+        expect(recallAttempt).toBe(1);
+      }
+
+      // 2. Switch away to 历史 and back to 记忆 -> clears failedKey and retries (2nd cacheable: false)
+      await userEvent.keyboard("{ArrowLeft}{ArrowRight}");
+      await vi.waitFor(() => {
+        expect(recallAttempt).toBe(2);
+        expect(
+          document.querySelector("[data-prompt-autocomplete-recall-loading='true']"),
+        ).toBeNull();
+      });
+      expect(Object.keys(usePromptAutocompleteStore.getState().rewriteCache)).toEqual([]);
+
+      // 3. Close and reopen popup -> clears failedKey, 3rd attempt returns cacheable: true & caches
+      await userEvent.keyboard("{Escape}");
+      await userEvent.keyboard("{Control>} {/Control}");
+      await userEvent.keyboard("{ArrowRight}");
+
+      await vi.waitFor(() => {
+        expect(recallAttempt).toBe(3);
+        const option = document.querySelector<HTMLElement>("[role='option']");
+        expect(option?.dataset.promptAutocompleteTier).toBe("recall");
+        expect(option?.textContent).toContain("更新 hindsight 插件后记得跑补丁单测");
+        expect(option?.querySelector("[data-prompt-autocomplete-badge]")).toBeNull();
+        expect(option?.querySelector("kbd")).toBeNull();
+      });
+      expect(Object.keys(usePromptAutocompleteStore.getState().rewriteCache).length).toBe(1);
+
+      // 4. Move to 技能 tab -> 1st mode=cards returns cacheable: false (not cached, no loop)
+      {
+        using _timers = fakeTimers();
+        await userEvent.keyboard("{ArrowRight}");
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+        expect(cardsAttempt).toBe(1);
+        expect(document.querySelector("[data-prompt-autocomplete-rewriting='true']")).toBeNull();
+        expect(
+          Object.keys(usePromptAutocompleteStore.getState().rewriteCache).some((k) =>
+            k.startsWith("cards\u0000"),
+          ),
+        ).toBe(false);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(500);
+        });
+        expect(cardsAttempt).toBe(1);
+      }
+
+      // Switch tab away and back to 技能 -> retries and caches cacheable: true
+      await userEvent.keyboard("{ArrowLeft}{ArrowRight}");
+      await vi.waitFor(() => {
+        expect(cardsAttempt).toBe(2);
+        const firstOption = document.querySelector<HTMLElement>("[role='option']");
+        expect(firstOption?.dataset.promptAutocompleteTier).toBe("rewrite");
+        expect(firstOption?.textContent).toContain("升级 hindsight 后同步 hooks.json");
+      });
+      expect(
+        Object.keys(usePromptAutocompleteStore.getState().rewriteCache).some((k) =>
+          k.startsWith("cards\u0000"),
+        ),
+      ).toBe(true);
+
+      // 5. Frontend 9s AbortController safety ceiling aborts a hung recall fetch, stops spinner, and never caches
+      await userEvent.keyboard("{Escape}");
+      usePromptAutocompleteStore.setState({ rewriteCache: {} });
+      holdRecallForever = true;
+      const attemptsBeforeHang = recallAttempt;
+      {
+        using _timers = fakeTimers();
+        await userEvent.keyboard("{Control>} {/Control}");
+        await userEvent.keyboard("{ArrowRight}");
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+        expect(recallAttempt).toBe(attemptsBeforeHang + 1);
+        expect(
+          document.querySelector("[data-prompt-autocomplete-recall-loading='true']"),
+        ).not.toBeNull();
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(9_100);
+        });
+        expect(observedSignals.at(-1)?.aborted).toBe(true);
+        expect(
+          document.querySelector("[data-prompt-autocomplete-recall-loading='true']"),
+        ).toBeNull();
+        expect(Object.keys(usePromptAutocompleteStore.getState().rewriteCache)).toEqual([]);
+      }
     } finally {
       fetchSpy.mockRestore();
     }

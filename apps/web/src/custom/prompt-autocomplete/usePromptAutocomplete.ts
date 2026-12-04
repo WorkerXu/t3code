@@ -81,6 +81,7 @@ interface LiveAutocompleteState {
 
 const MAX_AUTOCOMPLETE_RESULTS = 10;
 const TAB_ASYNC_DEBOUNCE_MS = 150;
+const REWRITE_FETCH_TIMEOUT_MS = 9_000;
 const MIN_REWRITE_PROMPT_CHARS = 2;
 const MAX_REWRITE_PROMPT_CHARS = 400;
 const EMPTY_KNOWLEDGE_CARDS: readonly KnowledgeAutocompleteCardData[] = [];
@@ -206,8 +207,13 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     readonly candidateId: string | null;
   }>({ inputKey: "", candidateId: null });
   const [cardsRewriteLoadingKey, setCardsRewriteLoadingKey] = useState<string | null>(null);
+  const [cardsRewriteFailedKey, setCardsRewriteFailedKey] = useState<string | null>(null);
   const [recallLoadingKey, setRecallLoadingKey] = useState<string | null>(null);
   const [recallFailedKey, setRecallFailedKey] = useState<string | null>(null);
+  const [transientRewriteResult, setTransientRewriteResult] = useState<{
+    readonly key: string;
+    readonly suggestions: readonly PromptAutocompleteRewriteSuggestionData[];
+  } | null>(null);
 
   const focusedRef = useRef(false);
   const composingRef = useRef(false);
@@ -360,14 +366,20 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   const activeCardsCachedSuggestions =
     activeTab === "skill" ? cachedSkillRewriteSuggestions : undefined;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounces 150ms mode=cards rewrite requests for the active skill tab with AbortController cancellation
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounces 150ms mode=cards rewrite requests for the active skill tab with AbortController cancellation and 9s timeout guard
   useEffect(() => {
-    if (!activeCardsRewriteCacheKey || activeCardsCachedSuggestions !== undefined) {
+    if (
+      !activeCardsRewriteCacheKey ||
+      activeCardsCachedSuggestions !== undefined ||
+      cardsRewriteFailedKey === activeCardsRewriteCacheKey
+    ) {
       return;
     }
 
     let cancelled = false;
+    let timedOut = false;
     let controller: AbortController | null = null;
+    let timeoutTimer: number | null = null;
     const matchedCardIds = activeCardsRewriteIdsKey.split(",").filter((id) => id.length > 0);
     if (matchedCardIds.length === 0) return;
 
@@ -379,6 +391,15 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         return;
       }
       controller = new AbortController();
+      timeoutTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        timedOut = true;
+        controller?.abort();
+        setCardsRewriteLoadingKey((current) =>
+          current === activeCardsRewriteCacheKey ? null : current,
+        );
+        setCardsRewriteFailedKey(activeCardsRewriteCacheKey);
+      }, REWRITE_FETCH_TIMEOUT_MS);
       setCardsRewriteLoadingKey(activeCardsRewriteCacheKey);
       void requestPromptAutocompleteRewrite(
         environmentId,
@@ -392,19 +413,43 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         controller.signal,
       ).then(
         (data) => {
-          if (cancelled || controller?.signal.aborted) return;
-          usePromptAutocompleteStore
-            .getState()
-            .cacheRewriteSuggestions(activeCardsRewriteCacheKey, data.suggestions);
+          if (timeoutTimer !== null) {
+            window.clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
+          if (cancelled || timedOut || controller?.signal.aborted) return;
+          if (data.cacheable !== false) {
+            usePromptAutocompleteStore
+              .getState()
+              .cacheRewriteSuggestions(activeCardsRewriteCacheKey, data.suggestions);
+            setCardsRewriteFailedKey((current) =>
+              current === activeCardsRewriteCacheKey ? null : current,
+            );
+            setTransientRewriteResult((current) =>
+              current?.key === activeCardsRewriteCacheKey ? null : current,
+            );
+          } else {
+            setCardsRewriteFailedKey(activeCardsRewriteCacheKey);
+            setTransientRewriteResult(
+              data.suggestions.length > 0
+                ? { key: activeCardsRewriteCacheKey, suggestions: data.suggestions }
+                : null,
+            );
+          }
           setCardsRewriteLoadingKey((current) =>
             current === activeCardsRewriteCacheKey ? null : current,
           );
         },
         () => {
-          if (cancelled || controller?.signal.aborted) return;
+          if (timeoutTimer !== null) {
+            window.clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
+          if (cancelled || timedOut || controller?.signal.aborted) return;
           setCardsRewriteLoadingKey((current) =>
             current === activeCardsRewriteCacheKey ? null : current,
           );
+          setCardsRewriteFailedKey(activeCardsRewriteCacheKey);
         },
       );
     }, TAB_ASYNC_DEBOUNCE_MS);
@@ -412,6 +457,9 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      if (timeoutTimer !== null) {
+        window.clearTimeout(timeoutTimer);
+      }
       controller?.abort();
       setCardsRewriteLoadingKey((current) =>
         current === activeCardsRewriteCacheKey ? null : current,
@@ -421,6 +469,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     activeCardsCachedSuggestions,
     activeCardsRewriteCacheKey,
     activeCardsRewriteIdsKey,
+    cardsRewriteFailedKey,
     currentProjectCwd,
     environmentId,
     isNoProject,
@@ -429,14 +478,20 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
 
   const activeRecallKey = activeTab === "recall" ? recallCacheKey : "";
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- strictly lazy 150ms debounced mode=recall fetch only while popup is open on the recall tab, with AbortController cancellation
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- strictly lazy 150ms debounced mode=recall fetch only while popup is open on the recall tab, with AbortController cancellation and 9s timeout guard
   useEffect(() => {
-    if (!activeRecallKey || cachedRecallSuggestions !== undefined) {
+    if (
+      !activeRecallKey ||
+      cachedRecallSuggestions !== undefined ||
+      recallFailedKey === activeRecallKey
+    ) {
       return;
     }
 
     let cancelled = false;
+    let timedOut = false;
     let controller: AbortController | null = null;
+    let timeoutTimer: number | null = null;
 
     const timer = window.setTimeout(() => {
       if (cancelled) return;
@@ -445,6 +500,13 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         return;
       }
       controller = new AbortController();
+      timeoutTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        timedOut = true;
+        controller?.abort();
+        setRecallLoadingKey((current) => (current === activeRecallKey ? null : current));
+        setRecallFailedKey(activeRecallKey);
+      }, REWRITE_FETCH_TIMEOUT_MS);
       setRecallLoadingKey(activeRecallKey);
       void requestPromptAutocompleteRewrite(
         environmentId,
@@ -457,15 +519,35 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         controller.signal,
       ).then(
         (data) => {
-          if (cancelled || controller?.signal.aborted) return;
-          usePromptAutocompleteStore
-            .getState()
-            .cacheRewriteSuggestions(activeRecallKey, data.suggestions);
+          if (timeoutTimer !== null) {
+            window.clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
+          if (cancelled || timedOut || controller?.signal.aborted) return;
+          if (data.cacheable !== false) {
+            usePromptAutocompleteStore
+              .getState()
+              .cacheRewriteSuggestions(activeRecallKey, data.suggestions);
+            setRecallFailedKey((current) => (current === activeRecallKey ? null : current));
+            setTransientRewriteResult((current) =>
+              current?.key === activeRecallKey ? null : current,
+            );
+          } else {
+            setRecallFailedKey(activeRecallKey);
+            setTransientRewriteResult(
+              data.suggestions.length > 0
+                ? { key: activeRecallKey, suggestions: data.suggestions }
+                : null,
+            );
+          }
           setRecallLoadingKey((current) => (current === activeRecallKey ? null : current));
-          setRecallFailedKey((current) => (current === activeRecallKey ? null : current));
         },
         () => {
-          if (cancelled || controller?.signal.aborted) return;
+          if (timeoutTimer !== null) {
+            window.clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
+          if (cancelled || timedOut || controller?.signal.aborted) return;
           setRecallLoadingKey((current) => (current === activeRecallKey ? null : current));
           setRecallFailedKey(activeRecallKey);
         },
@@ -475,6 +557,9 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      if (timeoutTimer !== null) {
+        window.clearTimeout(timeoutTimer);
+      }
       controller?.abort();
       setRecallLoadingKey((current) => (current === activeRecallKey ? null : current));
     };
@@ -484,15 +569,27 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     currentProjectCwd,
     environmentId,
     isNoProject,
+    recallFailedKey,
     trimmedPrompt,
   ]);
 
+  const effectiveSkillRewriteSuggestions =
+    cachedSkillRewriteSuggestions ??
+    (transientRewriteResult?.key === skillRewriteCacheKey
+      ? transientRewriteResult.suggestions
+      : undefined);
+  const effectiveRecallSuggestions =
+    cachedRecallSuggestions ??
+    (transientRewriteResult?.key === recallCacheKey
+      ? transientRewriteResult.suggestions
+      : undefined);
+
   const skillRewriteCandidates =
-    cachedSkillRewriteSuggestions && cachedSkillRewriteSuggestions.length > 0
+    effectiveSkillRewriteSuggestions && effectiveSkillRewriteSuggestions.length > 0
       ? buildRewriteCandidates({
           prompt,
           cursor: expandedCursor,
-          suggestions: cachedSkillRewriteSuggestions,
+          suggestions: effectiveSkillRewriteSuggestions,
           matchedCards: matchedSkillCards,
         })
       : EMPTY_CANDIDATES;
@@ -508,7 +605,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         })
       : EMPTY_CANDIDATES;
 
-  const recallSuggestions = cachedRecallSuggestions ?? EMPTY_REWRITE_SUGGESTIONS;
+  const recallSuggestions = effectiveRecallSuggestions ?? EMPTY_REWRITE_SUGGESTIONS;
   const recallCandidates =
     eligible && recallSuggestions.length > 0
       ? buildRecallCandidates({
@@ -632,6 +729,8 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     setSelectionState({ inputKey: "", candidateId: null });
     setSessionNowMs(Date.now());
     setRecallFailedKey(null);
+    setCardsRewriteFailedKey(null);
+    setTransientRewriteResult(null);
     setIsEditorFocused(true);
     focusedRef.current = true;
     setSessionOpen(true);
@@ -652,6 +751,9 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     };
     setSessionOpen(false);
     setSelectionState({ inputKey: "", candidateId: null });
+    setRecallFailedKey(null);
+    setCardsRewriteFailedKey(null);
+    setTransientRewriteResult(null);
   });
 
   const triggerManual = useStableCallback((): boolean => {
@@ -713,6 +815,8 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         if (textChanged) {
           setSessionNowMs(Date.now());
           setRecallFailedKey(null);
+          setCardsRewriteFailedKey(null);
+          setTransientRewriteResult(null);
         }
         return;
       }
@@ -789,6 +893,8 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     setSelectionState({ inputKey: "", candidateId: null });
     setSessionNowMs(Date.now());
     setRecallFailedKey(null);
+    setCardsRewriteFailedKey(null);
+    setTransientRewriteResult(null);
   });
 
   const switchTab = useStableCallback((direction: "next" | "prev") => {
@@ -804,6 +910,8 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     setSelectionState({ inputKey: "", candidateId: null });
     setSessionNowMs(Date.now());
     setRecallFailedKey(null);
+    setCardsRewriteFailedKey(null);
+    setTransientRewriteResult(null);
   });
 
   const acceptCandidate = useStableCallback((candidate: PromptAutocompleteCandidate): boolean => {
@@ -847,6 +955,9 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       };
       setSessionOpen(false);
       setSelectionState({ inputKey: "", candidateId: null });
+      setRecallFailedKey(null);
+      setCardsRewriteFailedKey(null);
+      setTransientRewriteResult(null);
     }
     return applied;
   });
