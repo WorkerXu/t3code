@@ -280,9 +280,6 @@ import { MacFilePickerDialog } from "../../custom/mac-picker/MacFilePickerDialog
 import { PromptAutocompletePopup } from "../../custom/prompt-autocomplete/PromptAutocompletePopup";
 import { PromptAutocompleteTriggerButton } from "../../custom/prompt-autocomplete/PromptAutocompleteTriggerButton";
 import { usePromptAutocomplete } from "../../custom/prompt-autocomplete/usePromptAutocomplete";
-import { SkillDistillDialog } from "../../custom/skill-distill/SkillDistillDialog";
-import { SkillDistillTriggerButton } from "../../custom/skill-distill/SkillDistillTriggerButton";
-import { resolveSkillDistillTriggerState } from "../../custom/skill-distill/skillDistillPrompt";
 import { SkillSearchDialog } from "../../custom/skill-search/SkillSearchDialog";
 import { WorkbenchMentionChips } from "../../custom/workbench-mentions/WorkbenchMentionChips";
 import { WorkbenchMentionPicker } from "../../custom/workbench-mentions/WorkbenchMentionPicker";
@@ -1194,21 +1191,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     "dingtalk" | "jarvis" | null
   >(null);
   const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);
-  const [skillDistillOpen, setSkillDistillOpen] = useState(false);
   const isLocalWorkbenchEnv = useWorkbenchLocalEnvironment(environmentId);
-  const skillDistillTrigger = resolveSkillDistillTriggerState({
-    isLocalWorkbenchEnv,
-    isLiteralPendingAnswer,
-    environmentUnavailable: environmentUnavailable !== null,
-    routeKind,
-    canOperateThread,
-    hasActiveThread: activeThread !== undefined && activeThreadId !== null,
-    isSideChat: activeThread?.lineage.sideChat === true,
-    isSubagent: activeThread?.lineage.relationshipToParent === "subagent",
-    sideChatAvailable: props.sideChatAvailable === true,
-    sideChatDisabledReason: props.sideChatDisabledReason ?? null,
-    runs: activeThreadRuns,
-  });
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
   const promptAutocompleteListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-prompt-autocomplete`;
@@ -2817,6 +2800,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activePendingIsResponding ||
     speechInput.freezesEditor;
   const promptAutocomplete = usePromptAutocomplete({
+    draftKey: composerDraftTargetKey,
     environmentId,
     currentProjectId: activeProjectId,
     currentProjectCwd: gitCwd ?? null,
@@ -4132,22 +4116,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             <ComposerMemoryBar
               draftKey={composerDraftTargetKey}
               environmentId={environmentId}
-              prompt={prompt}
-              projectCwd={gitCwd ?? null}
               enabled={
                 isLocalWorkbenchEnv && !isLiteralPendingAnswer && environmentUnavailable === null
               }
-              onApplyOptimizedPrompt={(nextPrompt) => {
-                const snapshot = readComposerSnapshot();
-                const applied = applyPromptReplacement(0, snapshot.value.length, nextPrompt, {
-                  expectedText: snapshot.value,
-                  focusEditorAfterReplace: true,
-                });
-                if (!applied) {
-                  setPrompt(nextPrompt);
-                }
-              }}
-              onOpenPicker={() => setMemoryPickerOpen(true)}
             />
             {showCollapsedMobilePromptRow ? (
               <div className="flex items-center justify-between gap-2 px-3 py-2">
@@ -4297,8 +4268,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     activeTab={promptAutocomplete.activeTab}
                     candidates={promptAutocomplete.candidates}
                     activeIndex={promptAutocomplete.activeIndex}
-                    isRewriting={promptAutocomplete.isRewriting}
-                    isTabLoading={promptAutocomplete.isTabLoading}
                     onSelectTab={promptAutocomplete.selectTab}
                     onHighlight={promptAutocomplete.highlightIndex}
                     onAccept={promptAutocomplete.acceptCandidate}
@@ -4512,9 +4481,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     {composerAttachButton}
                     <ComposerMemoryTriggerButton
                       draftKey={composerDraftTargetKey}
-                      environmentId={environmentId}
-                      prompt={prompt}
-                      projectCwd={gitCwd ?? null}
                       enabled={
                         isLocalWorkbenchEnv &&
                         !isLiteralPendingAnswer &&
@@ -4532,16 +4498,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       disabled={
                         composerEditorDisabled ||
                         composerMenuOpen ||
-                        prompt.trim().length === 0 ||
-                        prompt.trimStart().startsWith("/")
+                        prompt.trimStart().startsWith("/") ||
+                        (prompt.trim().length === 0 && !promptAutocomplete.pagesEnabled)
                       }
                       active={promptAutocomplete.popupOpen}
                       onTrigger={promptAutocomplete.triggerManual}
-                    />
-                    <SkillDistillTriggerButton
-                      visible={skillDistillTrigger.visible}
-                      disabledReason={skillDistillTrigger.disabledReason}
-                      onOpen={() => setSkillDistillOpen(true)}
                     />
                   </div>
                 ) : null}
@@ -4714,7 +4675,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           draftKey={composerDraftTargetKey}
           environmentId={environmentId}
           projectCwd={gitCwd ?? null}
-          composerPrompt={prompt}
           onClose={() => setMemoryPickerOpen(false)}
         />
       ) : null}
@@ -4732,18 +4692,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           onCancel={() => {
             setWebFolderPickerDraftKey(null);
           }}
-        />
-      ) : null}
-      {skillDistillOpen && activeThread && activeThreadId ? (
-        <SkillDistillDialog
-          key={`${environmentId}:${activeThreadId}`}
-          sourceThreadRef={routeThreadRef}
-          sourceThreadTitle={activeThread.title}
-          sourceThreadRuns={activeThreadRuns}
-          runtimeMode={runtimeMode}
-          providerInstanceEntries={providerInstanceEntries}
-          modelOptionsByInstance={modelOptionsByInstance}
-          onClose={() => setSkillDistillOpen(false)}
         />
       ) : null}
     </form>

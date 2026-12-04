@@ -5,13 +5,9 @@ import { usePromptAutocompleteStore } from "./promptAutocompleteStore";
 
 export function PromptAutocompleteSettingsRow() {
   const enabled = usePromptAutocompleteStore((state) => state.enabled);
-  const knowledgeEnabled = usePromptAutocompleteStore((state) => state.knowledgeEnabled);
-  const recallEnabled = usePromptAutocompleteStore((state) => state.recallEnabled);
-  const rewriteEnabled = usePromptAutocompleteStore((state) => state.rewriteEnabled);
+  const pagesEnabled = usePromptAutocompleteStore((state) => state.pagesEnabled);
   const setEnabled = usePromptAutocompleteStore((state) => state.setEnabled);
-  const setKnowledgeEnabled = usePromptAutocompleteStore((state) => state.setKnowledgeEnabled);
-  const setRecallEnabled = usePromptAutocompleteStore((state) => state.setRecallEnabled);
-  const setRewriteEnabled = usePromptAutocompleteStore((state) => state.setRewriteEnabled);
+  const setPagesEnabled = usePromptAutocompleteStore((state) => state.setPagesEnabled);
 
   return (
     <SettingsRow
@@ -30,27 +26,11 @@ export function PromptAutocompleteSettingsRow() {
       {enabled ? (
         <div className="mt-2.5 ml-3 flex flex-col gap-2.5 border-l border-border/60 pl-3.5 pb-1.5">
           <div className="flex items-center justify-between gap-4">
-            <span className="text-xs font-medium text-foreground/90">技能</span>
+            <span className="text-xs font-medium text-foreground/90">知识页</span>
             <Switch
-              checked={knowledgeEnabled}
-              onCheckedChange={(checked) => setKnowledgeEnabled(Boolean(checked))}
-              aria-label="技能"
-            />
-          </div>
-          <div className="flex items-center justify-between gap-4">
-            <span className="text-xs font-medium text-foreground/90">记忆召回</span>
-            <Switch
-              checked={recallEnabled}
-              onCheckedChange={(checked) => setRecallEnabled(Boolean(checked))}
-              aria-label="记忆召回"
-            />
-          </div>
-          <div className="flex items-center justify-between gap-4">
-            <span className="text-xs font-medium text-foreground/90">智能改写</span>
-            <Switch
-              checked={rewriteEnabled}
-              onCheckedChange={(checked) => setRewriteEnabled(Boolean(checked))}
-              aria-label="智能改写"
+              checked={pagesEnabled}
+              onCheckedChange={(checked) => setPagesEnabled(Boolean(checked))}
+              aria-label="知识页"
             />
           </div>
         </div>

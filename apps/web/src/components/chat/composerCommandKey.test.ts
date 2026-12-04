@@ -313,10 +313,15 @@ describe("historical prompt autocomplete key priority", () => {
     expect(emptyTab.dismiss).toHaveBeenCalledTimes(1);
   });
 
-  it("blocks Ctrl+Space when input is empty, starts with /, inside code block, composing, or menu is open", () => {
+  it("delegates Ctrl+Space on empty input to triggerManual and blocks when input starts with /, inside code block, composing, or menu is open", () => {
     const empty = setupWithAutocomplete({ prompt: "   ", autocompleteActive: false });
-    expect(empty.onKey(" ", keyEvent(" ", false, { ctrlKey: true }))).toBe(false);
-    expect(empty.triggerManual).not.toHaveBeenCalled();
+    expect(empty.onKey(" ", keyEvent(" ", false, { ctrlKey: true }))).toBe(true);
+    expect(empty.triggerManual).toHaveBeenCalledTimes(1);
+
+    const emptyDeclined = setupWithAutocomplete({ prompt: "   ", autocompleteActive: false });
+    emptyDeclined.triggerManual.mockReturnValue(false);
+    expect(emptyDeclined.onKey(" ", keyEvent(" ", false, { ctrlKey: true }))).toBe(false);
+    expect(emptyDeclined.triggerManual).toHaveBeenCalledTimes(1);
 
     const slash = setupWithAutocomplete({ prompt: "/model", autocompleteActive: false });
     expect(slash.onKey(" ", keyEvent(" ", false, { ctrlKey: true }))).toBe(false);

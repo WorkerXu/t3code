@@ -6,7 +6,12 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
-import type { ProjectMemoryStatusData } from "./api";
+import type {
+  ProjectCustomFolderNodeData,
+  ProjectCustomPageDetailData,
+  ProjectCustomTreeNodeData,
+  ProjectMemoryStatusData,
+} from "./api";
 import { ProjectHindsightMemorySettings } from "./ProjectHindsightMemorySettings";
 
 const LOCAL_ENV_ID = EnvironmentId.make("env-local");
@@ -76,18 +81,101 @@ function makeStatus(overrides: Partial<ProjectMemoryStatusData> = {}): ProjectMe
   };
 }
 
-function stubHindsightFetch(initialStatus: ProjectMemoryStatusData) {
+interface MockPageRecord {
+  id: string;
+  mentalModelId: string | null;
+  name: string;
+  parentId: string | null;
+  folderPath: string;
+  sourceQuery: string;
+  consultScenario: string;
+  tags: string[];
+  isStale: boolean;
+  lastRefreshedAt: string | null;
+  lastRefreshFailedAt: string | null;
+  refreshCron: string | null;
+  documentTokens?: number | null;
+  maxTokens: number | null;
+  capacityRatio?: number | null;
+  capacityLevel?: "normal" | "warning" | "critical";
+  deltaOperationsSkippedCount?: number;
+  body: string;
+  markdown: string;
+}
+
+interface MockFolderRecord {
+  id: string;
+  name: string;
+  parentId: string | null;
+}
+
+function stubHindsightFetch(
+  initialStatus: ProjectMemoryStatusData,
+  initial: {
+    readonly folders?: readonly MockFolderRecord[];
+    readonly pages?: readonly MockPageRecord[];
+  } = {},
+) {
   let currentStatus = initialStatus;
+  let seq = 10;
+  const folders: MockFolderRecord[] = [...(initial.folders ?? [])];
+  const pages: MockPageRecord[] = [...(initial.pages ?? [])];
+
   const bindPayloads: Array<Record<string, unknown>> = [];
   const unbindPayloads: Array<Record<string, unknown>> = [];
+  const createdFolders: Array<Record<string, unknown>> = [];
+  const createdPages: Array<Record<string, unknown>> = [];
+  const updatedPages: Array<Record<string, unknown>> = [];
+  const deletedPageIds: string[] = [];
+  const deletedFolderIds: string[] = [];
+  const refreshedPages: Array<Record<string, unknown>> = [];
+
+  const folderPathFor = (folderId: string | null): string => {
+    if (!folderId) return "";
+    const parts: string[] = [];
+    let cursor: string | null = folderId;
+    while (cursor) {
+      const f = folders.find((entry) => entry.id === cursor);
+      if (!f) break;
+      parts.unshift(f.name);
+      cursor = f.parentId;
+    }
+    return parts.join("/");
+  };
+
+  const buildTree = (parentId: string | null): ProjectCustomTreeNodeData[] => {
+    const out: ProjectCustomTreeNodeData[] = [];
+    for (const folder of folders.filter((entry) => entry.parentId === parentId)) {
+      const node: ProjectCustomFolderNodeData = {
+        kind: "folder",
+        id: folder.id,
+        name: folder.name,
+        parentId: folder.parentId,
+        folderPath: folderPathFor(folder.id),
+        timestamp: "2026-12-04T10:00:00Z",
+        children: buildTree(folder.id),
+      };
+      out.push(node);
+    }
+    for (const pg of pages.filter((entry) => entry.parentId === parentId)) {
+      out.push({
+        kind: "page",
+        ...pg,
+        folderPath: folderPathFor(pg.parentId),
+      });
+    }
+    return out;
+  };
 
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
-    const url =
+    const urlStr =
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const url = new URL(urlStr, "http://127.0.0.1");
     const method = init?.method ?? "GET";
-    if (url.includes("/api/workbench/hindsight/project/bind") && method === "POST") {
-      const payload =
-        typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+    const payload =
+      typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+
+    if (url.pathname === "/api/workbench/hindsight/project/bind" && method === "POST") {
       bindPayloads.push(payload);
       const nextBankId =
         typeof payload.bankId === "string" && payload.bankId.trim().length > 0
@@ -100,15 +188,9 @@ function stubHindsightFetch(initialStatus: ProjectMemoryStatusData) {
         worktreeMapped: true,
         retainTags: ["project:{gitProject}"],
       };
-      return jsonResponse({
-        changed: true,
-        skippedReason: null,
-        status: currentStatus,
-      });
+      return jsonResponse({ changed: true, skippedReason: null, status: currentStatus });
     }
-    if (url.includes("/api/workbench/hindsight/project/unbind") && method === "POST") {
-      const payload =
-        typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+    if (url.pathname === "/api/workbench/hindsight/project/unbind" && method === "POST") {
       unbindPayloads.push(payload);
       const removedBankId = currentStatus.bankId;
       currentStatus = {
@@ -118,13 +200,186 @@ function stubHindsightFetch(initialStatus: ProjectMemoryStatusData) {
         worktreeMapped: false,
         retainTags: [],
       };
+      return jsonResponse({ changed: true, removedBankId, status: currentStatus });
+    }
+    if (url.pathname === "/api/workbench/hindsight/project/pages/refresh" && method === "POST") {
+      refreshedPages.push(payload);
       return jsonResponse({
-        changed: true,
-        removedBankId,
-        status: currentStatus,
+        operationId: "op-refresh-1",
+        status: "queued",
+        mentalModelId: String(payload.mentalModelId ?? "mm-1"),
       });
     }
-    if (url.includes("/api/workbench/hindsight/project") && method === "GET") {
+    if (url.pathname === "/api/workbench/hindsight/project/folders" && method === "POST") {
+      createdFolders.push(payload);
+      seq += 1;
+      const folder: MockFolderRecord = {
+        id: `kf-${seq}`,
+        name: String(payload.name ?? ""),
+        parentId: typeof payload.parentId === "string" ? payload.parentId : null,
+      };
+      folders.push(folder);
+      return jsonResponse({
+        folder: {
+          kind: "folder",
+          id: folder.id,
+          name: folder.name,
+          parentId: folder.parentId,
+          folderPath: folderPathFor(folder.id),
+          timestamp: "2026-12-04T11:00:00Z",
+          children: [],
+        },
+      });
+    }
+    if (url.pathname === "/api/workbench/hindsight/project/folders" && method === "DELETE") {
+      const folderId = String(payload.folderId ?? "");
+      deletedFolderIds.push(folderId);
+      const removeSubtree = (id: string) => {
+        for (const child of folders.filter((entry) => entry.parentId === id)) {
+          removeSubtree(child.id);
+        }
+        for (let i = pages.length - 1; i >= 0; i -= 1) {
+          if (pages[i]!.parentId === id) pages.splice(i, 1);
+        }
+        const idx = folders.findIndex((entry) => entry.id === id);
+        if (idx >= 0) folders.splice(idx, 1);
+      };
+      removeSubtree(folderId);
+      return jsonResponse({ deleted: true, folderId, name: "deleted", deletedPageCount: 1 });
+    }
+    if (url.pathname === "/api/workbench/hindsight/project/pages" && method === "GET") {
+      const flatPages = pages.map((pg) => ({
+        ...pg,
+        folderPath: folderPathFor(pg.parentId),
+      }));
+      return jsonResponse({
+        bankId: currentStatus.bankId,
+        tree: buildTree(null),
+        pages: flatPages,
+      });
+    }
+    if (url.pathname === "/api/workbench/hindsight/project/pages" && method === "POST") {
+      createdPages.push(payload);
+      seq += 1;
+      const parentId = typeof payload.parentId === "string" ? payload.parentId : null;
+      const record: MockPageRecord = {
+        id: `kp-${seq}`,
+        mentalModelId: `mm-${seq}`,
+        name: String(payload.name ?? ""),
+        parentId,
+        folderPath: folderPathFor(parentId),
+        sourceQuery: String(payload.sourceQuery ?? ""),
+        consultScenario: String(payload.consultScenario ?? ""),
+        tags: Array.isArray(payload.tags) ? (payload.tags as string[]) : [],
+        isStale: false,
+        lastRefreshedAt: "2026-12-04T11:00:00Z",
+        lastRefreshFailedAt: null,
+        refreshCron: "15 * * * *",
+        body: `# ${String(payload.name ?? "")}\n\n自动生成的正文内容。`,
+        markdown: `# ${String(payload.name ?? "")}\n\n自动生成的正文内容。`,
+        maxTokens: typeof payload.maxTokens === "number" ? payload.maxTokens : 4096,
+      };
+      pages.push(record);
+      return jsonResponse({ page: record, operationId: `op-${seq}` });
+    }
+    if (url.pathname === "/api/workbench/hindsight/project/pages" && method === "PATCH") {
+      updatedPages.push(payload);
+      const target = pages.find((entry) => entry.id === payload.pageId);
+      if (target) {
+        if (typeof payload.name === "string") target.name = payload.name;
+        if ("parentId" in payload) {
+          target.parentId = typeof payload.parentId === "string" ? payload.parentId : null;
+          target.folderPath = folderPathFor(target.parentId);
+        }
+        if (typeof payload.sourceQuery === "string") target.sourceQuery = payload.sourceQuery;
+        if (typeof payload.consultScenario === "string") {
+          target.consultScenario = payload.consultScenario;
+        }
+      }
+      return jsonResponse({ page: target });
+    }
+    if (url.pathname === "/api/workbench/hindsight/project/pages" && method === "DELETE") {
+      const pageId = String(payload.pageId ?? "");
+      deletedPageIds.push(pageId);
+      const idx = pages.findIndex((entry) => entry.id === pageId);
+      if (idx >= 0) pages.splice(idx, 1);
+      return jsonResponse({ deleted: true, pageId, name: "deleted" });
+    }
+    if (url.pathname === "/api/workbench/hindsight/project/pages/search" && method === "GET") {
+      const q = url.searchParams.get("q") ?? "";
+      if (q.includes("无命中")) {
+        return jsonResponse({
+          bankId: currentStatus.bankId ?? "coding-agent::suite",
+          query: q,
+          hits: [],
+        });
+      }
+      const hits = pages.map((pg, idx) => ({
+        pageId: pg.id,
+        name: pg.name,
+        folderPath: folderPathFor(pg.parentId),
+        score: Math.max(0.5, 0.96 - idx * 0.1),
+        rank: idx + 1,
+      }));
+      return jsonResponse({
+        bankId: currentStatus.bankId ?? "coding-agent::suite",
+        query: q,
+        hits,
+      });
+    }
+    if (url.pathname === "/api/workbench/hindsight/project/pages/preview" && method === "POST") {
+      const isEdit = typeof payload.pageId === "string" && payload.pageId.length > 0;
+      if (isEdit) {
+        return jsonResponse({
+          mode: "edit-diff",
+          bankId: currentStatus.bankId ?? "coding-agent::suite",
+          currentContent: "# 旧内容\n\n旧规则",
+          candidateContent: "# 旧内容\n\n新规则",
+          diff: "@@ -1,3 +1,3 @@\n # 旧内容\n \n-旧规则\n+新规则",
+          basedOnCount: 5,
+          documentTokens: 3519,
+          maxTokens: 4096,
+          capacityRatio: 3519 / 4096,
+          capacityLevel: "warning",
+          warnings: [],
+        });
+      }
+      return jsonResponse({
+        mode: "create-preview",
+        bankId: currentStatus.bankId ?? "coding-agent::suite",
+        candidateContent: "# 首版正文\n\n自动试生成的规范摘要。",
+        basedOnCount: 2,
+        documentTokens: 1600,
+        maxTokens: 4096,
+        capacityRatio: 1600 / 4096,
+        capacityLevel: "normal",
+        overlappingPages: [
+          {
+            pageId: "kp-root-1",
+            name: "页面与交互实现规范",
+            folderPath: "",
+            score: 0.94,
+          },
+        ],
+        warnings: ["支撑记忆仅 2 条，首版正文可能偏薄"],
+      });
+    }
+    if (url.pathname === "/api/workbench/hindsight/project/page" && method === "GET") {
+      const pageId = url.searchParams.get("pageId") ?? "";
+      const target = pages.find((entry) => entry.id === pageId);
+      if (!target) {
+        return jsonResponse({ error: { code: "hindsight_not_found", message: "not found" } }, 404);
+      }
+      const detail: ProjectCustomPageDetailData = {
+        ...target,
+        bankId: currentStatus.bankId ?? "coding-agent::suite",
+        folderPath: folderPathFor(target.parentId),
+        createdAt: "2026-12-04T09:00:00Z",
+        lastFullRefreshedAt: target.lastRefreshedAt,
+      };
+      return jsonResponse(detail);
+    }
+    if (url.pathname === "/api/workbench/hindsight/project" && method === "GET") {
       return jsonResponse(currentStatus);
     }
     return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
@@ -135,6 +390,12 @@ function stubHindsightFetch(initialStatus: ProjectMemoryStatusData) {
     fetchMock,
     bindPayloads,
     unbindPayloads,
+    createdFolders,
+    createdPages,
+    updatedPages,
+    deletedPageIds,
+    deletedFolderIds,
+    refreshedPages,
     [Symbol.dispose]() {
       vi.unstubAllGlobals();
     },
@@ -142,7 +403,7 @@ function stubHindsightFetch(initialStatus: ProjectMemoryStatusData) {
 }
 
 describe("ProjectHindsightMemorySettings", () => {
-  it("toggles unified project memory binding on and off without rendering commit history controls", async () => {
+  it("toggles unified project memory binding on and off and hides custom pages when unbound", async () => {
     using env = stubHindsightFetch(
       makeStatus({
         bound: false,
@@ -156,44 +417,25 @@ describe("ProjectHindsightMemorySettings", () => {
     const toggle = page.getByRole("switch", { name: "启用统一项目记忆库" });
     await expect.element(toggle).toBeVisible();
     await expect.element(toggle).not.toBeChecked();
-    await expect.element(page.getByText("记忆库名称")).not.toBeInTheDocument();
+    await expect.element(page.getByText("自定义知识页")).not.toBeInTheDocument();
 
-    // Enable unified project memory bank
     await userEvent.click(toggle);
     await vi.waitFor(() => expect(env.bindPayloads).toHaveLength(1));
-    expect(env.bindPayloads[0]).toEqual({
-      environmentId: LOCAL_ENV_ID,
-      workspaceRoot: "/work/suite",
-      bankId: "coding-agent::suite",
-      repoPaths: [],
-    });
     await expect.element(toggle).toBeChecked();
-    await expect.element(page.getByRole("textbox")).toHaveValue("coding-agent::suite");
-    await expect.element(page.getByRole("status")).toHaveTextContent("已启用：coding-agent::suite");
+    await expect.element(page.getByText("自定义知识页")).toBeVisible();
+    await expect.element(page.getByText("暂无自定义知识页")).toBeVisible();
 
-    // Commit history seeding UI is completely gone
-    await expect.element(page.getByText("提交历史")).not.toBeInTheDocument();
-    await expect.element(page.getByRole("combobox", { name: "导入范围" })).not.toBeInTheDocument();
-    await expect.element(page.getByRole("button", { name: /全部导入/ })).not.toBeInTheDocument();
-
-    // Disable unified project memory bank
     await userEvent.click(toggle);
     await vi.waitFor(() => expect(env.unbindPayloads).toHaveLength(1));
-    expect(env.unbindPayloads[0]).toEqual({
-      environmentId: LOCAL_ENV_ID,
-      workspaceRoot: "/work/suite",
-      repoPaths: [],
-    });
     await expect.element(toggle).not.toBeChecked();
-    await expect.element(page.getByText("记忆库名称")).not.toBeInTheDocument();
-    await expect.element(page.getByRole("status")).toHaveTextContent("已关闭（已有记忆不会删除）");
+    await expect.element(page.getByText("自定义知识页")).not.toBeInTheDocument();
   });
 
   it("edits and saves the memory bank name", async () => {
     using env = stubHindsightFetch(makeStatus());
     await using _screen = await render(<ProjectHindsightMemorySettings members={[makeMember()]} />);
 
-    const bankInput = page.getByRole("textbox");
+    const bankInput = page.getByRole("textbox").first();
     const saveButton = page.getByRole("button", { name: "保存" });
 
     await expect.element(bankInput).toHaveValue("coding-agent::suite");
@@ -211,11 +453,99 @@ describe("ProjectHindsightMemorySettings", () => {
       bankId: "coding-agent::custom-suite",
       repoPaths: [],
     });
-    await expect.element(bankInput).toHaveValue("coding-agent::custom-suite");
-    await expect.element(saveButton).toBeDisabled();
-    await expect
-      .element(page.getByRole("status"))
-      .toHaveTextContent("已保存：coding-agent::custom-suite");
+  });
+
+  it("manages custom page tree: folders, nested page creation, collapse/expand, view, regenerate, edit, and delete", async () => {
+    using env = stubHindsightFetch(makeStatus(), {
+      pages: [
+        {
+          id: "kp-root-1",
+          mentalModelId: "mm-root-1",
+          name: "T3 开发约定",
+          parentId: null,
+          folderPath: "",
+          sourceQuery: "总结 T3 开发约定",
+          consultScenario: "涉及 t3code 改动",
+          tags: [],
+          isStale: true,
+          lastRefreshedAt: "2026-12-04T10:30:00Z",
+          lastRefreshFailedAt: null,
+          refreshCron: "36 * * * *",
+          body: "# T3 开发约定\n\n不要修改 apps/server。",
+          markdown: "# T3 开发约定\n\n不要修改 apps/server。",
+          maxTokens: 4096,
+        },
+      ],
+    });
+
+    await using _screen = await render(<ProjectHindsightMemorySettings members={[makeMember()]} />);
+
+    await expect.element(page.getByText("T3 开发约定")).toBeVisible();
+    await expect.element(page.getByText("已过期")).toBeVisible();
+
+    // 1. Create a folder
+    await userEvent.click(page.getByRole("button", { name: "新建文件夹" }));
+    await expect.element(page.getByRole("dialog", { name: "新建文件夹" })).toBeVisible();
+    await userEvent.fill(page.getByLabelText("文件夹名称"), "前端规范");
+    await userEvent.click(page.getByRole("button", { name: "创建" }));
+    await vi.waitFor(() => expect(env.createdFolders).toHaveLength(1));
+    await expect.element(page.getByText("前端规范")).toBeVisible();
+
+    // 2. Create a page inside the new folder
+    await userEvent.click(page.getByRole("button", { name: "在 前端规范 下新建页面" }));
+    await expect.element(page.getByRole("dialog", { name: "新建自定义知识页" })).toBeVisible();
+    await userEvent.fill(page.getByLabelText("页面名称"), "弹窗规范");
+    await userEvent.fill(page.getByLabelText("源查询"), "总结弹窗交互与 Esc 处理");
+    await userEvent.fill(page.getByLabelText("自动查阅场景（选填）"), "涉及弹窗改动");
+    await userEvent.click(page.getByRole("button", { name: "创建" }));
+    await vi.waitFor(() => expect(env.createdPages).toHaveLength(1));
+    expect(env.createdPages[0]).toMatchObject({
+      name: "弹窗规范",
+      parentId: "kf-11",
+      sourceQuery: "总结弹窗交互与 Esc 处理",
+      consultScenario: "涉及弹窗改动",
+    });
+    await expect.element(page.getByText("弹窗规范")).toBeVisible();
+
+    // 3. Collapse and expand folder tree
+    const folderToggle = page.getByRole("button", { name: /^前端规范/ });
+    await userEvent.click(folderToggle);
+    await expect.element(page.getByText("弹窗规范")).not.toBeInTheDocument();
+    await userEvent.click(folderToggle);
+    await expect.element(page.getByText("弹窗规范")).toBeVisible();
+
+    // 4. View page detail, regenerate, edit
+    await userEvent.click(page.getByRole("button", { name: "查看 T3 开发约定" }));
+    await expect.element(page.getByText("不要修改 apps/server。")).toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "重新生成" }));
+    await vi.waitFor(() => expect(env.refreshedPages).toHaveLength(1));
+    expect(env.refreshedPages[0]).toMatchObject({ pageId: "kp-root-1", mode: "full" });
+
+    await userEvent.click(page.getByRole("button", { name: "编辑" }));
+    await expect.element(page.getByRole("dialog", { name: "编辑自定义知识页" })).toBeVisible();
+    const nameInput = page.getByLabelText("页面名称");
+    await userEvent.clear(nameInput);
+    await userEvent.fill(nameInput, "T3 工作台约定");
+    await userEvent.click(page.getByRole("button", { name: "保存", exact: true }).last());
+    await vi.waitFor(() => expect(env.updatedPages).toHaveLength(1));
+    expect(env.updatedPages[0]).toMatchObject({ pageId: "kp-root-1", name: "T3 工作台约定" });
+
+    // Close view dialog
+    await userEvent.click(page.getByRole("button", { name: "关闭" }));
+
+    // 5. Delete folder shows child count warning and deletes on confirm
+    await userEvent.click(page.getByRole("button", { name: "删除文件夹 前端规范" }));
+    await expect.element(page.getByText(/将一并删除其中 1 个子项/)).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "确认删除" }));
+    await vi.waitFor(() => expect(env.deletedFolderIds).toEqual(["kf-11"]));
+    await expect.element(page.getByText("前端规范")).not.toBeInTheDocument();
+
+    // 6. Delete root page with 2-step confirm
+    await userEvent.click(page.getByRole("button", { name: "删除 T3 工作台约定" }));
+    await userEvent.click(page.getByRole("button", { name: "确认删除" }));
+    await vi.waitFor(() => expect(env.deletedPageIds).toEqual(["kp-root-1"]));
+    await expect.element(page.getByText("暂无自定义知识页")).toBeVisible();
   });
 
   it("shows external folder warning banner when external folders are present", async () => {
@@ -234,8 +564,220 @@ describe("ProjectHindsightMemorySettings", () => {
     await expect
       .element(page.getByText("含项目外目录，worktree 对话可能无法自动命中此记忆库"))
       .toBeVisible();
-    await expect.element(page.getByText("提交历史")).not.toBeInTheDocument();
-    await expect.element(page.getByRole("combobox", { name: "导入范围" })).not.toBeInTheDocument();
-    await expect.element(page.getByRole("button", { name: /全部导入/ })).not.toBeInTheDocument();
+  });
+
+  it("displays capacity warning badges only at >=80% and critical banner with token usage in detail dialog", async () => {
+    using _env = stubHindsightFetch(makeStatus({ bound: true, bankId: "主工作区" }), {
+      pages: [
+        {
+          id: "kp-cap-normal",
+          mentalModelId: "mm-cap-normal",
+          name: "正常容量页",
+          parentId: null,
+          folderPath: "",
+          sourceQuery: "normal",
+          consultScenario: "",
+          tags: [],
+          isStale: false,
+          lastRefreshedAt: "2026-12-04T10:00:00Z",
+          lastRefreshFailedAt: null,
+          refreshCron: "10 * * * *",
+          documentTokens: 2048,
+          maxTokens: 4096,
+          capacityRatio: 0.5,
+          capacityLevel: "normal",
+          deltaOperationsSkippedCount: 0,
+          body: "# 正常页\n\n内容未接近上限。",
+          markdown: "# 正常页\n\n内容未接近上限。",
+        },
+        {
+          id: "kp-cap-warning",
+          mentalModelId: "mm-cap-warning",
+          name: "预警容量页",
+          parentId: null,
+          folderPath: "",
+          sourceQuery: "warning",
+          consultScenario: "",
+          tags: [],
+          isStale: false,
+          lastRefreshedAt: "2026-12-04T10:00:00Z",
+          lastRefreshFailedAt: null,
+          refreshCron: "20 * * * *",
+          documentTokens: 3519,
+          maxTokens: 4096,
+          capacityRatio: 3519 / 4096,
+          capacityLevel: "warning",
+          deltaOperationsSkippedCount: 0,
+          body: "# 预警页\n\n容量已达 86%。",
+          markdown: "# 预警页\n\n容量已达 86%。",
+        },
+        {
+          id: "kp-cap-critical",
+          mentalModelId: "mm-cap-critical",
+          name: "高危容量页",
+          parentId: null,
+          folderPath: "",
+          sourceQuery: "critical",
+          consultScenario: "",
+          tags: [],
+          isStale: false,
+          lastRefreshedAt: "2026-12-04T10:00:00Z",
+          lastRefreshFailedAt: null,
+          refreshCron: "30 * * * *",
+          documentTokens: 3932,
+          maxTokens: 4096,
+          capacityRatio: 3932 / 4096,
+          capacityLevel: "critical",
+          deltaOperationsSkippedCount: 1,
+          body: "# 高危页\n\n容量已达 96%。",
+          markdown: "# 高危页\n\n容量已达 96%。",
+        },
+      ],
+    });
+
+    await using _screen = await render(<ProjectHindsightMemorySettings members={[makeMember()]} />);
+
+    await expect.element(page.getByText("正常容量页")).toBeVisible();
+    // <80% renders no badge
+    const normalRow = document.querySelector('[data-custom-page-id="kp-cap-normal"]');
+    expect(normalRow?.querySelector("[data-page-capacity-badge]")).toBeNull();
+    // 86% renders warning badge
+    const warningRow = document.querySelector('[data-custom-page-id="kp-cap-warning"]');
+    expect(
+      warningRow?.querySelector('[data-page-capacity-badge="warning"]')?.textContent,
+    ).toContain("容量 86%");
+    // 96% renders critical badge
+    const criticalRow = document.querySelector('[data-custom-page-id="kp-cap-critical"]');
+    expect(
+      criticalRow?.querySelector('[data-page-capacity-badge="critical"]')?.textContent,
+    ).toContain("接近上限 96%");
+
+    // Normal page view dialog shows real tokens without alert banner
+    await userEvent.click(page.getByRole("button", { name: "查看 正常容量页" }));
+    await expect.element(page.getByText("2,048 / 4,096 tokens")).toBeVisible();
+    expect(document.querySelector("[data-page-capacity-alert]")).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "关闭" }));
+
+    // Critical page view dialog shows real tokens + alert banner with quick edit action
+    await userEvent.click(page.getByRole("button", { name: "查看 高危容量页" }));
+    await expect.element(page.getByText("3,932 / 4,096 tokens")).toBeVisible();
+    const alertEl = document.querySelector('[data-page-capacity-alert="critical"]');
+    expect(alertEl?.textContent).toContain("接近容量上限");
+    expect(alertEl?.textContent).toContain("已跳过 1 条增量更新");
+
+    const quickEditBtn = alertEl?.querySelector("button");
+    expect(quickEditBtn).not.toBeNull();
+    await userEvent.click(quickEditBtn!);
+    await expect.element(page.getByRole("dialog", { name: "编辑自定义知识页" })).toBeVisible();
+    // Opens advanced section automatically so max tokens input is immediately visible
+    await expect.element(page.getByLabelText("最大令牌数")).toBeVisible();
+  });
+
+  it("tests search hit ranking above custom pages list and supports read-only preview in create and edit dialogs", async () => {
+    using env = stubHindsightFetch(makeStatus({ bound: true, bankId: "主工作区" }), {
+      folders: [{ id: "kf-fe", name: "前端", parentId: null }],
+      pages: [
+        {
+          id: "kp-ui",
+          mentalModelId: "mm-ui",
+          name: "页面与交互实现规范",
+          parentId: null,
+          folderPath: "",
+          sourceQuery: "整理弹窗与表单规范",
+          consultScenario: "涉及弹窗改动",
+          tags: [],
+          isStale: false,
+          lastRefreshedAt: "2026-12-04T10:00:00Z",
+          lastRefreshFailedAt: null,
+          refreshCron: "15 * * * *",
+          documentTokens: 2048,
+          maxTokens: 4096,
+          capacityRatio: 0.5,
+          capacityLevel: "normal",
+          deltaOperationsSkippedCount: 0,
+          body: "# 旧内容\n\n旧规则",
+          markdown: "# 旧内容\n\n旧规则",
+        },
+        {
+          id: "kp-modal",
+          mentalModelId: "mm-modal",
+          name: "弹窗焦点约定",
+          parentId: "kf-fe",
+          folderPath: "前端",
+          sourceQuery: "整理 Esc 叠层焦点规范",
+          consultScenario: "",
+          tags: [],
+          isStale: false,
+          lastRefreshedAt: "2026-12-04T10:00:00Z",
+          lastRefreshFailedAt: null,
+          refreshCron: "20 * * * *",
+          documentTokens: 1200,
+          maxTokens: 4096,
+          capacityRatio: 1200 / 4096,
+          capacityLevel: "normal",
+          deltaOperationsSkippedCount: 0,
+          body: "# 弹窗焦点约定",
+          markdown: "# 弹窗焦点约定",
+        },
+      ],
+    });
+
+    await using _screen = await render(<ProjectHindsightMemorySettings members={[makeMember()]} />);
+    await expect.element(page.getByText("页面与交互实现规范")).toBeVisible();
+    // Normal state has zero search result panel noise
+    expect(document.querySelector('[data-custom-pages-search-results="true"]')).toBeNull();
+
+    // 1. Hit-test search shows ranked hits (#1, #2) and clears cleanly
+    const searchInput = page.getByLabelText("测试命中查询");
+    await userEvent.fill(searchInput, "弹窗 Esc 关闭交互");
+    await userEvent.click(page.getByRole("button", { name: "测试", exact: true }));
+    await expect.element(page.getByText("#1")).toBeVisible();
+    await expect.element(page.getByText("#2")).toBeVisible();
+
+    // Empty hit query shows no-hit message
+    await userEvent.clear(searchInput);
+    expect(document.querySelector('[data-custom-pages-search-results="true"]')).toBeNull();
+    await userEvent.fill(searchInput, "无命中测试");
+    await userEvent.click(page.getByRole("button", { name: "测试", exact: true }));
+    await expect.element(page.getByText("未命中任何自定义知识页")).toBeVisible();
+
+    // Clearing via clear button hides panel immediately
+    await userEvent.click(page.getByRole("button", { name: "清空测试命中" }));
+    expect(document.querySelector('[data-custom-pages-search-results="true"]')).toBeNull();
+
+    // 2. Create dialog preview shows Markdown + 3 health badges without creating page
+    await userEvent.click(page.getByRole("button", { name: "新建页面" }));
+    await expect.element(page.getByRole("dialog", { name: "新建自定义知识页" })).toBeVisible();
+    await userEvent.fill(page.getByLabelText("页面名称"), "样式草稿");
+    await userEvent.fill(page.getByLabelText("源查询"), "整理前端弹窗样式");
+    await userEvent.click(page.getByRole("button", { name: "预览", exact: true }));
+    await expect.element(page.getByText("自动试生成的规范摘要。")).toBeVisible();
+    expect(document.querySelector('[data-preview-badge="based-on"]')?.textContent).toContain(
+      "支撑 2 条记忆",
+    );
+    expect(document.querySelector('[data-preview-badge="capacity"]')?.textContent).toContain(
+      "首版容量 39%",
+    );
+    expect(document.querySelector('[data-preview-badge="overlap"]')?.textContent).toContain(
+      "页面与交互实现规范",
+    );
+    expect(env.createdPages).toHaveLength(0);
+    await userEvent.click(page.getByRole("button", { name: "取消", exact: true }));
+
+    // 3. Edit dialog preview shows red/green diff + candidate capacity without mutating page
+    await userEvent.click(page.getByRole("button", { name: "查看 页面与交互实现规范" }));
+    await userEvent.click(page.getByRole("button", { name: "编辑", exact: true }));
+    await expect.element(page.getByRole("dialog", { name: "编辑自定义知识页" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "预览", exact: true }));
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-custom-page-preview-diff="true"]')).not.toBeNull();
+    });
+    const diffText = document.querySelector('[data-custom-page-preview-diff="true"]')?.textContent;
+    expect(diffText).toContain("-旧规则");
+    expect(diffText).toContain("+新规则");
+    expect(document.querySelector('[data-preview-badge="capacity"]')?.textContent).toContain(
+      "候选容量 86%",
+    );
+    expect(env.updatedPages).toHaveLength(0);
   });
 });

@@ -27,20 +27,144 @@ export interface ProjectMemoryUnbindResultData {
   readonly status: ProjectMemoryStatusData;
 }
 
+type ProjectCustomPageCapacityLevel = "normal" | "warning" | "critical";
+
+export interface ProjectCustomPageSummaryData {
+  readonly id: string;
+  readonly mentalModelId: string | null;
+  readonly name: string;
+  readonly parentId: string | null;
+  readonly folderPath: string;
+  readonly sourceQuery: string;
+  readonly consultScenario: string;
+  readonly tags: readonly string[];
+  readonly isStale: boolean;
+  readonly lastRefreshedAt: string | null;
+  readonly lastRefreshFailedAt: string | null;
+  readonly refreshCron: string | null;
+  readonly documentTokens?: number | null;
+  readonly maxTokens?: number | null;
+  readonly capacityRatio?: number | null;
+  readonly capacityLevel?: ProjectCustomPageCapacityLevel;
+  readonly deltaOperationsSkippedCount?: number;
+}
+
+export interface ProjectCustomFolderNodeData {
+  readonly kind: "folder";
+  readonly id: string;
+  readonly name: string;
+  readonly parentId: string | null;
+  readonly folderPath: string;
+  readonly timestamp: string | null;
+  readonly children: readonly ProjectCustomTreeNodeData[];
+}
+
+export interface ProjectCustomPageTreeNodeData extends ProjectCustomPageSummaryData {
+  readonly kind: "page";
+}
+
+export type ProjectCustomTreeNodeData = ProjectCustomFolderNodeData | ProjectCustomPageTreeNodeData;
+
+export interface ProjectCustomPagesResponseData {
+  readonly bankId: string | null;
+  readonly tree: readonly ProjectCustomTreeNodeData[];
+  readonly pages: readonly ProjectCustomPageSummaryData[];
+}
+
+export interface ProjectCustomPageDetailData extends ProjectCustomPageSummaryData {
+  readonly bankId: string;
+  readonly body: string;
+  readonly markdown: string;
+  readonly maxTokens: number | null;
+  readonly createdAt: string | null;
+  readonly lastFullRefreshedAt: string | null;
+}
+
+export interface ProjectCustomPageSearchHitData {
+  readonly pageId: string;
+  readonly name: string;
+  readonly folderPath: string;
+  readonly score: number;
+  readonly rank: number;
+}
+
+interface ProjectCustomPageSearchResponseData {
+  readonly bankId: string | null;
+  readonly query: string;
+  readonly hits: readonly ProjectCustomPageSearchHitData[];
+}
+
+interface ProjectCustomPagePreviewOverlapData {
+  readonly pageId: string;
+  readonly name: string;
+  readonly folderPath: string;
+  readonly score: number;
+}
+
+export type ProjectCustomPagePreviewResponseData =
+  | {
+      readonly mode: "edit-diff";
+      readonly bankId: string;
+      readonly currentContent: string;
+      readonly candidateContent: string;
+      readonly diff: string;
+      readonly basedOnCount: number | null;
+      readonly documentTokens: number | null;
+      readonly maxTokens: number;
+      readonly capacityRatio: number | null;
+      readonly capacityLevel: ProjectCustomPageCapacityLevel;
+      readonly warnings: readonly string[];
+    }
+  | {
+      readonly mode: "create-preview";
+      readonly bankId: string;
+      readonly candidateContent: string;
+      readonly basedOnCount: number;
+      readonly documentTokens: number | null;
+      readonly maxTokens: number;
+      readonly capacityRatio: number | null;
+      readonly capacityLevel: ProjectCustomPageCapacityLevel;
+      readonly overlappingPages: readonly ProjectCustomPagePreviewOverlapData[];
+      readonly warnings: readonly string[];
+    };
+
 type ProjectMemoryChangeListener = (workspaceRoot: string) => void;
 const changeListeners = new Set<ProjectMemoryChangeListener>();
+
+type ProjectPagesChangeListener = (scope: {
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+}) => void;
+const pagesChangeListeners = new Set<ProjectPagesChangeListener>();
 
 export function notifyProjectMemoryChanged(workspaceRoot: string): void {
   const normalized = workspaceRoot.trim().replace(/\/+$/u, "");
   for (const listener of changeListeners) {
     listener(normalized);
   }
+  notifyProjectPagesChanged({ workspaceRoot: normalized });
 }
 
 export function subscribeProjectMemoryChanged(listener: ProjectMemoryChangeListener): () => void {
   changeListeners.add(listener);
   return () => {
     changeListeners.delete(listener);
+  };
+}
+
+export function notifyProjectPagesChanged(scope: {
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+}): void {
+  for (const listener of pagesChangeListeners) {
+    listener(scope);
+  }
+}
+
+export function subscribeProjectPagesChanged(listener: ProjectPagesChangeListener): () => void {
+  pagesChangeListeners.add(listener);
+  return () => {
+    pagesChangeListeners.delete(listener);
   };
 }
 
@@ -152,4 +276,307 @@ export async function unbindProjectMemory(input: {
   });
   notifyProjectMemoryChanged(input.workspaceRoot);
   return result;
+}
+
+export async function fetchProjectCustomPages(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly signal?: AbortSignal;
+}): Promise<ProjectCustomPagesResponseData> {
+  const params = new URLSearchParams({ environmentId: input.environmentId });
+  if (input.bankId?.trim()) params.set("bankId", input.bankId.trim());
+  if (input.workspaceRoot?.trim()) params.set("workspaceRoot", input.workspaceRoot.trim());
+  return requestHindsightJson<ProjectCustomPagesResponseData>(
+    `/project/pages?${params.toString()}`,
+    {
+      method: "GET",
+      ...(input.signal ? { signal: input.signal } : {}),
+    },
+  );
+}
+
+export async function fetchProjectCustomPage(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly pageId: string;
+  readonly signal?: AbortSignal;
+}): Promise<ProjectCustomPageDetailData> {
+  const params = new URLSearchParams({
+    environmentId: input.environmentId,
+    pageId: input.pageId,
+  });
+  if (input.bankId?.trim()) params.set("bankId", input.bankId.trim());
+  if (input.workspaceRoot?.trim()) params.set("workspaceRoot", input.workspaceRoot.trim());
+  return requestHindsightJson<ProjectCustomPageDetailData>(`/project/page?${params.toString()}`, {
+    method: "GET",
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+}
+
+export async function createProjectCustomPage(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly name: string;
+  readonly sourceQuery: string;
+  readonly parentId?: string | null;
+  readonly consultScenario?: string;
+  readonly tags?: readonly string[];
+  readonly maxTokens?: number;
+}): Promise<{ readonly page: ProjectCustomPageSummaryData; readonly operationId: string | null }> {
+  const result = await requestHindsightJson<{
+    readonly page: ProjectCustomPageSummaryData;
+    readonly operationId: string | null;
+  }>("/project/pages", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      ...(input.bankId ? { bankId: input.bankId } : {}),
+      ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      name: input.name,
+      sourceQuery: input.sourceQuery,
+      ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
+      ...(input.consultScenario !== undefined ? { consultScenario: input.consultScenario } : {}),
+      ...(input.tags !== undefined ? { tags: [...input.tags] } : {}),
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+    }),
+  });
+  notifyProjectPagesChanged({
+    bankId: input.bankId ?? null,
+    workspaceRoot: input.workspaceRoot ?? null,
+  });
+  return result;
+}
+
+export async function updateProjectCustomPage(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly pageId: string;
+  readonly previousName?: string;
+  readonly name?: string;
+  readonly parentId?: string | null;
+  readonly sourceQuery?: string;
+  readonly consultScenario?: string;
+  readonly tags?: readonly string[];
+  readonly maxTokens?: number;
+}): Promise<{ readonly page: ProjectCustomPageSummaryData }> {
+  const result = await requestHindsightJson<{ readonly page: ProjectCustomPageSummaryData }>(
+    "/project/pages",
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        environmentId: input.environmentId,
+        ...(input.bankId ? { bankId: input.bankId } : {}),
+        ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+        pageId: input.pageId,
+        ...(input.previousName !== undefined ? { previousName: input.previousName } : {}),
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
+        ...(input.sourceQuery !== undefined ? { sourceQuery: input.sourceQuery } : {}),
+        ...(input.consultScenario !== undefined ? { consultScenario: input.consultScenario } : {}),
+        ...(input.tags !== undefined ? { tags: [...input.tags] } : {}),
+        ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      }),
+    },
+  );
+  notifyProjectPagesChanged({
+    bankId: input.bankId ?? null,
+    workspaceRoot: input.workspaceRoot ?? null,
+  });
+  return result;
+}
+
+export async function deleteProjectCustomPage(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly pageId: string;
+  readonly name?: string;
+}): Promise<{ readonly deleted: true; readonly pageId: string; readonly name: string | null }> {
+  const result = await requestHindsightJson<{
+    readonly deleted: true;
+    readonly pageId: string;
+    readonly name: string | null;
+  }>("/project/pages", {
+    method: "DELETE",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      ...(input.bankId ? { bankId: input.bankId } : {}),
+      ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      pageId: input.pageId,
+      ...(input.name !== undefined ? { name: input.name } : {}),
+    }),
+  });
+  notifyProjectPagesChanged({
+    bankId: input.bankId ?? null,
+    workspaceRoot: input.workspaceRoot ?? null,
+  });
+  return result;
+}
+
+export async function refreshProjectCustomPage(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly pageId?: string;
+  readonly mentalModelId?: string;
+  readonly mode?: "full" | null;
+}): Promise<{
+  readonly operationId: string;
+  readonly status: string;
+  readonly mentalModelId: string;
+}> {
+  return requestHindsightJson("/project/pages/refresh", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      ...(input.bankId ? { bankId: input.bankId } : {}),
+      ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      ...(input.pageId ? { pageId: input.pageId } : {}),
+      ...(input.mentalModelId ? { mentalModelId: input.mentalModelId } : {}),
+      ...(input.mode !== undefined ? { mode: input.mode } : {}),
+    }),
+  });
+}
+
+export async function createProjectCustomFolder(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly name: string;
+  readonly parentId?: string | null;
+}): Promise<{ readonly folder: ProjectCustomFolderNodeData }> {
+  const result = await requestHindsightJson<{ readonly folder: ProjectCustomFolderNodeData }>(
+    "/project/folders",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        environmentId: input.environmentId,
+        ...(input.bankId ? { bankId: input.bankId } : {}),
+        ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+        name: input.name,
+        ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
+      }),
+    },
+  );
+  notifyProjectPagesChanged({
+    bankId: input.bankId ?? null,
+    workspaceRoot: input.workspaceRoot ?? null,
+  });
+  return result;
+}
+
+export async function updateProjectCustomFolder(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly folderId: string;
+  readonly name?: string;
+  readonly parentId?: string | null;
+}): Promise<{ readonly folder: ProjectCustomFolderNodeData }> {
+  const result = await requestHindsightJson<{ readonly folder: ProjectCustomFolderNodeData }>(
+    "/project/folders",
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        environmentId: input.environmentId,
+        ...(input.bankId ? { bankId: input.bankId } : {}),
+        ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+        folderId: input.folderId,
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
+      }),
+    },
+  );
+  notifyProjectPagesChanged({
+    bankId: input.bankId ?? null,
+    workspaceRoot: input.workspaceRoot ?? null,
+  });
+  return result;
+}
+
+export async function deleteProjectCustomFolder(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly folderId: string;
+}): Promise<{
+  readonly deleted: true;
+  readonly folderId: string;
+  readonly name: string;
+  readonly deletedPageCount: number;
+}> {
+  const result = await requestHindsightJson<{
+    readonly deleted: true;
+    readonly folderId: string;
+    readonly name: string;
+    readonly deletedPageCount: number;
+  }>("/project/folders", {
+    method: "DELETE",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      ...(input.bankId ? { bankId: input.bankId } : {}),
+      ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      folderId: input.folderId,
+    }),
+  });
+  notifyProjectPagesChanged({
+    bankId: input.bankId ?? null,
+    workspaceRoot: input.workspaceRoot ?? null,
+  });
+  return result;
+}
+
+export async function searchProjectCustomPages(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly q: string;
+  readonly signal?: AbortSignal;
+}): Promise<ProjectCustomPageSearchResponseData> {
+  const params = new URLSearchParams({
+    environmentId: input.environmentId,
+    q: input.q,
+  });
+  if (input.bankId?.trim()) params.set("bankId", input.bankId.trim());
+  if (input.workspaceRoot?.trim()) params.set("workspaceRoot", input.workspaceRoot.trim());
+  return requestHindsightJson<ProjectCustomPageSearchResponseData>(
+    `/project/pages/search?${params.toString()}`,
+    {
+      method: "GET",
+      ...(input.signal ? { signal: input.signal } : {}),
+    },
+  );
+}
+
+export async function previewProjectCustomPage(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly pageId?: string | null;
+  readonly mentalModelId?: string | null;
+  readonly name: string;
+  readonly sourceQuery: string;
+  readonly tags?: readonly string[];
+  readonly maxTokens?: number;
+  readonly signal?: AbortSignal;
+}): Promise<ProjectCustomPagePreviewResponseData> {
+  return requestHindsightJson<ProjectCustomPagePreviewResponseData>("/project/pages/preview", {
+    method: "POST",
+    ...(input.signal ? { signal: input.signal } : {}),
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      ...(input.bankId ? { bankId: input.bankId } : {}),
+      ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      ...(input.pageId ? { pageId: input.pageId } : {}),
+      ...(input.mentalModelId ? { mentalModelId: input.mentalModelId } : {}),
+      name: input.name,
+      sourceQuery: input.sourceQuery,
+      ...(input.tags !== undefined ? { tags: [...input.tags] } : {}),
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+    }),
+  });
 }

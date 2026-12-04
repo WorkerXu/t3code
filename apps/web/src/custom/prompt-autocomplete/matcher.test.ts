@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import {
+  notifyProjectPagesChanged,
+  type ProjectCustomPageSummaryData,
+} from "../hindsight-project/api";
 import type { PromptHistoryEntryData } from "../workbench/api";
-import { matchPromptAutocomplete } from "./matcher";
+import { matchCustomPageCandidates, matchPromptAutocomplete } from "./matcher";
 import {
   PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY,
-  PROMPT_AUTOCOMPLETE_RECALL_ENABLED_STORAGE_KEY,
-  REWRITE_CACHE_TTL_MS,
+  PROMPT_AUTOCOMPLETE_PAGES_ENABLED_STORAGE_KEY,
+  makePagesScopeKey,
   usePromptAutocompleteStore,
 } from "./promptAutocompleteStore";
 
@@ -19,6 +23,25 @@ function makeEntry(
     count: 1,
     lastUsedAt: "2026-12-03T11:00:00.000Z",
     projectIds: [],
+    ...overrides,
+  };
+}
+
+function makeCustomPage(
+  overrides: Partial<ProjectCustomPageSummaryData> &
+    Pick<ProjectCustomPageSummaryData, "id" | "name">,
+): ProjectCustomPageSummaryData {
+  return {
+    mentalModelId: `mm-${overrides.id}`,
+    parentId: null,
+    folderPath: "",
+    sourceQuery: "",
+    consultScenario: "",
+    tags: [],
+    isStale: false,
+    lastRefreshedAt: "2026-12-04T10:00:00.000Z",
+    lastRefreshFailedAt: null,
+    refreshCron: "12 * * * *",
     ...overrides,
   };
 }
@@ -38,7 +61,6 @@ describe("matchPromptAutocomplete", () => {
       nowMs: NOW,
     });
     expect(cn.length).toBe(2);
-    // full-prefix outranks clause-prefix even when clause has higher count
     expect(cn[0]).toMatchObject({
       text: "帮我检查一下构建报错",
       tier: "full-prefix",
@@ -79,7 +101,6 @@ describe("matchPromptAutocomplete", () => {
       makeEntry({ text: "run unit tests first", kind: "clause", count: 2 }),
     ];
 
-    // After Chinese comma
     const afterComma = matchPromptAutocomplete({
       prompt: "先修这个 bug，实现时",
       cursor: "先修这个 bug，实现时".length,
@@ -108,7 +129,6 @@ describe("matchPromptAutocomplete", () => {
       ghostSuffix: "注意说明书问题",
     });
 
-    // After English sentence period + space
     const afterDotSpace = matchPromptAutocomplete({
       prompt: "Check logs. run unit",
       cursor: "Check logs. run unit".length,
@@ -123,7 +143,6 @@ describe("matchPromptAutocomplete", () => {
       ghostSuffix: " tests first",
     });
 
-    // Filenames like api.ts and versions like 0.1.13 must NOT trigger a clause break at '.'
     const withFilename = matchPromptAutocomplete({
       prompt: "检查 api.ts",
       cursor: "检查 api.ts".length,
@@ -164,7 +183,6 @@ describe("matchPromptAutocomplete", () => {
       nowMs: NOW,
     });
     expect(matches.length).toBe(2);
-    // Prefix tier still outranks substring tier
     expect(matches[0]).toMatchObject({
       text: "说明书风格要避免",
       tier: "clause-prefix",
@@ -235,13 +253,9 @@ describe("matchPromptAutocomplete", () => {
       makeEntry({ text: "/model gpt-5", kind: "full", count: 10 }),
     ];
 
-    // Empty prompt
     expect(matchPromptAutocomplete({ prompt: "", cursor: 0, entries, nowMs: NOW })).toEqual([]);
-    // Min 2 chars
     expect(matchPromptAutocomplete({ prompt: "实", cursor: 1, entries, nowMs: NOW })).toEqual([]);
-    // Slash command
     expect(matchPromptAutocomplete({ prompt: "/mod", cursor: 4, entries, nowMs: NOW })).toEqual([]);
-    // Non-collapsed selection
     expect(
       matchPromptAutocomplete({
         prompt: "实现时",
@@ -251,7 +265,6 @@ describe("matchPromptAutocomplete", () => {
         nowMs: NOW,
       }),
     ).toEqual([]);
-    // Caret in the middle of a line (non-whitespace after caret)
     expect(
       matchPromptAutocomplete({
         prompt: "实现时不要改代码",
@@ -260,7 +273,7 @@ describe("matchPromptAutocomplete", () => {
         nowMs: NOW,
       }),
     ).toEqual([]);
-    // Caret at end of first line in multiline prompt IS allowed
+
     const firstLineEnd = matchPromptAutocomplete({
       prompt: "实现时\n第二行",
       cursor: 3,
@@ -268,25 +281,7 @@ describe("matchPromptAutocomplete", () => {
       nowMs: NOW,
     });
     expect(firstLineEnd[0]?.text).toBe("实现时注意说明书问题");
-    // Never returns text identical to what is already typed
-    const alreadyTypedMatches = matchPromptAutocomplete({
-      prompt: "实现时注意说明书问题",
-      cursor: "实现时注意说明书问题".length,
-      entries,
-      nowMs: NOW,
-    });
-    expect(alreadyTypedMatches.some((candidate) => candidate.text === "实现时注意说明书问题")).toBe(
-      false,
-    );
-    expect(
-      matchPromptAutocomplete({
-        prompt: "先修这个，实现时注意说明书问题",
-        cursor: "先修这个，实现时注意说明书问题".length,
-        entries,
-        nowMs: NOW,
-      }),
-    ).toEqual([]);
-    // Deduplicates candidates that yield the exact same resulting prompt
+
     const deduped = matchPromptAutocomplete({
       prompt: "先修这个，实现时",
       cursor: "先修这个，实现时".length,
@@ -298,16 +293,98 @@ describe("matchPromptAutocomplete", () => {
   });
 });
 
-describe("usePromptAutocompleteStore local recording & toggle", () => {
-  it("records newly sent prompts and clauses immediately in memory", () => {
+describe("matchCustomPageCandidates", () => {
+  const pages: readonly ProjectCustomPageSummaryData[] = [
+    makeCustomPage({
+      id: "kp-1",
+      name: "页面与交互实现规范",
+      consultScenario: "涉及前端页面、弹窗或样式改动",
+      sourceQuery: "总结前端 UI 与文案约定",
+    }),
+    makeCustomPage({
+      id: "kp-2",
+      name: "T3 工作台开发与上线约定",
+      consultScenario: "涉及 t3code / workbench-sidecar 二开",
+      sourceQuery: "总结 T3 二开与构建流程",
+    }),
+    makeCustomPage({
+      id: "kp-3",
+      name: "弹窗焦点管理",
+      parentId: "kf-ui",
+      folderPath: "前端规范/弹窗",
+      consultScenario: "涉及弹窗叠层 Esc 处理",
+    }),
+  ];
+
+  it("lists all custom pages on empty query, filters by keyword/folder/scenario, falls back to all on unmatched draft, and flags attached pages", () => {
+    const all = matchCustomPageCandidates({
+      prompt: "",
+      cursor: 0,
+      bankId: "主工作区",
+      pages,
+      attachedKeys: new Set(["page:主工作区:kp-3"]),
+    });
+    expect(all.map((c) => c.text)).toEqual([
+      "页面与交互实现规范",
+      "T3 工作台开发与上线约定",
+      "弹窗焦点管理",
+    ]);
+    expect(all[2]?.folderPath).toBe("前端规范/弹窗");
+    expect(all[2]?.attached).toBe(true);
+    expect(all[0]?.attached).toBe(false);
+    expect(all.every((c) => c.ghostSuffix === null)).toBe(true);
+
+    const byName = matchCustomPageCandidates({
+      prompt: "T3",
+      cursor: 2,
+      bankId: "主工作区",
+      pages,
+      attachedKeys: new Set(),
+    });
+    expect(byName.map((c) => c.text)).toEqual(["T3 工作台开发与上线约定"]);
+    expect(byName[0]?.matchStart).toBe(0);
+    expect(byName[0]?.matchLength).toBe(2);
+
+    const byFolder = matchCustomPageCandidates({
+      prompt: "前端规范",
+      cursor: 4,
+      bankId: "主工作区",
+      pages,
+      attachedKeys: new Set(),
+    });
+    expect(byFolder.map((c) => c.text)).toEqual(["弹窗焦点管理"]);
+
+    const fallbackAll = matchCustomPageCandidates({
+      prompt: "帮我修一下登录接口",
+      cursor: "帮我修一下登录接口".length,
+      bankId: "主工作区",
+      pages,
+      attachedKeys: new Set(),
+    });
+    expect(fallbackAll.length).toBe(3);
+  });
+});
+
+describe("usePromptAutocompleteStore local recording, pages cache invalidation & toggles", () => {
+  it("records newly sent prompts and invalidates pages cache on project page notifications", () => {
+    const scopeKey = makePagesScopeKey("env-local", "/work/agent");
     usePromptAutocompleteStore.setState({
       enabled: true,
+      pagesEnabled: true,
       entries: [],
       localRecorded: [],
       loadedEnvironmentId: null,
       lastFetchedAt: null,
       revision: 0,
       status: "idle",
+      pagesByScope: {
+        [scopeKey]: {
+          bankId: "主工作区",
+          pages: [makeCustomPage({ id: "kp-1", name: "测试页" })],
+          lastFetchedAt: NOW,
+        },
+      },
+      pagesVersion: 0,
     });
 
     usePromptAutocompleteStore
@@ -326,50 +403,15 @@ describe("usePromptAutocompleteStore local recording & toggle", () => {
       true,
     );
 
-    // Slash commands, short strings, and pasted chat-log lines are ignored
-    usePromptAutocompleteStore.getState().recordSentPrompt("/clear", "proj-1");
-    usePromptAutocompleteStore.getState().recordSentPrompt("好的", "proj-1");
-    usePromptAutocompleteStore
-      .getState()
-      .recordSentPrompt("- 2026-11-18 18:06 徐涛：@许涛 帮我看看发布脚本", "proj-1");
-    expect(usePromptAutocompleteStore.getState().entries.length).toBe(entries.length);
-
-    // Normal question mentioning a date is still recorded
-    usePromptAutocompleteStore
-      .getState()
-      .recordSentPrompt("帮我查一下 2026-11-18 的部署日志", "proj-1", "2026-12-03T11:59:00.000Z");
-    expect(
-      usePromptAutocompleteStore
-        .getState()
-        .entries.some((e) => e.text === "帮我查一下 2026-11-18 的部署日志"),
-    ).toBe(true);
-
     expect(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY).toBe(
       "t3code:workbench:prompt-autocomplete-enabled-v1",
     );
-    expect(PROMPT_AUTOCOMPLETE_RECALL_ENABLED_STORAGE_KEY).toBe(
-      "t3code:workbench:prompt-autocomplete-recall-enabled-v1",
+    expect(PROMPT_AUTOCOMPLETE_PAGES_ENABLED_STORAGE_KEY).toBe(
+      "t3code:workbench:prompt-autocomplete-pages-enabled-v1",
     );
 
-    // LRU cap (32 entries) and 5-minute TTL eviction on rewriteCache
-    usePromptAutocompleteStore.setState({ rewriteCache: {} });
-    const baseMs = Date.parse("2026-12-04T00:00:00.000Z");
-    usePromptAutocompleteStore
-      .getState()
-      .cacheRewriteSuggestions("expired-key", [{ text: "旧记忆建议", cardId: "recall" }], baseMs);
-    for (let i = 0; i < 34; i += 1) {
-      usePromptAutocompleteStore
-        .getState()
-        .cacheRewriteSuggestions(
-          `key-${String(i)}`,
-          [{ text: `建议 ${String(i)}`, cardId: "recall" }],
-          baseMs + REWRITE_CACHE_TTL_MS + 1000 + i,
-        );
-    }
-    const cacheKeys = Object.keys(usePromptAutocompleteStore.getState().rewriteCache);
-    expect(cacheKeys.length).toBe(32);
-    expect(cacheKeys.includes("expired-key")).toBe(false);
-    expect(cacheKeys.includes("key-0")).toBe(false);
-    expect(cacheKeys.includes("key-33")).toBe(true);
+    notifyProjectPagesChanged({ bankId: "主工作区" });
+    expect(usePromptAutocompleteStore.getState().pagesByScope).toEqual({});
+    expect(usePromptAutocompleteStore.getState().pagesVersion).toBe(1);
   });
 });

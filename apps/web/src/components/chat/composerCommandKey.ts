@@ -310,7 +310,6 @@ export function composerCommandKeyHandler(input: {
       event.keyCode !== 229 &&
       (key === " " || event.code === "Space") &&
       !(composerEditorRef.current?.isInCodeBlock?.() ?? false) &&
-      promptRef.current.trim().length > 0 &&
       !promptRef.current.trimStart().startsWith("/") &&
       promptAutocomplete?.triggerManual()
     ) {
@@ -318,7 +317,6 @@ export function composerCommandKeyHandler(input: {
     }
     const historicalAutocompleteActive =
       !menuIsActive &&
-      promptRef.current.trim().length > 0 &&
       !event.shiftKey &&
       !event.altKey &&
       !event.metaKey &&

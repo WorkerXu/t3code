@@ -1089,7 +1089,6 @@ export async function expandWorkbenchMentions(
 
 export type HindsightFactType = "world" | "experience" | "observation";
 export type HindsightBudget = "low" | "mid" | "high";
-export type HindsightTagsMatch = "any" | "all" | "any_strict" | "all_strict" | "exact";
 
 export interface HindsightBankInfoData {
   readonly bankId: string;
@@ -1104,49 +1103,69 @@ export interface HindsightBanksResponseData {
   readonly suggestedBankId: string | null;
 }
 
-export interface HindsightBankConfigResponseData {
-  readonly bankId: string;
-  readonly recallPreferObservations: boolean;
-}
-
-export interface HindsightTemporalWindowData {
-  readonly start: string;
-  readonly end: string;
-}
-
-export interface HindsightRecallItemData {
+export interface HindsightReflectMemoryItemData {
   readonly id: string;
   readonly bankId: string;
   readonly type: string;
   readonly text: string;
   readonly context: string | null;
-  readonly entities: readonly string[];
   readonly tags: readonly string[];
   readonly occurredStart: string | null;
   readonly occurredEnd: string | null;
   readonly mentionedAt: string | null;
   readonly documentId: string | null;
   readonly chunkId: string | null;
-  readonly chunkText: string | null;
 }
 
-export interface HindsightRecallResponseData {
+export interface HindsightReflectMentalModelItemData {
+  readonly id: string;
+  readonly bankId: string;
+  readonly name: string;
+  readonly text: string;
+  readonly context: string | null;
+}
+
+export interface HindsightReflectDirectiveItemData {
+  readonly id: string;
+  readonly name: string;
+  readonly content: string;
+}
+
+export interface HindsightTokenUsageData {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly cachedTokens: number;
+  readonly thoughtsTokens: number;
+}
+
+export interface HindsightReflectTraceSummaryData {
+  readonly toolCallsCount: number;
+  readonly toolCallsDurationMs: number;
+  readonly llmCallsCount: number;
+  readonly llmCallsDurationMs: number;
+}
+
+export interface HindsightReflectResponseData {
+  readonly reflectId: string;
   readonly bankId: string;
   readonly query: string;
-  readonly results: readonly HindsightRecallItemData[];
-  readonly entitiesCount: number;
-  readonly chunksCount: number;
+  readonly text: string;
+  readonly basedOn: {
+    readonly memories: readonly HindsightReflectMemoryItemData[];
+    readonly mentalModels: readonly HindsightReflectMentalModelItemData[];
+    readonly directives: readonly HindsightReflectDirectiveItemData[];
+  };
+  readonly usage: HindsightTokenUsageData | null;
+  readonly trace: HindsightReflectTraceSummaryData | null;
 }
+
+export type HindsightSelectedItemKindData = "reflect" | "memory" | "page";
 
 export interface HindsightSelectedItemRefData {
-  readonly kind: "memory";
+  readonly kind: HindsightSelectedItemKindData;
   readonly bankId: string;
   readonly id: string;
-}
-
-export interface MemoryOptimizeResponseData {
-  readonly optimizedPrompt: string;
-  readonly notes: string | null;
 }
 
 export async function fetchMemoryBanks(
@@ -1162,74 +1181,24 @@ export async function fetchMemoryBanks(
   });
 }
 
-export async function fetchMemoryBankConfig(
-  environmentId: string,
-  bankId: string,
-  signal?: AbortSignal,
-): Promise<HindsightBankConfigResponseData> {
-  const params = new URLSearchParams({ environmentId, bankId });
-  return requestJson(`/memory/bank-config?${params.toString()}`, {
-    method: "GET",
-    ...(signal ? { signal } : {}),
-  });
-}
-
-export async function recallHindsightMemories(
+export async function reflectHindsightMemories(
   environmentId: string,
   input: {
     readonly bankId: string;
     readonly query: string;
-    readonly types?: readonly HindsightFactType[];
     readonly budget?: HindsightBudget;
-    readonly maxTokens?: number;
-    readonly queryTimestamp?: string | null;
-    readonly includeChunks?: boolean;
-    readonly includeEntities?: boolean;
-    readonly preferObservations?: boolean | null;
-    readonly tags?: readonly string[];
-    readonly tagsMatch?: HindsightTagsMatch;
-    readonly temporalWindow?: HindsightTemporalWindowData | null;
+    readonly factTypes?: readonly HindsightFactType[];
   },
   signal?: AbortSignal,
-): Promise<HindsightRecallResponseData> {
-  return requestJson("/memory/recall", {
+): Promise<HindsightReflectResponseData> {
+  return requestJson("/memory/reflect", {
     method: "POST",
     body: JSON.stringify({
       environmentId,
       bankId: input.bankId,
       query: input.query,
-      ...(input.types ? { types: [...input.types] } : {}),
       ...(input.budget ? { budget: input.budget } : {}),
-      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
-      ...(input.queryTimestamp ? { queryTimestamp: input.queryTimestamp } : {}),
-      ...(input.includeChunks !== undefined ? { includeChunks: input.includeChunks } : {}),
-      ...(input.includeEntities !== undefined ? { includeEntities: input.includeEntities } : {}),
-      ...(typeof input.preferObservations === "boolean"
-        ? { preferObservations: input.preferObservations }
-        : {}),
-      ...(input.tags && input.tags.length > 0
-        ? { tags: [...input.tags], tagsMatch: input.tagsMatch ?? "any" }
-        : {}),
-      ...(input.temporalWindow ? { temporalWindow: input.temporalWindow } : {}),
-    }),
-    ...(signal ? { signal } : {}),
-  });
-}
-
-export async function optimizePromptWithMemories(
-  environmentId: string,
-  input: {
-    readonly prompt: string;
-    readonly items: readonly HindsightSelectedItemRefData[];
-  },
-  signal?: AbortSignal,
-): Promise<MemoryOptimizeResponseData> {
-  return requestJson("/memory/optimize", {
-    method: "POST",
-    body: JSON.stringify({
-      environmentId,
-      prompt: input.prompt,
-      items: [...input.items],
+      ...(input.factTypes ? { factTypes: [...input.factTypes] } : {}),
     }),
     ...(signal ? { signal } : {}),
   });
@@ -1263,90 +1232,5 @@ export async function fetchPromptHistoryIndex(
       ...(signal ? { signal } : {}),
     },
   );
-  return response.data;
-}
-
-export type KnowledgeCardSourceKind = "learn-doc" | "skill" | "hindsight-page";
-
-export interface KnowledgeAutocompleteCardData {
-  readonly id: string;
-  readonly docKey: string;
-  readonly sourceKind: KnowledgeCardSourceKind;
-  readonly sourceLabel: string;
-  readonly sourceRef: string;
-  readonly bankId: string | null;
-  readonly triggers: readonly string[];
-  readonly checklist: readonly string[];
-  readonly templatePrompt: string;
-  readonly updatedAt: string;
-}
-
-export interface KnowledgeAutocompleteIndexData {
-  readonly cards: readonly KnowledgeAutocompleteCardData[];
-  readonly revision: number;
-  readonly updatedAt: string;
-  readonly modelAvailable: boolean;
-}
-
-export type PromptAutocompleteRewriteMode = "cards" | "recall";
-
-export interface PromptAutocompleteRewriteSuggestionData {
-  readonly text: string;
-  readonly cardId: string;
-  readonly sourceKind?: KnowledgeCardSourceKind | "recall";
-  readonly sourceLabel?: string;
-}
-
-export interface PromptAutocompleteRewriteData {
-  readonly suggestions: readonly PromptAutocompleteRewriteSuggestionData[];
-  readonly cacheable?: boolean;
-}
-
-export async function fetchPromptAutocompleteKnowledge(
-  environmentId: string,
-  projectCwd?: string | null,
-  signal?: AbortSignal,
-): Promise<KnowledgeAutocompleteIndexData> {
-  const params = new URLSearchParams({ environmentId });
-  if (projectCwd && projectCwd.trim().length > 0) {
-    params.set("projectCwd", projectCwd.trim());
-  }
-  const response = await requestJson<{
-    readonly ok: true;
-    readonly data: KnowledgeAutocompleteIndexData;
-  }>(`/prompt-autocomplete/knowledge?${params.toString()}`, {
-    method: "GET",
-    ...(signal ? { signal } : {}),
-  });
-  return response.data;
-}
-
-export async function requestPromptAutocompleteRewrite(
-  environmentId: string,
-  input: {
-    readonly prompt: string;
-    readonly mode?: PromptAutocompleteRewriteMode;
-    readonly matchedCardIds?: readonly string[];
-    readonly projectCwd?: string | null;
-    readonly noProject?: boolean;
-  },
-  signal?: AbortSignal,
-): Promise<PromptAutocompleteRewriteData> {
-  const mode = input.mode ?? "cards";
-  const response = await requestJson<{
-    readonly ok: true;
-    readonly data: PromptAutocompleteRewriteData;
-  }>("/prompt-autocomplete/rewrite", {
-    method: "POST",
-    body: JSON.stringify({
-      environmentId,
-      mode,
-      prompt: input.prompt,
-      ...(input.matchedCardIds !== undefined ? { matchedCardIds: [...input.matchedCardIds] } : {}),
-      ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
-      ...(input.noProject !== undefined ? { noProject: input.noProject } : {}),
-    }),
-    ...(signal ? { signal } : {}),
-  });
   return response.data;
 }

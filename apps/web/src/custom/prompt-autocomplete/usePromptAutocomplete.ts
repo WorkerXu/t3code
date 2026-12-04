@@ -7,28 +7,22 @@ import {
   expandCollapsedComposerCursor,
 } from "../../composer-logic";
 import { useStableCallback } from "../../hooks/useStableCallback";
+import type { ProjectCustomPageSummaryData } from "../hindsight-project/api";
 import {
-  requestPromptAutocompleteRewrite,
-  type KnowledgeAutocompleteCardData,
-  type PromptAutocompleteRewriteSuggestionData,
-} from "../workbench/api";
+  selectItemFromCustomPage,
+  useDraftSelectedMemories,
+  useMemoryAssistStore,
+} from "../memory-assist/memoryAssistStore";
 import {
-  buildRecallCandidates,
-  buildRewriteCandidates,
-  matchKnowledgeCards,
-  mergeAutocompleteCandidates,
-  type MatchedKnowledgeCard,
-} from "./knowledgeMatcher";
-import { matchPromptAutocomplete, type PromptAutocompleteCandidate } from "./matcher";
+  matchCustomPageCandidates,
+  matchPromptAutocomplete,
+  type PromptAutocompleteCandidate,
+} from "./matcher";
 import type {
   PromptAutocompleteTab,
   PromptAutocompleteTabSummary,
 } from "./PromptAutocompletePopup";
-import {
-  makeKnowledgeScopeKey,
-  REWRITE_CACHE_TTL_MS,
-  usePromptAutocompleteStore,
-} from "./promptAutocompleteStore";
+import { makePagesScopeKey, usePromptAutocompleteStore } from "./promptAutocompleteStore";
 
 export interface PromptAutocompleteKeyActions {
   readonly isActive: () => boolean;
@@ -41,6 +35,7 @@ export interface PromptAutocompleteKeyActions {
 }
 
 export interface UsePromptAutocompleteInput {
+  readonly draftKey: string;
   readonly environmentId: string;
   readonly currentProjectId: string | null;
   readonly currentProjectCwd?: string | null;
@@ -80,19 +75,12 @@ interface LiveAutocompleteState {
 }
 
 const MAX_AUTOCOMPLETE_RESULTS = 10;
-const TAB_ASYNC_DEBOUNCE_MS = 150;
-const REWRITE_FETCH_TIMEOUT_MS = 9_000;
-const MIN_REWRITE_PROMPT_CHARS = 2;
-const MAX_REWRITE_PROMPT_CHARS = 400;
-const EMPTY_KNOWLEDGE_CARDS: readonly KnowledgeAutocompleteCardData[] = [];
-const EMPTY_MATCHED_CARDS: readonly MatchedKnowledgeCard[] = [];
+const EMPTY_PAGES: readonly ProjectCustomPageSummaryData[] = [];
 const EMPTY_CANDIDATES: readonly PromptAutocompleteCandidate[] = [];
-const EMPTY_REWRITE_SUGGESTIONS: readonly PromptAutocompleteRewriteSuggestionData[] = [];
 
 const TAB_LABELS: Readonly<Record<PromptAutocompleteTab, string>> = {
   history: "历史",
-  recall: "记忆",
-  skill: "技能",
+  page: "知识页",
 };
 
 interface InlineAutocompletePreview {
@@ -104,6 +92,7 @@ function resolveInlineAutocompletePreview(
   prompt: string,
   candidate: PromptAutocompleteCandidate,
 ): InlineAutocompletePreview | null {
+  if (candidate.tier === "page") return null;
   if (candidate.ghostSuffix && candidate.ghostSuffix.length > 0) {
     return {
       text: candidate.ghostSuffix,
@@ -164,6 +153,7 @@ function isSingleSpaceDoubleTrigger(input: {
 
 export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   const {
+    draftKey,
     environmentId,
     currentProjectId,
     currentProjectCwd = null,
@@ -182,38 +172,28 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   } = input;
 
   const enabled = usePromptAutocompleteStore((state) => state.enabled);
-  const knowledgeEnabled = usePromptAutocompleteStore((state) => state.knowledgeEnabled);
-  const recallEnabled = usePromptAutocompleteStore((state) => state.recallEnabled);
-  const rewriteEnabled = usePromptAutocompleteStore((state) => state.rewriteEnabled);
+  const pagesEnabled = usePromptAutocompleteStore((state) => state.pagesEnabled);
   const entries = usePromptAutocompleteStore((state) => state.entries);
   const lastFetchedAt = usePromptAutocompleteStore((state) => state.lastFetchedAt);
-  const knowledgeScopeKey = makeKnowledgeScopeKey(environmentId, currentProjectCwd);
-  const knowledgeBucket = usePromptAutocompleteStore(
-    (state) => state.knowledgeByScope[knowledgeScopeKey] ?? null,
+  const pagesVersion = usePromptAutocompleteStore((state) => state.pagesVersion);
+  const pagesScopeKey = makePagesScopeKey(environmentId, currentProjectCwd);
+  const pagesBucket = usePromptAutocompleteStore(
+    (state) => state.pagesByScope[pagesScopeKey] ?? null,
   );
-  const knowledgeCards = knowledgeBucket?.cards ?? EMPTY_KNOWLEDGE_CARDS;
-  const knowledgeRevision = knowledgeBucket?.revision ?? 0;
-  const modelAvailable = knowledgeBucket?.modelAvailable ?? false;
+  const selectedMemories = useDraftSelectedMemories(draftKey);
+  const customPages = pagesBucket?.pages ?? EMPTY_PAGES;
+  const customPagesBankId = pagesBucket?.bankId ?? null;
 
   const [isEditorFocused, setIsEditorFocused] = useState(false);
   const [isEditorComposing, setIsEditorComposing] = useState(false);
   const [isInCodeBlock, setIsInCodeBlock] = useState(false);
   const [selectionCollapsed, setSelectionCollapsed] = useState(true);
   const [sessionOpen, setSessionOpen] = useState(false);
-  const [sessionNowMs, setSessionNowMs] = useState(0);
   const [requestedTab, setRequestedTab] = useState<PromptAutocompleteTab>("history");
   const [selectionState, setSelectionState] = useState<{
     readonly inputKey: string;
     readonly candidateId: string | null;
   }>({ inputKey: "", candidateId: null });
-  const [cardsRewriteLoadingKey, setCardsRewriteLoadingKey] = useState<string | null>(null);
-  const [cardsRewriteFailedKey, setCardsRewriteFailedKey] = useState<string | null>(null);
-  const [recallLoadingKey, setRecallLoadingKey] = useState<string | null>(null);
-  const [recallFailedKey, setRecallFailedKey] = useState<string | null>(null);
-  const [transientRewriteResult, setTransientRewriteResult] = useState<{
-    readonly key: string;
-    readonly suggestions: readonly PromptAutocompleteRewriteSuggestionData[];
-  } | null>(null);
 
   const focusedRef = useRef(false);
   const composingRef = useRef(false);
@@ -229,22 +209,23 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     void usePromptAutocompleteStore.getState().ensureLoaded(environmentId);
   }, [enabled, environmentId, environmentUnavailable, isLocalWorkbenchEnv]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads cached knowledge autocomplete cards scoped to environment and project cwd
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads custom knowledge pages for the active project and refreshes when project pages change
   useEffect(() => {
-    if (!enabled || !knowledgeEnabled || !isLocalWorkbenchEnv || environmentUnavailable) return;
-    void usePromptAutocompleteStore
-      .getState()
-      .ensureKnowledgeLoaded(environmentId, currentProjectCwd);
+    if (!enabled || !pagesEnabled || !isLocalWorkbenchEnv || environmentUnavailable) return;
+    if (pagesVersion < 0) return;
+    void usePromptAutocompleteStore.getState().ensurePagesLoaded(environmentId, currentProjectCwd);
   }, [
     currentProjectCwd,
     enabled,
     environmentId,
     environmentUnavailable,
     isLocalWorkbenchEnv,
-    knowledgeEnabled,
+    pagesEnabled,
+    pagesVersion,
   ]);
 
   const trimmedPrompt = prompt.trim();
+  const allowEmptyPrompt = pagesEnabled;
   const shouldAutoCloseSession =
     sessionOpen &&
     (!enabled ||
@@ -253,18 +234,15 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       isLiteralPendingAnswer ||
       hasPendingQuestion ||
       editorDisabled ||
-      trimmedPrompt.length === 0 ||
+      (trimmedPrompt.length === 0 && !allowEmptyPrompt) ||
       prompt.trimStart().startsWith("/"));
   if (shouldAutoCloseSession) {
     setSessionOpen(false);
   }
 
   const visibleTabs: PromptAutocompleteTab[] = ["history"];
-  if (recallEnabled) {
-    visibleTabs.push("recall");
-  }
-  if (knowledgeEnabled) {
-    visibleTabs.push("skill");
+  if (pagesEnabled) {
+    visibleTabs.push("page");
   }
   const activeTab: PromptAutocompleteTab = visibleTabs.includes(requestedTab)
     ? requestedTab
@@ -283,11 +261,11 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     !isLiteralPendingAnswer &&
     !hasPendingQuestion &&
     !editorDisabled &&
-    trimmedPrompt.length > 0 &&
+    (trimmedPrompt.length > 0 || allowEmptyPrompt) &&
     !prompt.trimStart().startsWith("/");
 
   const historyCandidates =
-    eligible && entries.length > 0
+    eligible && trimmedPrompt.length > 0 && entries.length > 0
       ? matchPromptAutocomplete({
           prompt,
           cursor: expandedCursor,
@@ -298,353 +276,29 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         })
       : EMPTY_CANDIDATES;
 
-  const skillCards =
-    eligible && knowledgeEnabled && knowledgeCards.length > 0
-      ? knowledgeCards.filter((card) => card.sourceKind === "learn-doc")
-      : EMPTY_KNOWLEDGE_CARDS;
-
-  const matchedSkillCards =
-    eligible && skillCards.length > 0
-      ? matchKnowledgeCards({
+  const attachedKeys = new Set(selectedMemories.map((item) => item.key));
+  const pageCandidates =
+    eligible && pagesEnabled && customPages.length > 0
+      ? matchCustomPageCandidates({
           prompt,
           cursor: expandedCursor,
-          cards: skillCards,
-          maxResults: MAX_AUTOCOMPLETE_RESULTS,
-        })
-      : EMPTY_MATCHED_CARDS;
-
-  const skillMatchedIdsKey = matchedSkillCards
-    .slice(0, 3)
-    .map((match) => match.card.id)
-    .join(",");
-
-  const isNoProject = currentProjectId === null;
-  const normalizedPromptKey = trimmedPrompt.toLowerCase();
-  const promptWithinRewriteBounds =
-    trimmedPrompt.length >= MIN_REWRITE_PROMPT_CHARS &&
-    trimmedPrompt.length <= MAX_REWRITE_PROMPT_CHARS;
-
-  const skillRewriteCacheKey =
-    eligible &&
-    knowledgeEnabled &&
-    rewriteEnabled &&
-    isLocalWorkbenchEnv &&
-    !environmentUnavailable &&
-    modelAvailable &&
-    promptWithinRewriteBounds &&
-    skillMatchedIdsKey.length > 0
-      ? `cards\u0000skill\u0000${knowledgeScopeKey}\u0000${String(knowledgeRevision)}\u0000${normalizedPromptKey}\u0000${skillMatchedIdsKey}`
-      : "";
-
-  const recallCacheKey =
-    eligible &&
-    recallEnabled &&
-    isLocalWorkbenchEnv &&
-    !environmentUnavailable &&
-    promptWithinRewriteBounds
-      ? `recall\u0000${isNoProject ? "1" : "0"}\u0000${knowledgeScopeKey}\u0000${normalizedPromptKey}`
-      : "";
-
-  const cachedSkillRewriteEntry = usePromptAutocompleteStore((state) =>
-    skillRewriteCacheKey ? state.rewriteCache[skillRewriteCacheKey] : undefined,
-  );
-  const cachedRecallEntry = usePromptAutocompleteStore((state) =>
-    recallCacheKey ? state.rewriteCache[recallCacheKey] : undefined,
-  );
-
-  const cachedSkillRewriteSuggestions =
-    cachedSkillRewriteEntry && sessionNowMs - cachedSkillRewriteEntry.at <= REWRITE_CACHE_TTL_MS
-      ? cachedSkillRewriteEntry.suggestions
-      : undefined;
-  const cachedRecallSuggestions =
-    cachedRecallEntry && sessionNowMs - cachedRecallEntry.at <= REWRITE_CACHE_TTL_MS
-      ? cachedRecallEntry.suggestions
-      : undefined;
-
-  const activeCardsRewriteCacheKey = activeTab === "skill" ? skillRewriteCacheKey : "";
-  const activeCardsRewriteIdsKey = activeTab === "skill" ? skillMatchedIdsKey : "";
-  const activeCardsCachedSuggestions =
-    activeTab === "skill" ? cachedSkillRewriteSuggestions : undefined;
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounces 150ms mode=cards rewrite requests for the active skill tab with AbortController cancellation and 9s timeout guard
-  useEffect(() => {
-    if (
-      !activeCardsRewriteCacheKey ||
-      activeCardsCachedSuggestions !== undefined ||
-      cardsRewriteFailedKey === activeCardsRewriteCacheKey
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-    let timedOut = false;
-    let controller: AbortController | null = null;
-    let timeoutTimer: number | null = null;
-    const matchedCardIds = activeCardsRewriteIdsKey.split(",").filter((id) => id.length > 0);
-    if (matchedCardIds.length === 0) return;
-
-    const timer = window.setTimeout(() => {
-      if (cancelled) return;
-      const latestEntry =
-        usePromptAutocompleteStore.getState().rewriteCache[activeCardsRewriteCacheKey];
-      if (latestEntry && Date.now() - latestEntry.at <= REWRITE_CACHE_TTL_MS) {
-        return;
-      }
-      controller = new AbortController();
-      timeoutTimer = window.setTimeout(() => {
-        if (cancelled) return;
-        timedOut = true;
-        controller?.abort();
-        setCardsRewriteLoadingKey((current) =>
-          current === activeCardsRewriteCacheKey ? null : current,
-        );
-        setCardsRewriteFailedKey(activeCardsRewriteCacheKey);
-      }, REWRITE_FETCH_TIMEOUT_MS);
-      setCardsRewriteLoadingKey(activeCardsRewriteCacheKey);
-      void requestPromptAutocompleteRewrite(
-        environmentId,
-        {
-          mode: "cards",
-          prompt: trimmedPrompt,
-          matchedCardIds,
-          projectCwd: currentProjectCwd,
-          noProject: isNoProject,
-        },
-        controller.signal,
-      ).then(
-        (data) => {
-          if (timeoutTimer !== null) {
-            window.clearTimeout(timeoutTimer);
-            timeoutTimer = null;
-          }
-          if (cancelled || timedOut || controller?.signal.aborted) return;
-          if (data.cacheable !== false) {
-            usePromptAutocompleteStore
-              .getState()
-              .cacheRewriteSuggestions(activeCardsRewriteCacheKey, data.suggestions);
-            setCardsRewriteFailedKey((current) =>
-              current === activeCardsRewriteCacheKey ? null : current,
-            );
-            setTransientRewriteResult((current) =>
-              current?.key === activeCardsRewriteCacheKey ? null : current,
-            );
-          } else {
-            setCardsRewriteFailedKey(activeCardsRewriteCacheKey);
-            setTransientRewriteResult(
-              data.suggestions.length > 0
-                ? { key: activeCardsRewriteCacheKey, suggestions: data.suggestions }
-                : null,
-            );
-          }
-          setCardsRewriteLoadingKey((current) =>
-            current === activeCardsRewriteCacheKey ? null : current,
-          );
-        },
-        () => {
-          if (timeoutTimer !== null) {
-            window.clearTimeout(timeoutTimer);
-            timeoutTimer = null;
-          }
-          if (cancelled || timedOut || controller?.signal.aborted) return;
-          setCardsRewriteLoadingKey((current) =>
-            current === activeCardsRewriteCacheKey ? null : current,
-          );
-          setCardsRewriteFailedKey(activeCardsRewriteCacheKey);
-        },
-      );
-    }, TAB_ASYNC_DEBOUNCE_MS);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-      if (timeoutTimer !== null) {
-        window.clearTimeout(timeoutTimer);
-      }
-      controller?.abort();
-      setCardsRewriteLoadingKey((current) =>
-        current === activeCardsRewriteCacheKey ? null : current,
-      );
-    };
-  }, [
-    activeCardsCachedSuggestions,
-    activeCardsRewriteCacheKey,
-    activeCardsRewriteIdsKey,
-    cardsRewriteFailedKey,
-    currentProjectCwd,
-    environmentId,
-    isNoProject,
-    trimmedPrompt,
-  ]);
-
-  const activeRecallKey = activeTab === "recall" ? recallCacheKey : "";
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- strictly lazy 150ms debounced mode=recall fetch only while popup is open on the recall tab, with AbortController cancellation and 9s timeout guard
-  useEffect(() => {
-    if (
-      !activeRecallKey ||
-      cachedRecallSuggestions !== undefined ||
-      recallFailedKey === activeRecallKey
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-    let timedOut = false;
-    let controller: AbortController | null = null;
-    let timeoutTimer: number | null = null;
-
-    const timer = window.setTimeout(() => {
-      if (cancelled) return;
-      const latestEntry = usePromptAutocompleteStore.getState().rewriteCache[activeRecallKey];
-      if (latestEntry && Date.now() - latestEntry.at <= REWRITE_CACHE_TTL_MS) {
-        return;
-      }
-      controller = new AbortController();
-      timeoutTimer = window.setTimeout(() => {
-        if (cancelled) return;
-        timedOut = true;
-        controller?.abort();
-        setRecallLoadingKey((current) => (current === activeRecallKey ? null : current));
-        setRecallFailedKey(activeRecallKey);
-      }, REWRITE_FETCH_TIMEOUT_MS);
-      setRecallLoadingKey(activeRecallKey);
-      void requestPromptAutocompleteRewrite(
-        environmentId,
-        {
-          mode: "recall",
-          prompt: trimmedPrompt,
-          projectCwd: currentProjectCwd,
-          noProject: isNoProject,
-        },
-        controller.signal,
-      ).then(
-        (data) => {
-          if (timeoutTimer !== null) {
-            window.clearTimeout(timeoutTimer);
-            timeoutTimer = null;
-          }
-          if (cancelled || timedOut || controller?.signal.aborted) return;
-          if (data.cacheable !== false) {
-            usePromptAutocompleteStore
-              .getState()
-              .cacheRewriteSuggestions(activeRecallKey, data.suggestions);
-            setRecallFailedKey((current) => (current === activeRecallKey ? null : current));
-            setTransientRewriteResult((current) =>
-              current?.key === activeRecallKey ? null : current,
-            );
-          } else {
-            setRecallFailedKey(activeRecallKey);
-            setTransientRewriteResult(
-              data.suggestions.length > 0
-                ? { key: activeRecallKey, suggestions: data.suggestions }
-                : null,
-            );
-          }
-          setRecallLoadingKey((current) => (current === activeRecallKey ? null : current));
-        },
-        () => {
-          if (timeoutTimer !== null) {
-            window.clearTimeout(timeoutTimer);
-            timeoutTimer = null;
-          }
-          if (cancelled || timedOut || controller?.signal.aborted) return;
-          setRecallLoadingKey((current) => (current === activeRecallKey ? null : current));
-          setRecallFailedKey(activeRecallKey);
-        },
-      );
-    }, TAB_ASYNC_DEBOUNCE_MS);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-      if (timeoutTimer !== null) {
-        window.clearTimeout(timeoutTimer);
-      }
-      controller?.abort();
-      setRecallLoadingKey((current) => (current === activeRecallKey ? null : current));
-    };
-  }, [
-    activeRecallKey,
-    cachedRecallSuggestions,
-    currentProjectCwd,
-    environmentId,
-    isNoProject,
-    recallFailedKey,
-    trimmedPrompt,
-  ]);
-
-  const effectiveSkillRewriteSuggestions =
-    cachedSkillRewriteSuggestions ??
-    (transientRewriteResult?.key === skillRewriteCacheKey
-      ? transientRewriteResult.suggestions
-      : undefined);
-  const effectiveRecallSuggestions =
-    cachedRecallSuggestions ??
-    (transientRewriteResult?.key === recallCacheKey
-      ? transientRewriteResult.suggestions
-      : undefined);
-
-  const skillRewriteCandidates =
-    effectiveSkillRewriteSuggestions && effectiveSkillRewriteSuggestions.length > 0
-      ? buildRewriteCandidates({
-          prompt,
-          cursor: expandedCursor,
-          suggestions: effectiveSkillRewriteSuggestions,
-          matchedCards: matchedSkillCards,
+          bankId: customPagesBankId,
+          pages: customPages,
+          attachedKeys,
         })
       : EMPTY_CANDIDATES;
-
-  const skillCandidates =
-    eligible && matchedSkillCards.length > 0
-      ? mergeAutocompleteCandidates({
-          prompt,
-          historyCandidates: EMPTY_CANDIDATES,
-          rewriteCandidates: skillRewriteCandidates,
-          knowledgeCandidates: matchedSkillCards.map((match) => match.candidate),
-          maxResults: MAX_AUTOCOMPLETE_RESULTS,
-        })
-      : EMPTY_CANDIDATES;
-
-  const recallSuggestions = effectiveRecallSuggestions ?? EMPTY_REWRITE_SUGGESTIONS;
-  const recallCandidates =
-    eligible && recallSuggestions.length > 0
-      ? buildRecallCandidates({
-          prompt,
-          cursor: expandedCursor,
-          suggestions: recallSuggestions,
-        })
-      : EMPTY_CANDIDATES;
-
-  const isRecallLoading = Boolean(
-    eligible &&
-    activeTab === "recall" &&
-    activeRecallKey &&
-    ((cachedRecallSuggestions === undefined && recallFailedKey !== activeRecallKey) ||
-      recallLoadingKey === activeRecallKey),
-  );
 
   const candidates = !eligible
     ? EMPTY_CANDIDATES
     : activeTab === "history"
       ? historyCandidates
-      : activeTab === "recall"
-        ? recallCandidates
-        : skillCandidates;
+      : pageCandidates;
 
-  const tabs: PromptAutocompleteTabSummary[] = visibleTabs.map((tabId) => {
-    if (tabId === "history") {
-      return { id: tabId, label: TAB_LABELS[tabId], count: historyCandidates.length };
-    }
-    if (tabId === "recall") {
-      return {
-        id: tabId,
-        label: TAB_LABELS[tabId],
-        count: recallCandidates.length,
-        loading: isRecallLoading,
-      };
-    }
-    return { id: tabId, label: TAB_LABELS[tabId], count: skillCandidates.length };
-  });
+  const tabs: PromptAutocompleteTabSummary[] = visibleTabs.map((tabId) => ({
+    id: tabId,
+    label: TAB_LABELS[tabId],
+    count: tabId === "history" ? historyCandidates.length : pageCandidates.length,
+  }));
 
   const inputKey = `${activeTab}\u0000${prompt}\u0000${String(expandedCursor)}`;
   const pinnedIndex =
@@ -655,13 +309,10 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
 
   const activeCandidate = candidates[activeIndex] ?? candidates[0] ?? null;
   const popupOpen = eligible;
-  const isRewriting = Boolean(
-    popupOpen &&
-    activeCardsRewriteCacheKey &&
-    cardsRewriteLoadingKey === activeCardsRewriteCacheKey,
-  );
   const inlineAutocompletePreview =
-    popupOpen && activeCandidate ? resolveInlineAutocompletePreview(prompt, activeCandidate) : null;
+    popupOpen && activeTab === "history" && activeCandidate
+      ? resolveInlineAutocompletePreview(prompt, activeCandidate)
+      : null;
   const inlineAutocompleteSuffix = inlineAutocompletePreview?.text ?? null;
 
   const liveRef = useRef<LiveAutocompleteState>({
@@ -705,41 +356,44 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     if (!enabled || !isLocalWorkbenchEnv || environmentUnavailable) return;
     const store = usePromptAutocompleteStore.getState();
     void store.ensureLoaded(environmentId);
-    if (store.knowledgeEnabled) {
-      void store.ensureKnowledgeLoaded(environmentId, currentProjectCwd);
+    if (store.pagesEnabled) {
+      void store.ensurePagesLoaded(environmentId, currentProjectCwd);
     }
   });
 
-  const openSession = useStableCallback((nextPrompt: string, nextCursor: number) => {
-    const store = usePromptAutocompleteStore.getState();
-    const initialTab: PromptAutocompleteTab = "history";
-    const nextVisibleTabs: PromptAutocompleteTab[] = ["history"];
-    if (store.recallEnabled) nextVisibleTabs.push("recall");
-    if (store.knowledgeEnabled) nextVisibleTabs.push("skill");
-    liveRef.current = {
-      ...liveRef.current,
-      active: true,
-      activeTab: initialTab,
-      visibleTabs: nextVisibleTabs,
-      prompt: nextPrompt,
-      cursor: nextCursor,
-    };
-    setRequestedTab(initialTab);
-    setSelectionState({ inputKey: "", candidateId: null });
-    setSessionNowMs(Date.now());
-    setRecallFailedKey(null);
-    setCardsRewriteFailedKey(null);
-    setTransientRewriteResult(null);
-    setIsEditorFocused(true);
-    focusedRef.current = true;
-    setSessionOpen(true);
-    if (store.enabled && isLocalWorkbenchEnv && !environmentUnavailable) {
-      void store.ensureLoaded(environmentId);
-      if (store.knowledgeEnabled) {
-        void store.ensureKnowledgeLoaded(environmentId, currentProjectCwd);
+  const openSession = useStableCallback(
+    (nextPrompt: string, nextCursor: number, preferredTab?: PromptAutocompleteTab) => {
+      const store = usePromptAutocompleteStore.getState();
+      const nextVisibleTabs: PromptAutocompleteTab[] = ["history"];
+      if (store.pagesEnabled) nextVisibleTabs.push("page");
+      const initialTab: PromptAutocompleteTab =
+        preferredTab && nextVisibleTabs.includes(preferredTab)
+          ? preferredTab
+          : nextPrompt.trim().length === 0 && store.pagesEnabled
+            ? "page"
+            : "history";
+
+      liveRef.current = {
+        ...liveRef.current,
+        active: true,
+        activeTab: initialTab,
+        visibleTabs: nextVisibleTabs,
+        prompt: nextPrompt,
+        cursor: nextCursor,
+      };
+      setRequestedTab(initialTab);
+      setSelectionState({ inputKey: "", candidateId: null });
+      setIsEditorFocused(true);
+      focusedRef.current = true;
+      setSessionOpen(true);
+      if (store.enabled && isLocalWorkbenchEnv && !environmentUnavailable) {
+        void store.ensureLoaded(environmentId);
+        if (store.pagesEnabled) {
+          void store.ensurePagesLoaded(environmentId, currentProjectCwd);
+        }
       }
-    }
-  });
+    },
+  );
 
   const dismiss = useStableCallback(() => {
     const live = liveRef.current;
@@ -750,9 +404,6 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     };
     setSessionOpen(false);
     setSelectionState({ inputKey: "", candidateId: null });
-    setRecallFailedKey(null);
-    setCardsRewriteFailedKey(null);
-    setTransientRewriteResult(null);
   });
 
   const triggerManual = useStableCallback((): boolean => {
@@ -773,7 +424,10 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     if (range && range.start !== range.end) return false;
     const snapshot = readComposerSnapshot();
     const trimmed = snapshot.value.trim();
-    if (trimmed.length === 0 || trimmed.startsWith("/")) {
+    if (trimmed.startsWith("/")) {
+      return false;
+    }
+    if (trimmed.length === 0 && !usePromptAutocompleteStore.getState().pagesEnabled) {
       return false;
     }
     if (detectComposerTrigger(snapshot.value, snapshot.expandedCursor) !== null) {
@@ -803,7 +457,10 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       };
 
       const trimmedNext = nextPrompt.trim();
-      if (trimmedNext.length === 0 || nextPrompt.trimStart().startsWith("/")) {
+      if (
+        nextPrompt.trimStart().startsWith("/") ||
+        (trimmedNext.length === 0 && !usePromptAutocompleteStore.getState().pagesEnabled)
+      ) {
         if (liveRef.current.active) {
           dismiss();
         }
@@ -811,11 +468,8 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       }
 
       if (liveRef.current.active) {
-        if (textChanged) {
-          setSessionNowMs(Date.now());
-          setRecallFailedKey(null);
-          setCardsRewriteFailedKey(null);
-          setTransientRewriteResult(null);
+        if (trimmedNext.length === 0 && liveRef.current.activeTab === "history") {
+          dismiss();
         }
         return;
       }
@@ -890,10 +544,6 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     liveRef.current = { ...live, activeTab: tab, activeIndex: 0 };
     setRequestedTab(tab);
     setSelectionState({ inputKey: "", candidateId: null });
-    setSessionNowMs(Date.now());
-    setRecallFailedKey(null);
-    setCardsRewriteFailedKey(null);
-    setTransientRewriteResult(null);
   });
 
   const switchTab = useStableCallback((direction: "next" | "prev") => {
@@ -907,13 +557,19 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     liveRef.current = { ...live, activeTab: nextTab, activeIndex: 0 };
     setRequestedTab(nextTab);
     setSelectionState({ inputKey: "", candidateId: null });
-    setSessionNowMs(Date.now());
-    setRecallFailedKey(null);
-    setCardsRewriteFailedKey(null);
-    setTransientRewriteResult(null);
   });
 
   const acceptCandidate = useStableCallback((candidate: PromptAutocompleteCandidate): boolean => {
+    if (candidate.tier === "page" && candidate.pageRef) {
+      useMemoryAssistStore
+        .getState()
+        .toggleItem(
+          draftKey,
+          selectItemFromCustomPage(candidate.pageRef.bankId, candidate.pageRef.page),
+        );
+      return true;
+    }
+
     const snapshot = readComposerSnapshot();
     const live = liveRef.current;
     if (snapshot.value !== live.prompt || snapshot.expandedCursor !== live.cursor) {
@@ -954,9 +610,6 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       };
       setSessionOpen(false);
       setSelectionState({ inputKey: "", candidateId: null });
-      setRecallFailedKey(null);
-      setCardsRewriteFailedKey(null);
-      setTransientRewriteResult(null);
     }
     return applied;
   });
@@ -1006,14 +659,12 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
 
   return {
     enabled,
+    pagesEnabled,
     popupOpen,
     tabs,
     activeTab,
     candidates,
     activeIndex,
-    isRewriting,
-    isTabLoading: isRecallLoading,
-    isNoProject,
     inlineAutocompleteSuffix,
     triggerManual,
     dismiss,

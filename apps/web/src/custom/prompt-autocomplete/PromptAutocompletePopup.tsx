@@ -2,17 +2,15 @@
 import { memo, useEffect, useRef } from "react";
 
 import { ComposerBanner } from "../../components/chat/ComposerBanner";
-import { Spinner } from "../../components/ui/spinner";
 import { cn } from "~/lib/utils";
 import type { PromptAutocompleteCandidate } from "./matcher";
 
-export type PromptAutocompleteTab = "history" | "recall" | "skill";
+export type PromptAutocompleteTab = "history" | "page";
 
 export interface PromptAutocompleteTabSummary {
   readonly id: PromptAutocompleteTab;
   readonly label: string;
   readonly count: number;
-  readonly loading?: boolean;
 }
 
 const VISIBLE_ROW_CAP = 5;
@@ -22,9 +20,7 @@ function formatPreviewSegment(segment: string): string {
 }
 
 function emptyTabHint(tab: PromptAutocompleteTab): string {
-  if (tab === "recall") return "暂无相关记忆";
-  if (tab === "history") return "暂无历史";
-  return "暂无技能";
+  return tab === "history" ? "暂无历史" : "暂无知识页";
 }
 
 export interface PromptAutocompletePopupProps {
@@ -33,8 +29,6 @@ export interface PromptAutocompletePopupProps {
   readonly activeTab: PromptAutocompleteTab;
   readonly candidates: readonly PromptAutocompleteCandidate[];
   readonly activeIndex: number;
-  readonly isRewriting?: boolean;
-  readonly isTabLoading?: boolean;
   readonly onSelectTab: (tab: PromptAutocompleteTab) => void;
   readonly onHighlight: (index: number) => void;
   readonly onAccept: (candidate: PromptAutocompleteCandidate) => void;
@@ -46,8 +40,6 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
   activeTab,
   candidates,
   activeIndex,
-  isRewriting = false,
-  isTabLoading = false,
   onSelectTab,
   onHighlight,
   onAccept,
@@ -97,14 +89,7 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
                 onClick={() => onSelectTab(tab.id)}
               >
                 <span>{tab.label}</span>
-                {tab.loading ? (
-                  <Spinner
-                    size="sm"
-                    className="size-3"
-                    data-prompt-autocomplete-tab-loading={tab.id}
-                    aria-hidden="true"
-                  />
-                ) : tab.count > 0 ? (
+                {tab.count > 0 ? (
                   <span
                     data-prompt-autocomplete-tab-count={tab.id}
                     className={cn(
@@ -125,11 +110,6 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
           data-prompt-autocomplete-header-meta="true"
           className="ml-auto inline-flex shrink-0 select-none items-center gap-2 pl-2 text-3xs text-muted-foreground/70"
         >
-          {isRewriting ? (
-            <span data-prompt-autocomplete-rewriting="true" className="text-muted-foreground">
-              改写中…
-            </span>
-          ) : null}
           {candidates.length > VISIBLE_ROW_CAP ? (
             <span
               data-prompt-autocomplete-counter="true"
@@ -137,12 +117,11 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
             >
               {`${String(activeIndex + 1)}/${String(candidates.length)}`}
             </span>
-          ) : null}
-          {!isRewriting && candidates.length <= VISIBLE_ROW_CAP ? (
+          ) : (
             <span data-prompt-autocomplete-key-hint="true" aria-hidden="true">
               {hasMultipleTabs ? "←→ · Tab · Esc" : "Tab · Esc"}
             </span>
-          ) : null}
+          )}
         </span>
       </div>
 
@@ -174,16 +153,6 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
                   candidate.text.slice(candidate.matchStart + candidate.matchLength),
                 )
               : "";
-            const isRewrite = candidate.tier === "rewrite";
-            const isRecall = candidate.tier === "recall";
-            const isKnowledge = candidate.tier === "knowledge";
-            const badgeText = isRecall
-              ? null
-              : isRewrite
-                ? (candidate.sourceLabel ?? "改写")
-                : isKnowledge
-                  ? (candidate.sourceLabel ?? "技能")
-                  : null;
 
             return (
               <button
@@ -219,28 +188,29 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
                   ) : null}
                   {after}
                 </span>
-                {badgeText ? (
-                  <span
-                    data-prompt-autocomplete-badge={candidate.tier}
-                    className={cn(
-                      "max-w-36 shrink-0 truncate rounded px-1.5 py-0.5 text-3xs font-medium",
-                      isRewrite ? "bg-primary/15 text-primary" : "bg-muted text-muted-foreground",
-                    )}
-                  >
-                    {badgeText}
+                {candidate.tier === "page" && (candidate.folderPath || candidate.attached) ? (
+                  <span className="flex shrink-0 items-center gap-1">
+                    {candidate.folderPath ? (
+                      <span
+                        data-prompt-autocomplete-folder={candidate.folderPath}
+                        className="max-w-32 truncate rounded bg-muted px-1.5 py-0.5 text-3xs text-muted-foreground"
+                      >
+                        {candidate.folderPath}
+                      </span>
+                    ) : null}
+                    {candidate.attached ? (
+                      <span
+                        data-prompt-autocomplete-attached="true"
+                        className="rounded bg-primary/15 px-1.5 py-0.5 text-3xs font-medium text-primary"
+                      >
+                        已附带
+                      </span>
+                    ) : null}
                   </span>
                 ) : null}
               </button>
             );
           })
-        ) : activeTab === "recall" && isTabLoading ? (
-          <div
-            data-prompt-autocomplete-recall-loading="true"
-            className="flex h-8 items-center gap-2 px-2.5 text-xs text-muted-foreground"
-          >
-            <Spinner size="sm" className="size-3.5" aria-hidden="true" />
-            <span>检索中…</span>
-          </div>
         ) : (
           <div
             data-prompt-autocomplete-empty="true"
