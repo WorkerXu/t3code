@@ -609,6 +609,17 @@ export interface DingTalkConversationData {
   readonly atMe?: boolean;
 }
 
+export interface DingTalkAtMeSummaryData {
+  readonly authenticated: boolean;
+  readonly count: number;
+  readonly conversations: readonly {
+    readonly conversationId: string;
+    readonly title: string;
+    readonly unreadCount: number;
+    readonly lastMessageAt: number | null;
+  }[];
+}
+
 export interface DingTalkDispatchMarkData {
   readonly agentId: string;
   readonly name: string;
@@ -925,6 +936,21 @@ export async function prefetchDingTalkConversations(
   await requestJson("/dingtalk/prefetch", {
     method: "POST",
     body: JSON.stringify({ environmentId, conversationIds }),
+  });
+}
+
+export async function fetchDingTalkAtMeSummary(input: {
+  readonly environmentId: string;
+  readonly reconcile?: boolean;
+  readonly signal?: AbortSignal;
+}): Promise<DingTalkAtMeSummaryData> {
+  const params = new URLSearchParams({
+    environmentId: input.environmentId,
+    ...(input.reconcile ? { reconcile: "1" } : {}),
+  });
+  return requestJson<DingTalkAtMeSummaryData>(`/dingtalk/at-me-summary?${params.toString()}`, {
+    method: "GET",
+    ...(input.signal ? { signal: input.signal } : {}),
   });
 }
 

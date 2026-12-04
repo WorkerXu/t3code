@@ -1,10 +1,4 @@
-import {
-  ArrowLeftIcon,
-  ArrowRightIcon,
-  ChartNoAxesColumnIcon,
-  MessageSquareDotIcon,
-  SettingsIcon,
-} from "lucide-react";
+import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -47,6 +41,7 @@ import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
 import { SidebarHostPressureWarning } from "./SidebarHostPressureWarning";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
+import { SidebarDingTalkUtilityItem } from "../../custom/dingtalk/SidebarDingTalkUtilityItem";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -232,8 +227,6 @@ function SidebarUtilityItem({
   );
 }
 
-const DINGTALK_UTILITY_LABEL = "钉钉";
-
 const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   const navigate = useNavigate();
   const navigateToMainApp = useNavigateToMainApp();
@@ -321,9 +314,8 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             onClick={handleUsageClick}
           />
           {localEnvironmentId !== null ? (
-            <SidebarUtilityItem
-              icon={<MessageSquareDotIcon />}
-              label={DINGTALK_UTILITY_LABEL}
+            <SidebarDingTalkUtilityItem
+              environmentId={localEnvironmentId}
               onClick={handleDingTalkClick}
             />
           ) : null}

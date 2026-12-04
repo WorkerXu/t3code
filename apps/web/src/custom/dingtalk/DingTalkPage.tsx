@@ -83,6 +83,7 @@ import {
   type DingTalkScoreResultData,
   type DingTalkStatusData,
 } from "../workbench/api";
+import { syncDingTalkAtMeFromConversations } from "./useDingTalkAtMeBadge";
 
 const PENDING_POLL_MS = 350;
 const PENDING_POLL_MAX_ATTEMPTS = 30;
@@ -322,6 +323,7 @@ export function DingTalkPage() {
 
   // Conversations & messages
   const [conversations, setConversations] = useState<readonly DingTalkConversationData[]>([]);
+  const [conversationsLoaded, setConversationsLoaded] = useState(false);
   const [conversationsPending, setConversationsPending] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedConversation, setSelectedConversation] = useState<DingTalkConversationData | null>(
@@ -512,6 +514,7 @@ export function DingTalkPage() {
       setConversationsPending(res.pending);
       if (res.conversations.length > 0 || !res.pending) {
         const currentActiveId = activeConvRef.current?.conversationId ?? null;
+        setConversationsLoaded(true);
         setConversations(
           res.conversations.map((item) =>
             item.conversationId === currentActiveId
@@ -684,6 +687,7 @@ export function DingTalkPage() {
     const init = async () => {
       setLoading(true);
       setUnavailable(null);
+      setConversationsLoaded(false);
       const resolved = await resolveWorkbenchLocalEnvironment(localEnvironmentId);
       if (!active) return;
       if (!resolved) {
@@ -757,6 +761,12 @@ export function DingTalkPage() {
       window.clearInterval(timer);
     };
   }, [envId, status?.dws.installing, status?.login.state, loadConversations]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs loaded and read conversation state to the sidebar @me badge store without extra network calls
+  useEffect(() => {
+    if (!envId || !status?.auth.authenticated || !conversationsLoaded) return;
+    syncDingTalkAtMeFromConversations(conversations, envId);
+  }, [conversations, conversationsLoaded, envId, status?.auth.authenticated]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to sidecar SSE push events for real-time conversation and active chat updates
   useEffect(() => {
