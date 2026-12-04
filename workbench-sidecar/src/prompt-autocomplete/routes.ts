@@ -25,6 +25,14 @@ function readRewriteMode(raw: unknown): PromptAutocompleteRewriteMode {
   throw new SidecarError("invalid_request", '"mode" must be "cards" or "recall".', 400);
 }
 
+function readOptionalBoolean(raw: unknown, fieldName: string): boolean {
+  if (raw === undefined || raw === null) return false;
+  if (typeof raw !== "boolean") {
+    throw new SidecarError("invalid_request", `"${fieldName}" must be a boolean.`, 400);
+  }
+  return raw;
+}
+
 function readOptionalProjectCwd(raw: unknown): string | null {
   if (raw === undefined || raw === null) return null;
   if (typeof raw !== "string") {
@@ -157,11 +165,12 @@ export async function handlePromptAutocompleteRoute(
     const mode = readRewriteMode(body.mode);
     const matchedCardIds = readMatchedCardIds(body, mode);
     const projectCwd = readOptionalProjectCwd(body.projectCwd);
+    const noProject = readOptionalBoolean(body.noProject, "noProject");
 
     const disconnect = watchDisconnect(response);
     try {
       const data = await service.rewritePrompt(
-        { prompt: rawPrompt, mode, matchedCardIds, projectCwd },
+        { prompt: rawPrompt, mode, matchedCardIds, projectCwd, noProject },
         disconnect.signal,
       );
       if (!response.writableEnded && !disconnect.signal.aborted) {

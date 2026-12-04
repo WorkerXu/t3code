@@ -12,6 +12,7 @@ import {
   cleanPromptText,
   extractHumanMessageText,
   extractPromptEntries,
+  looksLikeStacktraceOrLogLine,
   splitLineIntoClauses,
 } from "../src/prompt-history/cleaner.ts";
 import { PromptHistoryService } from "../src/prompt-history/service.ts";
@@ -256,6 +257,45 @@ describe("prompt-history cleaner & clause splitter", () => {
     const extractedLong = extractPromptEntries(longOneLine);
     assert.equal(extractedLong.full, null);
     assert.deepEqual(extractedLong.clauses, ["实现时注意接口兼容性"]);
+  });
+
+  it("filters pasted chat-log lines with optional bullet prefixes while keeping normal date/time questions", () => {
+    const chatLogLines = [
+      "- 2026-11-18 18:06 徐涛：@许涛 帮我看看发布脚本",
+      "• 2026-11-18 18:06:15 张三: 帮忙查一下线上接口",
+      "* 18:06 李四：收到，马上排查",
+      "18:06:30 Alice Wang: please check the logs",
+      "2026-11-18 18:06 徐涛：@许涛 帮我整理，顺便发给我",
+      "- [18:06] 王五(产品)：确认一下验收时间",
+      "- 2026-11-18 18:06:00 INFO worker started",
+    ];
+    for (const line of chatLogLines) {
+      assert.equal(looksLikeStacktraceOrLogLine(line), true, `should filter chat log: ${line}`);
+      assert.deepEqual(extractPromptEntries(line), { full: null, clauses: [] });
+    }
+
+    // Mixed prompt containing user instruction + pasted chat-log lines: keep only user instruction clause
+    const mixed = [
+      "帮我根据下面聊天记录梳理待办",
+      "- 2026-11-18 18:06 徐涛：@许涛 帮我看看发布脚本，顺便核对版本",
+      "• 2026-11-18 18:07 李四：好的我马上查",
+    ].join("\n");
+    assert.deepEqual(extractPromptEntries(mixed), {
+      full: null,
+      clauses: ["帮我根据下面聊天记录梳理待办"],
+    });
+
+    // Normal user prompts mentioning dates or times must NOT be filtered
+    const normalPrompts = [
+      "帮我查一下 2026-11-18 的部署日志",
+      "- 帮我查一下 2026-11-18 的部署日志",
+      "18:06 之后帮我查一下接口超时原因",
+      "2026-11-18 的部署日志帮我查一下",
+    ];
+    for (const prompt of normalPrompts) {
+      assert.equal(looksLikeStacktraceOrLogLine(prompt), false, `must not filter: ${prompt}`);
+      assert.equal(extractPromptEntries(prompt).full, prompt);
+    }
   });
 });
 

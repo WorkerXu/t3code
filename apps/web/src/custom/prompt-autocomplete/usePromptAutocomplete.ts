@@ -132,7 +132,7 @@ function resolveInlineAutocompletePreview(
   };
 }
 
-function isSingleSpaceTripleTrigger(input: {
+function isSingleSpaceDoubleTrigger(input: {
   readonly previousPrompt: string;
   readonly previousCursor: number;
   readonly nextPrompt: string;
@@ -145,16 +145,20 @@ function isSingleSpaceTripleTrigger(input: {
   if (!textChanged || fromHistory) return false;
   if (nextPrompt.length !== previousPrompt.length + 1) return false;
   if (nextCursor !== previousCursor + 1) return false;
-  if (nextCursor < 3 || nextCursor > nextPrompt.length) return false;
+  if (nextCursor < 2 || nextCursor > nextPrompt.length) return false;
   if (nextPrompt[nextCursor - 1] !== " ") return false;
   if (nextPrompt.slice(0, nextCursor - 1) !== previousPrompt.slice(0, previousCursor)) return false;
   if (nextPrompt.slice(nextCursor) !== previousPrompt.slice(previousCursor)) return false;
-  if (nextPrompt.slice(nextCursor - 3, nextCursor) !== "   ") return false;
-  if (nextCursor > 3 && nextPrompt[nextCursor - 4] === " ") return false;
+  if (nextPrompt.slice(nextCursor - 2, nextCursor) !== "  ") return false;
+  if (nextCursor > 2 && nextPrompt[nextCursor - 3] === " ") return false;
 
-  const beforeSpaces = nextPrompt.slice(0, nextCursor - 3);
+  const beforeSpaces = nextPrompt.slice(0, nextCursor - 2);
   if (beforeSpaces.trim().length === 0) return false;
   if (beforeSpaces.trimStart().startsWith("/")) return false;
+  const lineStart = beforeSpaces.lastIndexOf("\n") + 1;
+  const beforeSpacesOnLine = beforeSpaces.slice(lineStart);
+  if (beforeSpacesOnLine.trim().length === 0) return false;
+  if (beforeSpacesOnLine.trimStart().startsWith("/")) return false;
   return true;
 }
 
@@ -329,6 +333,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     .map((match) => match.card.id)
     .join(",");
 
+  const isNoProject = currentProjectId === null;
   const normalizedPromptKey = trimmedPrompt.toLowerCase();
   const promptWithinRewriteBounds =
     trimmedPrompt.length >= MIN_REWRITE_PROMPT_CHARS &&
@@ -364,7 +369,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     isLocalWorkbenchEnv &&
     !environmentUnavailable &&
     promptWithinRewriteBounds
-      ? `recall\u0000${knowledgeScopeKey}\u0000${normalizedPromptKey}`
+      ? `recall\u0000${isNoProject ? "1" : "0"}\u0000${knowledgeScopeKey}\u0000${normalizedPromptKey}`
       : "";
 
   const cachedSkillRewriteEntry = usePromptAutocompleteStore((state) =>
@@ -437,6 +442,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
           prompt: trimmedPrompt,
           matchedCardIds,
           projectCwd: currentProjectCwd,
+          noProject: isNoProject,
         },
         controller.signal,
       ).then(
@@ -472,6 +478,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     activeCardsRewriteIdsKey,
     currentProjectCwd,
     environmentId,
+    isNoProject,
     trimmedPrompt,
   ]);
 
@@ -500,6 +507,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
           mode: "recall",
           prompt: trimmedPrompt,
           projectCwd: currentProjectCwd,
+          noProject: isNoProject,
         },
         controller.signal,
       ).then(
@@ -525,7 +533,14 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       controller?.abort();
       setRecallLoadingKey((current) => (current === activeRecallKey ? null : current));
     };
-  }, [activeRecallKey, cachedRecallSuggestions, currentProjectCwd, environmentId, trimmedPrompt]);
+  }, [
+    activeRecallKey,
+    cachedRecallSuggestions,
+    currentProjectCwd,
+    environmentId,
+    isNoProject,
+    trimmedPrompt,
+  ]);
 
   const skillRewriteCandidates =
     cachedSkillRewriteSuggestions && cachedSkillRewriteSuggestions.length > 0
@@ -607,6 +622,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         label: TAB_LABELS[tabId],
         count: recallCandidates.length,
         loading: isRecallLoading,
+        ...(isNoProject ? { isNoProject: true } : {}),
       };
     }
     if (tabId === "skill") {
@@ -644,7 +660,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     cursor: 0,
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors committed autocomplete state into refs for synchronous keyboard and triple-space handlers
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors committed autocomplete state into refs for synchronous keyboard and double-space handlers
   useLayoutEffect(() => {
     liveRef.current = {
       active: popupOpen,
@@ -800,7 +816,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       if (detectComposerTrigger(nextPrompt, nextExpandedCursor) !== null) return;
 
       if (
-        !isSingleSpaceTripleTrigger({
+        !isSingleSpaceDoubleTrigger({
           previousPrompt: previous.prompt,
           previousCursor: previous.cursor,
           nextPrompt,
@@ -813,9 +829,9 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       }
 
       const strippedPrompt =
-        nextPrompt.slice(0, nextExpandedCursor - 3) + nextPrompt.slice(nextExpandedCursor);
-      const strippedCursor = nextExpandedCursor - 3;
-      const applied = applyPromptReplacement(nextExpandedCursor - 3, nextExpandedCursor, "", {
+        nextPrompt.slice(0, nextExpandedCursor - 2) + nextPrompt.slice(nextExpandedCursor);
+      const strippedCursor = nextExpandedCursor - 2;
+      const applied = applyPromptReplacement(nextExpandedCursor - 2, nextExpandedCursor, "", {
         focusEditorAfterReplace: true,
       });
       if (!applied) return;
@@ -849,8 +865,9 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   const selectTab = useStableCallback((tab: PromptAutocompleteTab) => {
     const live = liveRef.current;
     if (!live.visibleTabs.includes(tab)) return;
-    liveRef.current = { ...live, activeTab: tab };
+    liveRef.current = { ...live, activeTab: tab, activeIndex: 0 };
     setRequestedTab(tab);
+    setSelectionState({ inputKey: "", candidateId: null });
     setSessionNowMs(Date.now());
     setRecallFailedKey(null);
   });
@@ -863,8 +880,9 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     const safeIdx = currentIdx >= 0 ? currentIdx : 0;
     const delta = direction === "next" ? 1 : -1;
     const nextTab = currentTabs[(safeIdx + delta + currentTabs.length) % currentTabs.length]!;
-    liveRef.current = { ...live, activeTab: nextTab };
+    liveRef.current = { ...live, activeTab: nextTab, activeIndex: 0 };
     setRequestedTab(nextTab);
+    setSelectionState({ inputKey: "", candidateId: null });
     setSessionNowMs(Date.now());
     setRecallFailedKey(null);
   });
@@ -966,6 +984,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     activeIndex,
     isRewriting,
     isTabLoading: isRecallLoading,
+    isNoProject,
     inlineAutocompleteSuffix,
     triggerManual,
     dismiss,

@@ -33,6 +33,39 @@ const MAX_LAYER1_STRONG_PREFIX = 2;
 const MIN_QUERY_CHARS = 2;
 const MAX_QUERY_CHARS = 180;
 const MIN_MATCH_SCORE = 34;
+const TOP_SCORE_PRUNE_MIN = 80;
+const TOP_SCORE_PRUNE_RATIO = 0.55;
+const MAX_RESULTS_PER_DOC_KEY = 3;
+const TEMPLATE_SIMILARITY_THRESHOLD = 0.72;
+const MAX_PARTIAL_CJK_QUERY_CHARS = 16;
+
+const GENERIC_COMPOUND_LATIN_WORDS = new Set([
+  "agent",
+  "skill",
+  "skills",
+  "plugin",
+  "plugins",
+  "tool",
+  "tools",
+  "cli",
+  "app",
+  "apps",
+  "web",
+  "doc",
+  "docs",
+  "guide",
+  "setup",
+  "config",
+  "server",
+  "client",
+  "memory",
+  "page",
+  "pages",
+  "prompt",
+  "chat",
+  "auto",
+  "mode",
+]);
 
 const GENERIC_LATIN_STOPWORDS = new Set([
   "the",
@@ -175,6 +208,17 @@ const GENERIC_CJK_STOPWORDS = new Set([
   "环境",
   "你好",
   "谢谢",
+  "整理",
+  "一份",
+  "一些",
+  "一点",
+  "看下",
+  "写个",
+  "今天",
+  "昨天",
+  "明天",
+  "天气",
+  "不错",
 ]);
 
 const ACTION_CJK_VERBS = new Set([
@@ -249,22 +293,89 @@ function isSameMultiset(left: string, right: string): boolean {
   return true;
 }
 
-function extractLatinTokens(text: string): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const add = (token: string) => {
-    if (token.length < 2 || seen.has(token)) return;
-    seen.add(token);
-    out.push(token);
+interface ExtractedLatinToken {
+  readonly token: string;
+  readonly kind: "whole" | "part";
+  readonly isCompound: boolean;
+  readonly parentCompound: string | null;
+}
+
+function extractLatinTokens(text: string): ExtractedLatinToken[] {
+  const byToken = new Map<string, ExtractedLatinToken>();
+  const orderedKeys: string[] = [];
+  const add = (entry: ExtractedLatinToken) => {
+    if (entry.token.length < 2) return;
+    const existing = byToken.get(entry.token);
+    if (!existing) {
+      byToken.set(entry.token, entry);
+      orderedKeys.push(entry.token);
+      return;
+    }
+    if (existing.kind === "part" && entry.kind === "whole") {
+      byToken.set(entry.token, entry);
+    }
   };
   for (const match of text.toLowerCase().matchAll(/[a-z0-9][a-z0-9._-]{1,}/gu)) {
     const whole = match[0];
-    add(whole);
-    for (const part of whole.split(/[._-]+/u)) {
-      if (part.length >= 2) add(part);
+    const rawParts = whole.split(/[._-]+/u).filter((part) => part.length > 0);
+    const isCompound = rawParts.length >= 2;
+    add({
+      token: whole,
+      kind: "whole",
+      isCompound,
+      parentCompound: null,
+    });
+    if (isCompound) {
+      for (const part of rawParts) {
+        if (part.length >= 2 && part !== whole) {
+          add({
+            token: part,
+            kind: "part",
+            isCompound: false,
+            parentCompound: whole,
+          });
+        }
+      }
     }
   }
-  return out;
+  return orderedKeys.map((key) => byToken.get(key)!);
+}
+
+const LATIN_WORD_CHAR_RE = /[a-z0-9_-]/u;
+const LATIN_ALNUM_RE = /[a-z0-9]/u;
+
+function isLatinCompoundJoiner(text: string, idx: number, direction: -1 | 1): boolean {
+  if (idx < 0 || idx >= text.length) return false;
+  const ch = text[idx]!;
+  if (LATIN_WORD_CHAR_RE.test(ch)) return true;
+  if (ch === ".") {
+    const beyond = idx + direction;
+    return beyond >= 0 && beyond < text.length && LATIN_ALNUM_RE.test(text[beyond]!);
+  }
+  return false;
+}
+
+function containsTriggerPhrase(haystack: string, trigger: string): boolean {
+  if (trigger.length === 0 || haystack.length < trigger.length) return false;
+  const startsLatin = LATIN_ALNUM_RE.test(trigger[0]!);
+  const endsLatin = LATIN_ALNUM_RE.test(trigger[trigger.length - 1]!);
+  if (!startsLatin && !endsLatin) {
+    return haystack.includes(trigger);
+  }
+  let offset = 0;
+  while (offset <= haystack.length - trigger.length) {
+    const idx = haystack.indexOf(trigger, offset);
+    if (idx < 0) return false;
+    const leftOk = !startsLatin || !isLatinCompoundJoiner(haystack, idx - 1, -1);
+    const rightOk = !endsLatin || !isLatinCompoundJoiner(haystack, idx + trigger.length, 1);
+    if (leftOk && rightOk) return true;
+    offset = idx + 1;
+  }
+  return false;
+}
+
+function isCompoundLatinPhrase(text: string): boolean {
+  return /[a-z0-9][._-][a-z0-9]/u.test(text);
 }
 
 function extractCjkRuns(text: string): string[] {
@@ -291,7 +402,8 @@ function extractCjkBigrams(runs: readonly string[]): string[] {
 
 interface CardSearchFeatures {
   readonly triggersLower: readonly string[];
-  readonly latinTokens: readonly string[];
+  readonly refStemLower: string;
+  readonly latinTokens: readonly ExtractedLatinToken[];
   readonly cjkText: string;
   readonly cjkBigrams: ReadonlySet<string>;
 }
@@ -307,6 +419,7 @@ function buildCardFeatures(card: KnowledgeAutocompleteCardData): CardSearchFeatu
     .replace(/^skills\//u, "")
     .replace(/\/SKILL\.md$/iu, "")
     .replace(/\.md$/iu, "");
+  const refStemLower = refStem.trim().toLowerCase();
   const primaryText = [...triggersLower, sourceTail, refStem].join(" ");
   const latinTokens = extractLatinTokens(primaryText);
   const cjkRuns = extractCjkRuns(primaryText);
@@ -314,6 +427,7 @@ function buildCardFeatures(card: KnowledgeAutocompleteCardData): CardSearchFeatu
 
   return {
     triggersLower,
+    refStemLower,
     latinTokens,
     cjkText: primaryText,
     cjkBigrams,
@@ -326,7 +440,9 @@ function isStopwordPhrase(text: string): boolean {
   if (GENERIC_LATIN_STOPWORDS.has(lower) || GENERIC_CJK_STOPWORDS.has(lower)) {
     return true;
   }
-  const latin = extractLatinTokens(lower).filter((token) => !GENERIC_LATIN_STOPWORDS.has(token));
+  const latin = extractLatinTokens(lower).filter(
+    (entry) => !GENERIC_LATIN_STOPWORDS.has(entry.token),
+  );
   if (latin.length > 0) return false;
   const runs = extractCjkRuns(lower);
   if (runs.length === 0) return true;
@@ -354,7 +470,7 @@ function isStopwordPhrase(text: string): boolean {
 function scoreCardMatch(
   queryLower: string,
   clauseLower: string,
-  queryLatinTokens: readonly string[],
+  queryLatinTokens: readonly ExtractedLatinToken[],
   queryCjkBigrams: readonly string[],
   queryActionVerbs: readonly string[],
   card: KnowledgeAutocompleteCardData,
@@ -371,12 +487,13 @@ function scoreCardMatch(
     }
   };
 
-  // 1. Direct trigger phrase match
+  // 1. Direct trigger phrase match (boundary-aware for Latin tokens to avoid compound pollution)
   let bestTriggerBonus = 0;
   for (const trigger of features.triggersLower) {
     if (isStopwordPhrase(trigger)) continue;
-    if (queryLower.includes(trigger) || clauseLower.includes(trigger)) {
-      const bonus = 56 + Math.min(20, trigger.length * 2);
+    if (containsTriggerPhrase(queryLower, trigger) || containsTriggerPhrase(clauseLower, trigger)) {
+      const base = isCompoundLatinPhrase(trigger) ? 64 : 56;
+      const bonus = base + Math.min(20, trigger.length * 2);
       if (bonus > bestTriggerBonus) {
         bestTriggerBonus = bonus;
         setHighlight(trigger);
@@ -404,43 +521,141 @@ function scoreCardMatch(
         setHighlight(queryLower);
       }
       strongDomainHits += 1;
+      continue;
+    }
+    if (
+      queryLower.length >= 3 &&
+      !isCompoundLatinPhrase(queryLower) &&
+      /^[a-z0-9]+$/u.test(queryLower) &&
+      !GENERIC_LATIN_STOPWORDS.has(queryLower) &&
+      !GENERIC_COMPOUND_LATIN_WORDS.has(queryLower) &&
+      isCompoundLatinPhrase(trigger) &&
+      trigger.split(/[._-]+/u).includes(queryLower)
+    ) {
+      if (44 > bestTriggerBonus) {
+        bestTriggerBonus = 44;
+        setHighlight(queryLower);
+      }
+      strongDomainHits += 1;
     }
   }
   score += bestTriggerBonus;
 
-  // 2. ASCII/Latin exact, prefix, and Damerau-Levenshtein typo-tolerant matching
-  for (const qToken of queryLatinTokens) {
+  // 1b. Exact skill / document refStem boost
+  if (
+    features.refStemLower.length >= 3 &&
+    !isStopwordPhrase(features.refStemLower) &&
+    !GENERIC_COMPOUND_LATIN_WORDS.has(features.refStemLower) &&
+    (containsTriggerPhrase(queryLower, features.refStemLower) ||
+      containsTriggerPhrase(clauseLower, features.refStemLower))
+  ) {
+    score += 28;
+    strongDomainHits += 1;
+    setHighlight(features.refStemLower);
+  }
+
+  // 2. ASCII/Latin matching: whole compounds first, guarding generic split sub-tokens
+  const orderedQueryLatinTokens = [
+    ...queryLatinTokens.filter((entry) => entry.kind === "whole"),
+    ...queryLatinTokens.filter((entry) => entry.kind === "part"),
+  ];
+  const matchedCompounds = new Set<string>();
+
+  for (const qEntry of orderedQueryLatinTokens) {
+    const qToken = qEntry.token;
     if (GENERIC_LATIN_STOPWORDS.has(qToken)) continue;
+    if (
+      qEntry.kind === "part" &&
+      qEntry.parentCompound !== null &&
+      matchedCompounds.has(qEntry.parentCompound)
+    ) {
+      continue;
+    }
+
+    const qIsGenericSubtoken = qEntry.kind === "part" && GENERIC_COMPOUND_LATIN_WORDS.has(qToken);
     let bestTokenScore = 0;
     let matchedTarget: string | null = null;
     let isStrongTokenHit = false;
     let isMediumTokenHit = false;
 
-    for (const cToken of features.latinTokens) {
+    for (const cEntry of features.latinTokens) {
+      const cToken = cEntry.token;
       if (GENERIC_LATIN_STOPWORDS.has(cToken)) continue;
+      const cIsGenericSubtoken = cEntry.kind === "part" && GENERIC_COMPOUND_LATIN_WORDS.has(cToken);
+
       if (qToken === cToken) {
-        if (qToken.length >= 3) {
-          if (55 > bestTokenScore) {
-            bestTokenScore = 55;
+        if (
+          qIsGenericSubtoken ||
+          (cIsGenericSubtoken && GENERIC_COMPOUND_LATIN_WORDS.has(qToken))
+        ) {
+          if (8 > bestTokenScore) {
+            bestTokenScore = 8;
+            matchedTarget = null;
+            isStrongTokenHit = false;
+            isMediumTokenHit = false;
+          }
+          continue;
+        }
+        if (qEntry.kind === "whole" && cEntry.kind === "whole" && qEntry.isCompound) {
+          if (85 > bestTokenScore) {
+            bestTokenScore = 85;
             matchedTarget = cToken;
             isStrongTokenHit = true;
+            isMediumTokenHit = false;
           }
-        } else if (30 > bestTokenScore) {
-          bestTokenScore = 30;
+          continue;
+        }
+        if (qEntry.kind === "whole" && cEntry.kind === "whole") {
+          if (qToken.length >= 3) {
+            if (55 > bestTokenScore) {
+              bestTokenScore = 55;
+              matchedTarget = cToken;
+              isStrongTokenHit = true;
+              isMediumTokenHit = false;
+            }
+          } else if (30 > bestTokenScore) {
+            bestTokenScore = 30;
+            matchedTarget = cToken;
+            isStrongTokenHit = false;
+            isMediumTokenHit = true;
+          }
+          continue;
+        }
+        // Non-generic sub-token exact match (clearly lower than whole-word and compound matches)
+        if (qToken.length >= 3) {
+          const partScore = qEntry.kind === "whole" ? 42 : 36;
+          if (partScore > bestTokenScore) {
+            bestTokenScore = partScore;
+            matchedTarget = cToken;
+            isStrongTokenHit = true;
+            isMediumTokenHit = false;
+          }
+        } else if (26 > bestTokenScore) {
+          bestTokenScore = 26;
           matchedTarget = cToken;
+          isStrongTokenHit = false;
           isMediumTokenHit = true;
         }
         continue;
       }
 
+      if (qIsGenericSubtoken || cIsGenericSubtoken) continue;
+
       if (
         (qToken.length >= 4 && cToken.startsWith(qToken)) ||
         (cToken.length >= 4 && qToken.startsWith(cToken))
       ) {
-        if (38 > bestTokenScore) {
-          bestTokenScore = 38;
+        const isCompoundPrefix =
+          qEntry.kind === "whole" &&
+          cEntry.kind === "whole" &&
+          (qEntry.isCompound || cEntry.isCompound) &&
+          cToken.startsWith(qToken);
+        const prefixScore = isCompoundPrefix ? 62 : qEntry.kind === "whole" ? 38 : 30;
+        if (prefixScore > bestTokenScore) {
+          bestTokenScore = prefixScore;
           matchedTarget = cToken;
-          isStrongTokenHit = true;
+          isStrongTokenHit = isCompoundPrefix || qEntry.kind === "whole";
+          isMediumTokenHit = !isStrongTokenHit;
         }
         continue;
       }
@@ -455,11 +670,27 @@ function scoreCardMatch(
         if (minLen < 6 && qToken[0] !== cToken[0] && !isSameMultiset(qToken, cToken)) {
           continue;
         }
-        const fuzzyScore = dist === 1 ? 42 : 34;
+        const isBothCompound =
+          qEntry.kind === "whole" &&
+          cEntry.kind === "whole" &&
+          qEntry.isCompound &&
+          cEntry.isCompound;
+        const fuzzyScore = isBothCompound
+          ? dist === 1
+            ? 58
+            : 46
+          : qEntry.kind === "whole"
+            ? dist === 1
+              ? 42
+              : 34
+            : dist === 1
+              ? 30
+              : 24;
         if (fuzzyScore > bestTokenScore) {
           bestTokenScore = fuzzyScore;
           matchedTarget = cToken;
-          isStrongTokenHit = true;
+          isStrongTokenHit = isBothCompound || qEntry.kind === "whole";
+          isMediumTokenHit = !isStrongTokenHit;
         }
       }
     }
@@ -467,8 +698,14 @@ function scoreCardMatch(
     if (bestTokenScore > 0) {
       score += bestTokenScore;
       if (matchedTarget) setHighlight(matchedTarget);
-      if (isStrongTokenHit) strongDomainHits += 1;
-      else if (isMediumTokenHit) mediumDomainHits += 1;
+      if (isStrongTokenHit) {
+        strongDomainHits += 1;
+        if (qEntry.isCompound) {
+          matchedCompounds.add(qToken);
+        }
+      } else if (isMediumTokenHit) {
+        mediumDomainHits += 1;
+      }
     }
   }
 
@@ -486,6 +723,33 @@ function scoreCardMatch(
     strongDomainHits += 1;
   } else if (matchedDomainCjkBigrams === 1) {
     mediumDomainHits += 1;
+  }
+
+  // 3b. Partial CJK trigger prefix/suffix boost for concise Chinese phrases without conflicting Latin terms
+  const hasMeaningfulQueryLatin = queryLatinTokens.some(
+    (entry) => !GENERIC_LATIN_STOPWORDS.has(entry.token),
+  );
+  if (
+    bestTriggerBonus === 0 &&
+    !hasMeaningfulQueryLatin &&
+    queryLower.length <= MAX_PARTIAL_CJK_QUERY_CHARS &&
+    matchedDomainCjkBigrams >= 1
+  ) {
+    let matchedPartialTrigger = false;
+    for (const bigram of queryCjkBigrams) {
+      if (GENERIC_CJK_STOPWORDS.has(bigram)) continue;
+      for (const trigger of features.triggersLower) {
+        if (trigger.length < 3 || isStopwordPhrase(trigger)) continue;
+        if (trigger.startsWith(bigram) || trigger.endsWith(bigram)) {
+          score += 16;
+          mediumDomainHits += 1;
+          setHighlight(bigram);
+          matchedPartialTrigger = true;
+          break;
+        }
+      }
+      if (matchedPartialTrigger) break;
+    }
   }
 
   // Gate strictly on domain confidence before applying secondary boosts.
@@ -506,6 +770,60 @@ function scoreCardMatch(
   }
 
   return { score, highlightTerm };
+}
+
+interface TemplateSignature {
+  readonly compactText: string;
+  readonly charAndLatin: ReadonlySet<string>;
+  readonly bigramAndLatin: ReadonlySet<string>;
+}
+
+function buildTemplateSignature(text: string): TemplateSignature {
+  const lower = text.trim().toLowerCase();
+  const compactText = lower.replace(/[\s，。；！？、：:,.!?()（）「」【】"'`~·\-_/\\]+/gu, "");
+  const charAndLatin = new Set<string>();
+  const bigramAndLatin = new Set<string>();
+
+  for (const match of lower.matchAll(/[a-z0-9]{2,}/gu)) {
+    charAndLatin.add(match[0]);
+    bigramAndLatin.add(match[0]);
+  }
+  for (const run of extractCjkRuns(lower)) {
+    for (const ch of run) {
+      charAndLatin.add(ch);
+    }
+    for (const bg of extractCjkBigrams([run])) {
+      bigramAndLatin.add(bg);
+    }
+  }
+  for (const match of lower.matchAll(/[\p{Script=Han}]/gu)) {
+    charAndLatin.add(match[0]);
+  }
+
+  return { compactText, charAndLatin, bigramAndLatin };
+}
+
+function jaccardSimilarity(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
+  if (left.size === 0 || right.size === 0) return 0;
+  let intersection = 0;
+  const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left];
+  for (const item of smaller) {
+    if (larger.has(item)) intersection += 1;
+  }
+  const union = left.size + right.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+
+function areTemplatesNearDuplicate(left: TemplateSignature, right: TemplateSignature): boolean {
+  if (left.compactText.length > 0 && left.compactText === right.compactText) {
+    return true;
+  }
+  if (
+    jaccardSimilarity(left.bigramAndLatin, right.bigramAndLatin) >= TEMPLATE_SIMILARITY_THRESHOLD
+  ) {
+    return true;
+  }
+  return jaccardSimilarity(left.charAndLatin, right.charAndLatin) >= TEMPLATE_SIMILARITY_THRESHOLD;
 }
 
 function findHighlightOffsets(
@@ -611,7 +929,32 @@ export function matchKnowledgeCards(input: MatchKnowledgeCardsInput): MatchedKno
       left.card.id.localeCompare(right.card.id),
   );
 
-  return matches.slice(0, maxResults);
+  if (matches.length === 0) return [];
+
+  const topScore = matches[0]!.score;
+  const effectiveMinScore =
+    topScore >= TOP_SCORE_PRUNE_MIN
+      ? Math.max(MIN_MATCH_SCORE, Math.round(topScore * TOP_SCORE_PRUNE_RATIO))
+      : MIN_MATCH_SCORE;
+
+  const selected: MatchedKnowledgeCard[] = [];
+  const keptByDocKey = new Map<string, TemplateSignature[]>();
+  for (const match of matches) {
+    if (match.score < effectiveMinScore) break;
+    const docKey = match.card.docKey || match.card.id;
+    const kept = keptByDocKey.get(docKey) ?? [];
+    if (kept.length >= MAX_RESULTS_PER_DOC_KEY) continue;
+    const signature = buildTemplateSignature(match.candidate.text);
+    if (kept.some((existing) => areTemplatesNearDuplicate(existing, signature))) {
+      continue;
+    }
+    kept.push(signature);
+    keptByDocKey.set(docKey, kept);
+    selected.push(match);
+    if (selected.length >= maxResults) break;
+  }
+
+  return selected;
 }
 
 export function buildRewriteCandidates(input: {

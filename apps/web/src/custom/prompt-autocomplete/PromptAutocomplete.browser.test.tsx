@@ -201,6 +201,7 @@ function PromptAutocompleteHarness(props: {
   readonly showSettingsToggle?: boolean;
   readonly showTriggerButton?: boolean;
   readonly isLocalWorkbenchEnv?: boolean;
+  readonly currentProjectId?: string | null;
   readonly currentProjectCwd?: string | null;
 }) {
   const initialPrompt = props.initialPrompt ?? "";
@@ -250,7 +251,7 @@ function PromptAutocompleteHarness(props: {
 
   const autocomplete = usePromptAutocomplete({
     environmentId: "env-local",
-    currentProjectId: "proj-1",
+    currentProjectId: props.currentProjectId === undefined ? "proj-1" : props.currentProjectId,
     currentProjectCwd: props.currentProjectCwd ?? null,
     isLocalWorkbenchEnv: props.isLocalWorkbenchEnv ?? false,
     environmentUnavailable: false,
@@ -413,7 +414,7 @@ function PromptAutocompleteHarness(props: {
 }
 
 describe("PromptAutocomplete browser integration", () => {
-  it("stays silent while typing, strips triple-space trigger cleanly, shows 4-tab popup with inline ghost, and accepts on Tab", async () => {
+  it("stays silent on single space, strips double-space trigger cleanly, shows 4-tab popup with inline ghost, and accepts on Tab", async () => {
     using _store = resetAutocompleteStore();
     await using screen = await render(<PromptAutocompleteHarness initialPrompt="实现时" />);
     const editor = editorIn(screen.container);
@@ -424,12 +425,12 @@ describe("PromptAutocomplete browser integration", () => {
     expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
     expect(screen.container.querySelector("[data-composer-inline-autocomplete]")).toBeNull();
 
-    // Typing 2 spaces stays quiet
-    await userEvent.keyboard("  ");
-    expect(serializeEditorDoc(editor.state.doc).value).toBe("实现时  ");
+    // Typing 1 space between words stays quiet
+    await userEvent.keyboard(" ");
+    expect(serializeEditorDoc(editor.state.doc).value).toBe("实现时 ");
     expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
 
-    // 3rd space strips the 3 spaces and opens popup on 历史 tab with ghost text
+    // 2nd space strips the 2 spaces and opens popup on 历史 tab with ghost text
     await userEvent.keyboard(" ");
 
     await vi.waitFor(() => {
@@ -459,18 +460,47 @@ describe("PromptAutocomplete browser integration", () => {
     });
   });
 
-  it("does not trigger when pasting text containing three consecutive spaces", async () => {
+  it("blocks double-space trigger on line-1/line-2 indentation, pasted double spaces, and a 3rd consecutive space, while allowing double-space after text on line 2", async () => {
     using _store = resetAutocompleteStore();
     await using screen = await render(<PromptAutocompleteHarness initialPrompt="" />);
     const editor = editorIn(screen.container);
 
-    await act(async () => {
-      editor.commands.focus("end");
-      editor.commands.insertContent("实现时   ");
-    });
+    await focusEditorEnd(editor);
 
+    // 1. Line-1 leading 2-space indentation must NOT trigger
+    await userEvent.keyboard("  ");
+    expect(serializeEditorDoc(editor.state.doc).value).toBe("  ");
+    expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
+
+    // 2. Pasting text with 2 consecutive spaces must NOT trigger, and typing a 3rd space must NOT trigger
+    await act(async () => {
+      editor.commands.clearContent(true);
+      editor.commands.focus("end");
+      editor.commands.insertContent({ type: "text", text: "实现时  " });
+    });
+    await focusEditorEnd(editor);
+    expect(serializeEditorDoc(editor.state.doc).value).toBe("实现时  ");
+    expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
+
+    await userEvent.keyboard(" ");
     expect(serializeEditorDoc(editor.state.doc).value).toBe("实现时   ");
     expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
+
+    // 3. Line-2 leading 2-space indentation (after Shift+Enter) must NOT trigger
+    await act(async () => {
+      editor.commands.setContent("第一行");
+    });
+    await focusEditorEnd(editor);
+    await userEvent.keyboard("{Shift>}{Enter}{/Shift}  ");
+    expect(serializeEditorDoc(editor.state.doc).value).toBe("第一行\n  ");
+    expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
+
+    // 4. Typing text on line 2 followed by double-space DOES trigger and strips the 2 spaces
+    await userEvent.keyboard("实现时  ");
+    await vi.waitFor(() => {
+      expect(serializeEditorDoc(editor.state.doc).value).toBe("第一行\n  实现时");
+      expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).not.toBeNull();
+    });
   });
 
   it("opens via Ctrl+Space and toolbar button, dismisses on Escape without spaces, and submits cleanly on Enter", async () => {
@@ -536,14 +566,20 @@ describe("PromptAutocomplete browser integration", () => {
 
     await userEvent.keyboard("{Control>} {/Control}");
 
-    // Opens on 历史 (empty -> stays open with empty hint!), while 技能 (2) and 知识 (1) badges compute at 0ms
+    // Opens on 历史 (empty -> stays open with compact empty hint + 0ms jump buttons for 技能 (2) & 知识 (1))
     await vi.waitFor(() => {
       const popup = document.querySelector("[data-prompt-autocomplete-popup='true']");
       expect(popup).not.toBeNull();
       expect(popup?.getAttribute("data-prompt-autocomplete-active-tab")).toBe("history");
-      expect(popup?.querySelector("[data-prompt-autocomplete-empty='true']")?.textContent).toBe(
-        "暂无历史匹配，按 ←→ 切换",
-      );
+      expect(
+        popup?.querySelector("[data-prompt-autocomplete-empty-hint='true']")?.textContent,
+      ).toBe("暂无历史匹配");
+      expect(
+        popup?.querySelector("[data-prompt-autocomplete-empty-jump='skill']")?.textContent,
+      ).toBe("查看技能 (2)");
+      expect(
+        popup?.querySelector("[data-prompt-autocomplete-empty-jump='knowledge']")?.textContent,
+      ).toBe("查看知识 (1)");
       expect(popup?.querySelector("[data-prompt-autocomplete-tab-count='history']")).toBeNull();
       expect(
         popup?.querySelector("[data-prompt-autocomplete-tab-count='skill']")?.textContent,
@@ -552,6 +588,28 @@ describe("PromptAutocomplete browser integration", () => {
         popup?.querySelector("[data-prompt-autocomplete-tab-count='knowledge']")?.textContent,
       ).toBe("1");
       expect(screen.container.querySelector("[data-composer-inline-autocomplete]")).toBeNull();
+    });
+
+    // Clicking the empty-state jump button keeps editor focus and switches directly to 技能
+    const skillJumpButton = document.querySelector<HTMLButtonElement>(
+      "[data-prompt-autocomplete-empty-jump='skill']",
+    );
+    expect(skillJumpButton).not.toBeNull();
+    await userEvent.click(skillJumpButton!);
+    await vi.waitFor(() => {
+      const popup = document.querySelector("[data-prompt-autocomplete-popup='true']");
+      expect(popup?.getAttribute("data-prompt-autocomplete-active-tab")).toBe("skill");
+      expect(editor.view.hasFocus()).toBe(true);
+    });
+
+    // Navigate back to 历史 to verify Tab on empty tab does not lose focus or close popup
+    await userEvent.keyboard("{ArrowLeft}{ArrowLeft}");
+    await vi.waitFor(() => {
+      expect(
+        document
+          .querySelector("[data-prompt-autocomplete-popup='true']")
+          ?.getAttribute("data-prompt-autocomplete-active-tab"),
+      ).toBe("history");
     });
 
     // Tab on empty tab does not lose focus or close popup
@@ -939,7 +997,8 @@ describe("PromptAutocomplete browser integration", () => {
       expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).not.toBeNull();
     });
 
-    // Verify all 4 Settings switches & persistence
+    // Verify all 4 Settings switches, double-space description & persistence
+    expect(screen.container.textContent).toContain("双空格或 Ctrl+Space 呼出分类补全");
     const masterToggle = page.getByRole("switch", { name: "提示词补全" });
     const knowledgeToggle = page.getByRole("switch", { name: "技能与知识补全" });
     const recallToggle = page.getByRole("switch", { name: "记忆召回补全" });
@@ -984,5 +1043,89 @@ describe("PromptAutocomplete browser integration", () => {
     await expect.element(knowledgeToggle).not.toBeInTheDocument();
     await expect.element(recallToggle).not.toBeInTheDocument();
     await expect.element(rewriteToggle).not.toBeInTheDocument();
+  });
+
+  it("sends noProject=true and shows tailored empty-recall hint in no-project mode while keeping standard hint in project mode", async () => {
+    const rewriteBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/prompt-autocomplete/rewrite")) {
+        rewriteBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true, data: { suggestions: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      using _store = resetAutocompleteStore([], {
+        knowledgeCards: SAMPLE_KNOWLEDGE_CARDS,
+        modelAvailable: true,
+        projectCwd: "/work/scratch",
+      });
+
+      // 1. No-project mode: sends noProject: true and shows "(无项目记忆较少)" on empty recall
+      await using noProjectScreen = await render(
+        <PromptAutocompleteHarness
+          initialPrompt="帮我整理一份"
+          isLocalWorkbenchEnv
+          currentProjectId={null}
+          currentProjectCwd="/work/scratch"
+        />,
+      );
+      const noProjectEditor = editorIn(noProjectScreen.container);
+      await focusEditorEnd(noProjectEditor);
+
+      await userEvent.keyboard("{Control>} {/Control}");
+      await userEvent.keyboard("{ArrowRight}");
+
+      await vi.waitFor(() => {
+        expect(rewriteBodies.length).toBe(1);
+        expect(rewriteBodies[0]?.mode).toBe("recall");
+        expect(rewriteBodies[0]?.noProject).toBe(true);
+        const emptyHint = document.querySelector<HTMLElement>(
+          "[data-prompt-autocomplete-empty-hint='true']",
+        );
+        expect(emptyHint?.textContent).toBe("未匹配到相关记忆（无项目记忆较少）");
+        const emptyRow = document.querySelector<HTMLElement>(
+          "[data-prompt-autocomplete-empty='true']",
+        );
+        expect(emptyRow?.clientHeight ?? 0).toBeLessThanOrEqual(40);
+      });
+
+      // 2. Project mode with same cwd & prompt: uses a distinct recall cache key, sends noProject: false,
+      // and shows standard "未匹配到相关记忆" hint.
+      await userEvent.keyboard("{Escape}");
+      await using projectScreen = await render(
+        <PromptAutocompleteHarness
+          initialPrompt="帮我整理一份"
+          isLocalWorkbenchEnv
+          currentProjectId="proj-1"
+          currentProjectCwd="/work/scratch"
+        />,
+      );
+      const projectEditor = editorIn(projectScreen.container);
+      await focusEditorEnd(projectEditor);
+
+      await userEvent.keyboard("{Control>} {/Control}");
+      await userEvent.keyboard("{ArrowRight}");
+
+      await vi.waitFor(() => {
+        expect(rewriteBodies.length).toBe(2);
+        expect(rewriteBodies[1]?.mode).toBe("recall");
+        expect(rewriteBodies[1]?.noProject).toBe(false);
+        const emptyHint = document.querySelector<HTMLElement>(
+          "[data-prompt-autocomplete-empty-hint='true']",
+        );
+        expect(emptyHint?.textContent).toBe("未匹配到相关记忆");
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

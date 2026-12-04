@@ -71,6 +71,7 @@ export interface KnowledgeAutocompleteServiceLike {
       readonly mode?: PromptAutocompleteRewriteMode;
       readonly matchedCardIds?: readonly string[];
       readonly projectCwd?: string | null;
+      readonly noProject?: boolean;
     },
     signal?: AbortSignal,
   ): Promise<PromptAutocompleteRewriteResponse>;

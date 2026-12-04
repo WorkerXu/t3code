@@ -11,6 +11,7 @@ import { SidecarError } from "../src/errors.ts";
 import { HindsightClient } from "../src/memory/hindsightClient.ts";
 import type { HindsightMentalModelItem, HindsightRecallRequest } from "../src/memory/types.ts";
 import {
+  isGenericActionOnlyPrompt,
   KnowledgeAutocompleteService,
   type KnowledgeAutocompleteHindsightClient,
   type KnowledgeAutocompleteModelClient,
@@ -563,6 +564,7 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
     const mockT3 = await listen(t3Mock);
 
     let rewriteCalls = 0;
+    const rewriteModelInputs: Array<Omit<GeminiGenerateInput, "model">> = [];
     let slowMode = false;
     let upstreamAborted = false;
     const slowStarted = deferred<void>();
@@ -589,6 +591,7 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
         }
 
         rewriteCalls += 1;
+        rewriteModelInputs.push(input);
         if (slowMode) {
           slowStarted.resolve();
           return await new Promise((_resolve, reject) => {
@@ -740,6 +743,25 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
       );
       assert.equal(invalidMode.status, 400);
 
+      const invalidNoProject = await fetch(
+        `${running.origin}/api/workbench/prompt-autocomplete/rewrite`,
+        {
+          method: "POST",
+          headers: {
+            cookie: "role=readonly",
+            origin: running.origin,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            environmentId: "env-local",
+            mode: "recall",
+            prompt: "部署",
+            noProject: "yes",
+          }),
+        },
+      );
+      assert.equal(invalidNoProject.status, 400);
+
       const tooManyCards = await fetch(
         `${running.origin}/api/workbench/prompt-autocomplete/rewrite`,
         {
@@ -811,6 +833,8 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
       assert.ok(rewriteBody1.data.suggestions[0]?.text.includes("0.9.5"));
       assert.ok(rewriteBody1.data.suggestions[0]?.text.includes("cron"));
       assert.equal(rewriteCalls, 1);
+      assert.equal(rewriteModelInputs[0]?.thinkingLevel, "minimal");
+      assert.equal(rewriteModelInputs[0]?.maxOutputTokens, 256);
 
       // Repeat identical request -> LRU cache hit, zero extra model calls
       const rewriteRes2 = await fetch(
@@ -872,14 +896,15 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
 
     let nowMs = Date.parse("2026-12-04T01:00:00.000Z");
     const recallCalls: HindsightRecallRequest[] = [];
+    const modelInputs: Array<Omit<GeminiGenerateInput, "model">> = [];
     const modelPrompts: string[] = [];
     let holdRecallForAbort = false;
     const recallStarted = deferred<void>();
     const recallAborted = deferred<void>();
 
-    const makeRecallItem = (id: string, text: string) => ({
+    const makeRecallItem = (id: string, text: string, bankId = "coding-agent::t3code") => ({
       id,
-      bankId: "coding-agent::t3code",
+      bankId,
       type: "observation",
       text,
       context: null,
@@ -894,7 +919,11 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
     });
 
     const hindsightMock: KnowledgeAutocompleteHindsightClient = {
-      resolveBankForCwd: (cwd) => (cwd?.includes("t3code") ? "coding-agent::t3code" : null),
+      resolveBankForCwd: (cwd) => {
+        if (cwd?.includes("t3code")) return "coding-agent::t3code";
+        if (cwd?.includes("scratch")) return "无项目";
+        return null;
+      },
       listMentalModels: async () => [],
       recall: async (req, signal) => {
         recallCalls.push(req);
@@ -917,9 +946,14 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
               makeRecallItem(
                 "p1",
                 "REF-ID: conv-1。用户常驻新加坡，平时关注新加坡本地科技与财经新闻 | When: 2026-12-01",
+                req.bankId,
               ),
-              makeRecallItem("p2", "用户偏好极简中文回复，不用反引号包普通词 | Involving: user"),
-              makeRecallItem("p3", "助手报告已测试 Recall 返回 20 条结果"),
+              makeRecallItem(
+                "p2",
+                "用户偏好极简中文回复，不用反引号包普通词 | Involving: user",
+                req.bankId,
+              ),
+              makeRecallItem("p3", "助手报告已测试 Recall 返回 20 条结果", req.bankId),
             ],
             entitiesCount: 0,
             chunksCount: 0,
@@ -950,6 +984,15 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
             chunksCount: 0,
           };
         }
+        if (req.query === "新加坡天气") {
+          return {
+            results: [
+              makeRecallItem("np1", "用户常驻新加坡，关注新加坡每日天气和温度变化", req.bankId),
+            ],
+            entitiesCount: 0,
+            chunksCount: 0,
+          };
+        }
         if (req.query === "无关主题测试") {
           return {
             results: [makeRecallItem("u1", "用户昨天修改了按钮颜色")],
@@ -974,8 +1017,12 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
     const modelMock: KnowledgeAutocompleteModelClient = {
       status: async () => makeModelStatus(true),
       generateContent: async (input: Omit<GeminiGenerateInput, "model">) => {
+        modelInputs.push(input);
         modelPrompts.push(input.prompt);
         if (input.prompt.includes("用户原句：\n部署")) {
+          if (input.prompt.includes("无项目草稿")) {
+            return geminiTextResponse({ suggestions: [] });
+          }
           return geminiTextResponse({
             suggestions: [
               {
@@ -985,6 +1032,11 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
                 text: "部署",
               },
             ],
+          });
+        }
+        if (input.prompt.includes("用户原句：\n新加坡天气")) {
+          return geminiTextResponse({
+            suggestions: [{ text: "帮我查一下今天新加坡的天气和温度" }],
           });
         }
         if (input.prompt.includes("用户原句：\n我这里的新闻")) {
@@ -1104,12 +1156,14 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
         query: "部署",
         types: ["observation"],
         budget: "low",
-        maxTokens: 800,
+        maxTokens: 600,
         includeEntities: false,
         includeChunks: false,
         minScores: { reranker: 0.12 },
       });
       assert.equal(modelPrompts.length, 1);
+      assert.equal(modelInputs[0]?.thinkingLevel, "minimal");
+      assert.equal(modelInputs[0]?.maxOutputTokens, 256);
       assert.equal(modelPrompts[0]!.includes("REF-ID:"), false);
       assert.equal(modelPrompts[0]!.includes("| When:"), false);
       assert.equal(modelPrompts[0]!.includes("76 条结果"), false);
@@ -1173,6 +1227,69 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
       // 6. Model returns empty suggestions when memories are unrelated
       const unrelatedRes = await postRecall({ prompt: "无关主题测试", projectCwd: "/work/t3code" });
       assert.deepEqual(unrelatedRes.suggestions, []);
+
+      // 6b. Generic action-only prompts short-circuit at 0ms with 0 recall and 0 Gemini calls
+      for (const genericPrompt of [
+        "帮我整理一份",
+        "帮我整理一下",
+        "帮我看看",
+        "帮我写一个",
+        "帮我处理一下",
+        "整理一下",
+      ]) {
+        assert.equal(isGenericActionOnlyPrompt(genericPrompt), true, genericPrompt);
+      }
+      for (const specificPrompt of [
+        "部署",
+        "我这里的新闻",
+        "按之前习惯整理",
+        "帮我按偏好整理一下",
+        "帮我整理一份周报",
+        "帮我看看 api.ts",
+      ]) {
+        assert.equal(isGenericActionOnlyPrompt(specificPrompt), false, specificPrompt);
+      }
+      const recallsBeforeGeneric = recallCalls.length;
+      const modelsBeforeGeneric = modelPrompts.length;
+      const generic1 = await postRecall({ prompt: "帮我整理一份", projectCwd: "/work/t3code" });
+      const generic2 = await postRecall({
+        prompt: "帮我整理一下",
+        projectCwd: "/work/scratch",
+        noProject: true,
+      });
+      assert.deepEqual(generic1.suggestions, []);
+      assert.deepEqual(generic2.suggestions, []);
+      assert.equal(recallCalls.length, recallsBeforeGeneric);
+      assert.equal(modelPrompts.length, modelsBeforeGeneric);
+
+      // 6c. noProject flag isolates cache key, adds anti-topic-guessing redline, and still rewrites explicit topics
+      const noProjSameCwd = await postRecall({
+        prompt: "部署",
+        projectCwd: "/work/t3code",
+        noProject: true,
+      });
+      assert.deepEqual(noProjSameCwd.suggestions, []);
+      const noProjCall = modelInputs.at(-1)!;
+      assert.ok(noProjCall.systemInstruction?.includes("无项目红线"));
+      assert.ok(noProjCall.prompt.includes("无项目草稿"));
+      assert.equal(noProjCall.thinkingLevel, "minimal");
+      assert.equal(noProjCall.maxOutputTokens, 256);
+
+      const noProjExplicit = await postRecall({
+        prompt: "新加坡天气",
+        projectCwd: "/work/scratch",
+        noProject: true,
+      });
+      assert.deepEqual(noProjExplicit.suggestions, [
+        {
+          text: "帮我查一下今天新加坡的天气和温度",
+          cardId: "recall",
+          sourceKind: "recall",
+          sourceLabel: "记忆",
+        },
+      ]);
+      assert.equal(recallCalls.at(-1)?.bankId, "无项目");
+      assert.ok(modelInputs.at(-1)?.systemInstruction?.includes("无项目红线"));
 
       // 7. Disconnect aborts in-flight hindsight.recall immediately
       holdRecallForAbort = true;

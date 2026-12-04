@@ -17,7 +17,7 @@ export function PromptAutocompleteSettingsRow() {
     <SettingsRow
       id="prompt-autocomplete"
       title="提示词补全"
-      description="三空格或 Ctrl+Space 呼出分类补全"
+      description="双空格或 Ctrl+Space 呼出分类补全"
       devicePreference
       control={
         <Switch

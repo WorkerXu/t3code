@@ -326,10 +326,23 @@ describe("usePromptAutocompleteStore local recording & toggle", () => {
       true,
     );
 
-    // Slash commands and short strings are ignored
+    // Slash commands, short strings, and pasted chat-log lines are ignored
     usePromptAutocompleteStore.getState().recordSentPrompt("/clear", "proj-1");
     usePromptAutocompleteStore.getState().recordSentPrompt("好的", "proj-1");
+    usePromptAutocompleteStore
+      .getState()
+      .recordSentPrompt("- 2026-11-18 18:06 徐涛：@许涛 帮我看看发布脚本", "proj-1");
     expect(usePromptAutocompleteStore.getState().entries.length).toBe(entries.length);
+
+    // Normal question mentioning a date is still recorded
+    usePromptAutocompleteStore
+      .getState()
+      .recordSentPrompt("帮我查一下 2026-11-18 的部署日志", "proj-1", "2026-12-03T11:59:00.000Z");
+    expect(
+      usePromptAutocompleteStore
+        .getState()
+        .entries.some((e) => e.text === "帮我查一下 2026-11-18 的部署日志"),
+    ).toBe(true);
 
     expect(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY).toBe(
       "t3code:workbench:prompt-autocomplete-enabled-v1",

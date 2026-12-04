@@ -1327,6 +1327,7 @@ export async function requestPromptAutocompleteRewrite(
     readonly mode?: PromptAutocompleteRewriteMode;
     readonly matchedCardIds?: readonly string[];
     readonly projectCwd?: string | null;
+    readonly noProject?: boolean;
   },
   signal?: AbortSignal,
 ): Promise<PromptAutocompleteRewriteData> {
@@ -1342,6 +1343,7 @@ export async function requestPromptAutocompleteRewrite(
       prompt: input.prompt,
       ...(input.matchedCardIds !== undefined ? { matchedCardIds: [...input.matchedCardIds] } : {}),
       ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
+      ...(input.noProject !== undefined ? { noProject: input.noProject } : {}),
     }),
     ...(signal ? { signal } : {}),
   });

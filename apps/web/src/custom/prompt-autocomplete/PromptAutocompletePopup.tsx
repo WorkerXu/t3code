@@ -14,6 +14,7 @@ export interface PromptAutocompleteTabSummary {
   readonly label: string;
   readonly count: number;
   readonly loading?: boolean;
+  readonly isNoProject?: boolean;
 }
 
 const VISIBLE_ROW_CAP = 5;
@@ -22,11 +23,16 @@ function formatPreviewSegment(segment: string): string {
   return segment.replace(/\r?\n/g, " ↵ ");
 }
 
-function emptyTabHint(tab: PromptAutocompleteTab, hasMultipleTabs: boolean): string {
+function emptyTabHint(
+  tab: PromptAutocompleteTab,
+  hasMultipleTabs: boolean,
+  hasJumpTargets: boolean,
+  isNoProject: boolean,
+): string {
   if (tab === "recall") {
-    return "未匹配到相关记忆";
+    return isNoProject ? "未匹配到相关记忆（无项目记忆较少）" : "未匹配到相关记忆";
   }
-  const suffix = hasMultipleTabs ? "，按 ←→ 切换" : "";
+  const suffix = hasMultipleTabs && !hasJumpTargets ? "，按 ←→ 切换" : "";
   if (tab === "history") return `暂无历史匹配${suffix}`;
   if (tab === "skill") return `暂无技能匹配${suffix}`;
   return `暂无知识匹配${suffix}`;
@@ -40,6 +46,7 @@ export interface PromptAutocompletePopupProps {
   readonly activeIndex: number;
   readonly isRewriting?: boolean;
   readonly isTabLoading?: boolean;
+  readonly isNoProject?: boolean;
   readonly onSelectTab: (tab: PromptAutocompleteTab) => void;
   readonly onHighlight: (index: number) => void;
   readonly onAccept: (candidate: PromptAutocompleteCandidate) => void;
@@ -53,6 +60,7 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
   activeIndex,
   isRewriting = false,
   isTabLoading = false,
+  isNoProject = false,
   onSelectTab,
   onHighlight,
   onAccept,
@@ -69,6 +77,9 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
   }, [activeCandidateId, activeIndex, activeTab]);
 
   const hasMultipleTabs = tabs.length >= 2;
+  const activeTabSummary = tabs.find((tab) => tab.id === activeTab);
+  const resolvedIsNoProject = isNoProject || Boolean(activeTabSummary?.isNoProject);
+  const jumpTabs = tabs.filter((tab) => tab.id !== activeTab && tab.count > 0);
 
   return (
     <ComposerBanner.Surface
@@ -228,7 +239,7 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
         ) : activeTab === "recall" && isTabLoading ? (
           <div
             data-prompt-autocomplete-recall-loading="true"
-            className="flex h-10 items-center gap-2 px-2.5 text-xs text-muted-foreground"
+            className="flex h-8 items-center gap-2 px-2.5 text-xs text-muted-foreground"
           >
             <Spinner size="sm" className="size-3.5" aria-hidden="true" />
             <span>正在结合记忆生成…</span>
@@ -236,9 +247,30 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
         ) : (
           <div
             data-prompt-autocomplete-empty="true"
-            className="flex h-10 items-center px-2.5 text-xs text-muted-foreground"
+            className="flex h-8 items-center gap-2 px-2.5 text-xs text-muted-foreground"
           >
-            {emptyTabHint(activeTab, hasMultipleTabs)}
+            <span data-prompt-autocomplete-empty-hint="true" className="min-w-0 truncate">
+              {emptyTabHint(activeTab, hasMultipleTabs, jumpTabs.length > 0, resolvedIsNoProject)}
+            </span>
+            {jumpTabs.length > 0 ? (
+              <span className="ml-auto flex shrink-0 items-center gap-1">
+                {jumpTabs.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    tabIndex={-1}
+                    data-prompt-autocomplete-empty-jump={tab.id}
+                    className="inline-flex h-5 cursor-pointer items-center rounded-md bg-muted px-1.5 text-2xs font-medium text-foreground/85 transition-colors hover:bg-accent hover:text-accent-foreground"
+                    onPointerDown={(event) => {
+                      event.preventDefault();
+                    }}
+                    onClick={() => onSelectTab(tab.id)}
+                  >
+                    {`查看${tab.label} (${String(tab.count)})`}
+                  </button>
+                ))}
+              </span>
+            ) : null}
           </div>
         )}
       </div>

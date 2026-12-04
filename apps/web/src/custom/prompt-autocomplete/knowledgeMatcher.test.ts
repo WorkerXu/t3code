@@ -193,6 +193,254 @@ describe("matchKnowledgeCards", () => {
       }),
     ).toEqual([]);
   });
+
+  it("prevents generic compound sub-token pollution (agent-browser must not pull in hindsight-coding-agent) and prunes weak score tails", () => {
+    const cards: readonly KnowledgeAutocompleteCardData[] = [
+      {
+        id: "skill:agent-browser#1",
+        docKey: "skill:agent-browser",
+        sourceKind: "skill",
+        sourceLabel: "技能 · agent-browser",
+        sourceRef: "skills/agent-browser/SKILL.md",
+        bankId: null,
+        triggers: ["agent-browser", "浏览器自动化", "网页截图"],
+        checklist: ["先 open 再 snapshot 拿 ref 再操作"],
+        templatePrompt: "用 agent-browser 打开页面并先 snapshot 获取元素引用再交互",
+        updatedAt: "2026-12-03T11:00:00.000Z",
+      },
+      {
+        id: "skill:hindsight-coding-agent#1",
+        docKey: "skill:hindsight-coding-agent",
+        sourceKind: "skill",
+        sourceLabel: "技能 · hindsight-coding-agent",
+        sourceRef: "skills/hindsight-coding-agent/SKILL.md",
+        bankId: null,
+        triggers: ["hindsight-coding-agent", "coding-agent", "agent", "hindsight", "记忆"],
+        checklist: ["用 hindsight_search_pages 检索项目记忆页"],
+        templatePrompt: "检索 hindsight 项目记忆页并核对约定",
+        updatedAt: "2026-12-03T11:00:00.000Z",
+      },
+      {
+        id: "skill:hindsight-coding-agent-setup#1",
+        docKey: "skill:hindsight-coding-agent-setup",
+        sourceKind: "skill",
+        sourceLabel: "技能 · hindsight-coding-agent-setup",
+        sourceRef: "skills/hindsight-coding-agent-setup/SKILL.md",
+        bankId: null,
+        triggers: [
+          "hindsight-coding-agent-setup",
+          "setup",
+          "config",
+          "agent",
+          "hindsight",
+          "记忆库配置",
+        ],
+        checklist: ["检查 coding-agent.json 与 daemon 状态"],
+        templatePrompt: "排查 hindsight 记忆库配置与 daemon 同步状态",
+        updatedAt: "2026-12-03T11:00:00.000Z",
+      },
+      {
+        id: "skill:playwright-browser#1",
+        docKey: "skill:playwright-browser",
+        sourceKind: "skill",
+        sourceLabel: "技能 · playwright-browser",
+        sourceRef: "skills/playwright-browser/SKILL.md",
+        bankId: null,
+        triggers: ["playwright", "browser", "端到端测试"],
+        checklist: ["运行 playwright 浏览器测试"],
+        templatePrompt: "用 playwright 跑浏览器回归测试",
+        updatedAt: "2026-12-03T10:00:00.000Z",
+      },
+    ];
+
+    // Exact compound query matches agent-browser cleanly, never pulls in hindsight-coding-agent,
+    // and prunes the weak sub-token-only playwright-browser tail via relative top-score cutoff.
+    const exact = matchKnowledgeCards({
+      prompt: "agent-browser",
+      cursor: "agent-browser".length,
+      cards,
+    });
+    expect(exact.map((m) => m.card.id)).toEqual(["skill:agent-browser#1"]);
+
+    // Incremental compound prefix also avoids pulling in hindsight-coding-agent via "agent".
+    const prefix = matchKnowledgeCards({
+      prompt: "agent-b",
+      cursor: "agent-b".length,
+      cards,
+    });
+    expect(prefix.map((m) => m.card.id)).toEqual(["skill:agent-browser#1"]);
+
+    // Standalone "browser" still finds browser skills when no exact compound dominates.
+    const browserOnly = matchKnowledgeCards({
+      prompt: "browser",
+      cursor: "browser".length,
+      cards,
+    });
+    expect(browserOnly.some((m) => m.card.id === "skill:playwright-browser#1")).toBe(true);
+    expect(browserOnly.some((m) => m.card.id === "skill:agent-browser#1")).toBe(true);
+    expect(browserOnly.some((m) => m.card.id === "skill:hindsight-coding-agent#1")).toBe(false);
+
+    // Mixed Chinese+English queries keep all genuinely relevant hindsight cards without unrelated tails.
+    const hsConfig = matchKnowledgeCards({
+      prompt: "hindsight记忆库怎么配置",
+      cursor: "hindsight记忆库怎么配置".length,
+      cards: [...cards, SAMPLE_CARDS[0]!],
+    });
+    const hsConfigIds = hsConfig.map((m) => m.card.id);
+    expect(hsConfigIds[0]).toBe("skill:hindsight-coding-agent-setup#1");
+    expect(hsConfigIds).toContain("skill:hindsight-coding-agent#1");
+    expect(hsConfigIds).toContain("learn-doc:hindsight-deploy#1");
+    expect(hsConfigIds).not.toContain("skill:agent-browser#1");
+
+    const hsUpgrade = matchKnowledgeCards({
+      prompt: "升级hindsight",
+      cursor: "升级hindsight".length,
+      cards: [...cards, SAMPLE_CARDS[0]!],
+    });
+    expect(hsUpgrade.map((m) => m.card.id)).toContain("learn-doc:hindsight-deploy#1");
+    expect(hsUpgrade.map((m) => m.card.id)).not.toContain("skill:agent-browser#1");
+  });
+
+  it("caps results per docKey at 3 and deduplicates near-identical templatePrompts within the same docKey", () => {
+    const sameDocCards: readonly KnowledgeAutocompleteCardData[] = [
+      {
+        id: "skill:agent-browser#1",
+        docKey: "skill:agent-browser",
+        sourceKind: "skill",
+        sourceLabel: "技能 · agent-browser",
+        sourceRef: "skills/agent-browser/SKILL.md",
+        bankId: null,
+        triggers: ["agent-browser"],
+        checklist: ["open -> snapshot -> click"],
+        templatePrompt:
+          "按 agent-browser 技能打开目标网页，先 snapshot 获取元素引用再执行点击和表单交互",
+        updatedAt: "2026-12-03T11:50:00.000Z",
+      },
+      {
+        id: "skill:agent-browser#2",
+        docKey: "skill:agent-browser",
+        sourceKind: "skill",
+        sourceLabel: "技能 · agent-browser",
+        sourceRef: "skills/agent-browser/SKILL.md",
+        bankId: null,
+        triggers: ["agent-browser"],
+        checklist: ["open -> snapshot -> click"],
+        templatePrompt: "用 agent-browser 技能打开目标网页，先 snapshot 获取元素引用再执行点击交互",
+        updatedAt: "2026-12-03T11:45:00.000Z",
+      },
+      {
+        id: "skill:agent-browser#3",
+        docKey: "skill:agent-browser",
+        sourceKind: "skill",
+        sourceLabel: "技能 · agent-browser",
+        sourceRef: "skills/agent-browser/SKILL.md",
+        bankId: null,
+        triggers: ["agent-browser"],
+        checklist: ["截取页面截图"],
+        templatePrompt: "用 agent-browser 截取当前页面整页 PNG 并检查布局错位",
+        updatedAt: "2026-12-03T11:40:00.000Z",
+      },
+      {
+        id: "skill:agent-browser#4",
+        docKey: "skill:agent-browser",
+        sourceKind: "skill",
+        sourceLabel: "技能 · agent-browser",
+        sourceRef: "skills/agent-browser/SKILL.md",
+        bankId: null,
+        triggers: ["agent-browser"],
+        checklist: ["检查控制台报错"],
+        templatePrompt: "用 agent-browser 抓取 console 日志和失败网络请求定位前端异常",
+        updatedAt: "2026-12-03T11:35:00.000Z",
+      },
+      {
+        id: "skill:agent-browser#5",
+        docKey: "skill:agent-browser",
+        sourceKind: "skill",
+        sourceLabel: "技能 · agent-browser",
+        sourceRef: "skills/agent-browser/SKILL.md",
+        bankId: null,
+        triggers: ["agent-browser"],
+        checklist: ["复用登录态"],
+        templatePrompt: "用 agent-browser 导出并复用登录态 storage state 验证鉴权流程",
+        updatedAt: "2026-12-03T11:30:00.000Z",
+      },
+    ];
+
+    const matched = matchKnowledgeCards({
+      prompt: "agent-browser",
+      cursor: "agent-browser".length,
+      cards: sameDocCards,
+    });
+    expect(matched.length).toBe(3);
+    // #2 is a near-duplicate of #1 and must be skipped, while #3 and #4 are kept and #5 exceeds per-doc cap 3.
+    expect(matched.map((m) => m.card.id)).toEqual([
+      "skill:agent-browser#1",
+      "skill:agent-browser#3",
+      "skill:agent-browser#4",
+    ]);
+  });
+
+  it("matches partial 2-char Chinese domain prefix/suffix triggers (部署上线 -> 部署升级/本机部署) without false positives on generic phrases", () => {
+    const deployCards: readonly KnowledgeAutocompleteCardData[] = [
+      {
+        id: "learn-doc:deploy-upgrade#1",
+        docKey: "learn-doc:deploy-upgrade",
+        sourceKind: "learn-doc",
+        sourceLabel: "经验 · deploy-upgrade",
+        sourceRef: "learn-doc/references/deploy-upgrade.md",
+        bankId: null,
+        triggers: ["部署升级", "发布流程"],
+        checklist: ["先跑完整构建与单测再替换静态资源"],
+        templatePrompt: "按部署升级清单先跑构建与单测，确认通过后再替换静态资源",
+        updatedAt: "2026-12-03T11:00:00.000Z",
+      },
+      {
+        id: "learn-doc:local-deploy#1",
+        docKey: "learn-doc:local-deploy",
+        sourceKind: "learn-doc",
+        sourceLabel: "经验 · local-deploy",
+        sourceRef: "learn-doc/references/local-deploy.md",
+        bankId: null,
+        triggers: ["本机部署", "静态资源发布"],
+        checklist: ["核对服务端口与反向代理配置"],
+        templatePrompt: "执行本机部署前先核对端口与反向代理配置",
+        updatedAt: "2026-12-03T10:30:00.000Z",
+      },
+      {
+        id: "skill:doc-organizer#1",
+        docKey: "skill:doc-organizer",
+        sourceKind: "skill",
+        sourceLabel: "技能 · doc-organizer",
+        sourceRef: "skills/doc-organizer/SKILL.md",
+        bankId: null,
+        triggers: ["整理文档", "文档归档"],
+        checklist: ["按主题分类整理文档"],
+        templatePrompt: "按主题整理文档并归档到对应目录",
+        updatedAt: "2026-12-03T10:00:00.000Z",
+      },
+    ];
+
+    const deployOnline = matchKnowledgeCards({
+      prompt: "部署上线",
+      cursor: "部署上线".length,
+      cards: deployCards,
+    });
+    expect(deployOnline.map((m) => m.card.id)).toEqual([
+      "learn-doc:deploy-upgrade#1",
+      "learn-doc:local-deploy#1",
+    ]);
+
+    for (const generic of ["帮我整理一份", "帮我整理一下", "帮我看看", "今天天气不错"]) {
+      expect(
+        matchKnowledgeCards({
+          prompt: generic,
+          cursor: generic.length,
+          cards: deployCards,
+        }),
+        `expected no match for "${generic}"`,
+      ).toEqual([]);
+    }
+  });
 });
 
 describe("mergeAutocompleteCandidates (10-item cap & confirmed 3-layer ranking)", () => {
