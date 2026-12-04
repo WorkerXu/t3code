@@ -532,6 +532,8 @@ export async function handleProjectMemoryRoute(
       const workspaceRoot = readString(body, "workspaceRoot");
       const name = readString(body, "name") ?? "";
       const parentId = readOptionalNullableId(body, "parentId");
+      const consultScenario =
+        typeof body.consultScenario === "string" ? body.consultScenario : undefined;
       const disconnect = watchDisconnect(response);
       try {
         const result = await projectMemory.createCustomFolder(
@@ -540,6 +542,7 @@ export async function handleProjectMemoryRoute(
             ...(workspaceRoot !== null ? { workspaceRoot } : {}),
             name,
             ...(parentId !== undefined ? { parentId } : {}),
+            ...(consultScenario !== undefined ? { consultScenario } : {}),
           },
           disconnect.signal,
         );
@@ -564,6 +567,8 @@ export async function handleProjectMemoryRoute(
       const folderId = readString(body, "folderId") ?? "";
       const name = typeof body.name === "string" ? body.name : undefined;
       const parentId = readOptionalNullableId(body, "parentId");
+      const consultScenario =
+        typeof body.consultScenario === "string" ? body.consultScenario : undefined;
       const disconnect = watchDisconnect(response);
       try {
         const result = await projectMemory.updateCustomFolder(
@@ -573,6 +578,7 @@ export async function handleProjectMemoryRoute(
             folderId,
             ...(name !== undefined ? { name } : {}),
             ...(parentId !== undefined ? { parentId } : {}),
+            ...(consultScenario !== undefined ? { consultScenario } : {}),
           },
           disconnect.signal,
         );

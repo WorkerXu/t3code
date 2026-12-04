@@ -49,6 +49,7 @@ const DEFAULT_PAGE_NAMES_LOWER: ReadonlySet<string> = new Set([
 ]);
 const INITIATIVES_FOLDER_NAME_LOWER = "initiatives";
 const ROUTE_LINE_RE = /^\s*-\s+(.+?)\s*(?:→|->)\s*先读「([^」]+)」\s*$/u;
+const FOLDER_ROUTE_LINE_RE = /^\s*-\s+(.+?)\s*(?:→|->)\s*先查「([^」]+)」目录下的知识页\s*$/u;
 
 export interface ProjectMemoryStatusResponse {
   readonly workspaceRoot: string;
@@ -111,6 +112,7 @@ export interface ProjectCustomFolderNode {
   readonly name: string;
   readonly parentId: string | null;
   readonly folderPath: string;
+  readonly consultScenario: string;
   readonly timestamp: string | null;
   readonly children: readonly ProjectCustomTreeNode[];
 }
@@ -183,6 +185,7 @@ export interface ProjectCustomFolderCreateInput {
   readonly workspaceRoot?: string | null;
   readonly name: string;
   readonly parentId?: string | null;
+  readonly consultScenario?: string;
 }
 
 export interface ProjectCustomFolderUpdateInput {
@@ -191,6 +194,7 @@ export interface ProjectCustomFolderUpdateInput {
   readonly folderId: string;
   readonly name?: string;
   readonly parentId?: string | null;
+  readonly consultScenario?: string;
 }
 
 export interface ProjectCustomFolderDeleteInput {
@@ -892,6 +896,49 @@ function collectSurvivingPageNames(
   }
 }
 
+function collectSubtreeFolderPaths(
+  folderNode: HindsightPageNode,
+  currentFolderPath: string,
+  out: Set<string>,
+): void {
+  out.add(currentFolderPath);
+  for (const child of folderNode.children) {
+    if (child.kind !== "folder") continue;
+    const childPath = currentFolderPath ? `${currentFolderPath}/${child.name}` : child.name;
+    collectSubtreeFolderPaths(child, childPath, out);
+  }
+}
+
+function collectSurvivingFolderPaths(
+  nodes: readonly HindsightPageNode[],
+  excludedNodeId: string,
+  out: Set<string>,
+  parentFolderPath = "",
+): void {
+  for (const node of nodes) {
+    if (node.id === excludedNodeId || node.kind !== "folder") continue;
+    const folderPath = parentFolderPath ? `${parentFolderPath}/${node.name}` : node.name;
+    out.add(folderPath.trim().toLowerCase());
+    collectSurvivingFolderPaths(node.children, excludedNodeId, out, folderPath);
+  }
+}
+
+function collectDescendantFolderPathMappings(
+  folderNode: HindsightPageNode,
+  oldPrefix: string,
+  newPrefix: string,
+  out: Array<{ readonly oldPath: string; readonly newPath: string }> = [],
+): Array<{ readonly oldPath: string; readonly newPath: string }> {
+  for (const child of folderNode.children) {
+    if (child.kind !== "folder") continue;
+    const oldChildPath = `${oldPrefix}/${child.name}`;
+    const newChildPath = `${newPrefix}/${child.name}`;
+    out.push({ oldPath: oldChildPath, newPath: newChildPath });
+    collectDescendantFolderPathMappings(child, oldChildPath, newChildPath, out);
+  }
+  return out;
+}
+
 function subtreeContainsNodeId(node: HindsightPageNode, targetId: string): boolean {
   if (node.id === targetId) return true;
   for (const child of node.children) {
@@ -1001,7 +1048,90 @@ export function updateToolGuideExtraRouting(
       continue;
     }
     nextLines.push(line);
-    if (match) {
+    if (match || FOLDER_ROUTE_LINE_RE.test(line)) {
+      lastRouteLineIndex = nextLines.length - 1;
+    }
+  }
+
+  if (formattedLine && !replaced) {
+    const hasMeaningfulContent = nextLines.some((line) => line.trim().length > 0);
+    if (!hasMeaningfulContent) {
+      nextLines.length = 0;
+      nextLines.push(DEFAULT_TOOL_GUIDE_HEADER, formattedLine);
+    } else if (lastRouteLineIndex >= 0) {
+      nextLines.splice(lastRouteLineIndex + 1, 0, formattedLine);
+    } else {
+      nextLines.push(formattedLine);
+    }
+  }
+
+  while (nextLines.length > 0 && nextLines[nextLines.length - 1]?.trim() === "") {
+    nextLines.pop();
+  }
+  const nonEmpty = nextLines.filter((line) => line.trim().length > 0);
+  if (
+    nonEmpty.length === 0 ||
+    (nonEmpty.length === 1 && nonEmpty[0]?.trim() === DEFAULT_TOOL_GUIDE_HEADER)
+  ) {
+    return undefined;
+  }
+  return nextLines.join("\n");
+}
+
+export function extractFolderConsultScenarioFromToolGuide(
+  toolGuideExtra: string | null | undefined,
+  folderPath: string,
+): string {
+  if (!toolGuideExtra) return "";
+  const targetLower = folderPath.trim().toLowerCase();
+  if (!targetLower) return "";
+  for (const line of toolGuideExtra.split(/\r?\n/u)) {
+    const match = FOLDER_ROUTE_LINE_RE.exec(line);
+    if (match?.[1] && match[2] && match[2].trim().toLowerCase() === targetLower) {
+      return match[1].trim();
+    }
+  }
+  return "";
+}
+
+export function updateFolderToolGuideExtraRouting(
+  existing: string | null | undefined,
+  options: {
+    readonly oldPath?: string | null;
+    readonly newPath?: string | null;
+    readonly scenario: string;
+  },
+): string | undefined {
+  const oldLower = options.oldPath?.trim().toLowerCase() || null;
+  const newPath = options.newPath?.trim() || "";
+  const newLower = newPath.toLowerCase() || null;
+  const scenario = options.scenario.trim();
+
+  const matchesTarget = (folderPath: string): boolean => {
+    const lower = folderPath.trim().toLowerCase();
+    return (oldLower !== null && lower === oldLower) || (newLower !== null && lower === newLower);
+  };
+
+  const lines = existing ? existing.replace(/\r\n?/gu, "\n").split("\n") : [];
+  const formattedLine =
+    scenario && newPath ? `- ${scenario} → 先查「${newPath}」目录下的知识页` : null;
+
+  let replaced = false;
+  let lastRouteLineIndex = -1;
+  const nextLines: string[] = [];
+
+  for (const line of lines) {
+    const match = FOLDER_ROUTE_LINE_RE.exec(line);
+    if (match?.[2] && matchesTarget(match[2])) {
+      if (formattedLine && !replaced) {
+        nextLines.push(formattedLine);
+        lastRouteLineIndex = nextLines.length - 1;
+        replaced = true;
+      }
+      continue;
+    }
+    nextLines.push(line);
+    if (match || ROUTE_LINE_RE.test(line)) {
       lastRouteLineIndex = nextLines.length - 1;
     }
   }
@@ -1560,6 +1690,9 @@ function buildCustomTreeAndFlatPages(
   readonly tree: readonly ProjectCustomTreeNode[];
   readonly pages: readonly ProjectCustomPageSummary[];
 } {
+  const bankEntry = readBankEntry(rawConfig, bankId);
+  const toolGuideExtra =
+    bankEntry && typeof bankEntry.toolGuideExtra === "string" ? bankEntry.toolGuideExtra : null;
   const tree: ProjectCustomTreeNode[] = [];
   for (const node of filteredNodes) {
     if (node.kind === "folder") {
@@ -1578,6 +1711,7 @@ function buildCustomTreeAndFlatPages(
         name: node.name,
         parentId: node.parentId,
         folderPath,
+        consultScenario: extractFolderConsultScenarioFromToolGuide(toolGuideExtra, folderPath),
         timestamp: node.timestamp,
         children: nested.tree,
       });
@@ -2412,6 +2546,7 @@ export class ProjectMemoryService {
   ): Promise<{ readonly folder: ProjectCustomFolderNode }> {
     const hindsight = this.#requireHindsight();
     const name = validateCustomFolderName(input.name);
+    const consultScenario = validateConsultScenario(input.consultScenario);
     const parentId =
       typeof input.parentId === "string" && input.parentId.trim().length > 0
         ? input.parentId.trim()
@@ -2444,6 +2579,30 @@ export class ProjectMemoryService {
     );
 
     const folderPath = parentPath ? `${parentPath}/${created.name}` : created.name;
+    if (consultScenario.length > 0) {
+      await this.#withConfigLock(() => {
+        const rawConfig = readConfigObject(this.#configPath);
+        const banks: Record<string, unknown> = isRecord(rawConfig.banks)
+          ? { ...rawConfig.banks }
+          : {};
+        const bankEntry: Record<string, unknown> = isRecord(banks[bankId])
+          ? { ...banks[bankId] }
+          : {};
+        const existingGuide =
+          typeof bankEntry.toolGuideExtra === "string" ? bankEntry.toolGuideExtra : null;
+        const nextGuide = updateFolderToolGuideExtraRouting(existingGuide, {
+          newPath: folderPath,
+          scenario: consultScenario,
+        });
+        if (nextGuide !== undefined) {
+          bankEntry.toolGuideExtra = nextGuide;
+        }
+        banks[bankId] = bankEntry;
+        rawConfig.banks = banks;
+        writeConfigObjectAtomic(this.#configPath, rawConfig);
+      });
+    }
+
     return {
       folder: {
         kind: "folder",
@@ -2451,6 +2610,7 @@ export class ProjectMemoryService {
         name: created.name,
         parentId: created.parentId ?? parentId,
         folderPath,
+        consultScenario,
         timestamp: created.timestamp,
         children: [],
       },
@@ -2466,6 +2626,10 @@ export class ProjectMemoryService {
     if (!folderId) {
       throw new SidecarError("invalid_request", '"folderId" is required.', 400);
     }
+    const requestedScenario =
+      input.consultScenario !== undefined
+        ? validateConsultScenario(input.consultScenario)
+        : undefined;
 
     const previewConfig = readConfigObject(this.#configPath);
     const bankId = this.#resolveBankId(input, previewConfig);
@@ -2480,6 +2644,7 @@ export class ProjectMemoryService {
       throw new SidecarError("hindsight_not_found", "文件夹不存在或不可编辑。", 404);
     }
 
+    const oldFolderPath = found.folderPath;
     const nextName =
       input.name !== undefined ? validateCustomFolderName(input.name) : found.node.name;
     const requestedParentId =
@@ -2512,6 +2677,63 @@ export class ProjectMemoryService {
     );
 
     const folderPath = parentPath ? `${parentPath}/${updated.name}` : updated.name;
+    const pathChanged = oldFolderPath !== folderPath;
+    const descendantMappings = pathChanged
+      ? collectDescendantFolderPathMappings(found.node, oldFolderPath, folderPath)
+      : [];
+
+    const finalScenario = await this.#withConfigLock(() => {
+      const rawConfig = readConfigObject(this.#configPath);
+      const banks: Record<string, unknown> = isRecord(rawConfig.banks)
+        ? { ...rawConfig.banks }
+        : {};
+      const bankEntry: Record<string, unknown> = isRecord(banks[bankId])
+        ? { ...banks[bankId] }
+        : {};
+      const existingGuide =
+        typeof bankEntry.toolGuideExtra === "string" ? bankEntry.toolGuideExtra : null;
+      const existingSelfScenario = extractFolderConsultScenarioFromToolGuide(
+        existingGuide,
+        oldFolderPath,
+      );
+      const nextSelfScenario =
+        requestedScenario !== undefined ? requestedScenario : existingSelfScenario;
+      const descendantUpdates = descendantMappings.map((mapping) => ({
+        ...mapping,
+        scenario: extractFolderConsultScenarioFromToolGuide(existingGuide, mapping.oldPath),
+      }));
+
+      let nextGuide: string | undefined = existingGuide ?? undefined;
+      if (requestedScenario !== undefined || (pathChanged && existingSelfScenario.length > 0)) {
+        nextGuide = updateFolderToolGuideExtraRouting(nextGuide, {
+          oldPath: oldFolderPath,
+          newPath: folderPath,
+          scenario: nextSelfScenario,
+        });
+      }
+      for (const descendant of descendantUpdates) {
+        if (descendant.scenario.length === 0) continue;
+        nextGuide = updateFolderToolGuideExtraRouting(nextGuide, {
+          oldPath: descendant.oldPath,
+          newPath: descendant.newPath,
+          scenario: descendant.scenario,
+        });
+      }
+
+      if (nextGuide !== (existingGuide ?? undefined)) {
+        if (nextGuide !== undefined) {
+          bankEntry.toolGuideExtra = nextGuide;
+        } else {
+          delete bankEntry.toolGuideExtra;
+        }
+        banks[bankId] = bankEntry;
+        rawConfig.banks = banks;
+        writeConfigObjectAtomic(this.#configPath, rawConfig);
+      }
+
+      return nextSelfScenario;
+    });
+
     return {
       folder: {
         kind: "folder",
@@ -2519,6 +2741,7 @@ export class ProjectMemoryService {
         name: updated.name,
         parentId: requestedParentId,
         folderPath,
+        consultScenario: finalScenario,
         timestamp: updated.timestamp,
         children: [],
       },
@@ -2558,30 +2781,44 @@ export class ProjectMemoryService {
     const survivingNames = new Set<string>();
     collectSurvivingPageNames(filtered, folderId, survivingNames);
 
+    const deletedFolderPaths = new Set<string>();
+    collectSubtreeFolderPaths(found.node, found.folderPath, deletedFolderPaths);
+    const survivingFolderPaths = new Set<string>();
+    collectSurvivingFolderPaths(filtered, folderId, survivingFolderPaths);
+
     await hindsight.deletePageNode(bankId, folderId, signal);
 
-    if (deletedPageNames.size > 0) {
-      await this.#withConfigLock(() => {
-        const rawConfig = readConfigObject(this.#configPath);
-        if (!isRecord(rawConfig.banks) || !isRecord(rawConfig.banks[bankId])) {
-          return;
-        }
-        const banks: Record<string, unknown> = { ...rawConfig.banks };
-        const existingBankEntry = banks[bankId];
-        if (!isRecord(existingBankEntry)) return;
-        const bankEntry: Record<string, unknown> = { ...existingBankEntry };
-        if (typeof bankEntry.toolGuideExtra !== "string") {
-          return;
-        }
-        let nextGuide: string | undefined = bankEntry.toolGuideExtra;
-        for (const pageName of deletedPageNames) {
-          if (survivingNames.has(pageName.trim().toLowerCase())) continue;
-          nextGuide = updateToolGuideExtraRouting(nextGuide, {
-            oldName: pageName,
-            newName: pageName,
-            scenario: "",
-          });
-        }
+    await this.#withConfigLock(() => {
+      const rawConfig = readConfigObject(this.#configPath);
+      if (!isRecord(rawConfig.banks) || !isRecord(rawConfig.banks[bankId])) {
+        return;
+      }
+      const banks: Record<string, unknown> = { ...rawConfig.banks };
+      const existingBankEntry = banks[bankId];
+      if (!isRecord(existingBankEntry)) return;
+      const bankEntry: Record<string, unknown> = { ...existingBankEntry };
+      if (typeof bankEntry.toolGuideExtra !== "string") {
+        return;
+      }
+      const existingGuide = bankEntry.toolGuideExtra;
+      let nextGuide: string | undefined = existingGuide;
+      for (const pageName of deletedPageNames) {
+        if (survivingNames.has(pageName.trim().toLowerCase())) continue;
+        nextGuide = updateToolGuideExtraRouting(nextGuide, {
+          oldName: pageName,
+          newName: pageName,
+          scenario: "",
+        });
+      }
+      for (const folderPath of deletedFolderPaths) {
+        if (survivingFolderPaths.has(folderPath.trim().toLowerCase())) continue;
+        nextGuide = updateFolderToolGuideExtraRouting(nextGuide, {
+          oldPath: folderPath,
+          newPath: folderPath,
+          scenario: "",
+        });
+      }
+      if (nextGuide !== existingGuide) {
         if (nextGuide !== undefined) {
           bankEntry.toolGuideExtra = nextGuide;
         } else {
@@ -2590,8 +2827,8 @@ export class ProjectMemoryService {
         banks[bankId] = bankEntry;
         rawConfig.banks = banks;
         writeConfigObjectAtomic(this.#configPath, rawConfig);
-      });
-    }
+      }
+    });
 
     return {
       deleted: true,

@@ -222,6 +222,66 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
 
       if (
         req.method === "GET" &&
+        url === "/v1/default/banks/coding-agent%3A%3At3-scratch/pages/tree"
+      ) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            roots: [
+              {
+                id: "kp-page-1",
+                kind: "page",
+                name: "页面与交互实现规范",
+                parent_id: null,
+                mental_model_id: "mm-page-1",
+                managed: false,
+                description: "前端规范",
+                tags: [],
+                timestamp: "2026-12-04T10:00:00Z",
+                is_stale: false,
+                last_refresh_failed_at: null,
+                trigger: null,
+                children: [],
+              },
+              {
+                id: "kf-tools",
+                kind: "folder",
+                name: "工具",
+                parent_id: null,
+                mental_model_id: null,
+                managed: false,
+                description: null,
+                tags: [],
+                timestamp: "2026-12-04T10:00:00Z",
+                is_stale: false,
+                last_refresh_failed_at: null,
+                trigger: null,
+                children: [
+                  {
+                    id: "kp-guide-1",
+                    kind: "page",
+                    name: "T3 工作台开发与上线约定",
+                    parent_id: "kf-tools",
+                    mental_model_id: "mm-guide-1",
+                    managed: false,
+                    description: "开发与上线约定",
+                    tags: [],
+                    timestamp: "2026-12-04T10:00:00Z",
+                    is_stale: false,
+                    last_refresh_failed_at: null,
+                    trigger: null,
+                    children: [],
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (
+        req.method === "GET" &&
         url === "/v1/default/banks/coding-agent%3A%3At3-scratch/pages/kp-page-1"
       ) {
         res.writeHead(200, { "content-type": "application/json" });
@@ -242,6 +302,26 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
 
       if (
         req.method === "GET" &&
+        url === "/v1/default/banks/coding-agent%3A%3At3-scratch/pages/kp-unlisted-1"
+      ) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "kp-unlisted-1",
+            name: "树外知识页",
+            type: "page",
+            description: "fallback",
+            tags: [],
+            timestamp: "2026-12-04T10:00:00Z",
+            body: "# 树外知识页\n\n大段正文不应被直接展开塞入上下文。",
+            markdown: "# 树外知识页\n\n大段正文不应被直接展开塞入上下文。",
+          }),
+        );
+        return;
+      }
+
+      if (
+        req.method === "GET" &&
         url === "/v1/default/banks/coding-agent%3A%3At3-scratch/mental-models/mm-guide-1"
       ) {
         res.writeHead(200, { "content-type": "application/json" });
@@ -251,6 +331,22 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
             bank_id: "coding-agent::t3-scratch",
             name: "T3 工作台开发与上线约定",
             content: "# T3 工作台开发与上线约定\n\n最新正文：只改 custom 与 sidecar。",
+          }),
+        );
+        return;
+      }
+
+      if (
+        req.method === "GET" &&
+        url === "/v1/default/banks/coding-agent%3A%3At3-scratch/mental-models/mm-standalone-1"
+      ) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "mm-standalone-1",
+            bank_id: "coding-agent::t3-scratch",
+            name: "独立心智模型",
+            content: "非页面心智模型回退正文内容。",
           }),
         );
         return;
@@ -460,7 +556,10 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
       await slowReflectAbortedDone;
       assert.equal(slowReflectAborted, true);
 
-      // 5. Expand mentions for all 3 kinds: reflect (cached), memory (cached + uncached live), page (kp-* live + mm-* live)
+      // 5. Expand mentions for all 3 kinds:
+      //    reflect (cached), memory (cached + uncached live),
+      //    page (kp-* in tree, mm-* reverse-mapped to kp-* with folderPath, kp-* fallback via getPage, standalone mm-* fallback)
+      const recordedBeforeExpand = recorded.length;
       const mentionRefs = [
         {
           kind: "reflect" as const,
@@ -471,6 +570,8 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
         { kind: "memory" as const, bankId: "coding-agent::t3-scratch", id: "uncached-mem-99" },
         { kind: "page" as const, bankId: "coding-agent::t3-scratch", id: "kp-page-1" },
         { kind: "page" as const, bankId: "coding-agent::t3-scratch", id: "mm-guide-1" },
+        { kind: "page" as const, bankId: "coding-agent::t3-scratch", id: "kp-unlisted-1" },
+        { kind: "page" as const, bankId: "coding-agent::t3-scratch", id: "mm-standalone-1" },
       ];
       const expandRes = await fetch(`${base}/api/workbench/mentions/expand`, {
         method: "POST",
@@ -495,12 +596,61 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
       assert.ok(expandedText.includes("本机 Sidecar 运行在 3880 端口"));
       assert.ok(expandedText.includes("Workbench Sidecar 端口为 3880"));
       assert.ok(expandedText.includes("未命中本地缓存时从 Hindsight 拉回的记忆"));
-      assert.ok(expandedText.includes("[知识页 · 页面与交互实现规范 · coding-agent::t3-scratch]"));
-      assert.ok(expandedText.includes("文案禁用全角破折号"));
+      // Compact page ref for root kp-* page (no full body, no redundant read instruction)
       assert.ok(
-        expandedText.includes("[知识页 · T3 工作台开发与上线约定 · coding-agent::t3-scratch]"),
+        expandedText.includes(
+          "[知识页 · 页面与交互实现规范 · coding-agent::t3-scratch]\npage_id: kp-page-1",
+        ),
       );
-      assert.ok(expandedText.includes("最新正文：只改 custom 与 sidecar"));
+      assert.ok(!expandedText.includes("文案禁用全角破折号"));
+      assert.ok(!expandedText.includes("hindsight_read_page"));
+      assert.ok(!expandedText.includes("请先用"));
+      // mm-* mapped to real kp-* page via page tree, with folderPath, without dumping body
+      assert.ok(
+        expandedText.includes(
+          "[知识页 · T3 工作台开发与上线约定 · coding-agent::t3-scratch]\n目录：工具\npage_id: kp-guide-1",
+        ),
+      );
+      assert.ok(!expandedText.includes("最新正文：只改 custom 与 sidecar"));
+      // Unlisted kp-* verified via getPage still outputs compact page_id without body
+      assert.ok(
+        expandedText.includes(
+          "[知识页 · 树外知识页 · coding-agent::t3-scratch]\npage_id: kp-unlisted-1",
+        ),
+      );
+      assert.ok(!expandedText.includes("大段正文不应被直接展开塞入上下文"));
+      // Standalone non-page mental model safely falls back to full content
+      assert.ok(
+        expandedText.includes(
+          "[知识页 · 独立心智模型 · coding-agent::t3-scratch]\n非页面心智模型回退正文内容。",
+        ),
+      );
+      // Single pages/tree call reused across all page mentions for the same bankId
+      const expandRequests = recorded.slice(recordedBeforeExpand);
+      const treeRequests = expandRequests.filter((r) => r.url.endsWith("/pages/tree"));
+      assert.equal(treeRequests.length, 1);
+
+      // 6. Missing page fails closed with 404 memory_not_found
+      const missingRes = await fetch(`${base}/api/workbench/mentions/expand`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          mentions: [
+            {
+              sourceId: "memory",
+              itemId: encodeHindsightMentionItem({
+                kind: "page",
+                bankId: "coding-agent::t3-scratch",
+                id: "kp-missing-404",
+              }),
+            },
+          ],
+        }),
+      });
+      assert.equal(missingRes.status, 404);
+      const missingJson = (await missingRes.json()) as { error?: { code?: string } };
+      assert.equal(missingJson.error?.code, "memory_not_found");
     } finally {
       await sidecar.close();
       await hindsightListener.close();

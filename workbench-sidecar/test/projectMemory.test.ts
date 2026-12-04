@@ -13,7 +13,11 @@ import { HindsightClient } from "../src/memory/hindsightClient.ts";
 import {
   ProjectMemoryService,
   defaultBankIdForWorkspace,
+  extractConsultScenarioFromToolGuide,
+  extractFolderConsultScenarioFromToolGuide,
   resolveHourlyHashedCron,
+  updateFolderToolGuideExtraRouting,
+  updateToolGuideExtraRouting,
 } from "../src/memory/projectMemory.ts";
 import { handleProjectMemoryRoute } from "../src/memory/projectMemoryRoutes.ts";
 import { createServer } from "../src/server.ts";
@@ -2118,6 +2122,519 @@ describe("ProjectMemoryService", () => {
       assert.ok(readConfig().banks?.["主工作区"]?.customPages?.["线上运维指南"]);
       assert.equal(createPayloads.length, 1);
     } finally {
+      await hindsightListener.close();
+    }
+  });
+
+  it("extracts and updates folder consultScenario routing without colliding with single-page routes", () => {
+    // 1. Add folder route to empty guide -> includes default header
+    const created = updateFolderToolGuideExtraRouting(undefined, {
+      newPath: "工具",
+      scenario: "涉及本机 CLI、视频或 MCP 工具",
+    });
+    assert.ok(created);
+    assert.ok(created.includes("- 涉及本机 CLI、视频或 MCP 工具 → 先查「工具」目录下的知识页"));
+    assert.equal(
+      extractFolderConsultScenarioFromToolGuide(created, "工具"),
+      "涉及本机 CLI、视频或 MCP 工具",
+    );
+    // Single-page extractor ignores folder routes
+    assert.equal(extractConsultScenarioFromToolGuide(created, "工具"), "");
+
+    // 2. Coexistence with single-page routes (both directions)
+    const withPage = updateToolGuideExtraRouting(created, {
+      newName: "工具",
+      scenario: "涉及工具总览页",
+    });
+    assert.ok(withPage);
+    assert.equal(extractConsultScenarioFromToolGuide(withPage, "工具"), "涉及工具总览页");
+    assert.equal(
+      extractFolderConsultScenarioFromToolGuide(withPage, "工具"),
+      "涉及本机 CLI、视频或 MCP 工具",
+    );
+
+    // 3. Migrate folder route path & update scenario without harming same-name single-page route
+    const migrated = updateFolderToolGuideExtraRouting(withPage, {
+      oldPath: "工具",
+      newPath: "开发工具",
+      scenario: "涉及本机 CLI 与 MCP",
+    });
+    assert.ok(migrated);
+    assert.equal(extractFolderConsultScenarioFromToolGuide(migrated, "工具"), "");
+    assert.equal(
+      extractFolderConsultScenarioFromToolGuide(migrated, "开发工具"),
+      "涉及本机 CLI 与 MCP",
+    );
+    assert.equal(extractConsultScenarioFromToolGuide(migrated, "工具"), "涉及工具总览页");
+
+    // 4. Delete folder route preserves single-page route; deleting last route returns undefined
+    const withoutFolder = updateFolderToolGuideExtraRouting(migrated, {
+      oldPath: "开发工具",
+      newPath: "开发工具",
+      scenario: "",
+    });
+    assert.ok(withoutFolder);
+    assert.equal(extractFolderConsultScenarioFromToolGuide(withoutFolder, "开发工具"), "");
+    assert.equal(extractConsultScenarioFromToolGuide(withoutFolder, "工具"), "涉及工具总览页");
+
+    const clearedAll = updateToolGuideExtraRouting(withoutFolder, {
+      oldName: "工具",
+      newName: "工具",
+      scenario: "",
+    });
+    assert.equal(clearedAll, undefined);
+
+    // 5. Supports ASCII arrow `->` and nested paths
+    const asciiGuide = "- 涉及视频转写 -> 先查「工具/视频」目录下的知识页";
+    assert.equal(
+      extractFolderConsultScenarioFromToolGuide(asciiGuide, "工具/视频"),
+      "涉及视频转写",
+    );
+  });
+
+  it("persists folder consultScenario across create, edit, clear, rename/move descendant migration, and subtree delete", async () => {
+    const homeDir = createTempDir("t3-pm-folder-scenario-");
+    const t3StateDir = path.join(homeDir, ".t3", "userdata");
+    const configPath = path.join(homeDir, ".hindsight", "coding-agent.json");
+    const workspaceRoot = path.join(homeDir, "agent");
+    mkdirSync(workspaceRoot, { recursive: true });
+    mkdirSync(path.dirname(configPath), { recursive: true });
+
+    let seq = 200;
+    const nodes = new Map<string, FakeNode>();
+    nodes.set("kp-keep-1", {
+      id: "kp-keep-1",
+      kind: "page",
+      name: "T3 开发约定",
+      parent_id: null,
+      mental_model_id: "mm-keep-1",
+      managed: false,
+      description: "保留单页",
+      tags: [],
+      timestamp: "2026-12-04T10:00:00Z",
+      is_stale: false,
+      last_refresh_failed_at: null,
+      trigger: null,
+      body: "# T3 开发约定",
+    });
+
+    const buildTree = (parentId: string | null): unknown[] =>
+      [...nodes.values()]
+        .filter((node) => node.parent_id === parentId)
+        .map((node) => ({
+          id: node.id,
+          kind: node.kind,
+          name: node.name,
+          parent_id: node.parent_id,
+          mental_model_id: node.mental_model_id,
+          managed: node.managed,
+          description: node.description,
+          tags: node.tags,
+          timestamp: node.timestamp,
+          is_stale: node.is_stale,
+          last_refresh_failed_at: node.last_refresh_failed_at,
+          trigger: node.trigger,
+          children: node.kind === "folder" ? buildTree(node.id) : [],
+        }));
+
+    const fakeHindsight = http.createServer(async (req, res) => {
+      const url = req.url ?? "/";
+      const body = (await readBodyJson(req)) as Record<string, unknown> | null;
+      const bankPrefix = `/v1/default/banks/${encodeURIComponent("主工作区")}`;
+
+      if (req.method === "GET" && url === `${bankPrefix}/pages/tree`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ roots: buildTree(null) }));
+        return;
+      }
+
+      if (req.method === "GET" && url.startsWith(`${bankPrefix}/mental-models/`)) {
+        const mmId = decodeURIComponent(url.slice(`${bankPrefix}/mental-models/`.length));
+        const node = [...nodes.values()].find((entry) => entry.mental_model_id === mmId);
+        if (!node) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: mmId,
+            bank_id: "主工作区",
+            name: node.name,
+            source_query: node.description,
+            content: node.body ?? "",
+            tags: [],
+            max_tokens: 4096,
+            trigger: null,
+            last_refreshed_at: node.timestamp,
+            last_refresh_failed_at: null,
+            last_full_refreshed_at: node.timestamp,
+            created_at: node.timestamp,
+            is_stale: false,
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && url === `${bankPrefix}/pages/folders`) {
+        seq += 1;
+        const folder: FakeNode = {
+          id: `kf-${seq}`,
+          kind: "folder",
+          name: String(body?.name ?? ""),
+          parent_id: typeof body?.parent_id === "string" ? body.parent_id : null,
+          mental_model_id: null,
+          managed: false,
+          description: null,
+          tags: [],
+          timestamp: "2026-12-04T11:00:00Z",
+          is_stale: false,
+          last_refresh_failed_at: null,
+          trigger: null,
+        };
+        nodes.set(folder.id, folder);
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ...folder, children: [] }));
+        return;
+      }
+
+      if (req.method === "PATCH" && url.startsWith(`${bankPrefix}/pages/nodes/`)) {
+        const nodeId = decodeURIComponent(url.slice(`${bankPrefix}/pages/nodes/`.length));
+        const node = nodes.get(nodeId);
+        if (!node) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        if (typeof body?.name === "string") node.name = body.name;
+        if ("parent_id" in (body ?? {})) {
+          node.parent_id = typeof body?.parent_id === "string" ? body.parent_id : null;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ...node, children: [] }));
+        return;
+      }
+
+      if (req.method === "DELETE" && url.startsWith(`${bankPrefix}/pages/nodes/`)) {
+        const nodeId = decodeURIComponent(url.slice(`${bankPrefix}/pages/nodes/`.length));
+        const deleteRecursive = (id: string) => {
+          const childIds: string[] = [];
+          for (const child of nodes.values()) {
+            if (child.parent_id === id) childIds.push(child.id);
+          }
+          for (const childId of childIds) deleteRecursive(childId);
+          nodes.delete(id);
+        };
+        deleteRecursive(nodeId);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({}));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    const hindsightListener = await listen(fakeHindsight);
+    writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          apiUrl: `http://127.0.0.1:${hindsightListener.port}`,
+          apiToken: "synthetic-token",
+          mapPathToBank: { [workspaceRoot]: "主工作区" },
+          banks: {
+            主工作区: {
+              retainTags: ["project:{gitProject}"],
+              toolGuideExtra:
+                "命中以下场景时在动手前先调 hindsight_search_pages / hindsight_read_page 查阅对应页面：\n- 涉及 t3code 二开 → 先读「T3 开发约定」",
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+
+    const hindsightClient = new HindsightClient({ configPath, homeDir });
+    const projectMemory = new ProjectMemoryService({
+      configPath,
+      homeDir,
+      t3StateDir,
+      hindsight: hindsightClient,
+    });
+    const sidecarConfig: SidecarConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      t3ServerOrigin: "http://127.0.0.1:5733",
+      t3StateDir,
+      t3DatabasePath: path.join(homeDir, "statev2.sqlite"),
+      workbenchDataDir: homeDir,
+      homeDir,
+      magpieBaseUrl: "http://127.0.0.1:3430",
+      magpieWebKey: null,
+      magpieConfigDir: homeDir,
+      magpieLibraryDir: homeDir,
+      allowedOrigins: [],
+      trustedProxyProto: false,
+      githubToken: null,
+      geminiTestOrigin: null,
+      hindsightConfigPath: configPath,
+      hindsightApiUrl: null,
+      hindsightApiToken: null,
+      fetchTimeoutMs: 5_000,
+    };
+
+    const server = createServer({
+      config: sidecarConfig,
+      skills: {} as never,
+      installer: {} as never,
+      auth: {
+        isAuthenticated: async () => true,
+        readSessionAccess: async () => ({ authenticated: true, permissions: null }),
+      } as never,
+      localEnvironment: { get: async () => "env-local" } as never,
+      threadLaunchRelations: {
+        listForThread: async () => ({ threadId: "", children: [], parent: null }),
+      } as never,
+      projectMemory,
+    });
+
+    const sidecar = await listen(server);
+    const base = `http://127.0.0.1:${sidecar.port}`;
+    const postHeaders = {
+      cookie: "t3_session=ok",
+      origin: base,
+      "content-type": "application/json",
+    };
+
+    const readGuide = (): string | undefined => {
+      const cfg = JSON.parse(readFileSync(configPath, "utf8")) as {
+        banks?: Record<string, { toolGuideExtra?: string }>;
+      };
+      return cfg.banks?.["主工作区"]?.toolGuideExtra;
+    };
+
+    try {
+      // 1. Create root folder with consultScenario + child folder with consultScenario + archive folder without scenario
+      const toolsRes = await fetch(`${base}/api/workbench/hindsight/project/folders`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          name: "工具",
+          consultScenario: "涉及本机 CLI 或 MCP 工具",
+        }),
+      });
+      assert.equal(toolsRes.status, 200);
+      const toolsJson = (await toolsRes.json()) as {
+        folder: { id: string; folderPath: string; consultScenario: string };
+      };
+      assert.equal(toolsJson.folder.folderPath, "工具");
+      assert.equal(toolsJson.folder.consultScenario, "涉及本机 CLI 或 MCP 工具");
+      assert.equal(statSync(configPath).mode & 0o777, 0o600);
+      assert.ok(readGuide()?.includes("- 涉及本机 CLI 或 MCP 工具 → 先查「工具」目录下的知识页"));
+
+      const videoRes = await fetch(`${base}/api/workbench/hindsight/project/folders`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          name: "视频",
+          parentId: toolsJson.folder.id,
+          consultScenario: "涉及视频下载与转写",
+        }),
+      });
+      assert.equal(videoRes.status, 200);
+      const videoJson = (await videoRes.json()) as {
+        folder: { id: string; folderPath: string; consultScenario: string };
+      };
+      assert.equal(videoJson.folder.folderPath, "工具/视频");
+      assert.equal(videoJson.folder.consultScenario, "涉及视频下载与转写");
+
+      const archiveRes = await fetch(`${base}/api/workbench/hindsight/project/folders`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          name: "归档",
+        }),
+      });
+      assert.equal(archiveRes.status, 200);
+      const archiveId = ((await archiveRes.json()) as { folder: { id: string } }).folder.id;
+
+      // 2. GET /project/pages tree hydrates consultScenario on folders
+      const listRes = await fetch(
+        `${base}/api/workbench/hindsight/project/pages?environmentId=env-local&bankId=${encodeURIComponent("主工作区")}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(listRes.status, 200);
+      const listJson = (await listRes.json()) as {
+        tree: Array<{
+          kind: string;
+          id: string;
+          name: string;
+          consultScenario?: string;
+          children?: Array<{ kind: string; id: string; name: string; consultScenario?: string }>;
+        }>;
+      };
+      const toolsNode = listJson.tree.find(
+        (n) => n.kind === "folder" && n.id === toolsJson.folder.id,
+      );
+      assert.equal(toolsNode?.consultScenario, "涉及本机 CLI 或 MCP 工具");
+      const videoNode = toolsNode?.children?.find((n) => n.id === videoJson.folder.id);
+      assert.equal(videoNode?.consultScenario, "涉及视频下载与转写");
+
+      // 3. Edit folder consultScenario (modify, then clear, then set again)
+      const editScenarioRes = await fetch(`${base}/api/workbench/hindsight/project/folders`, {
+        method: "PATCH",
+        headers: postHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          folderId: toolsJson.folder.id,
+          consultScenario: "涉及本机 CLI、视频或 MCP 工具",
+        }),
+      });
+      assert.equal(editScenarioRes.status, 200);
+      assert.equal(
+        ((await editScenarioRes.json()) as { folder: { consultScenario: string } }).folder
+          .consultScenario,
+        "涉及本机 CLI、视频或 MCP 工具",
+      );
+      assert.ok(
+        readGuide()?.includes("- 涉及本机 CLI、视频或 MCP 工具 → 先查「工具」目录下的知识页"),
+      );
+
+      const clearScenarioRes = await fetch(`${base}/api/workbench/hindsight/project/folders`, {
+        method: "PATCH",
+        headers: postHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          folderId: toolsJson.folder.id,
+          consultScenario: "",
+        }),
+      });
+      assert.equal(clearScenarioRes.status, 200);
+      assert.equal(
+        ((await clearScenarioRes.json()) as { folder: { consultScenario: string } }).folder
+          .consultScenario,
+        "",
+      );
+      assert.equal(extractFolderConsultScenarioFromToolGuide(readGuide(), "工具"), "");
+      assert.equal(
+        extractFolderConsultScenarioFromToolGuide(readGuide(), "工具/视频"),
+        "涉及视频下载与转写",
+      );
+
+      // Re-set scenario before rename & move
+      const restoreScenarioRes = await fetch(`${base}/api/workbench/hindsight/project/folders`, {
+        method: "PATCH",
+        headers: postHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          folderId: toolsJson.folder.id,
+          consultScenario: "涉及效率工具链",
+        }),
+      });
+      assert.equal(restoreScenarioRes.status, 200);
+
+      // 4. Rename parent folder without passing consultScenario -> migrates BOTH self & child folder routes
+      const renameRes = await fetch(`${base}/api/workbench/hindsight/project/folders`, {
+        method: "PATCH",
+        headers: postHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          folderId: toolsJson.folder.id,
+          name: "效率工具",
+        }),
+      });
+      assert.equal(renameRes.status, 200);
+      const renameJson = (await renameRes.json()) as {
+        folder: { folderPath: string; consultScenario: string };
+      };
+      assert.equal(renameJson.folder.folderPath, "效率工具");
+      assert.equal(renameJson.folder.consultScenario, "涉及效率工具链");
+      const guideAfterRename = readGuide();
+      assert.equal(extractFolderConsultScenarioFromToolGuide(guideAfterRename, "工具"), "");
+      assert.equal(extractFolderConsultScenarioFromToolGuide(guideAfterRename, "工具/视频"), "");
+      assert.equal(
+        extractFolderConsultScenarioFromToolGuide(guideAfterRename, "效率工具"),
+        "涉及效率工具链",
+      );
+      assert.equal(
+        extractFolderConsultScenarioFromToolGuide(guideAfterRename, "效率工具/视频"),
+        "涉及视频下载与转写",
+      );
+      // Single-page route untouched
+      assert.equal(
+        extractConsultScenarioFromToolGuide(guideAfterRename, "T3 开发约定"),
+        "涉及 t3code 二开",
+      );
+
+      // 5. Move parent folder under another folder ("归档") -> migrates BOTH self & child folder routes
+      const moveRes = await fetch(`${base}/api/workbench/hindsight/project/folders`, {
+        method: "PATCH",
+        headers: postHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          folderId: toolsJson.folder.id,
+          parentId: archiveId,
+        }),
+      });
+      assert.equal(moveRes.status, 200);
+      const moveJson = (await moveRes.json()) as {
+        folder: { folderPath: string; consultScenario: string };
+      };
+      assert.equal(moveJson.folder.folderPath, "归档/效率工具");
+      assert.equal(moveJson.folder.consultScenario, "涉及效率工具链");
+      const guideAfterMove = readGuide();
+      assert.equal(extractFolderConsultScenarioFromToolGuide(guideAfterMove, "效率工具"), "");
+      assert.equal(extractFolderConsultScenarioFromToolGuide(guideAfterMove, "效率工具/视频"), "");
+      assert.equal(
+        extractFolderConsultScenarioFromToolGuide(guideAfterMove, "归档/效率工具"),
+        "涉及效率工具链",
+      );
+      assert.equal(
+        extractFolderConsultScenarioFromToolGuide(guideAfterMove, "归档/效率工具/视频"),
+        "涉及视频下载与转写",
+      );
+
+      // 6. Delete ancestor folder ("归档") -> cleans up all descendant folder routes without harming single-page route
+      const deleteArchiveRes = await fetch(`${base}/api/workbench/hindsight/project/folders`, {
+        method: "DELETE",
+        headers: postHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          folderId: archiveId,
+        }),
+      });
+      assert.equal(deleteArchiveRes.status, 200);
+      const guideAfterDelete = readGuide();
+      assert.equal(
+        extractFolderConsultScenarioFromToolGuide(guideAfterDelete, "归档/效率工具"),
+        "",
+      );
+      assert.equal(
+        extractFolderConsultScenarioFromToolGuide(guideAfterDelete, "归档/效率工具/视频"),
+        "",
+      );
+      assert.equal(
+        extractConsultScenarioFromToolGuide(guideAfterDelete, "T3 开发约定"),
+        "涉及 t3code 二开",
+      );
+    } finally {
+      await sidecar.close();
       await hindsightListener.close();
     }
   });

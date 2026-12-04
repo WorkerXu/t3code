@@ -59,6 +59,57 @@ interface ResolvedSelectionBlock {
   readonly body: string;
 }
 
+interface IndexedPageNode {
+  readonly pageId: string;
+  readonly mentalModelId: string | null;
+  readonly name: string;
+  readonly folderPath: string;
+}
+
+interface PageTreeIndex {
+  readonly byPageId: ReadonlyMap<string, IndexedPageNode>;
+  readonly byMentalModelId: ReadonlyMap<string, IndexedPageNode>;
+}
+
+function indexPageTree(nodes: readonly HindsightPageNode[]): PageTreeIndex {
+  const byPageId = new Map<string, IndexedPageNode>();
+  const byMentalModelId = new Map<string, IndexedPageNode>();
+  const walk = (items: readonly HindsightPageNode[], parentFolderPath: string) => {
+    for (const node of items) {
+      if (node.kind === "folder") {
+        const folderPath = parentFolderPath ? `${parentFolderPath}/${node.name}` : node.name;
+        walk(node.children, folderPath);
+        continue;
+      }
+      const entry: IndexedPageNode = {
+        pageId: node.id,
+        mentalModelId: node.mentalModelId,
+        name: node.name,
+        folderPath: parentFolderPath,
+      };
+      byPageId.set(node.id, entry);
+      if (node.mentalModelId) {
+        byMentalModelId.set(node.mentalModelId, entry);
+      }
+    }
+  };
+  walk(nodes, "");
+  return { byPageId, byMentalModelId };
+}
+
+function formatPageRefBlock(
+  bankId: string,
+  page: { readonly pageId: string; readonly name: string; readonly folderPath: string },
+): ResolvedSelectionBlock {
+  const body = page.folderPath
+    ? `目录：${page.folderPath}\npage_id: ${page.pageId}`
+    : `page_id: ${page.pageId}`;
+  return {
+    heading: `[知识页 · ${page.name} · ${bankId}]`,
+    body,
+  };
+}
+
 function factTypeLabel(type: string): string {
   return FACT_TYPE_LABELS[type] ?? type;
 }
@@ -503,10 +554,15 @@ export class MemoryService {
   async #resolvePageBlock(
     bankId: string,
     id: string,
+    pageTreeIndex: PageTreeIndex,
     signal?: AbortSignal,
   ): Promise<ResolvedSelectionBlock | null> {
     const preferMentalModel = id.startsWith("mm-");
     if (preferMentalModel) {
+      const treeNode = pageTreeIndex.byMentalModelId.get(id) ?? pageTreeIndex.byPageId.get(id);
+      if (treeNode) {
+        return formatPageRefBlock(bankId, treeNode);
+      }
       const mm = await this.#hindsight.getMentalModel(bankId, id, signal);
       if (mm) {
         const body = mm.content.trim() || "(暂无正文)";
@@ -517,22 +573,26 @@ export class MemoryService {
       }
       const page = await this.#hindsight.getPage(bankId, id, signal);
       if (page) {
-        const body = page.body.trim() || page.markdown.trim() || "(暂无正文)";
-        return {
-          heading: `[知识页 · ${page.name} · ${bankId}]`,
-          body,
-        };
+        return formatPageRefBlock(bankId, {
+          pageId: page.id,
+          name: page.name,
+          folderPath: "",
+        });
       }
       return null;
     }
 
+    const treeNode = pageTreeIndex.byPageId.get(id) ?? pageTreeIndex.byMentalModelId.get(id);
+    if (treeNode) {
+      return formatPageRefBlock(bankId, treeNode);
+    }
     const page = await this.#hindsight.getPage(bankId, id, signal);
     if (page) {
-      const body = page.body.trim() || page.markdown.trim() || "(暂无正文)";
-      return {
-        heading: `[知识页 · ${page.name} · ${bankId}]`,
-        body,
-      };
+      return formatPageRefBlock(bankId, {
+        pageId: page.id,
+        name: page.name,
+        folderPath: "",
+      });
     }
     const mm = await this.#hindsight.getMentalModel(bankId, id, signal);
     if (mm) {
@@ -552,6 +612,15 @@ export class MemoryService {
     const unique = dedupeRefs(refs);
     const now = this.#now();
     const blocks: ResolvedSelectionBlock[] = [];
+    const pageTreeCache = new Map<string, PageTreeIndex>();
+    const getPageTreeIndex = async (bankId: string): Promise<PageTreeIndex> => {
+      const cached = pageTreeCache.get(bankId);
+      if (cached) return cached;
+      const roots = await this.#hindsight.getPageTree(bankId, options.signal);
+      const index = indexPageTree(roots);
+      pageTreeCache.set(bankId, index);
+      return index;
+    };
 
     for (const ref of unique) {
       if (ref.kind === "reflect") {
@@ -575,7 +644,13 @@ export class MemoryService {
       }
 
       if (ref.kind === "page") {
-        const block = await this.#resolvePageBlock(ref.bankId, ref.id, options.signal);
+        const pageTreeIndex = await getPageTreeIndex(ref.bankId);
+        const block = await this.#resolvePageBlock(
+          ref.bankId,
+          ref.id,
+          pageTreeIndex,
+          options.signal,
+        );
         if (!block) {
           if (options.failClosed !== false) {
             throw new SidecarError(
