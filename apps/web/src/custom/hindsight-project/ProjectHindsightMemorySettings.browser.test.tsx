@@ -108,6 +108,7 @@ interface MockFolderRecord {
   id: string;
   name: string;
   parentId: string | null;
+  consultScenario?: string;
 }
 
 function stubHindsightFetch(
@@ -125,6 +126,7 @@ function stubHindsightFetch(
   const bindPayloads: Array<Record<string, unknown>> = [];
   const unbindPayloads: Array<Record<string, unknown>> = [];
   const createdFolders: Array<Record<string, unknown>> = [];
+  const updatedFolders: Array<Record<string, unknown>> = [];
   const createdPages: Array<Record<string, unknown>> = [];
   const updatedPages: Array<Record<string, unknown>> = [];
   const deletedPageIds: string[] = [];
@@ -155,6 +157,7 @@ function stubHindsightFetch(
         name: folder.name,
         parentId: folder.parentId,
         folderPath: folderPathFor(folder.id),
+        consultScenario: folder.consultScenario ?? "",
         timestamp: "2026-12-04T10:00:00Z",
         children: buildTree(folder.id),
       };
@@ -220,6 +223,7 @@ function stubHindsightFetch(
         id: `kf-${seq}`,
         name: String(payload.name ?? ""),
         parentId: typeof payload.parentId === "string" ? payload.parentId : null,
+        consultScenario: typeof payload.consultScenario === "string" ? payload.consultScenario : "",
       };
       folders.push(folder);
       return jsonResponse({
@@ -229,9 +233,37 @@ function stubHindsightFetch(
           name: folder.name,
           parentId: folder.parentId,
           folderPath: folderPathFor(folder.id),
+          consultScenario: folder.consultScenario ?? "",
           timestamp: "2026-12-04T11:00:00Z",
           children: [],
         },
+      });
+    }
+    if (url.pathname === "/api/workbench/hindsight/project/folders" && method === "PATCH") {
+      updatedFolders.push(payload);
+      const target = folders.find((entry) => entry.id === payload.folderId);
+      if (target) {
+        if (typeof payload.name === "string") target.name = payload.name;
+        if ("parentId" in payload) {
+          target.parentId = typeof payload.parentId === "string" ? payload.parentId : null;
+        }
+        if (typeof payload.consultScenario === "string") {
+          target.consultScenario = payload.consultScenario;
+        }
+      }
+      return jsonResponse({
+        folder: target
+          ? {
+              kind: "folder",
+              id: target.id,
+              name: target.name,
+              parentId: target.parentId,
+              folderPath: folderPathFor(target.id),
+              consultScenario: target.consultScenario ?? "",
+              timestamp: "2026-12-04T11:00:00Z",
+              children: [],
+            }
+          : null,
       });
     }
     if (url.pathname === "/api/workbench/hindsight/project/folders" && method === "DELETE") {
@@ -408,6 +440,7 @@ function stubHindsightFetch(
     bindPayloads,
     unbindPayloads,
     createdFolders,
+    updatedFolders,
     createdPages,
     updatedPages,
     deletedPageIds,
@@ -891,6 +924,87 @@ describe("ProjectHindsightMemorySettings", () => {
         excludeMentalModelIds: ["mm-guide-1"],
         keepTrace: true,
       },
+    });
+  });
+
+  it("creates, displays, edits, and clears folder consultScenario in folder modal and tree row", async () => {
+    using env = stubHindsightFetch(makeStatus({ bound: true, bankId: "主工作区" }), {
+      folders: [
+        {
+          id: "kf-existing",
+          name: "已有目录",
+          parentId: null,
+          consultScenario: "",
+        },
+      ],
+    });
+
+    await using _screen = await render(<ProjectHindsightMemorySettings members={[makeMember()]} />);
+    await expect.element(page.getByText("已有目录")).toBeVisible();
+
+    // Folder without scenario renders no scenario badge
+    const existingRow = document.querySelector('[data-custom-folder-id="kf-existing"]');
+    expect(existingRow?.querySelector("[data-folder-consult-scenario]")).toBeNull();
+
+    // 1. Create folder with optional consultScenario
+    await userEvent.click(page.getByRole("button", { name: "新建文件夹" }));
+    await expect.element(page.getByRole("dialog", { name: "新建文件夹" })).toBeVisible();
+    await userEvent.fill(page.getByLabelText("文件夹名称"), "工具");
+    const createScenarioInput = page.getByLabelText("自动查阅场景（选填）");
+    await expect.element(createScenarioInput).toHaveValue("");
+    await userEvent.fill(createScenarioInput, "  涉及本机 CLI、视频或 MCP 工具  ");
+    await userEvent.click(page.getByRole("button", { name: "创建" }));
+
+    await vi.waitFor(() => expect(env.createdFolders).toHaveLength(1));
+    expect(env.createdFolders[0]).toMatchObject({
+      name: "工具",
+      parentId: null,
+      consultScenario: "涉及本机 CLI、视频或 MCP 工具",
+    });
+
+    await expect.element(page.getByText("工具", { exact: true })).toBeVisible();
+    const createdRow = document.querySelector('[data-custom-folder-id="kf-11"]');
+    const badge = createdRow?.querySelector('[data-folder-consult-scenario="true"]');
+    expect(badge?.textContent).toBe("涉及本机 CLI、视频或 MCP 工具");
+
+    // 2. Edit folder: verify scenario pre-fill, update text, and confirm echo
+    await userEvent.click(page.getByRole("button", { name: "编辑文件夹 工具" }));
+    await expect.element(page.getByRole("dialog", { name: "编辑文件夹" })).toBeVisible();
+    const editScenarioInput = page.getByLabelText("自动查阅场景（选填）");
+    await expect.element(editScenarioInput).toHaveValue("涉及本机 CLI、视频或 MCP 工具");
+    await userEvent.clear(editScenarioInput);
+    await userEvent.fill(editScenarioInput, "涉及本机 CLI 与运维脚本");
+    await userEvent.click(page.getByRole("button", { name: "保存", exact: true }).last());
+
+    await vi.waitFor(() => expect(env.updatedFolders).toHaveLength(1));
+    expect(env.updatedFolders[0]).toMatchObject({
+      folderId: "kf-11",
+      name: "工具",
+      parentId: null,
+      consultScenario: "涉及本机 CLI 与运维脚本",
+    });
+    await vi.waitFor(() => {
+      const updatedBadge = document
+        .querySelector('[data-custom-folder-id="kf-11"]')
+        ?.querySelector('[data-folder-consult-scenario="true"]');
+      expect(updatedBadge?.textContent).toBe("涉及本机 CLI 与运维脚本");
+    });
+
+    // 3. Clear folder consultScenario -> sends empty string and hides badge
+    await userEvent.click(page.getByRole("button", { name: "编辑文件夹 工具" }));
+    const clearScenarioInput = page.getByLabelText("自动查阅场景（选填）");
+    await expect.element(clearScenarioInput).toHaveValue("涉及本机 CLI 与运维脚本");
+    await userEvent.clear(clearScenarioInput);
+    await userEvent.click(page.getByRole("button", { name: "保存", exact: true }).last());
+
+    await vi.waitFor(() => expect(env.updatedFolders).toHaveLength(2));
+    expect(env.updatedFolders[1]).toMatchObject({
+      folderId: "kf-11",
+      consultScenario: "",
+    });
+    await vi.waitFor(() => {
+      const clearedRow = document.querySelector('[data-custom-folder-id="kf-11"]');
+      expect(clearedRow?.querySelector('[data-folder-consult-scenario="true"]')).toBeNull();
     });
   });
 });

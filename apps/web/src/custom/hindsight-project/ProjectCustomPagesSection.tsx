@@ -22,6 +22,7 @@ import { createPortal } from "react-dom";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../../components/ui/tooltip";
 import {
   createProjectCustomFolder,
   deleteProjectCustomFolder,
@@ -73,6 +74,7 @@ interface FolderModalState {
   readonly folderId?: string;
   readonly name: string;
   readonly parentId: string | null;
+  readonly consultScenario: string;
 }
 
 interface ProjectCustomPagesSectionProps {
@@ -282,6 +284,7 @@ export function ProjectCustomPagesSection({
     }
     setFolderModalSaving(true);
     setFolderModalError(null);
+    const trimmedScenario = folderModal.consultScenario.trim();
     try {
       if (folderModal.mode === "create") {
         await createProjectCustomFolder({
@@ -290,6 +293,7 @@ export function ProjectCustomPagesSection({
           workspaceRoot,
           name: trimmedName,
           parentId: folderModal.parentId,
+          consultScenario: trimmedScenario,
         });
       } else if (folderModal.folderId) {
         await updateProjectCustomFolder({
@@ -299,6 +303,7 @@ export function ProjectCustomPagesSection({
           folderId: folderModal.folderId,
           name: trimmedName,
           parentId: folderModal.parentId,
+          consultScenario: trimmedScenario,
         });
       }
       setFolderModal(null);
@@ -317,6 +322,7 @@ export function ProjectCustomPagesSection({
         const isCollapsed = collapsedFolders[node.id] === true;
         const childCount = countSubtreeItems(node);
         const isDeletingThis = pendingDelete?.kind === "folder" && pendingDelete.id === node.id;
+        const folderScenario = node.consultScenario?.trim() ?? "";
 
         return (
           <div key={node.id} data-custom-folder-id={node.id}>
@@ -324,23 +330,40 @@ export function ProjectCustomPagesSection({
               style={{ paddingLeft: `${String(paddingLeft)}px` }}
               className="group flex items-center justify-between gap-2 rounded-md py-1.5 pr-2 transition-colors hover:bg-accent/40"
             >
-              <button
-                type="button"
-                aria-expanded={!isCollapsed}
-                onClick={() => toggleFolder(node.id)}
-                className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-medium text-foreground"
-              >
-                {isCollapsed ? (
-                  <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                ) : (
-                  <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                )}
-                <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="truncate">{node.name}</span>
-                <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                  {childCount}
-                </span>
-              </button>
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-expanded={!isCollapsed}
+                  onClick={() => toggleFolder(node.id)}
+                  className="flex min-w-0 items-center gap-1.5 text-left text-sm font-medium text-foreground"
+                >
+                  {isCollapsed ? (
+                    <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  ) : (
+                    <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate">{node.name}</span>
+                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                    {childCount}
+                  </span>
+                </button>
+                {folderScenario ? (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <span
+                          data-folder-consult-scenario="true"
+                          className="min-w-0 max-w-48 truncate rounded bg-secondary/80 px-1.5 py-0.5 text-xs font-normal text-muted-foreground"
+                        >
+                          {folderScenario}
+                        </span>
+                      }
+                    />
+                    <TooltipPopup side="top">{folderScenario}</TooltipPopup>
+                  </Tooltip>
+                ) : null}
+              </div>
               <div className="flex shrink-0 items-center gap-0.5">
                 <Button
                   type="button"
@@ -362,7 +385,12 @@ export function ProjectCustomPagesSection({
                   title="新建子文件夹"
                   onClick={() => {
                     setFolderModalError(null);
-                    setFolderModal({ mode: "create", name: "", parentId: node.id });
+                    setFolderModal({
+                      mode: "create",
+                      name: "",
+                      parentId: node.id,
+                      consultScenario: "",
+                    });
                   }}
                 >
                   <FolderPlusIcon className="size-3.5" />
@@ -372,8 +400,8 @@ export function ProjectCustomPagesSection({
                   size="icon-xs"
                   variant="ghost"
                   disabled={!canOperate}
-                  aria-label={`重命名文件夹 ${node.name}`}
-                  title="重命名"
+                  aria-label={`编辑文件夹 ${node.name}`}
+                  title="编辑"
                   onClick={() => {
                     setFolderModalError(null);
                     setFolderModal({
@@ -381,6 +409,7 @@ export function ProjectCustomPagesSection({
                       folderId: node.id,
                       name: node.name,
                       parentId: node.parentId,
+                      consultScenario: node.consultScenario ?? "",
                     });
                   }}
                 >
@@ -605,7 +634,7 @@ export function ProjectCustomPagesSection({
             disabled={!canOperate}
             onClick={() => {
               setFolderModalError(null);
-              setFolderModal({ mode: "create", name: "", parentId: null });
+              setFolderModal({ mode: "create", name: "", parentId: null, consultScenario: "" });
             }}
           >
             <FolderPlusIcon className="size-3.5" />
@@ -822,7 +851,7 @@ export function ProjectCustomPagesSection({
                 aria-modal="true"
                 aria-label={folderModal.mode === "create" ? "新建文件夹" : "编辑文件夹"}
                 onSubmit={(event) => void handleSubmitFolderModal(event)}
-                className="w-full max-w-sm animate-step-in overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+                className="w-full max-w-md animate-step-in overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xl"
               >
                 <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
                   <h2 className="text-sm font-semibold">
@@ -887,6 +916,28 @@ export function ProjectCustomPagesSection({
                         </option>
                       ))}
                     </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="custom-folder-scenario"
+                      className="block text-sm font-medium text-foreground"
+                    >
+                      自动查阅场景（选填）
+                    </label>
+                    <Input
+                      id="custom-folder-scenario"
+                      size="sm"
+                      value={folderModal.consultScenario}
+                      disabled={folderModalSaving}
+                      onChange={(event) =>
+                        setFolderModal({
+                          ...folderModal,
+                          consultScenario: event.currentTarget.value,
+                        })
+                      }
+                      placeholder="如：涉及本机 CLI、视频或 MCP 工具"
+                    />
                   </div>
 
                   {folderModalError ? (

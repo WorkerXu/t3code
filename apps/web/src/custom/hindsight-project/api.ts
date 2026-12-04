@@ -60,6 +60,7 @@ export interface ProjectCustomFolderNodeData {
   readonly name: string;
   readonly parentId: string | null;
   readonly folderPath: string;
+  readonly consultScenario?: string;
   readonly timestamp: string | null;
   readonly children: readonly ProjectCustomTreeNodeData[];
 }
@@ -418,6 +419,7 @@ export async function createProjectCustomFolder(input: {
   readonly workspaceRoot?: string | null;
   readonly name: string;
   readonly parentId?: string | null;
+  readonly consultScenario?: string;
 }): Promise<{ readonly folder: ProjectCustomFolderNodeData }> {
   return requestHindsightJson<{ readonly folder: ProjectCustomFolderNodeData }>(
     "/project/folders",
@@ -429,6 +431,7 @@ export async function createProjectCustomFolder(input: {
         ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
         name: input.name,
         ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
+        ...(input.consultScenario !== undefined ? { consultScenario: input.consultScenario } : {}),
       }),
     },
   );
@@ -441,6 +444,7 @@ export async function updateProjectCustomFolder(input: {
   readonly folderId: string;
   readonly name?: string;
   readonly parentId?: string | null;
+  readonly consultScenario?: string;
 }): Promise<{ readonly folder: ProjectCustomFolderNodeData }> {
   return requestHindsightJson<{ readonly folder: ProjectCustomFolderNodeData }>(
     "/project/folders",
@@ -453,6 +457,7 @@ export async function updateProjectCustomFolder(input: {
         folderId: input.folderId,
         ...(input.name !== undefined ? { name: input.name } : {}),
         ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
+        ...(input.consultScenario !== undefined ? { consultScenario: input.consultScenario } : {}),
       }),
     },
   );
