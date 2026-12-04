@@ -641,7 +641,6 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         label: TAB_LABELS[tabId],
         count: recallCandidates.length,
         loading: isRecallLoading,
-        ...(isNoProject ? { isNoProject: true } : {}),
       };
     }
     return { id: tabId, label: TAB_LABELS[tabId], count: skillCandidates.length };

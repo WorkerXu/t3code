@@ -13,7 +13,6 @@ export interface PromptAutocompleteTabSummary {
   readonly label: string;
   readonly count: number;
   readonly loading?: boolean;
-  readonly isNoProject?: boolean;
 }
 
 const VISIBLE_ROW_CAP = 5;
@@ -22,18 +21,10 @@ function formatPreviewSegment(segment: string): string {
   return segment.replace(/\r?\n/g, " ↵ ");
 }
 
-function emptyTabHint(
-  tab: PromptAutocompleteTab,
-  hasMultipleTabs: boolean,
-  hasJumpTargets: boolean,
-  isNoProject: boolean,
-): string {
-  if (tab === "recall") {
-    return isNoProject ? "未匹配到相关记忆（无项目记忆较少）" : "未匹配到相关记忆";
-  }
-  const suffix = hasMultipleTabs && !hasJumpTargets ? "，按 ←→ 切换" : "";
-  if (tab === "history") return `暂无历史匹配${suffix}`;
-  return `暂无技能匹配${suffix}`;
+function emptyTabHint(tab: PromptAutocompleteTab): string {
+  if (tab === "recall") return "暂无相关记忆";
+  if (tab === "history") return "暂无历史";
+  return "暂无技能";
 }
 
 export interface PromptAutocompletePopupProps {
@@ -44,7 +35,6 @@ export interface PromptAutocompletePopupProps {
   readonly activeIndex: number;
   readonly isRewriting?: boolean;
   readonly isTabLoading?: boolean;
-  readonly isNoProject?: boolean;
   readonly onSelectTab: (tab: PromptAutocompleteTab) => void;
   readonly onHighlight: (index: number) => void;
   readonly onAccept: (candidate: PromptAutocompleteCandidate) => void;
@@ -58,7 +48,6 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
   activeIndex,
   isRewriting = false,
   isTabLoading = false,
-  isNoProject = false,
   onSelectTab,
   onHighlight,
   onAccept,
@@ -75,8 +64,6 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
   }, [activeCandidateId, activeIndex, activeTab]);
 
   const hasMultipleTabs = tabs.length >= 2;
-  const activeTabSummary = tabs.find((tab) => tab.id === activeTab);
-  const resolvedIsNoProject = isNoProject || Boolean(activeTabSummary?.isNoProject);
   const jumpTabs = tabs.filter((tab) => tab.id !== activeTab && tab.count > 0);
 
   return (
@@ -140,7 +127,7 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
         >
           {isRewriting ? (
             <span data-prompt-autocomplete-rewriting="true" className="text-muted-foreground">
-              思考中…
+              改写中…
             </span>
           ) : null}
           {candidates.length > VISIBLE_ROW_CAP ? (
@@ -252,7 +239,7 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
             className="flex h-8 items-center gap-2 px-2.5 text-xs text-muted-foreground"
           >
             <Spinner size="sm" className="size-3.5" aria-hidden="true" />
-            <span>正在结合记忆生成…</span>
+            <span>检索中…</span>
           </div>
         ) : (
           <div
@@ -260,7 +247,7 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
             className="flex h-8 items-center gap-2 px-2.5 text-xs text-muted-foreground"
           >
             <span data-prompt-autocomplete-empty-hint="true" className="min-w-0 truncate">
-              {emptyTabHint(activeTab, hasMultipleTabs, jumpTabs.length > 0, resolvedIsNoProject)}
+              {emptyTabHint(activeTab)}
             </span>
             {jumpTabs.length > 0 ? (
               <span className="ml-auto flex shrink-0 items-center gap-1">

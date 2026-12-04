@@ -603,7 +603,7 @@ describe("PromptAutocomplete browser integration", () => {
       ]);
       expect(
         popup?.querySelector("[data-prompt-autocomplete-empty-hint='true']")?.textContent,
-      ).toBe("暂无历史匹配");
+      ).toBe("暂无历史");
       expect(
         popup?.querySelector("[data-prompt-autocomplete-empty-jump='skill']")?.textContent,
       ).toBe("查看技能 (2)");
@@ -807,9 +807,7 @@ describe("PromptAutocomplete browser integration", () => {
       );
       const editor = editorIn(screen.container);
 
-      await act(async () => {
-        editor.commands.focus("end");
-      });
+      await focusEditorEnd(editor);
 
       {
         using _timers = fakeTimers();
@@ -837,7 +835,7 @@ describe("PromptAutocomplete browser integration", () => {
         await userEvent.keyboard("{ArrowLeft}");
         expect(
           document.querySelector("[data-prompt-autocomplete-recall-loading='true']")?.textContent,
-        ).toContain("正在结合记忆生成…");
+        ).toContain("检索中…");
         await act(async () => {
           await vi.advanceTimersByTimeAsync(200);
         });
@@ -929,9 +927,7 @@ describe("PromptAutocomplete browser integration", () => {
       );
       const editor = editorIn(screen.container);
 
-      await act(async () => {
-        editor.commands.focus("end");
-      });
+      await focusEditorEnd(editor);
 
       await userEvent.keyboard("{Control>} {/Control}");
       // Move to 技能 tab (history -> skill since recallEnabled=false)
@@ -959,7 +955,7 @@ describe("PromptAutocomplete browser integration", () => {
         const popup = document.querySelector("[data-prompt-autocomplete-popup='true']");
         expect(
           popup?.querySelector("[data-prompt-autocomplete-rewriting='true']")?.textContent,
-        ).toBe("思考中…");
+        ).toBe("改写中…");
         expect(popup?.querySelector("[data-prompt-autocomplete-key-hint='true']")).toBeNull();
       });
 
@@ -1045,12 +1041,12 @@ describe("PromptAutocomplete browser integration", () => {
     });
 
     // Verify all 4 Settings switches, double-space description & persistence
-    expect(screen.container.textContent).toContain("双空格或 Ctrl+Space 呼出分类补全");
-    expect(screen.container.textContent).toContain("技能补全");
+    expect(screen.container.textContent).toContain("双空格 / Ctrl+Space");
+    expect(screen.container.textContent).not.toContain("呼出分类补全");
     expect(screen.container.textContent).not.toContain("技能与知识补全");
     const masterToggle = page.getByRole("switch", { name: "提示词补全" });
-    const knowledgeToggle = page.getByRole("switch", { name: "技能补全" });
-    const recallToggle = page.getByRole("switch", { name: "记忆召回补全" });
+    const knowledgeToggle = page.getByRole("switch", { name: "技能" });
+    const recallToggle = page.getByRole("switch", { name: "记忆召回" });
     const rewriteToggle = page.getByRole("switch", { name: "智能改写" });
 
     await expect.element(masterToggle).toBeVisible();
@@ -1121,7 +1117,7 @@ describe("PromptAutocomplete browser integration", () => {
         projectCwd: "/work/scratch",
       });
 
-      // 1. No-project mode: sends noProject: true and shows "(无项目记忆较少)" on empty recall
+      // 1. No-project mode: sends noProject: true and shows concise empty recall hint
       await using noProjectScreen = await render(
         <PromptAutocompleteHarness
           initialPrompt="帮我整理一份"
@@ -1143,15 +1139,14 @@ describe("PromptAutocomplete browser integration", () => {
         const emptyHint = document.querySelector<HTMLElement>(
           "[data-prompt-autocomplete-empty-hint='true']",
         );
-        expect(emptyHint?.textContent).toBe("未匹配到相关记忆（无项目记忆较少）");
+        expect(emptyHint?.textContent).toBe("暂无相关记忆");
         const emptyRow = document.querySelector<HTMLElement>(
           "[data-prompt-autocomplete-empty='true']",
         );
         expect(emptyRow?.clientHeight ?? 0).toBeLessThanOrEqual(40);
       });
 
-      // 2. Project mode with same cwd & prompt: uses a distinct recall cache key, sends noProject: false,
-      // and shows standard "未匹配到相关记忆" hint.
+      // 2. Project mode with same cwd & prompt: uses a distinct recall cache key and sends noProject: false
       await userEvent.keyboard("{Escape}");
       await using projectScreen = await render(
         <PromptAutocompleteHarness
@@ -1174,7 +1169,7 @@ describe("PromptAutocomplete browser integration", () => {
         const emptyHint = document.querySelector<HTMLElement>(
           "[data-prompt-autocomplete-empty-hint='true']",
         );
-        expect(emptyHint?.textContent).toBe("未匹配到相关记忆");
+        expect(emptyHint?.textContent).toBe("暂无相关记忆");
       });
     } finally {
       fetchSpy.mockRestore();
@@ -1291,7 +1286,7 @@ describe("PromptAutocomplete browser integration", () => {
         ).toBeNull();
         expect(
           document.querySelector("[data-prompt-autocomplete-empty-hint='true']")?.textContent,
-        ).toBe("未匹配到相关记忆");
+        ).toBe("暂无相关记忆");
         // Must NOT pollute rewriteCache and must NOT loop while staying on the tab
         expect(Object.keys(usePromptAutocompleteStore.getState().rewriteCache)).toEqual([]);
         await act(async () => {
