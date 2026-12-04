@@ -92,7 +92,6 @@ const TAB_LABELS: Readonly<Record<PromptAutocompleteTab, string>> = {
   history: "历史",
   recall: "记忆",
   skill: "技能",
-  knowledge: "知识",
 };
 
 interface InlineAutocompletePreview {
@@ -259,7 +258,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     visibleTabs.push("recall");
   }
   if (knowledgeEnabled) {
-    visibleTabs.push("skill", "knowledge");
+    visibleTabs.push("skill");
   }
   const activeTab: PromptAutocompleteTab = visibleTabs.includes(requestedTab)
     ? requestedTab
@@ -297,10 +296,6 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     eligible && knowledgeEnabled && knowledgeCards.length > 0
       ? knowledgeCards.filter((card) => card.sourceKind === "learn-doc")
       : EMPTY_KNOWLEDGE_CARDS;
-  const hindsightPageCards =
-    eligible && knowledgeEnabled && knowledgeCards.length > 0
-      ? knowledgeCards.filter((card) => card.sourceKind === "hindsight-page")
-      : EMPTY_KNOWLEDGE_CARDS;
 
   const matchedSkillCards =
     eligible && skillCards.length > 0
@@ -312,21 +307,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         })
       : EMPTY_MATCHED_CARDS;
 
-  const matchedKnowledgeCards =
-    eligible && hindsightPageCards.length > 0
-      ? matchKnowledgeCards({
-          prompt,
-          cursor: expandedCursor,
-          cards: hindsightPageCards,
-          maxResults: MAX_AUTOCOMPLETE_RESULTS,
-        })
-      : EMPTY_MATCHED_CARDS;
-
   const skillMatchedIdsKey = matchedSkillCards
-    .slice(0, 3)
-    .map((match) => match.card.id)
-    .join(",");
-  const knowledgeMatchedIdsKey = matchedKnowledgeCards
     .slice(0, 3)
     .map((match) => match.card.id)
     .join(",");
@@ -349,18 +330,6 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       ? `cards\u0000skill\u0000${knowledgeScopeKey}\u0000${String(knowledgeRevision)}\u0000${normalizedPromptKey}\u0000${skillMatchedIdsKey}`
       : "";
 
-  const knowledgeRewriteCacheKey =
-    eligible &&
-    knowledgeEnabled &&
-    rewriteEnabled &&
-    isLocalWorkbenchEnv &&
-    !environmentUnavailable &&
-    modelAvailable &&
-    promptWithinRewriteBounds &&
-    knowledgeMatchedIdsKey.length > 0
-      ? `cards\u0000knowledge\u0000${knowledgeScopeKey}\u0000${String(knowledgeRevision)}\u0000${normalizedPromptKey}\u0000${knowledgeMatchedIdsKey}`
-      : "";
-
   const recallCacheKey =
     eligible &&
     recallEnabled &&
@@ -373,9 +342,6 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   const cachedSkillRewriteEntry = usePromptAutocompleteStore((state) =>
     skillRewriteCacheKey ? state.rewriteCache[skillRewriteCacheKey] : undefined,
   );
-  const cachedKnowledgeRewriteEntry = usePromptAutocompleteStore((state) =>
-    knowledgeRewriteCacheKey ? state.rewriteCache[knowledgeRewriteCacheKey] : undefined,
-  );
   const cachedRecallEntry = usePromptAutocompleteStore((state) =>
     recallCacheKey ? state.rewriteCache[recallCacheKey] : undefined,
   );
@@ -384,36 +350,17 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     cachedSkillRewriteEntry && sessionNowMs - cachedSkillRewriteEntry.at <= REWRITE_CACHE_TTL_MS
       ? cachedSkillRewriteEntry.suggestions
       : undefined;
-  const cachedKnowledgeRewriteSuggestions =
-    cachedKnowledgeRewriteEntry &&
-    sessionNowMs - cachedKnowledgeRewriteEntry.at <= REWRITE_CACHE_TTL_MS
-      ? cachedKnowledgeRewriteEntry.suggestions
-      : undefined;
   const cachedRecallSuggestions =
     cachedRecallEntry && sessionNowMs - cachedRecallEntry.at <= REWRITE_CACHE_TTL_MS
       ? cachedRecallEntry.suggestions
       : undefined;
 
-  const activeCardsRewriteCacheKey =
-    activeTab === "skill"
-      ? skillRewriteCacheKey
-      : activeTab === "knowledge"
-        ? knowledgeRewriteCacheKey
-        : "";
-  const activeCardsRewriteIdsKey =
-    activeTab === "skill"
-      ? skillMatchedIdsKey
-      : activeTab === "knowledge"
-        ? knowledgeMatchedIdsKey
-        : "";
+  const activeCardsRewriteCacheKey = activeTab === "skill" ? skillRewriteCacheKey : "";
+  const activeCardsRewriteIdsKey = activeTab === "skill" ? skillMatchedIdsKey : "";
   const activeCardsCachedSuggestions =
-    activeTab === "skill"
-      ? cachedSkillRewriteSuggestions
-      : activeTab === "knowledge"
-        ? cachedKnowledgeRewriteSuggestions
-        : undefined;
+    activeTab === "skill" ? cachedSkillRewriteSuggestions : undefined;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounces 150ms mode=cards rewrite requests for the active skill/knowledge tab with AbortController cancellation
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounces 150ms mode=cards rewrite requests for the active skill tab with AbortController cancellation
   useEffect(() => {
     if (!activeCardsRewriteCacheKey || activeCardsCachedSuggestions !== undefined) {
       return;
@@ -550,16 +497,6 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         })
       : EMPTY_CANDIDATES;
 
-  const knowledgeRewriteCandidates =
-    cachedKnowledgeRewriteSuggestions && cachedKnowledgeRewriteSuggestions.length > 0
-      ? buildRewriteCandidates({
-          prompt,
-          cursor: expandedCursor,
-          suggestions: cachedKnowledgeRewriteSuggestions,
-          matchedCards: matchedKnowledgeCards,
-        })
-      : EMPTY_CANDIDATES;
-
   const skillCandidates =
     eligible && matchedSkillCards.length > 0
       ? mergeAutocompleteCandidates({
@@ -567,17 +504,6 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
           historyCandidates: EMPTY_CANDIDATES,
           rewriteCandidates: skillRewriteCandidates,
           knowledgeCandidates: matchedSkillCards.map((match) => match.candidate),
-          maxResults: MAX_AUTOCOMPLETE_RESULTS,
-        })
-      : EMPTY_CANDIDATES;
-
-  const knowledgeCandidates =
-    eligible && matchedKnowledgeCards.length > 0
-      ? mergeAutocompleteCandidates({
-          prompt,
-          historyCandidates: EMPTY_CANDIDATES,
-          rewriteCandidates: knowledgeRewriteCandidates,
-          knowledgeCandidates: matchedKnowledgeCards.map((match) => match.candidate),
           maxResults: MAX_AUTOCOMPLETE_RESULTS,
         })
       : EMPTY_CANDIDATES;
@@ -606,9 +532,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       ? historyCandidates
       : activeTab === "recall"
         ? recallCandidates
-        : activeTab === "skill"
-          ? skillCandidates
-          : knowledgeCandidates;
+        : skillCandidates;
 
   const tabs: PromptAutocompleteTabSummary[] = visibleTabs.map((tabId) => {
     if (tabId === "history") {
@@ -623,10 +547,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         ...(isNoProject ? { isNoProject: true } : {}),
       };
     }
-    if (tabId === "skill") {
-      return { id: tabId, label: TAB_LABELS[tabId], count: skillCandidates.length };
-    }
-    return { id: tabId, label: TAB_LABELS[tabId], count: knowledgeCandidates.length };
+    return { id: tabId, label: TAB_LABELS[tabId], count: skillCandidates.length };
   });
 
   const inputKey = `${activeTab}\u0000${prompt}\u0000${String(expandedCursor)}`;
@@ -698,7 +619,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     const initialTab: PromptAutocompleteTab = "history";
     const nextVisibleTabs: PromptAutocompleteTab[] = ["history"];
     if (store.recallEnabled) nextVisibleTabs.push("recall");
-    if (store.knowledgeEnabled) nextVisibleTabs.push("skill", "knowledge");
+    if (store.knowledgeEnabled) nextVisibleTabs.push("skill");
     liveRef.current = {
       ...liveRef.current,
       active: true,

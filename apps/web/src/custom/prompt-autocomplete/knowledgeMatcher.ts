@@ -767,15 +767,12 @@ function scoreCardMatch(
     return { score: 0, highlightTerm: null };
   }
 
-  // 4. Secondary action-verb & project-page tie-break boosts
+  // 4. Secondary action-verb tie-break boost
   for (const verb of queryActionVerbs) {
     if (features.cjkText.includes(verb) || card.templatePrompt.includes(verb)) {
       score += 14;
       break;
     }
-  }
-  if (card.sourceKind === "hindsight-page") {
-    score += 4;
   }
 
   return { score, highlightTerm };

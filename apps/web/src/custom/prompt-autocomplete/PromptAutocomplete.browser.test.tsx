@@ -426,7 +426,7 @@ function PromptAutocompleteHarness(props: {
 }
 
 describe("PromptAutocomplete browser integration", () => {
-  it("stays silent on single space, strips double-space trigger cleanly, shows 4-tab popup with inline ghost, and accepts on Tab", async () => {
+  it("stays silent on single space, strips double-space trigger cleanly, shows 3-tab popup with inline ghost, and accepts on Tab", async () => {
     using _store = resetAutocompleteStore();
     await using screen = await render(<PromptAutocompleteHarness initialPrompt="实现时" />);
     const editor = editorIn(screen.container);
@@ -450,6 +450,12 @@ describe("PromptAutocomplete browser integration", () => {
       const popup = document.querySelector("[data-prompt-autocomplete-popup='true']");
       expect(popup).not.toBeNull();
       expect(popup?.getAttribute("data-prompt-autocomplete-active-tab")).toBe("history");
+      const tabs = [...(popup?.querySelectorAll<HTMLElement>("[role='tab']") ?? [])];
+      expect(tabs.map((tab) => tab.dataset.promptAutocompleteTab)).toEqual([
+        "history",
+        "recall",
+        "skill",
+      ]);
       expect(popup?.textContent).toContain("补全");
       expect(popup?.textContent).toContain("分类");
       expect(popup?.textContent).toContain("切换");
@@ -565,7 +571,7 @@ describe("PromptAutocomplete browser integration", () => {
     await expect.element(triggerButton).toBeDisabled();
   });
 
-  it("shows 0ms badges across 历史/技能/知识 tabs, switches tabs cyclically with ArrowLeft/ArrowRight, keeps empty tabs open, and updates full inline ghost preview live", async () => {
+  it("shows 0ms badges across 历史/记忆/技能 3 tabs, filters out non-learn-doc skill and hindsight-page cards, switches tabs cyclically with ArrowLeft/ArrowRight, keeps empty tabs open, and updates full inline ghost preview live", async () => {
     using _store = resetAutocompleteStore([], {
       knowledgeCards: SAMPLE_KNOWLEDGE_CARDS,
       modelAvailable: false,
@@ -578,27 +584,29 @@ describe("PromptAutocomplete browser integration", () => {
 
     await userEvent.keyboard("{Control>} {/Control}");
 
-    // Opens on 历史 (empty -> stays open with compact empty hint + 0ms jump buttons for 技能 (2) & 知识 (1))
+    // Opens on 历史 (empty -> stays open with compact empty hint + 0ms jump button for 技能 (2) only)
     await vi.waitFor(() => {
       const popup = document.querySelector("[data-prompt-autocomplete-popup='true']");
       expect(popup).not.toBeNull();
       expect(popup?.getAttribute("data-prompt-autocomplete-active-tab")).toBe("history");
+      const tabs = [...(popup?.querySelectorAll<HTMLElement>("[role='tab']") ?? [])];
+      expect(tabs.map((tab) => tab.dataset.promptAutocompleteTab)).toEqual([
+        "history",
+        "recall",
+        "skill",
+      ]);
       expect(
         popup?.querySelector("[data-prompt-autocomplete-empty-hint='true']")?.textContent,
       ).toBe("暂无历史匹配");
       expect(
         popup?.querySelector("[data-prompt-autocomplete-empty-jump='skill']")?.textContent,
       ).toBe("查看技能 (2)");
-      expect(
-        popup?.querySelector("[data-prompt-autocomplete-empty-jump='knowledge']")?.textContent,
-      ).toBe("查看知识 (1)");
+      expect(popup?.querySelector("[data-prompt-autocomplete-empty-jump='knowledge']")).toBeNull();
+      expect(popup?.querySelector("[data-prompt-autocomplete-tab='knowledge']")).toBeNull();
       expect(popup?.querySelector("[data-prompt-autocomplete-tab-count='history']")).toBeNull();
       expect(
         popup?.querySelector("[data-prompt-autocomplete-tab-count='skill']")?.textContent,
       ).toBe("2");
-      expect(
-        popup?.querySelector("[data-prompt-autocomplete-tab-count='knowledge']")?.textContent,
-      ).toBe("1");
       expect(screen.container.querySelector("[data-composer-inline-autocomplete]")).toBeNull();
     });
 
@@ -612,6 +620,13 @@ describe("PromptAutocomplete browser integration", () => {
       const popup = document.querySelector("[data-prompt-autocomplete-popup='true']");
       expect(popup?.getAttribute("data-prompt-autocomplete-active-tab")).toBe("skill");
       expect(editor.view.hasFocus()).toBe(true);
+      const options = [...(popup?.querySelectorAll<HTMLElement>("[role='option']") ?? [])];
+      expect(options.map((option) => option.dataset.promptAutocompleteItem)).toEqual([
+        "knowledge:learn-doc:hindsight-deploy#1",
+        "knowledge:learn-doc:hindsight-deploy#2",
+      ]);
+      expect(popup?.textContent).not.toContain("普通技能卡片");
+      expect(popup?.textContent).not.toContain("Conventions");
     });
 
     // Navigate back to 历史 to verify Tab on empty tab does not lose focus or close popup
@@ -628,7 +643,7 @@ describe("PromptAutocomplete browser integration", () => {
     await userEvent.keyboard("{Tab}");
     expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).not.toBeNull();
 
-    // ArrowRight -> 记忆 (empty because isLocalWorkbenchEnv is false), ArrowRight -> 技能 (2 cards)
+    // ArrowRight -> 记忆 (empty because isLocalWorkbenchEnv is false), ArrowRight -> 技能 (2 learn-doc cards only)
     await userEvent.keyboard("{ArrowRight}{ArrowRight}");
     await vi.waitFor(() => {
       const popup = document.querySelector("[data-prompt-autocomplete-popup='true']");
@@ -648,7 +663,7 @@ describe("PromptAutocomplete browser integration", () => {
     expect(ghostWrapper?.className).toContain("whitespace-pre-wrap");
     expect(ghostWrapper?.className).toContain("break-words");
 
-    // ArrowDown cycles to 2nd skill card and updates inline ghost preview
+    // ArrowDown cycles to 2nd learn-doc card and updates inline ghost preview
     await userEvent.keyboard("{ArrowDown}");
     await vi.waitFor(() => {
       expect(
@@ -656,18 +671,7 @@ describe("PromptAutocomplete browser integration", () => {
       ).toBe(` → ${SAMPLE_KNOWLEDGE_CARDS[1]!.templatePrompt}`);
     });
 
-    // ArrowRight -> 知识 tab (1 hindsight-page card) and updates inline ghost preview
-    await userEvent.keyboard("{ArrowRight}");
-    await vi.waitFor(() => {
-      const popup = document.querySelector("[data-prompt-autocomplete-popup='true']");
-      expect(popup?.getAttribute("data-prompt-autocomplete-active-tab")).toBe("knowledge");
-      expect(popup?.querySelectorAll("[role='option']").length).toBe(1);
-      expect(
-        screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
-      ).toBe(` → ${SAMPLE_KNOWLEDGE_CARDS[2]!.templatePrompt}`);
-    });
-
-    // ArrowRight wraps back to 历史; ArrowLeft wraps back to 知识
+    // ArrowRight wraps directly from 技能 back to 历史; ArrowLeft wraps directly back to 技能
     await userEvent.keyboard("{ArrowRight}");
     await vi.waitFor(() => {
       expect(
@@ -678,18 +682,18 @@ describe("PromptAutocomplete browser integration", () => {
     });
     await userEvent.keyboard("{ArrowLeft}");
     await vi.waitFor(() => {
+      const popup = document.querySelector("[data-prompt-autocomplete-popup='true']");
+      expect(popup?.getAttribute("data-prompt-autocomplete-active-tab")).toBe("skill");
       expect(
-        document
-          .querySelector("[data-prompt-autocomplete-popup='true']")
-          ?.getAttribute("data-prompt-autocomplete-active-tab"),
-      ).toBe("knowledge");
+        screen.container.querySelector("[data-composer-inline-autocomplete-text]")?.textContent,
+      ).toBe(` → ${SAMPLE_KNOWLEDGE_CARDS[0]!.templatePrompt}`);
     });
 
-    // Tab accepts the highlighted 知识 candidate cleanly
+    // Tab accepts the highlighted 技能 candidate cleanly
     await userEvent.keyboard("{Tab}");
     await vi.waitFor(() => {
       expect(serializeEditorDoc(editor.state.doc).value).toBe(
-        SAMPLE_KNOWLEDGE_CARDS[2]!.templatePrompt,
+        SAMPLE_KNOWLEDGE_CARDS[0]!.templatePrompt,
       );
       expect(document.querySelector("[data-prompt-autocomplete-popup='true']")).toBeNull();
     });
@@ -1011,8 +1015,10 @@ describe("PromptAutocomplete browser integration", () => {
 
     // Verify all 4 Settings switches, double-space description & persistence
     expect(screen.container.textContent).toContain("双空格或 Ctrl+Space 呼出分类补全");
+    expect(screen.container.textContent).toContain("技能补全");
+    expect(screen.container.textContent).not.toContain("技能与知识补全");
     const masterToggle = page.getByRole("switch", { name: "提示词补全" });
-    const knowledgeToggle = page.getByRole("switch", { name: "技能与知识补全" });
+    const knowledgeToggle = page.getByRole("switch", { name: "技能补全" });
     const recallToggle = page.getByRole("switch", { name: "记忆召回补全" });
     const rewriteToggle = page.getByRole("switch", { name: "智能改写" });
 

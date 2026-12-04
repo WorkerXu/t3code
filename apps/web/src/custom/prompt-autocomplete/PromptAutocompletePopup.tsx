@@ -7,7 +7,7 @@ import { Spinner } from "../../components/ui/spinner";
 import { cn } from "~/lib/utils";
 import type { PromptAutocompleteCandidate } from "./matcher";
 
-export type PromptAutocompleteTab = "history" | "recall" | "skill" | "knowledge";
+export type PromptAutocompleteTab = "history" | "recall" | "skill";
 
 export interface PromptAutocompleteTabSummary {
   readonly id: PromptAutocompleteTab;
@@ -34,8 +34,7 @@ function emptyTabHint(
   }
   const suffix = hasMultipleTabs && !hasJumpTargets ? "，按 ←→ 切换" : "";
   if (tab === "history") return `暂无历史匹配${suffix}`;
-  if (tab === "skill") return `暂无技能匹配${suffix}`;
-  return `暂无知识匹配${suffix}`;
+  return `暂无技能匹配${suffix}`;
 }
 
 export interface PromptAutocompletePopupProps {
@@ -176,7 +175,7 @@ export const PromptAutocompletePopup = memo(function PromptAutocompletePopup({
               : isRecall
                 ? (candidate.sourceLabel ?? "记忆")
                 : isKnowledge
-                  ? (candidate.sourceLabel ?? "知识")
+                  ? (candidate.sourceLabel ?? "技能")
                   : null;
 
             return (

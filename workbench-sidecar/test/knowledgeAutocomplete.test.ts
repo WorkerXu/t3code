@@ -9,7 +9,7 @@ import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
 import type { SidecarConfig } from "../src/config.ts";
 import { SidecarError } from "../src/errors.ts";
 import { HindsightClient } from "../src/memory/hindsightClient.ts";
-import type { HindsightMentalModelItem, HindsightRecallRequest } from "../src/memory/types.ts";
+import type { HindsightRecallRequest } from "../src/memory/types.ts";
 import {
   isGenericActionOnlyPrompt,
   KnowledgeAutocompleteService,
@@ -245,14 +245,14 @@ describe("HindsightClient.resolveBankForCwd & listMentalModels", () => {
 });
 
 describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
-  it("loads only learn-doc and Hindsight pages (excluding regular skills), prunes legacy skill cache entries, uses constraint-oriented prompt for Hindsight pages, and increments only on contentHash change", async () => {
+  it("loads and compiles only learn-doc by default, prunes legacy skill and hindsight-page cache entries to disk, never calls listMentalModels, and increments only on contentHash change", async () => {
     const tmp = await makeTempDir();
     try {
       const workbenchDataDir = path.join(tmp.path, "wb");
       const magpieLibraryDir = path.join(tmp.path, "magpie", "library");
       await seedMagpieLibrary(magpieLibraryDir);
 
-      // Seed a legacy persisted cache containing an obsolete regular `skill` record to verify auto-pruning.
+      // Seed a legacy persisted cache containing obsolete `skill` and `hindsight-page` records to verify auto-pruning.
       await fs.mkdir(workbenchDataDir, { recursive: true });
       const cachePath = path.join(workbenchDataDir, "knowledge-autocomplete-cards.json");
       await fs.writeFile(
@@ -279,6 +279,28 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
                   triggers: ["夸克网盘", "quarkclouddrive"],
                   checklist: ["支持断点续传"],
                   templatePrompt: "使用 quarkclouddrive 上传下载",
+                  updatedAt: "2026-12-03T10:00:00.000Z",
+                },
+              ],
+            },
+            "hindsight-page:coding-agent::t3code:conventions": {
+              docKey: "hindsight-page:coding-agent::t3code:conventions",
+              sourceKind: "hindsight-page",
+              bankId: "coding-agent::t3code",
+              contentHash: "legacy-page-hash",
+              compiledBy: "model",
+              updatedAt: "2026-12-03T10:00:00.000Z",
+              cards: [
+                {
+                  id: "hindsight-page:coding-agent::t3code:conventions#1",
+                  docKey: "hindsight-page:coding-agent::t3code:conventions",
+                  sourceKind: "hindsight-page",
+                  sourceLabel: "知识页 · Conventions",
+                  sourceRef: "Conventions",
+                  bankId: "coding-agent::t3code",
+                  triggers: ["代码规范", "Conventions", "vp fmt"],
+                  checklist: ["提交前运行 vp fmt --check 与 vp lint"],
+                  templatePrompt: "修改代码提交前记得跑 vp fmt --check 和 vp lint",
                   updatedAt: "2026-12-03T10:00:00.000Z",
                 },
               ],
@@ -325,47 +347,33 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
               ],
             });
           }
-          if (input.prompt.includes("learn-doc/references/video-extract.md")) {
-            return geminiTextResponse({
-              cards: [
-                {
-                  triggers: ["提取视频", "视频提取", "video-extract", "ydt"],
-                  checklist: ["使用 /home/ubuntu/ydt/bin/ydt 离线链路"],
-                  templatePrompt: "用 /home/ubuntu/ydt/bin/ydt 下载视频并完成抽帧和本地转写",
-                },
-              ],
-            });
-          }
           return geminiTextResponse({
             cards: [
               {
-                triggers: ["代码规范", "Conventions", "vp fmt"],
-                checklist: ["提交前运行 vp fmt --check 与 vp lint"],
-                templatePrompt: "修改代码提交前记得跑 vp fmt --check 和 vp lint",
+                triggers: ["提取视频", "视频提取", "video-extract", "ydt"],
+                checklist: ["使用 /home/ubuntu/ydt/bin/ydt 离线链路"],
+                templatePrompt: "用 /home/ubuntu/ydt/bin/ydt 下载视频并完成抽帧和本地转写",
               },
             ],
           });
         },
       };
 
-      const mentalModels: HindsightMentalModelItem[] = [
-        {
-          id: "conventions",
-          name: "Conventions",
-          content: "# Conventions\n- 提交前必须运行 vp fmt --check 与 vp lint。",
-          lastRefreshedAt: "2026-12-03T11:00:00.000Z",
+      let listMentalModelsCalls = 0;
+      const hindsightWithMentalModels = {
+        resolveBankForCwd: (cwd: string | null | undefined) =>
+          cwd?.includes("t3code") ? "coding-agent::t3code" : null,
+        listMentalModels: async () => {
+          listMentalModelsCalls += 1;
+          return [];
         },
-      ];
-      const hindsightMock: KnowledgeAutocompleteHindsightClient = {
-        resolveBankForCwd: (cwd) => (cwd?.includes("t3code") ? "coding-agent::t3code" : null),
-        listMentalModels: async (bankId) => (bankId === "coding-agent::t3code" ? mentalModels : []),
         recall: async () => ({ results: [], entitiesCount: 0, chunksCount: 0 }),
       };
 
       const service = new KnowledgeAutocompleteService({
         workbenchDataDir,
         magpieLibraryDir,
-        hindsightClient: hindsightMock,
+        hindsightClient: hindsightWithMentalModels,
         modelService: modelMock,
         now: () => nowMs,
         refreshTtlMs: 1_000,
@@ -375,76 +383,59 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
       await service.warmUp();
       await service.waitForIdle();
       assert.ok(maxConcurrentModelCalls <= 2, "must cap concurrent compilations to 2");
-      assert.equal(compiledInputs.length, 2); // Only 2 learn-doc refs (regular skills excluded)
+      assert.equal(compiledInputs.length, 2); // Only 2 learn-doc refs (regular skills and hindsight pages excluded)
       assert.ok(compiledInputs.every((call) => call.thinkingLevel === "minimal"));
       assert.ok(
-        compiledInputs.every((call) => !call.prompt.includes("skills/quarkclouddrive/SKILL.md")),
+        compiledInputs.every(
+          (call) =>
+            !call.prompt.includes("skills/quarkclouddrive/SKILL.md") &&
+            !call.prompt.includes("hindsight-page"),
+        ),
       );
 
-      // Legacy persisted `skill` cache entry must be purged from memory and persisted disk file.
+      // Legacy persisted `skill` and `hindsight-page` cache entries must be purged from memory and persisted disk file.
       const persistedAfterWarmup = JSON.parse(await fs.readFile(cachePath, "utf8")) as {
         documents: Record<string, unknown>;
       };
       assert.equal("skill:quarkclouddrive" in persistedAfterWarmup.documents, false);
-
-      // Trigger bank load for projectCwd (non-blocking first call + wait for background)
-      const beforeBank = await service.getKnowledge({ projectCwd: "/work/t3code" });
-      assert.equal(beforeBank.modelAvailable, true);
-      assert.equal(beforeBank.cards.length, 2);
       assert.equal(
-        beforeBank.cards.some((c) => c.sourceKind === "skill"),
+        "hindsight-page:coding-agent::t3code:conventions" in persistedAfterWarmup.documents,
         false,
       );
+      assert.equal("learn-doc:hindsight-deploy" in persistedAfterWarmup.documents, true);
+      assert.equal("learn-doc:video-extract" in persistedAfterWarmup.documents, true);
 
+      // getKnowledge for a mapped projectCwd must return only learn-doc cards and never invoke listMentalModels.
+      const knowledge = await service.getKnowledge({ projectCwd: "/work/t3code" });
       await service.waitForIdle();
-      const withBank = await service.getKnowledge({ projectCwd: "/work/t3code" });
-      assert.equal(withBank.cards.length, 3);
-      assert.ok(withBank.cards.some((c) => c.sourceKind === "learn-doc" && c.bankId === null));
-      assert.equal(
-        withBank.cards.some((c) => c.sourceKind === "skill"),
-        false,
-      );
-      assert.ok(
-        withBank.cards.some(
-          (c) =>
-            c.sourceKind === "hindsight-page" &&
-            c.bankId === "coding-agent::t3code" &&
-            c.sourceLabel === "知识页 · Conventions",
-        ),
-      );
-      const pageCompileCall = compiledInputs.find((call) =>
-        call.prompt.includes("来源类型：hindsight-page"),
-      );
-      assert.ok(pageCompileCall, "expected hindsight-page compile call");
-      assert.equal(pageCompileCall.thinkingLevel, "minimal");
-      assert.match(pageCompileCall.systemInstruction ?? "", /禁止写成重复开发旧功能/);
+      assert.equal(listMentalModelsCalls, 0);
+      assert.equal(knowledge.modelAvailable, true);
+      assert.equal(knowledge.cards.length, 2);
+      assert.ok(knowledge.cards.every((c) => c.sourceKind === "learn-doc" && c.bankId === null));
 
-      // Other project without matching bank should NOT see t3code's hindsight-page cards
       const otherProject = await service.getKnowledge({ projectCwd: "/work/unrelated" });
       assert.equal(otherProject.cards.length, 2);
-      assert.equal(
-        otherProject.cards.some((c) => c.sourceKind === "hindsight-page"),
-        false,
-      );
+      assert.ok(otherProject.cards.every((c) => c.sourceKind === "learn-doc"));
 
       // Verify persisted file mode 0o600
       const stat = await fs.stat(cachePath);
       assert.equal(stat.mode & 0o777, 0o600);
 
-      // Reload from disk in a brand-new instance -> ZERO LLM calls for unchanged docs!
+      // Reload from disk in a brand-new instance -> ZERO LLM calls for unchanged docs and ZERO listMentalModels calls!
       const callsBeforeReload = compiledInputs.length;
       const service2 = new KnowledgeAutocompleteService({
         workbenchDataDir,
         magpieLibraryDir,
-        hindsightClient: hindsightMock,
+        hindsightClient: hindsightWithMentalModels,
         modelService: modelMock,
         now: () => nowMs,
         refreshTtlMs: 1_000,
       });
       const instant = await service2.getKnowledge({ projectCwd: "/work/t3code" });
-      assert.equal(instant.cards.length, 3);
+      assert.equal(instant.cards.length, 2);
       await service2.waitForIdle();
       assert.equal(compiledInputs.length, callsBeforeReload);
+      assert.equal(listMentalModelsCalls, 0);
 
       // Modify ONLY hindsight-deploy.md and remove video-extract.md -> only 1 recompile + deleted card pruned
       nowMs += 5_000;
@@ -461,7 +452,7 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
       await service2.waitForIdle();
       assert.equal(compiledInputs.length, callsBeforeReload + 1);
       const afterEdit = await service2.getKnowledge({ projectCwd: "/work/t3code" });
-      assert.equal(afterEdit.cards.length, 2);
+      assert.equal(afterEdit.cards.length, 1);
       assert.equal(
         afterEdit.cards.some((c) => c.sourceRef.includes("video-extract.md")),
         false,
@@ -553,7 +544,7 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
     }
   });
 
-  it("silently degrades to local learn-doc + skill cards when Hindsight is unreachable and preserves card cap", async () => {
+  it("silently serves local learn-doc cards when Hindsight is unreachable and preserves card cap", async () => {
     const tmp = await makeTempDir();
     try {
       const workbenchDataDir = path.join(tmp.path, "wb");
@@ -562,9 +553,6 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
 
       const unreachableHindsight: KnowledgeAutocompleteHindsightClient = {
         resolveBankForCwd: () => "coding-agent::t3code",
-        listMentalModels: async () => {
-          throw new SidecarError("hindsight_unreachable", "ECONNREFUSED", 502);
-        },
         recall: async () => {
           throw new SidecarError("hindsight_unreachable", "ECONNREFUSED", 502);
         },
@@ -661,6 +649,10 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
               { once: true },
             );
           });
+        }
+
+        if (input.prompt.includes("今天中午吃什么")) {
+          return geminiTextResponse({ suggestions: [] });
         }
 
         // Return 1 valid suggestion, 1 forged cardId (must be filtered!), and 1 identical to original prompt (must be filtered!)
@@ -891,6 +883,8 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
       assert.equal(rewriteCalls, 1);
       assert.equal(rewriteModelInputs[0]?.thinkingLevel, "minimal");
       assert.equal(rewriteModelInputs[0]?.maxOutputTokens, 256);
+      assert.match(rewriteModelInputs[0]?.systemInstruction ?? "", /0 到 2 条/);
+      assert.match(rewriteModelInputs[0]?.systemInstruction ?? "", /返回空数组/);
 
       // Repeat identical request -> LRU cache hit, zero extra model calls
       const rewriteRes2 = await fetch(
@@ -912,6 +906,53 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
       };
       assert.deepEqual(rewriteBody2.data, rewriteBody1.data);
       assert.equal(rewriteCalls, 1);
+
+      // Unrelated card rewrite -> model returns { suggestions: [] }, served cleanly and cached in LRU
+      const emptyRewritePayload = JSON.stringify({
+        environmentId: "env-local",
+        mode: "cards",
+        prompt: "今天中午吃什么",
+        matchedCardIds: [hindsightCard.id],
+      });
+      const emptyRewriteRes1 = await fetch(
+        `${running.origin}/api/workbench/prompt-autocomplete/rewrite`,
+        {
+          method: "POST",
+          headers: {
+            cookie: "role=readonly",
+            origin: running.origin,
+            "content-type": "application/json",
+          },
+          body: emptyRewritePayload,
+        },
+      );
+      assert.equal(emptyRewriteRes1.status, 200);
+      const emptyRewriteBody1 = (await emptyRewriteRes1.json()) as {
+        ok: true;
+        data: PromptAutocompleteRewriteResponse;
+      };
+      assert.deepEqual(emptyRewriteBody1.data.suggestions, []);
+      assert.equal(rewriteCalls, 2);
+
+      const emptyRewriteRes2 = await fetch(
+        `${running.origin}/api/workbench/prompt-autocomplete/rewrite`,
+        {
+          method: "POST",
+          headers: {
+            cookie: "role=readonly",
+            origin: running.origin,
+            "content-type": "application/json",
+          },
+          body: emptyRewritePayload,
+        },
+      );
+      assert.equal(emptyRewriteRes2.status, 200);
+      const emptyRewriteBody2 = (await emptyRewriteRes2.json()) as {
+        ok: true;
+        data: PromptAutocompleteRewriteResponse;
+      };
+      assert.deepEqual(emptyRewriteBody2.data.suggestions, []);
+      assert.equal(rewriteCalls, 2);
 
       // Client abort -> propagates AbortSignal to upstream model call immediately
       slowMode = true;
@@ -980,7 +1021,6 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
         if (cwd?.includes("scratch")) return "无项目";
         return null;
       },
-      listMentalModels: async () => [],
       recall: async (req, signal) => {
         recallCalls.push(req);
         if (holdRecallForAbort) {

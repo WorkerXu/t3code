@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import type { HindsightClient } from "../memory/hindsightClient.ts";
 import type { KnowledgeDocument, KnowledgeSource, KnowledgeSourceLoadResult } from "./types.ts";
 
 const MAX_DOC_BYTES = 256 * 1024;
@@ -223,58 +222,5 @@ export class LearnDocKnowledgeSource implements KnowledgeSource {
     }
 
     return { status: "ok", documents };
-  }
-}
-
-export type HindsightPageClient = Pick<HindsightClient, "listMentalModels">;
-
-export class HindsightPageKnowledgeSource implements KnowledgeSource {
-  readonly kind = "hindsight-page" as const;
-  readonly scope = "bank" as const;
-  readonly #client: HindsightPageClient;
-
-  constructor(client: HindsightPageClient) {
-    this.#client = client;
-  }
-
-  async loadDocuments(options?: {
-    readonly bankId?: string | null;
-    readonly signal?: AbortSignal;
-  }): Promise<KnowledgeSourceLoadResult> {
-    const bankId = options?.bankId?.trim();
-    if (!bankId) {
-      return { status: "ok", documents: [] };
-    }
-
-    try {
-      const models = await this.#client.listMentalModels(bankId, options?.signal);
-      const documents: KnowledgeDocument[] = [];
-      for (const item of models) {
-        const trimmedContent = item.content.trim();
-        if (trimmedContent.length === 0) continue;
-        const pageName = item.name.trim() || item.id;
-        documents.push({
-          docKey: `hindsight-page:${bankId}:${item.id}`,
-          sourceKind: "hindsight-page",
-          sourceLabel: `知识页 · ${compactTail(pageName)}`,
-          sourceRef: pageName,
-          bankId,
-          title: pageName,
-          description: null,
-          content: trimmedContent.slice(0, MAX_DOC_CONTENT_CHARS),
-          contentHash: hashKnowledgeContent([
-            "hindsight-page:v2",
-            bankId,
-            item.id,
-            pageName,
-            trimmedContent,
-          ]),
-          updatedAt: item.lastRefreshedAt ?? new Date().toISOString(),
-        });
-      }
-      return { status: "ok", documents };
-    } catch {
-      return { status: "unavailable" };
-    }
   }
 }
