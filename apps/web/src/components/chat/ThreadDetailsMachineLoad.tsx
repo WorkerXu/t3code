@@ -7,6 +7,7 @@ import {
 import { useGT } from "gt-react";
 import { useState } from "react";
 
+import { useWorkbenchHostDisk } from "../../custom/host-disk/useWorkbenchHostDisk";
 import { formatBytes } from "../../lib/formatBytes";
 import { useServerConfigs } from "../../state/entities";
 import { environmentPresentations } from "../../state/presentation";
@@ -37,11 +38,23 @@ export function ThreadDetailsMachineLoad({
   const sample = result._tag === "Success" ? result.value : null;
   const [staleSample, setStaleSample] = useState<typeof sample>(null);
   if (!connected && sample !== null && sample !== staleSample) setStaleSample(sample);
+  const hasServerDisk =
+    sample !== null &&
+    sample.diskFreeBytes != null &&
+    sample.diskTotalBytes != null &&
+    sample.diskTotalBytes > 0;
+  const needsDiskFallback =
+    connected && sample !== null && sample !== staleSample && !hasServerDisk;
+  const fallbackDisk = useWorkbenchHostDisk(environmentId, needsDiskFallback);
   if (!connected || sample === null || sample === staleSample) return null;
   const snapshot = sample;
   const usedMemory = snapshot.totalMemoryBytes - snapshot.availableMemoryBytes;
-  const diskFree = snapshot.diskFreeBytes ?? null;
-  const diskTotal = snapshot.diskTotalBytes ?? null;
+  const diskFree = hasServerDisk
+    ? (snapshot.diskFreeBytes ?? null)
+    : (fallbackDisk?.freeBytes ?? null);
+  const diskTotal = hasServerDisk
+    ? (snapshot.diskTotalBytes ?? null)
+    : (fallbackDisk?.totalBytes ?? null);
   // CPU and storage stalls both slow work down, so the CPU row carries the worse of the two.
   const cpuTone =
     pressure === undefined

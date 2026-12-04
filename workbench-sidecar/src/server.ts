@@ -16,6 +16,7 @@ import type { DingTalkRouteDeps } from "./dingtalk/routes.ts";
 import { handleDingTalkRoute } from "./dingtalk/routes.ts";
 import { handleFsPickerRoute } from "./fs-picker/routes.ts";
 import type { FsPickerService } from "./fs-picker/service.ts";
+import { HostDiskService, type HostDiskServiceLike } from "./host-disk/service.ts";
 import type { JarvisRouteDeps } from "./jarvis/routes.ts";
 import { handleJarvisRoute } from "./jarvis/routes.ts";
 import { handleMemoryRoute } from "./memory/routes.ts";
@@ -54,6 +55,7 @@ export interface ServerDependencies {
   readonly worktree?: WorktreeRemovalService;
   readonly worktreeAddBranch?: WorktreeAddBranchService;
   readonly fsPicker?: FsPickerService;
+  readonly hostDisk?: HostDiskServiceLike;
   readonly promptHistory?: PromptHistoryServiceLike;
   readonly knowledgeAutocomplete?: KnowledgeAutocompleteServiceLike;
   /** Shared with the installer so both see the same live Magpie state. */
@@ -67,6 +69,7 @@ export interface ServerDependencies {
 }
 
 const HEALTH_PATH = "/api/workbench/health";
+const HOST_DISK_PATH = "/api/workbench/host-disk";
 const THREAD_LAUNCHES_PATH = "/api/workbench/thread-launches";
 const PROMPT_HISTORY_INDEX_PATH = "/api/workbench/prompt-history/index";
 const PROMPT_AUTOCOMPLETE_PREFIX = "/api/workbench/prompt-autocomplete/";
@@ -351,6 +354,13 @@ export function createServer(dependencies: ServerDependencies): http.Server {
   const now = dependencies.now ?? Date.now;
   const startedAt = dependencies.startedAt ?? now();
   const pid = dependencies.pid ?? process.pid;
+  const hostDisk =
+    dependencies.hostDisk ??
+    new HostDiskService({
+      t3StateDir: config.t3StateDir,
+      homeDir: config.homeDir,
+      now,
+    });
   const mentionController = new MentionExpandController();
   const skillTranslations = new Map<string, string>();
   const MAX_TRANSLATION_CACHE = 64;
@@ -425,6 +435,20 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       }
       return origin;
     };
+
+    if (pathname === HOST_DISK_PATH) {
+      if (request.method !== "GET") {
+        throw new SidecarError("method_not_allowed", "Use GET for host disk.", 405);
+      }
+      await requireSessionScope("orchestration:read");
+      const environmentId = requireQueryString(url, "environmentId");
+      requireLocalEnvironment(environmentId, await localEnvironment.get());
+      sendJson(response, 200, {
+        ok: true,
+        data: await hostDisk.getDisk(),
+      });
+      return;
+    }
 
     if (pathname === THREAD_LAUNCHES_PATH) {
       if (request.method !== "GET") {

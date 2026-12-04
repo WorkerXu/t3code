@@ -10,6 +10,7 @@ import { DingTalkMentionService } from "./dingtalk/mentions.ts";
 import { DingTalkService } from "./dingtalk/service.ts";
 import type { DingTalkSettingsView } from "./dingtalk/types.ts";
 import { FsPickerService } from "./fs-picker/service.ts";
+import { HostDiskService } from "./host-disk/service.ts";
 import { JarvisMentionService } from "./jarvis/mentions.ts";
 import { JarvisPickerStore } from "./jarvis/pickerStore.ts";
 import { JarvisService } from "./jarvis/service.ts";
@@ -249,6 +250,10 @@ const fsPickerService = new FsPickerService({
   modelService,
   logger,
 });
+const hostDiskService = new HostDiskService({
+  t3StateDir: config.t3StateDir,
+  homeDir: config.homeDir,
+});
 const promptHistoryService = new PromptHistoryService({
   databasePath: config.t3DatabasePath,
 });
@@ -290,6 +295,7 @@ const server = createServer({
   worktree: worktreeRemovalService,
   worktreeAddBranch: worktreeAddBranchService,
   fsPicker: fsPickerService,
+  hostDisk: hostDiskService,
   promptHistory: promptHistoryService,
   knowledgeAutocomplete: knowledgeAutocompleteService,
 });
