@@ -19,7 +19,6 @@ import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
 import { HindsightClient } from "./memory/hindsightClient.ts";
 import { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { MemoryService } from "./memory/service.ts";
-import { KnowledgeAutocompleteService } from "./prompt-autocomplete/service.ts";
 import { PromptHistoryService } from "./prompt-history/service.ts";
 import { GitHubRepositoryFetcher } from "./repos/github.ts";
 import { GitLabRepositoryProvider } from "./repos/gitlab.ts";
@@ -146,13 +145,13 @@ const hindsightClient = new HindsightClient({
 });
 const memoryService = new MemoryService({
   hindsight: hindsightClient,
-  model: modelService,
   logger,
 });
 const projectMemoryService = new ProjectMemoryService({
   configPath: config.hindsightConfigPath,
   homeDir: config.homeDir,
   t3StateDir: config.t3StateDir,
+  hindsight: hindsightClient,
 });
 const githubRepoFetcher = new GitHubRepositoryFetcher({
   githubToken: config.githubToken,
@@ -256,13 +255,6 @@ const hostDiskService = new HostDiskService({
 const promptHistoryService = new PromptHistoryService({
   databasePath: config.t3DatabasePath,
 });
-const knowledgeAutocompleteService = new KnowledgeAutocompleteService({
-  workbenchDataDir: config.workbenchDataDir,
-  magpieLibraryDir: config.magpieLibraryDir,
-  hindsightClient,
-  modelService,
-  logger,
-});
 
 const server = createServer({
   config,
@@ -296,7 +288,6 @@ const server = createServer({
   fsPicker: fsPickerService,
   hostDisk: hostDiskService,
   promptHistory: promptHistoryService,
-  knowledgeAutocomplete: knowledgeAutocompleteService,
 });
 
 server.listen(config.port, config.host, () => {
@@ -306,7 +297,6 @@ server.listen(config.port, config.host, () => {
   void dingtalkService.warmUp();
   void dingtalkDispatcher.recover();
   jarvisService.warmUpProjects();
-  void knowledgeAutocompleteService.warmUp();
 });
 
 const shutdown = (signal: NodeJS.Signals) => {
@@ -317,7 +307,6 @@ const shutdown = (signal: NodeJS.Signals) => {
   dingtalkMentions.dispose();
   dingtalkDispatcher.dispose();
   promptHistoryService.close();
-  knowledgeAutocompleteService.dispose();
   server.close(async () => {
     await Promise.all([
       dingtalkService.dispose(),

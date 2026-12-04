@@ -1,13 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { SidecarError } from "../errors.ts";
-import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
-import { isValidBudget, isValidFactType, isValidTagsMatch, type MemoryService } from "./service.ts";
-import type {
-  HindsightFactType,
-  HindsightSelectedItemRef,
-  HindsightTemporalWindow,
-} from "./types.ts";
+import { readJsonBody, readString, sendJson } from "../util.ts";
+import { isValidBudget, isValidFactType, type MemoryService } from "./service.ts";
+import type { HindsightFactType } from "./types.ts";
 
 export interface MemoryRouteHelpers {
   readonly requireSessionScope: (
@@ -15,18 +11,6 @@ export interface MemoryRouteHelpers {
   ) => Promise<string | null>;
   readonly requireLocalEnv: (environmentId: string) => Promise<void>;
   readonly requireJsonContentType: (request: IncomingMessage) => void;
-}
-
-function readStringArray(body: Record<string, unknown>, key: string): string[] | undefined {
-  const value = body[key];
-  if (value === undefined || value === null) return undefined;
-  if (!Array.isArray(value)) {
-    throw new SidecarError("invalid_request", `"${key}" must be an array of strings.`, 400);
-  }
-  return value
-    .filter((item): item is string => typeof item === "string")
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
 }
 
 function readFactTypes(
@@ -46,65 +30,6 @@ function readFactTypes(
     if (!parsed.includes(item)) parsed.push(item);
   }
   return parsed;
-}
-
-function readPositiveInt(body: Record<string, unknown>, key: string): number | undefined {
-  const value = body[key];
-  if (value === undefined || value === null) return undefined;
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
-    throw new SidecarError("invalid_request", `"${key}" must be a positive integer.`, 400);
-  }
-  return value;
-}
-
-function readTemporalWindow(body: Record<string, unknown>): HindsightTemporalWindow | null {
-  const value = body.temporalWindow;
-  if (value === undefined || value === null) return null;
-  if (!isRecord(value)) {
-    throw new SidecarError("invalid_request", '"temporalWindow" must be an object.', 400);
-  }
-  const start = readString(value, "start");
-  const end = readString(value, "end");
-  if (!start || !end) {
-    throw new SidecarError(
-      "invalid_request",
-      '"temporalWindow" requires both "start" and "end".',
-      400,
-    );
-  }
-  return { start, end };
-}
-
-function readSelectedItems(body: Record<string, unknown>): HindsightSelectedItemRef[] {
-  const raw = body.items;
-  if (!Array.isArray(raw) || raw.length === 0) {
-    throw new SidecarError("invalid_request", '"items" must be a non-empty array.', 400);
-  }
-  const items: HindsightSelectedItemRef[] = [];
-  for (const entry of raw) {
-    if (!isRecord(entry)) {
-      throw new SidecarError("invalid_request", "Each selected item must be an object.", 400);
-    }
-    const kind = readString(entry, "kind");
-    const bankId = readString(entry, "bankId");
-    if (!bankId) {
-      throw new SidecarError("invalid_request", 'Each selected item requires "bankId".', 400);
-    }
-    if (kind === "memory") {
-      const id = readString(entry, "id");
-      if (!id) {
-        throw new SidecarError("invalid_request", 'Selected memory item requires "id".', 400);
-      }
-      items.push({ kind: "memory", bankId, id });
-      continue;
-    }
-    throw new SidecarError(
-      "invalid_request",
-      `Unsupported selected item kind "${kind ?? ""}".`,
-      400,
-    );
-  }
-  return items;
 }
 
 function watchDisconnect(response: ServerResponse): {
@@ -166,8 +91,12 @@ export async function handleMemoryRoute(
     }
   }
 
+  if (action !== "reflect") {
+    throw new SidecarError("not_found", "Unknown memory route.", 404);
+  }
+
   if (request.method !== "POST") {
-    throw new SidecarError("method_not_allowed", `Use POST for memory ${action}.`, 405);
+    throw new SidecarError("method_not_allowed", "Use POST for memory reflect.", 405);
   }
   await helpers.requireSessionScope("orchestration:read");
   helpers.requireJsonContentType(request);
@@ -178,60 +107,26 @@ export async function handleMemoryRoute(
   }
   await helpers.requireLocalEnv(environmentId);
 
+  const bankId = readString(body, "bankId") ?? "";
+  const query = readString(body, "query") ?? "";
+  const rawBudget = body.budget;
+  if (rawBudget !== undefined && !isValidBudget(rawBudget)) {
+    throw new SidecarError("invalid_request", 'Invalid "budget".', 400);
+  }
+  const factTypes = readFactTypes(body, "factTypes");
+
   const disconnect = watchDisconnect(response);
   try {
-    switch (action) {
-      case "recall": {
-        const bankId = readString(body, "bankId") ?? "";
-        const query = readString(body, "query") ?? "";
-        const types = readFactTypes(body, "types");
-        const rawBudget = body.budget;
-        if (rawBudget !== undefined && !isValidBudget(rawBudget)) {
-          throw new SidecarError("invalid_request", 'Invalid "budget".', 400);
-        }
-        const maxTokens = readPositiveInt(body, "maxTokens");
-        const queryTimestamp = readString(body, "queryTimestamp") ?? null;
-        const includeChunks = typeof body.includeChunks === "boolean" ? body.includeChunks : false;
-        const includeEntities =
-          typeof body.includeEntities === "boolean" ? body.includeEntities : true;
-        const preferObservations =
-          typeof body.preferObservations === "boolean" ? body.preferObservations : null;
-        const tags = readStringArray(body, "tags");
-        const rawTagsMatch = body.tagsMatch;
-        if (rawTagsMatch !== undefined && !isValidTagsMatch(rawTagsMatch)) {
-          throw new SidecarError("invalid_request", 'Invalid "tagsMatch".', 400);
-        }
-        const temporalWindow = readTemporalWindow(body);
-        const result = await memoryService.recall(
-          {
-            bankId,
-            query,
-            ...(types !== undefined ? { types } : {}),
-            ...(rawBudget !== undefined ? { budget: rawBudget } : {}),
-            ...(maxTokens !== undefined ? { maxTokens } : {}),
-            queryTimestamp,
-            includeChunks,
-            includeEntities,
-            preferObservations,
-            ...(tags !== undefined ? { tags } : {}),
-            ...(rawTagsMatch !== undefined ? { tagsMatch: rawTagsMatch } : {}),
-            temporalWindow,
-          },
-          disconnect.signal,
-        );
-        sendJson(response, 200, result);
-        return;
-      }
-      case "optimize": {
-        const prompt = readString(body, "prompt") ?? "";
-        const items = readSelectedItems(body);
-        const result = await memoryService.optimizePrompt({ prompt, items }, disconnect.signal);
-        sendJson(response, 200, result);
-        return;
-      }
-      default:
-        throw new SidecarError("not_found", "Unknown memory route.", 404);
-    }
+    const result = await memoryService.reflect(
+      {
+        bankId,
+        query,
+        ...(rawBudget !== undefined ? { budget: rawBudget } : {}),
+        ...(factTypes !== undefined ? { factTypes } : {}),
+      },
+      disconnect.signal,
+    );
+    sendJson(response, 200, result);
   } finally {
     disconnect.cleanup();
   }

@@ -11,7 +11,6 @@ import { buildHindsightMemoryInjection } from "../src/memory/memoryPrompt.ts";
 import { encodeHindsightMentionItem, MemoryService } from "../src/memory/service.ts";
 import { createServer } from "../src/server.ts";
 import { Logger } from "../src/shared/logger.ts";
-import type { ModelService } from "../src/shared/modelService.ts";
 
 interface RecordedRequest {
   readonly method: string;
@@ -69,10 +68,19 @@ describe("Hindsight prompt replication", () => {
   });
 });
 
-describe("Hindsight memory service & sidecar routes", () => {
-  it("lists banks, reads bank config, forwards customizable recall params, rejects removed reflect route, expands >8 mentions, and optimizes prompt", async () => {
+describe("Hindsight memory reflect service & sidecar routes", () => {
+  it("forwards raw reflect query, caches answer & evidence, aborts on cancel, rejects removed recall/optimize/prompt-autocomplete routes with 404, and expands reflect/memory/page mentions", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "t3-hindsight-test-"));
     const recorded: RecordedRequest[] = [];
+    let slowReflectAborted = false;
+    let resolveSlowReflectStarted: (() => void) | null = null;
+    const slowReflectStarted = new Promise<void>((resolve) => {
+      resolveSlowReflectStarted = resolve;
+    });
+    let resolveSlowReflectAborted: (() => void) | null = null;
+    const slowReflectAbortedDone = new Promise<void>((resolve) => {
+      resolveSlowReflectAborted = resolve;
+    });
 
     const fakeHindsight = http.createServer(async (req, res) => {
       const url = req.url ?? "/";
@@ -127,28 +135,70 @@ describe("Hindsight memory service & sidecar routes", () => {
 
       if (
         req.method === "POST" &&
-        url === "/v1/default/banks/coding-agent%3A%3At3-scratch/memories/recall"
+        url === "/v1/default/banks/coding-agent%3A%3At3-scratch/reflect"
       ) {
-        // Return 12 items to prove no 4/6/8 cap or pagination truncation
-        const results = Array.from({ length: 12 }, (_, idx) => ({
-          id: `mem-${idx + 1}`,
-          type: idx % 3 === 0 ? "observation" : idx % 3 === 1 ? "world" : "experience",
-          text: `记忆条目 #${idx + 1}：详细记录了关键约束。`,
-          context: idx === 0 ? "2026-12-02 会话" : null,
-          entities: idx === 0 ? ["Hindsight", "T3 Code"] : [],
-          tags: idx === 0 ? ["source:conversation"] : [],
-          occurred_start: "2026-12-02T00:00:00Z",
-          occurred_end: null,
-          mentioned_at: "2026-12-02T08:00:00Z",
-          document_id: `doc-${idx + 1}`,
-          chunk_id: idx === 0 ? "chunk-1" : null,
-        }));
+        const rec = body as { query?: string } | null;
+        if (rec?.query === "__SLOW_ABORT__") {
+          res.on("close", () => {
+            if (!res.writableEnded) {
+              slowReflectAborted = true;
+              resolveSlowReflectAborted?.();
+            }
+          });
+          resolveSlowReflectStarted?.();
+          return;
+        }
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
-            results,
-            entities: { Hindsight: { canonical_name: "Hindsight" } },
-            chunks: { "chunk-1": { id: "chunk-1", text: "原始分块正文片段", chunk_index: 0 } },
+            text: "## 结论\n\n本机 Sidecar 运行在 3880 端口，部署时不重启 t3code.service。",
+            based_on: {
+              memories: [
+                {
+                  id: "mem-1",
+                  type: "observation",
+                  text: "Workbench Sidecar 端口为 3880。",
+                  context: "部署记录",
+                  tags: ["ops"],
+                  occurred_start: "2026-12-02T00:00:00Z",
+                  occurred_end: null,
+                  mentioned_at: "2026-12-02T08:00:00Z",
+                  document_id: "doc-1",
+                  chunk_id: "chunk-1",
+                },
+              ],
+              mental_models: [
+                {
+                  id: "mm-guide-1",
+                  text: "# T3 工作台开发与上线约定\n\n不要修改 apps/server。",
+                  context: "T3 工作台开发与上线约定",
+                },
+              ],
+              directives: [
+                {
+                  id: "dir-1",
+                  name: "简洁风格",
+                  content: "少用行内代码反引号。",
+                },
+              ],
+            },
+            usage: {
+              input_tokens: 1800,
+              output_tokens: 420,
+              total_tokens: 2220,
+              cached_tokens: 200,
+              thoughts_tokens: 50,
+            },
+            trace: {
+              tool_calls: [
+                { tool: "search_mental_models", duration_ms: 120 },
+                { tool: "recall", duration_ms: 230 },
+              ],
+              llm_calls: [
+                { scope: "agent_1", duration_ms: 900 },
+                { scope: "agent_2", duration_ms: 1100 },
+              ],
+            },
           }),
         );
         return;
@@ -165,6 +215,42 @@ describe("Hindsight memory service & sidecar routes", () => {
             type: "world",
             text: "未命中本地缓存时从 Hindsight 拉回的记忆。",
             context: "live lookup",
+          }),
+        );
+        return;
+      }
+
+      if (
+        req.method === "GET" &&
+        url === "/v1/default/banks/coding-agent%3A%3At3-scratch/pages/kp-page-1"
+      ) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "kp-page-1",
+            name: "页面与交互实现规范",
+            type: "page",
+            description: "前端规范",
+            tags: [],
+            timestamp: "2026-12-04T10:00:00Z",
+            body: "# 页面与交互实现规范\n\n标题直指动作，文案禁用全角破折号。",
+            markdown: "---\ntitle: 页面与交互实现规范\n---\n\n# 页面与交互实现规范",
+          }),
+        );
+        return;
+      }
+
+      if (
+        req.method === "GET" &&
+        url === "/v1/default/banks/coding-agent%3A%3At3-scratch/mental-models/mm-guide-1"
+      ) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "mm-guide-1",
+            bank_id: "coding-agent::t3-scratch",
+            name: "T3 工作台开发与上线约定",
+            content: "# T3 工作台开发与上线约定\n\n最新正文：只改 custom 与 sidecar。",
           }),
         );
         return;
@@ -188,41 +274,14 @@ describe("Hindsight memory service & sidecar routes", () => {
       "utf8",
     );
 
-    const modelCalls: Array<{ readonly systemInstruction: string; readonly prompt: string }> = [];
-    const fakeModel: Pick<ModelService, "generateContent"> = {
-      generateContent: async (req) => {
-        modelCalls.push({
-          systemInstruction: req.systemInstruction ?? "",
-          prompt: req.prompt,
-        });
-        return {
-          candidates: [
-            {
-              content: {
-                parts: [
-                  {
-                    text: JSON.stringify({
-                      optimizedPrompt: "结合历史决策重构匹配记忆模块，直接对接 Hindsight。",
-                      notes: "已融合 11 条记忆",
-                    }),
-                  },
-                ],
-              },
-            },
-          ],
-        };
-      },
-    };
-
     const logger = new Logger(tmpDir);
     const hindsightClient = new HindsightClient({
       configPath,
       homeDir: tmpDir,
-      recallTimeoutMs: 5_000,
+      reflectTimeoutMs: 5_000,
     });
     const memoryService = new MemoryService({
       hindsight: hindsightClient,
-      model: fakeModel,
       logger,
     });
 
@@ -274,32 +333,19 @@ describe("Hindsight memory service & sidecar routes", () => {
     };
 
     try {
-      // 1. Banks endpoint: suggests matching bank when present, null when unmatched (no error!)
+      // 1. Banks & bank-config remain functional
       const banksMatched = await fetch(
         `${base}/api/workbench/memory/banks?environmentId=env-local&projectCwd=${encodeURIComponent("/home/ubuntu/.t3/scratch")}`,
         { headers: { cookie: "t3_session=ok" } },
       );
       assert.equal(banksMatched.status, 200);
-      const banksMatchedJson = (await banksMatched.json()) as {
-        banks: Array<{ bankId: string; factCount: number }>;
+      const banksJson = (await banksMatched.json()) as {
+        banks: Array<{ bankId: string }>;
         suggestedBankId: string | null;
       };
-      assert.equal(banksMatchedJson.banks.length, 2);
-      assert.equal(banksMatchedJson.suggestedBankId, "coding-agent::t3-scratch");
+      assert.equal(banksJson.banks.length, 2);
+      assert.equal(banksJson.suggestedBankId, "coding-agent::t3-scratch");
 
-      const banksUnmatched = await fetch(
-        `${base}/api/workbench/memory/banks?environmentId=env-local&projectCwd=${encodeURIComponent("/tmp/some-unregistered-folder")}`,
-        { headers: { cookie: "t3_session=ok" } },
-      );
-      assert.equal(banksUnmatched.status, 200);
-      const banksUnmatchedJson = (await banksUnmatched.json()) as {
-        banks: unknown[];
-        suggestedBankId: string | null;
-      };
-      assert.equal(banksUnmatchedJson.banks.length, 2);
-      assert.equal(banksUnmatchedJson.suggestedBankId, null);
-
-      // 2. Bank config endpoint
       const cfgRes = await fetch(
         `${base}/api/workbench/memory/bank-config?environmentId=env-local&bankId=${encodeURIComponent("coding-agent::t3-scratch")}`,
         { headers: { cookie: "t3_session=ok" } },
@@ -310,86 +356,121 @@ describe("Hindsight memory service & sidecar routes", () => {
         recallPreferObservations: true,
       });
 
-      // 3. Recall with custom params + reversed temporalWindow validation
-      const reversedRes = await fetch(`${base}/api/workbench/memory/recall`, {
+      // 2. Removed recall, optimize, and prompt-autocomplete routes return 404
+      const removedRecallRes = await fetch(`${base}/api/workbench/memory/recall`, {
         method: "POST",
         headers,
         body: JSON.stringify({
           environmentId: "env-local",
           bankId: "coding-agent::t3-scratch",
-          query: "查找约束",
-          temporalWindow: { start: "2026-12-02T10:00", end: "2026-12-01T10:00" },
+          query: "test",
         }),
       });
-      assert.equal(reversedRes.status, 400);
+      assert.equal(removedRecallRes.status, 404);
 
-      const recallRes = await fetch(`${base}/api/workbench/memory/recall`, {
+      const removedOptimizeRes = await fetch(`${base}/api/workbench/memory/optimize`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          prompt: "test",
+          items: [{ kind: "memory", bankId: "coding-agent::t3-scratch", id: "mem-1" }],
+        }),
+      });
+      assert.equal(removedOptimizeRes.status, 404);
+
+      const removedAutocompleteRes = await fetch(
+        `${base}/api/workbench/prompt-autocomplete/knowledge?environmentId=env-local`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(removedAutocompleteRes.status, 404);
+
+      // 3. Raw Hindsight reflect without outer prompt wrapper
+      const reflectRes = await fetch(`${base}/api/workbench/memory/reflect`, {
         method: "POST",
         headers,
         body: JSON.stringify({
           environmentId: "env-local",
           bankId: "coding-agent::t3-scratch",
-          query: "Hindsight 召回参数",
-          types: ["world", "experience", "observation"],
+          query: "Sidecar 部署端口和重启规则是什么？",
           budget: "high",
-          maxTokens: 8192,
-          queryTimestamp: "2026-12-02T09:00",
-          includeChunks: true,
-          includeEntities: true,
-          preferObservations: true,
-          tags: ["source:conversation"],
-          tagsMatch: "all",
-          temporalWindow: { start: "2026-12-01T00:00", end: "2026-12-02T23:59" },
+          factTypes: ["world", "observation"],
         }),
       });
-      assert.equal(recallRes.status, 200);
-      const recallJson = (await recallRes.json()) as {
-        results: Array<{ id: string; chunkText: string | null }>;
-        entitiesCount: number;
-        chunksCount: number;
+      assert.equal(reflectRes.status, 200);
+      const reflectJson = (await reflectRes.json()) as {
+        reflectId: string;
+        bankId: string;
+        query: string;
+        text: string;
+        basedOn: {
+          memories: Array<{ id: string; text: string }>;
+          mentalModels: Array<{ id: string; name: string }>;
+          directives: Array<{ id: string; name: string }>;
+        };
+        usage: { inputTokens: number; outputTokens: number };
+        trace: {
+          toolCallsCount: number;
+          toolCallsDurationMs: number;
+          llmCallsCount: number;
+          llmCallsDurationMs: number;
+        };
       };
-      assert.equal(recallJson.results.length, 12);
-      assert.equal(recallJson.results[0]?.chunkText, "原始分块正文片段");
-      assert.equal(recallJson.entitiesCount, 1);
-      assert.equal(recallJson.chunksCount, 1);
-
-      const upstreamRecall = recorded.find((r) => r.url.endsWith("/memories/recall"));
-      assert.deepEqual(upstreamRecall?.body, {
-        query: "Hindsight 召回参数",
-        types: ["world", "experience", "observation"],
-        budget: "high",
-        max_tokens: 8192,
-        include: {
-          entities: { max_tokens: 500 },
-          chunks: { max_tokens: 8192 },
-        },
-        prefer_observations: true,
-        query_timestamp: "2026-12-02T09:00",
-        temporal_window: { start: "2026-12-01T00:00", end: "2026-12-02T23:59" },
-        tags: ["source:conversation"],
-        tags_match: "all",
+      assert.ok(reflectJson.reflectId.length > 0);
+      assert.equal(reflectJson.query, "Sidecar 部署端口和重启规则是什么？");
+      assert.ok(reflectJson.text.includes("3880"));
+      assert.equal(reflectJson.basedOn.memories.length, 1);
+      assert.equal(reflectJson.basedOn.mentalModels.length, 1);
+      assert.equal(reflectJson.basedOn.directives.length, 1);
+      assert.equal(reflectJson.usage.inputTokens, 1800);
+      assert.equal(reflectJson.usage.outputTokens, 420);
+      assert.deepEqual(reflectJson.trace, {
+        toolCallsCount: 2,
+        toolCallsDurationMs: 350,
+        llmCallsCount: 2,
+        llmCallsDurationMs: 2000,
       });
 
-      // 4. Reflect route is removed and returns 404
-      const removedReflectRes = await fetch(`${base}/api/workbench/memory/reflect`, {
+      const upstreamReflect = recorded.find((r) => r.url.endsWith("/reflect"));
+      assert.deepEqual(upstreamReflect?.body, {
+        query: "Sidecar 部署端口和重启规则是什么？",
+        budget: "high",
+        fact_types: ["world", "observation"],
+        include: {
+          facts: {},
+          tool_calls: {},
+        },
+      });
+
+      // 4. AbortController cancellation aborts upstream reflect
+      const abortController = new AbortController();
+      const abortPromise = fetch(`${base}/api/workbench/memory/reflect`, {
         method: "POST",
         headers,
+        signal: abortController.signal,
         body: JSON.stringify({
           environmentId: "env-local",
           bankId: "coding-agent::t3-scratch",
-          query: "重构匹配记忆接入 Hindsight",
+          query: "__SLOW_ABORT__",
         }),
       });
-      assert.equal(removedReflectRes.status, 404);
+      await slowReflectStarted;
+      abortController.abort();
+      await assert.rejects(() => abortPromise);
+      await slowReflectAbortedDone;
+      assert.equal(slowReflectAborted, true);
 
-      // 5. Expand mentions with >8 items (10 recalled memories + 1 uncached live memory)
+      // 5. Expand mentions for all 3 kinds: reflect (cached), memory (cached + uncached live), page (kp-* live + mm-* live)
       const mentionRefs = [
-        ...Array.from({ length: 10 }, (_, idx) => ({
-          kind: "memory" as const,
+        {
+          kind: "reflect" as const,
           bankId: "coding-agent::t3-scratch",
-          id: `mem-${idx + 1}`,
-        })),
+          id: reflectJson.reflectId,
+        },
+        { kind: "memory" as const, bankId: "coding-agent::t3-scratch", id: "mem-1" },
         { kind: "memory" as const, bankId: "coding-agent::t3-scratch", id: "uncached-mem-99" },
+        { kind: "page" as const, bankId: "coding-agent::t3-scratch", id: "kp-page-1" },
+        { kind: "page" as const, bankId: "coding-agent::t3-scratch", id: "mm-guide-1" },
       ];
       const expandRes = await fetch(`${base}/api/workbench/mentions/expand`, {
         method: "POST",
@@ -407,58 +488,19 @@ describe("Hindsight memory service & sidecar routes", () => {
         blocks: Array<{ sourceId: string; filename: string; text: string }>;
       };
       assert.equal(expandJson.blocks.length, 1);
-      assert.equal(expandJson.blocks[0]?.filename, "hindsight-memory-context.txt");
       const expandedText = expandJson.blocks[0]?.text ?? "";
       assert.ok(expandedText.startsWith("<hindsight_memory>"));
       assert.ok(expandedText.endsWith("</hindsight_memory>"));
-      assert.ok(expandedText.includes("记忆条目 #10"));
+      assert.ok(expandedText.includes("[反思 · coding-agent::t3-scratch]"));
+      assert.ok(expandedText.includes("本机 Sidecar 运行在 3880 端口"));
+      assert.ok(expandedText.includes("Workbench Sidecar 端口为 3880"));
       assert.ok(expandedText.includes("未命中本地缓存时从 Hindsight 拉回的记忆"));
-      assert.ok(!expandedText.includes("不要再调用记忆搜索工具"));
-
-      // 6. Optimize prompt with >8 items; verify no "don't search memory" instruction
-      const optimizeRes = await fetch(`${base}/api/workbench/memory/optimize`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          environmentId: "env-local",
-          prompt: "重构记忆模块",
-          items: mentionRefs,
-        }),
-      });
-      assert.equal(optimizeRes.status, 200);
-      const optimizeJson = (await optimizeRes.json()) as {
-        optimizedPrompt: string;
-        notes: string | null;
-      };
-      assert.ok(optimizeJson.optimizedPrompt.includes("Hindsight"));
-      assert.equal(modelCalls.length, 1);
-      assert.ok(!modelCalls[0]!.systemInstruction.includes("无需再调用记忆工具"));
-      assert.ok(modelCalls[0]!.prompt.includes("记忆条目 #10"));
-
-      // 7. Direct HindsightClient.recall forwards min_scores and empty include: {} when entities & chunks disabled
-      const minScoreRecall = await hindsightClient.recall({
-        bankId: "coding-agent::t3-scratch",
-        query: "过滤低分",
-        types: ["observation"],
-        budget: "low",
-        maxTokens: 800,
-        includeEntities: false,
-        includeChunks: false,
-        minScores: { reranker: 0.12, semantic: 0.25 },
-      });
-      assert.equal(minScoreRecall.results.length, 12);
-      const lastRecallReq = [...recorded].reverse().find((r) => r.url.endsWith("/memories/recall"));
-      assert.deepEqual(lastRecallReq?.body, {
-        query: "过滤低分",
-        types: ["observation"],
-        budget: "low",
-        max_tokens: 800,
-        include: {},
-        min_scores: {
-          reranker: 0.12,
-          semantic: 0.25,
-        },
-      });
+      assert.ok(expandedText.includes("[知识页 · 页面与交互实现规范 · coding-agent::t3-scratch]"));
+      assert.ok(expandedText.includes("文案禁用全角破折号"));
+      assert.ok(
+        expandedText.includes("[知识页 · T3 工作台开发与上线约定 · coding-agent::t3-scratch]"),
+      );
+      assert.ok(expandedText.includes("最新正文：只改 custom 与 sidecar"));
     } finally {
       await sidecar.close();
       await hindsightListener.close();

@@ -7,15 +7,29 @@ import { isRecord } from "../util.ts";
 import type {
   HindsightBankConfigResponse,
   HindsightBankInfo,
-  HindsightMentalModelItem,
-  HindsightRecallItem,
-  HindsightRecallRequest,
+  HindsightCreateFolderPayload,
+  HindsightCreatePagePayload,
+  HindsightCreatePageResult,
+  HindsightDryRunRefreshResult,
+  HindsightMentalModelDetail,
+  HindsightPageDetailRaw,
+  HindsightPageNode,
+  HindsightPageSearchHit,
+  HindsightPageTrigger,
+  HindsightReflectDirectiveItem,
+  HindsightReflectMemoryItem,
+  HindsightReflectMentalModelItem,
+  HindsightReflectRequest,
+  HindsightReflectTraceSummary,
+  HindsightRefreshMentalModelResult,
+  HindsightTokenUsage,
+  HindsightUpdatePageNodePayload,
 } from "./types.ts";
 
 const DEFAULT_API_URL = "http://127.0.0.1:8888";
 const DEFAULT_BANK_TEMPLATE = "coding-agent::{gitProject}";
 const DEFAULT_FAST_TIMEOUT_MS = 15_000;
-const DEFAULT_RECALL_TIMEOUT_MS = 45_000;
+const DEFAULT_REFLECT_TIMEOUT_MS = 120_000;
 
 interface RawHindsightPluginConfig {
   readonly apiUrl?: string;
@@ -34,7 +48,7 @@ export interface HindsightClientOptions {
   readonly apiToken?: string | null;
   readonly homeDir?: string;
   readonly fetchImpl?: typeof fetch;
-  readonly recallTimeoutMs?: number;
+  readonly reflectTimeoutMs?: number;
 }
 
 function readOptionalString(value: unknown): string | null {
@@ -48,6 +62,61 @@ function readStringArray(value: unknown): string[] {
 
 function readNumber(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function parsePageTrigger(raw: unknown): HindsightPageTrigger | null {
+  if (!isRecord(raw)) return null;
+  return {
+    mode: readOptionalString(raw.mode),
+    refreshAfterConsolidation:
+      typeof raw.refresh_after_consolidation === "boolean" ? raw.refresh_after_consolidation : null,
+    refreshCron: readOptionalString(raw.refresh_cron),
+    fullRefreshCron: readOptionalString(raw.full_refresh_cron),
+    factTypes: Array.isArray(raw.fact_types) ? readStringArray(raw.fact_types) : null,
+    tagsMatch: readOptionalString(raw.tags_match),
+  };
+}
+
+function parsePageNode(raw: unknown): HindsightPageNode | null {
+  if (!isRecord(raw)) return null;
+  const id = readOptionalString(raw.id);
+  const name = readOptionalString(raw.name);
+  const kind = raw.kind === "folder" || raw.kind === "page" ? raw.kind : null;
+  if (!id || !name || !kind) return null;
+  const children: HindsightPageNode[] = [];
+  if (Array.isArray(raw.children)) {
+    for (const child of raw.children) {
+      const parsedChild = parsePageNode(child);
+      if (parsedChild) children.push(parsedChild);
+    }
+  }
+  return {
+    id,
+    kind,
+    name,
+    parentId: readOptionalString(raw.parent_id),
+    mentalModelId: readOptionalString(raw.mental_model_id),
+    managed: raw.managed === true,
+    description: typeof raw.description === "string" ? raw.description : null,
+    tags: readStringArray(raw.tags),
+    timestamp: readOptionalString(raw.timestamp),
+    isStale: raw.is_stale === true,
+    lastRefreshFailedAt: readOptionalString(raw.last_refresh_failed_at),
+    trigger: parsePageTrigger(raw.trigger),
+    children,
+  };
+}
+
+function inferMentalModelName(raw: Readonly<Record<string, unknown>>, fallbackId: string): string {
+  const explicit = readOptionalString(raw.name);
+  if (explicit) return explicit;
+  const context = readOptionalString(raw.context);
+  if (context) return context;
+  if (typeof raw.text === "string") {
+    const headingMatch = /^\s*#\s+(.+?)\s*$/mu.exec(raw.text);
+    if (headingMatch?.[1]?.trim()) return headingMatch[1].trim();
+  }
+  return fallbackId;
 }
 
 function loadRawPluginConfig(configPath: string): RawHindsightPluginConfig {
@@ -189,7 +258,7 @@ export class HindsightClient {
   readonly #overrideApiToken: string | null;
   readonly #homeDir: string;
   readonly #fetchImpl: typeof fetch;
-  readonly #recallTimeoutMs: number;
+  readonly #reflectTimeoutMs: number;
 
   constructor(options: HindsightClientOptions = {}) {
     this.#homeDir = options.homeDir ?? os.homedir();
@@ -198,7 +267,7 @@ export class HindsightClient {
     this.#overrideApiUrl = options.apiUrl?.trim() ? options.apiUrl.trim() : null;
     this.#overrideApiToken = options.apiToken?.trim() ? options.apiToken.trim() : null;
     this.#fetchImpl = options.fetchImpl ?? fetch;
-    this.#recallTimeoutMs = options.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS;
+    this.#reflectTimeoutMs = options.reflectTimeoutMs ?? DEFAULT_REFLECT_TIMEOUT_MS;
   }
 
   #resolveConnection(): {
@@ -278,8 +347,9 @@ export class HindsightClient {
     const bankIds = new Set(banks.map((b) => b.bankId));
     const { raw } = this.#resolveConnection();
     const resolveWorktrees = raw.resolveWorktrees ?? true;
-    const gitRoot = resolveWorktrees ? resolveGitProjectRoot(projectCwd) : null;
-    const lookupDirs = [path.normalize(projectCwd)];
+    const expandedCwd = expandHomeDir(projectCwd.trim(), this.#homeDir);
+    const gitRoot = resolveWorktrees ? resolveGitProjectRoot(expandedCwd) : null;
+    const lookupDirs = [path.normalize(expandedCwd)];
     if (gitRoot && path.normalize(gitRoot) !== lookupDirs[0]) {
       lookupDirs.push(path.normalize(gitRoot));
     }
@@ -294,22 +364,23 @@ export class HindsightClient {
     }
 
     const template = raw.bankIdTemplate ?? DEFAULT_BANK_TEMPLATE;
-    const gitProject = gitRoot ? path.basename(gitRoot) : path.basename(projectCwd) || "unknown";
+    const gitProject = gitRoot ? path.basename(gitRoot) : path.basename(expandedCwd) || "unknown";
     const candidate = template
       .replace(/\{gitProject\}/gu, gitProject)
-      .replace(/\{project\}/gu, path.basename(projectCwd) || "unknown")
+      .replace(/\{project\}/gu, path.basename(expandedCwd) || "unknown")
       .replace(/\{harness\}/gu, "coding");
     return bankIds.has(candidate) ? candidate : null;
   }
 
   async #requestJson<T>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PATCH" | "DELETE",
     subPath: string,
     options: {
       readonly body?: unknown;
       readonly timeoutMs?: number;
       readonly signal?: AbortSignal;
       readonly allow404?: boolean;
+      readonly allowEmpty?: boolean;
     } = {},
   ): Promise<T | null> {
     const timeoutMs = options.timeoutMs ?? DEFAULT_FAST_TIMEOUT_MS;
@@ -401,8 +472,15 @@ export class HindsightClient {
       if (response.status === 404) {
         throw new SidecarError(
           "hindsight_not_found",
-          detail ? `Hindsight 资源不存在：${detail}` : "Hindsight 记忆库或记忆条目不存在。",
+          detail ? `Hindsight 资源不存在：${detail}` : "Hindsight 记忆库或资源不存在。",
           404,
+        );
+      }
+      if (response.status === 409) {
+        throw new SidecarError(
+          "hindsight_conflict",
+          detail ? `Hindsight 资源冲突：${detail}` : "同名知识页已存在。",
+          409,
         );
       }
       if (response.status === 422 || response.status === 400) {
@@ -421,8 +499,16 @@ export class HindsightClient {
       );
     }
 
+    if (response.status === 204) {
+      return null;
+    }
+    const text = (await response.text()).trim();
+    if (!text) {
+      if (options.allowEmpty) return null;
+      throw new SidecarError("hindsight_bad_response", "Hindsight 返回了空响应。", 502);
+    }
     try {
-      return (await response.json()) as T;
+      return JSON.parse(text) as T;
     } catch {
       throw new SidecarError("hindsight_bad_response", "Hindsight 返回了无法解析的 JSON。", 502);
     }
@@ -462,124 +548,157 @@ export class HindsightClient {
     };
   }
 
-  async recall(
-    input: HindsightRecallRequest,
+  async reflect(
+    input: HindsightReflectRequest,
     signal?: AbortSignal,
   ): Promise<{
-    readonly results: readonly HindsightRecallItem[];
-    readonly entitiesCount: number;
-    readonly chunksCount: number;
+    readonly text: string;
+    readonly basedOn: {
+      readonly memories: readonly HindsightReflectMemoryItem[];
+      readonly mentalModels: readonly HindsightReflectMentalModelItem[];
+      readonly directives: readonly HindsightReflectDirectiveItem[];
+    };
+    readonly usage: HindsightTokenUsage | null;
+    readonly trace: HindsightReflectTraceSummary | null;
   }> {
-    const includeEntities = input.includeEntities !== false;
-    const includeChunks = input.includeChunks === true;
-    const include: Record<string, unknown> = {};
-    if (includeEntities) {
-      include.entities = { max_tokens: 500 };
-    }
-    if (includeChunks) {
-      include.chunks = { max_tokens: 8192 };
-    }
     const body: Record<string, unknown> = {
       query: input.query,
       budget: input.budget ?? "mid",
-      max_tokens: input.maxTokens ?? 4096,
-      include,
+      include:
+        input.includeToolCalls === false
+          ? { facts: {} }
+          : {
+              facts: {},
+              tool_calls: {},
+            },
     };
-    if (input.types && input.types.length > 0) {
-      body.types = [...input.types];
+    if (input.factTypes && input.factTypes.length > 0) {
+      body.fact_types = [...input.factTypes];
     }
-    if (typeof input.preferObservations === "boolean") {
-      body.prefer_observations = input.preferObservations;
-    }
-    if (input.queryTimestamp) {
-      body.query_timestamp = input.queryTimestamp;
-    }
-    if (input.temporalWindow) {
-      body.temporal_window = {
-        start: input.temporalWindow.start,
-        end: input.temporalWindow.end,
-      };
+    if (typeof input.maxTokens === "number" && Number.isInteger(input.maxTokens)) {
+      body.max_tokens = input.maxTokens;
     }
     if (input.tags && input.tags.length > 0) {
       body.tags = [...input.tags];
-      body.tags_match = input.tagsMatch ?? "any";
+      body.tags_match = input.tagsMatch ?? "all";
     }
-    if (input.minScores) {
-      const minScores: Record<string, number> = {};
-      if (
-        typeof input.minScores.semantic === "number" &&
-        Number.isFinite(input.minScores.semantic)
-      ) {
-        minScores.semantic = input.minScores.semantic;
-      }
-      if (typeof input.minScores.keyword === "number" && Number.isFinite(input.minScores.keyword)) {
-        minScores.keyword = input.minScores.keyword;
-      }
-      if (
-        typeof input.minScores.reranker === "number" &&
-        Number.isFinite(input.minScores.reranker)
-      ) {
-        minScores.reranker = input.minScores.reranker;
-      }
-      if (typeof input.minScores.final === "number" && Number.isFinite(input.minScores.final)) {
-        minScores.final = input.minScores.final;
-      }
-      if (Object.keys(minScores).length > 0) {
-        body.min_scores = minScores;
-      }
+    if (input.excludeMentalModels === true) {
+      body.exclude_mental_models = true;
     }
 
     const raw = await this.#requestJson<unknown>(
       "POST",
-      `/v1/default/banks/${encodeURIComponent(input.bankId)}/memories/recall`,
+      `/v1/default/banks/${encodeURIComponent(input.bankId)}/reflect`,
       {
         body,
-        timeoutMs: this.#recallTimeoutMs,
+        timeoutMs: this.#reflectTimeoutMs,
         signal,
       },
     );
+    if (!isRecord(raw) || typeof raw.text !== "string") {
+      throw new SidecarError("hindsight_bad_response", "Hindsight 反思返回格式无效。", 502);
+    }
 
-    const chunksMap = new Map<string, string>();
-    if (isRecord(raw) && isRecord(raw.chunks)) {
-      for (const [chunkKey, chunkVal] of Object.entries(raw.chunks)) {
-        if (isRecord(chunkVal) && typeof chunkVal.text === "string") {
-          chunksMap.set(chunkKey, chunkVal.text);
+    const memories: HindsightReflectMemoryItem[] = [];
+    const mentalModels: HindsightReflectMentalModelItem[] = [];
+    const directives: HindsightReflectDirectiveItem[] = [];
+
+    if (isRecord(raw.based_on)) {
+      if (Array.isArray(raw.based_on.memories)) {
+        raw.based_on.memories.forEach((entry, index) => {
+          if (!isRecord(entry) || typeof entry.text !== "string") return;
+          const id = readOptionalString(entry.id) ?? `fact-${String(index + 1)}`;
+          memories.push({
+            id,
+            bankId: input.bankId,
+            type: readOptionalString(entry.type) ?? "world",
+            text: entry.text,
+            context: readOptionalString(entry.context),
+            tags: readStringArray(entry.tags),
+            occurredStart: readOptionalString(entry.occurred_start),
+            occurredEnd: readOptionalString(entry.occurred_end),
+            mentionedAt: readOptionalString(entry.mentioned_at),
+            documentId: readOptionalString(entry.document_id),
+            chunkId: readOptionalString(entry.chunk_id),
+          });
+        });
+      }
+
+      const rawModels = Array.isArray(raw.based_on.mental_models)
+        ? raw.based_on.mental_models
+        : Array.isArray(raw.based_on["mental-models"])
+          ? raw.based_on["mental-models"]
+          : [];
+      for (const entry of rawModels) {
+        if (!isRecord(entry)) continue;
+        const id = readOptionalString(entry.id);
+        const text =
+          typeof entry.text === "string"
+            ? entry.text
+            : typeof entry.content === "string"
+              ? entry.content
+              : "";
+        if (!id || !text.trim()) continue;
+        mentalModels.push({
+          id,
+          bankId: input.bankId,
+          name: inferMentalModelName(entry, id),
+          text,
+          context: readOptionalString(entry.context),
+        });
+      }
+
+      if (Array.isArray(raw.based_on.directives)) {
+        for (const entry of raw.based_on.directives) {
+          if (!isRecord(entry)) continue;
+          const id = readOptionalString(entry.id);
+          const name = readOptionalString(entry.name);
+          const content = typeof entry.content === "string" ? entry.content : "";
+          if (!id || !name) continue;
+          directives.push({ id, name, content });
         }
       }
     }
 
-    const entitiesCount =
-      isRecord(raw) && isRecord(raw.entities) ? Object.keys(raw.entities).length : 0;
+    let usage: HindsightTokenUsage | null = null;
+    if (isRecord(raw.usage)) {
+      const inputTokens = readNumber(raw.usage.input_tokens, 0);
+      const outputTokens = readNumber(raw.usage.output_tokens, 0);
+      const totalTokens = readNumber(raw.usage.total_tokens, inputTokens + outputTokens);
+      usage = {
+        inputTokens,
+        outputTokens,
+        totalTokens,
+        cachedTokens: readNumber(raw.usage.cached_tokens, 0),
+        thoughtsTokens: readNumber(raw.usage.thoughts_tokens, 0),
+      };
+    }
 
-    const results: HindsightRecallItem[] = [];
-    if (isRecord(raw) && Array.isArray(raw.results)) {
-      for (const item of raw.results) {
-        if (!isRecord(item) || typeof item.id !== "string" || typeof item.text !== "string") {
-          continue;
-        }
-        const chunkId = readOptionalString(item.chunk_id);
-        results.push({
-          id: item.id,
-          bankId: input.bankId,
-          type: readOptionalString(item.type) ?? "world",
-          text: item.text,
-          context: readOptionalString(item.context),
-          entities: readStringArray(item.entities),
-          tags: readStringArray(item.tags),
-          occurredStart: readOptionalString(item.occurred_start),
-          occurredEnd: readOptionalString(item.occurred_end),
-          mentionedAt: readOptionalString(item.mentioned_at),
-          documentId: readOptionalString(item.document_id),
-          chunkId,
-          chunkText: chunkId ? (chunksMap.get(chunkId) ?? null) : null,
-        });
+    let trace: HindsightReflectTraceSummary | null = null;
+    if (isRecord(raw.trace)) {
+      const toolCalls = Array.isArray(raw.trace.tool_calls) ? raw.trace.tool_calls : [];
+      const llmCalls = Array.isArray(raw.trace.llm_calls) ? raw.trace.llm_calls : [];
+      let toolCallsDurationMs = 0;
+      for (const call of toolCalls) {
+        if (isRecord(call)) toolCallsDurationMs += readNumber(call.duration_ms, 0);
       }
+      let llmCallsDurationMs = 0;
+      for (const call of llmCalls) {
+        if (isRecord(call)) llmCallsDurationMs += readNumber(call.duration_ms, 0);
+      }
+      trace = {
+        toolCallsCount: toolCalls.length,
+        toolCallsDurationMs,
+        llmCallsCount: llmCalls.length,
+        llmCallsDurationMs,
+      };
     }
 
     return {
-      results,
-      entitiesCount,
-      chunksCount: chunksMap.size,
+      text: raw.text,
+      basedOn: { memories, mentalModels, directives },
+      usage,
+      trace,
     };
   }
 
@@ -607,46 +726,282 @@ export class HindsightClient {
     };
   }
 
-  async listMentalModels(
-    bankId: string,
-    signal?: AbortSignal,
-  ): Promise<readonly HindsightMentalModelItem[]> {
-    const trimmedBankId = bankId.trim();
-    if (!trimmedBankId) return [];
+  async getPageTree(bankId: string, signal?: AbortSignal): Promise<readonly HindsightPageNode[]> {
     const raw = await this.#requestJson<unknown>(
       "GET",
-      `/v1/default/banks/${encodeURIComponent(trimmedBankId)}/mental-models?detail=content`,
-      { signal, allow404: true, timeoutMs: 8_000 },
+      `/v1/default/banks/${encodeURIComponent(bankId)}/pages/tree`,
+      { signal, allow404: true },
     );
-    if (raw === null) return [];
-    const entries = Array.isArray(raw)
-      ? raw
-      : isRecord(raw) && Array.isArray(raw.items)
-        ? raw.items
-        : isRecord(raw) && Array.isArray(raw.mental_models)
-          ? raw.mental_models
-          : [];
-    const items: HindsightMentalModelItem[] = [];
-    for (const entry of entries) {
+    if (!isRecord(raw) || !Array.isArray(raw.roots)) return [];
+    const nodes: HindsightPageNode[] = [];
+    for (const root of raw.roots) {
+      const parsed = parsePageNode(root);
+      if (parsed) nodes.push(parsed);
+    }
+    return nodes;
+  }
+
+  async getPage(
+    bankId: string,
+    pageId: string,
+    signal?: AbortSignal,
+  ): Promise<HindsightPageDetailRaw | null> {
+    const raw = await this.#requestJson<unknown>(
+      "GET",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/pages/${encodeURIComponent(pageId)}`,
+      { signal, allow404: true },
+    );
+    if (!isRecord(raw)) return null;
+    const id = readOptionalString(raw.id) ?? pageId;
+    const name = readOptionalString(raw.name);
+    if (!name) return null;
+    return {
+      id,
+      name,
+      type: readOptionalString(raw.type) ?? "page",
+      description: typeof raw.description === "string" ? raw.description : null,
+      tags: readStringArray(raw.tags),
+      timestamp: readOptionalString(raw.timestamp),
+      body: typeof raw.body === "string" ? raw.body : "",
+      markdown: typeof raw.markdown === "string" ? raw.markdown : "",
+    };
+  }
+
+  async getMentalModel(
+    bankId: string,
+    mentalModelId: string,
+    signal?: AbortSignal,
+  ): Promise<HindsightMentalModelDetail | null> {
+    const raw = await this.#requestJson<unknown>(
+      "GET",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/mental-models/${encodeURIComponent(mentalModelId)}`,
+      { signal, allow404: true },
+    );
+    if (!isRecord(raw)) return null;
+    const id = readOptionalString(raw.id) ?? mentalModelId;
+    const name = readOptionalString(raw.name) ?? id;
+    const reflectResponse = isRecord(raw.reflect_response) ? raw.reflect_response : null;
+    const documentTokens =
+      reflectResponse &&
+      typeof reflectResponse.document_tokens === "number" &&
+      Number.isFinite(reflectResponse.document_tokens) &&
+      reflectResponse.document_tokens >= 0
+        ? Math.round(reflectResponse.document_tokens)
+        : null;
+    const documentBudget =
+      reflectResponse &&
+      typeof reflectResponse.document_budget === "number" &&
+      Number.isFinite(reflectResponse.document_budget) &&
+      reflectResponse.document_budget > 0
+        ? Math.round(reflectResponse.document_budget)
+        : null;
+    const deltaOperationsSkippedCount =
+      reflectResponse && Array.isArray(reflectResponse.delta_operations_skipped)
+        ? reflectResponse.delta_operations_skipped.length
+        : 0;
+    return {
+      id,
+      bankId: readOptionalString(raw.bank_id) ?? bankId,
+      name,
+      sourceQuery: typeof raw.source_query === "string" ? raw.source_query : null,
+      content: typeof raw.content === "string" ? raw.content : "",
+      tags: readStringArray(raw.tags),
+      maxTokens:
+        typeof raw.max_tokens === "number" && Number.isInteger(raw.max_tokens)
+          ? raw.max_tokens
+          : null,
+      documentTokens,
+      documentBudget,
+      deltaOperationsSkippedCount,
+      trigger: parsePageTrigger(raw.trigger),
+      lastRefreshedAt: readOptionalString(raw.last_refreshed_at),
+      lastMemorySeenAt: readOptionalString(raw.last_memory_seen_at),
+      lastRefreshFailedAt: readOptionalString(raw.last_refresh_failed_at),
+      lastFullRefreshedAt: readOptionalString(raw.last_full_refreshed_at),
+      createdAt: readOptionalString(raw.created_at),
+      isStale: raw.is_stale === true,
+    };
+  }
+
+  async createFolder(
+    bankId: string,
+    payload: { readonly name: string; readonly parentId?: string | null },
+    signal?: AbortSignal,
+  ): Promise<HindsightPageNode> {
+    const body: HindsightCreateFolderPayload = {
+      name: payload.name,
+      ...(payload.parentId !== undefined ? { parent_id: payload.parentId } : {}),
+    };
+    const raw = await this.#requestJson<unknown>(
+      "POST",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/pages/folders`,
+      { body, signal },
+    );
+    const parsed = parsePageNode(raw);
+    if (!parsed) {
+      throw new SidecarError("hindsight_bad_response", "Hindsight 新建文件夹返回格式无效。", 502);
+    }
+    return parsed;
+  }
+
+  async createPage(
+    bankId: string,
+    payload: HindsightCreatePagePayload,
+    signal?: AbortSignal,
+  ): Promise<HindsightCreatePageResult> {
+    const raw = await this.#requestJson<unknown>(
+      "POST",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/pages`,
+      { body: payload, signal },
+    );
+    if (!isRecord(raw)) {
+      throw new SidecarError("hindsight_bad_response", "Hindsight 新建页面返回格式无效。", 502);
+    }
+    const pageId = readOptionalString(raw.page_id);
+    const mentalModelId = readOptionalString(raw.mental_model_id);
+    if (!pageId || !mentalModelId) {
+      throw new SidecarError("hindsight_bad_response", "Hindsight 新建页面缺少页面 ID。", 502);
+    }
+    return {
+      pageId,
+      mentalModelId,
+      operationId: readOptionalString(raw.operation_id),
+    };
+  }
+
+  async updatePageNode(
+    bankId: string,
+    nodeId: string,
+    payload: HindsightUpdatePageNodePayload,
+    signal?: AbortSignal,
+  ): Promise<HindsightPageNode> {
+    const raw = await this.#requestJson<unknown>(
+      "PATCH",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/pages/nodes/${encodeURIComponent(nodeId)}`,
+      { body: payload, signal },
+    );
+    const parsed = parsePageNode(raw);
+    if (!parsed) {
+      throw new SidecarError("hindsight_bad_response", "Hindsight 更新页面返回格式无效。", 502);
+    }
+    return parsed;
+  }
+
+  async deletePageNode(bankId: string, nodeId: string, signal?: AbortSignal): Promise<void> {
+    await this.#requestJson<unknown>(
+      "DELETE",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/pages/nodes/${encodeURIComponent(nodeId)}`,
+      { signal, allowEmpty: true },
+    );
+  }
+
+  async refreshMentalModel(
+    bankId: string,
+    mentalModelId: string,
+    mode?: "full" | null,
+    signal?: AbortSignal,
+  ): Promise<HindsightRefreshMentalModelResult> {
+    const raw = await this.#requestJson<unknown>(
+      "POST",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/mental-models/${encodeURIComponent(mentalModelId)}/refresh`,
+      {
+        body: mode ? { mode } : {},
+        signal,
+      },
+    );
+    if (!isRecord(raw)) {
+      throw new SidecarError("hindsight_bad_response", "Hindsight 刷新页面返回格式无效。", 502);
+    }
+    return {
+      operationId: readOptionalString(raw.operation_id) ?? "",
+      status: readOptionalString(raw.status) ?? "queued",
+    };
+  }
+
+  async searchPages(
+    bankId: string,
+    query: string,
+    limit = 10,
+    signal?: AbortSignal,
+  ): Promise<readonly HindsightPageSearchHit[]> {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    const safeLimit = Math.max(1, Math.min(50, Math.round(limit)));
+    const params = new URLSearchParams({
+      q: trimmed,
+      limit: String(safeLimit),
+    });
+    const raw = await this.#requestJson<unknown>(
+      "GET",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/pages/search?${params.toString()}`,
+      { signal, allow404: true },
+    );
+    if (!isRecord(raw) || !Array.isArray(raw.results)) return [];
+    const hits: HindsightPageSearchHit[] = [];
+    for (const entry of raw.results) {
       if (!isRecord(entry)) continue;
       const id = readOptionalString(entry.id);
-      const content =
-        typeof entry.content === "string"
-          ? entry.content.trim()
-          : typeof entry.text === "string"
-            ? entry.text.trim()
-            : "";
-      if (!id || content.length === 0) continue;
-      items.push({
+      const name = readOptionalString(entry.name);
+      if (!id || !name) continue;
+      hits.push({
         id,
-        name: readOptionalString(entry.name) ?? id,
-        content,
-        lastRefreshedAt:
-          readOptionalString(entry.last_refreshed_at) ??
-          readOptionalString(entry.lastRefreshedAt) ??
-          readOptionalString(entry.updated_at),
+        name,
+        snippet: typeof entry.snippet === "string" ? entry.snippet : "",
+        score: readNumber(entry.score, 0),
+        updatedAt: readOptionalString(entry.updated_at),
       });
     }
-    return items;
+    return hits;
+  }
+
+  async dryRunRefreshMentalModel(
+    bankId: string,
+    mentalModelId: string,
+    signal?: AbortSignal,
+  ): Promise<HindsightDryRunRefreshResult> {
+    const raw = await this.#requestJson<unknown>(
+      "POST",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/mental-models/${encodeURIComponent(mentalModelId)}/dry-run-refresh`,
+      {
+        timeoutMs: this.#reflectTimeoutMs,
+        signal,
+      },
+    );
+    if (!isRecord(raw)) {
+      throw new SidecarError("hindsight_bad_response", "Hindsight 预演刷新返回格式无效。", 502);
+    }
+    let basedOnCount: number | null = null;
+    if (isRecord(raw.based_on)) {
+      let sum = 0;
+      for (const value of Object.values(raw.based_on)) {
+        if (Array.isArray(value)) sum += value.length;
+      }
+      basedOnCount = sum;
+    } else if (isRecord(raw.facts) && isRecord(raw.facts.used)) {
+      let sum = 0;
+      for (const value of Object.values(raw.facts.used)) {
+        sum += readNumber(value, 0);
+      }
+      basedOnCount = sum;
+    }
+    const documentTokens =
+      typeof raw.document_tokens === "number" &&
+      Number.isFinite(raw.document_tokens) &&
+      raw.document_tokens >= 0
+        ? Math.round(raw.document_tokens)
+        : null;
+    return {
+      mentalModelId: readOptionalString(raw.mental_model_id) ?? mentalModelId,
+      name: readOptionalString(raw.name) ?? mentalModelId,
+      outcome: readOptionalString(raw.outcome) ?? "content_written",
+      wouldPersist: raw.would_persist === true,
+      currentContent: typeof raw.current_content === "string" ? raw.current_content : "",
+      candidateContent: typeof raw.candidate_content === "string" ? raw.candidate_content : "",
+      previewContent: typeof raw.preview_content === "string" ? raw.preview_content : "",
+      diff: typeof raw.diff === "string" ? raw.diff : "",
+      basedOnCount,
+      documentTokens,
+      warnings: readStringArray(raw.warnings),
+    };
   }
 }

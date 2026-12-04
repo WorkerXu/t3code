@@ -23,8 +23,6 @@ import { handleMemoryRoute } from "./memory/routes.ts";
 import type { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { handleProjectMemoryRoute } from "./memory/projectMemoryRoutes.ts";
 import type { MemoryService } from "./memory/service.ts";
-import { handlePromptAutocompleteRoute } from "./prompt-autocomplete/routes.ts";
-import type { KnowledgeAutocompleteServiceLike } from "./prompt-autocomplete/types.ts";
 import type { PromptHistoryServiceLike } from "./prompt-history/types.ts";
 import { handleReposRoute } from "./repos/routes.ts";
 import type { RepositoryService } from "./repos/service.ts";
@@ -57,7 +55,6 @@ export interface ServerDependencies {
   readonly fsPicker?: FsPickerService;
   readonly hostDisk?: HostDiskServiceLike;
   readonly promptHistory?: PromptHistoryServiceLike;
-  readonly knowledgeAutocomplete?: KnowledgeAutocompleteServiceLike;
   /** Shared with the installer so both see the same live Magpie state. */
   readonly resolveTargets?: (
     environmentId: string,
@@ -72,7 +69,6 @@ const HEALTH_PATH = "/api/workbench/health";
 const HOST_DISK_PATH = "/api/workbench/host-disk";
 const THREAD_LAUNCHES_PATH = "/api/workbench/thread-launches";
 const PROMPT_HISTORY_INDEX_PATH = "/api/workbench/prompt-history/index";
-const PROMPT_AUTOCOMPLETE_PREFIX = "/api/workbench/prompt-autocomplete/";
 const SETTINGS_PATH = "/api/workbench/settings";
 const MODEL_SERVICE_PREFIX = "/api/workbench/model-service/";
 const JARVIS_PREFIX = "/api/workbench/jarvis/";
@@ -485,31 +481,6 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         ok: true,
         data: await dependencies.promptHistory.getIndex(),
       });
-      return;
-    }
-
-    if (pathname.startsWith(PROMPT_AUTOCOMPLETE_PREFIX)) {
-      if (!dependencies.knowledgeAutocomplete) {
-        throw new SidecarError(
-          "service_unavailable",
-          "Prompt autocomplete knowledge module is not configured.",
-          503,
-        );
-      }
-      await handlePromptAutocompleteRoute(
-        pathname.slice(PROMPT_AUTOCOMPLETE_PREFIX.length),
-        request,
-        response,
-        url,
-        dependencies.knowledgeAutocomplete,
-        {
-          requireSessionScope,
-          requireLocalEnv: async (environmentId) => {
-            requireLocalEnvironment(environmentId, await localEnvironment.get());
-          },
-          requireJsonContentType,
-        },
-      );
       return;
     }
 
