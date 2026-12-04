@@ -141,10 +141,16 @@ export class DingTalkLiveStore {
       coverTimestamp(newestMessageAt),
     );
     const nextBase = entry.row.unreadCount;
-    if (targetViewedAt <= entry.viewedAt && entry.viewedUnreadBase === nextBase) return;
+    const clearAtMe = entry.row.atMe === true;
+    if (targetViewedAt <= entry.viewedAt && entry.viewedUnreadBase === nextBase && !clearAtMe) {
+      return;
+    }
     const before = this.#snapshot(entry);
     entry.viewedAt = targetViewedAt;
     entry.viewedUnreadBase = nextBase;
+    if (clearAtMe) {
+      this.#setRow(entry, { ...entry.row, atMe: false });
+    }
     entry.touchedAt = now;
     this.#commit(entry, before);
   }
@@ -228,7 +234,15 @@ export class DingTalkLiveStore {
     }
     for (const row of rows) {
       const entry = this.#ensure(row.conversationId);
+      const protectedByEvent =
+        options.eventsAfter !== undefined && entry.eventSeq > options.eventsAfter;
       const merged = mergeRow(entry.row, row);
+      if (protectedByEvent) {
+        if (entry.row.atMe === true) merged.atMe = true;
+        if (entry.row.unreadCount > merged.unreadCount) {
+          merged.unreadCount = entry.row.unreadCount;
+        }
+      }
       const nextBase = Math.min(entry.viewedUnreadBase, merged.unreadCount);
       if (
         JSON.stringify(merged) !== JSON.stringify(entry.row) ||
@@ -387,7 +401,9 @@ export class DingTalkLiveStore {
   }): boolean {
     const { message } = input;
     const existing = this.#entries.get(message.conversationId);
-    if (!existing && !input.title.trim() && !input.singleChat) return false;
+    if (!existing && !input.title.trim() && !input.singleChat && !(input.atMe && !message.mine)) {
+      return false;
+    }
     const entry = this.#ensure(message.conversationId);
     entry.eventSeq = ++this.#eventSeq;
     const before = this.#snapshot(entry);

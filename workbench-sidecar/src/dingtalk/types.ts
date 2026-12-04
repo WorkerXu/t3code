@@ -19,6 +19,19 @@ export interface DingTalkConversation {
   atMe?: boolean;
 }
 
+export interface DingTalkAtMeConversationHint {
+  readonly conversationId: string;
+  readonly title: string;
+  readonly unreadCount: number;
+  readonly lastMessageAt: number | null;
+}
+
+export interface DingTalkAtMeSummary {
+  readonly authenticated: boolean;
+  readonly count: number;
+  readonly conversations: readonly DingTalkAtMeConversationHint[];
+}
+
 export interface DingTalkQuotedMessage {
   senderName: string;
   text: string;

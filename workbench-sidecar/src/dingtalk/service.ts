@@ -5,6 +5,7 @@ import type { DingTalkDwsInstaller } from "./dws/install.ts";
 import { DingTalkLiveStore } from "./liveStore.ts";
 import { parseMessageBody, previewOfMessage } from "./parse.ts";
 import type {
+  DingTalkAtMeSummary,
   DingTalkAuthStatus,
   DingTalkConversation,
   DingTalkDispatchMark,
@@ -16,6 +17,9 @@ import { DINGTALK_LIVE_MAX_BYTES } from "./types.ts";
 
 const UNREAD_LIMIT = 50;
 const UNREAD_WINDOW_MS = 48 * 60 * 60_000;
+const AT_ME_WINDOW_DAYS = 2;
+const AT_ME_SUMMARY_LIMIT = 10;
+const AT_ME_RECONCILE_COOLDOWN_MS = 120_000;
 const SEARCH_WINDOW_DAYS = 30;
 const SEARCH_CACHE_MS = 60_000;
 const SEARCH_CACHE_BYTES = 512 * 1024;
@@ -112,9 +116,18 @@ async function mapLimit<T, R>(
   return results;
 }
 
+function atMeSummarySignature(summary: DingTalkAtMeSummary): string {
+  return JSON.stringify([
+    summary.authenticated,
+    summary.count,
+    summary.conversations.map((item) => [item.conversationId, item.title, item.unreadCount]),
+  ]);
+}
+
 export type DingTalkStreamEvent =
   | { readonly type: "message"; readonly conversationId: string; readonly at: number }
-  | { readonly type: "conversations"; readonly at: number };
+  | { readonly type: "conversations"; readonly at: number }
+  | { readonly type: "at-me"; readonly at: number; readonly summary: DingTalkAtMeSummary };
 
 export class DingTalkService {
   readonly #logger: Logger;
@@ -139,6 +152,12 @@ export class DingTalkService {
   #prefetchActive = 0;
   #listState: MessageState = { loading: false, error: null };
   #lastAuth: DingTalkAuthStatus | null = null;
+  #lastReconcileAttemptAt: number | null = null;
+  #lastAtMeSignature: string = atMeSummarySignature({
+    authenticated: false,
+    count: 0,
+    conversations: [],
+  });
   #eventsStarted = false;
   #disposed = false;
 
@@ -170,6 +189,74 @@ export class DingTalkService {
         // Ignore broken listener.
       }
     }
+  }
+
+  atMeSummary(): DingTalkAtMeSummary {
+    const authenticated =
+      this.#lastAuth !== null
+        ? this.#lastAuth.authenticated
+        : this.#live.hasList() || this.#eventsStarted;
+    if (!authenticated) {
+      return { authenticated: false, count: 0, conversations: [] };
+    }
+    const matches = this.#cachedConversations()
+      .filter((row) => row.atMe === true && row.unreadCount > 0)
+      .sort((left, right) => (right.lastMessageAt ?? 0) - (left.lastMessageAt ?? 0));
+    return {
+      authenticated: true,
+      count: matches.length,
+      conversations: matches.slice(0, AT_ME_SUMMARY_LIMIT).map((row) => ({
+        conversationId: row.conversationId,
+        title: row.title.trim() || "钉钉会话",
+        unreadCount: row.unreadCount,
+        lastMessageAt: row.lastMessageAt,
+      })),
+    };
+  }
+
+  async refreshAtMeSummary(options?: { readonly force?: boolean }): Promise<DingTalkAtMeSummary> {
+    if (this.#disposed) {
+      return { authenticated: false, count: 0, conversations: [] };
+    }
+    let auth = this.#lastAuth;
+    if (auth === null) {
+      auth = await this.#client.authStatus(false).catch(() => ({
+        installed: false,
+        authenticated: false,
+        userId: null,
+        userName: null,
+        corpName: null,
+        errorCode: "auth_failed",
+      }));
+      this.#lastAuth = auth;
+      this.#emitAtMeIfChanged();
+    }
+    if (!auth.authenticated) {
+      return { authenticated: false, count: 0, conversations: [] };
+    }
+    void this.#startEventsQuietly();
+    const now = this.#now();
+    const lastReconcileAt = Math.max(
+      this.#live.listAt() ?? -Infinity,
+      this.#lastReconcileAttemptAt ?? -Infinity,
+    );
+    const cooldownElapsed =
+      !Number.isFinite(lastReconcileAt) || now - lastReconcileAt >= AT_ME_RECONCILE_COOLDOWN_MS;
+    const hasUnread = this.#cachedConversations().some((row) => row.unreadCount > 0);
+    const shouldReconcile =
+      options?.force === true || (cooldownElapsed && (hasUnread || !this.#live.hasList()));
+    if (shouldReconcile) {
+      await this.#reconcileConversations();
+    }
+    return this.atMeSummary();
+  }
+
+  #emitAtMeIfChanged(at = this.#now()): void {
+    const summary = this.atMeSummary();
+    const signature = atMeSummarySignature(summary);
+    if (signature === this.#lastAtMeSignature) return;
+    this.#lastAtMeSignature = signature;
+    this.#emit({ type: "at-me", at, summary });
   }
 
   #isMineMessage(message: DingTalkMessage): boolean {
@@ -209,8 +296,10 @@ export class DingTalkService {
     if (auth.installed && !auth.authenticated) {
       this.#live.clear();
       this.#syncedReads.clear();
+      this.#lastReconcileAttemptAt = null;
     }
     if (auth.authenticated) void this.#startEventsQuietly();
+    this.#emitAtMeIfChanged();
     return {
       dws,
       auth,
@@ -240,6 +329,8 @@ export class DingTalkService {
   async startEvents(): Promise<void> {
     if (this.#disposed || this.#eventsStarted) return;
     const auth = await this.#client.authStatus();
+    this.#lastAuth = auth;
+    this.#emitAtMeIfChanged();
     if (this.#disposed || this.#eventsStarted || !auth.authenticated) return;
     this.#eventsStarted = true;
     const started = await this.#client.startEvents((event) => this.#onEvent(event));
@@ -266,6 +357,7 @@ export class DingTalkService {
       if (options.activeConversationId) {
         this.#active.add(options.activeConversationId);
       }
+      this.#emitAtMeIfChanged();
     }
     if (this.#live.hasList()) {
       void this.#reconcileConversations();
@@ -426,7 +518,8 @@ export class DingTalkService {
     lastMessageAt: number,
     active: boolean,
   ): Promise<Record<string, never>> {
-    this.#live.markViewed(conversationId, lastMessageAt, this.#now());
+    const now = this.#now();
+    this.#live.markViewed(conversationId, lastMessageAt, now);
     if (active) {
       this.#active.add(conversationId);
       if (this.#active.size > UNREAD_LIMIT) {
@@ -436,6 +529,7 @@ export class DingTalkService {
     } else {
       this.#active.delete(conversationId);
     }
+    this.#emitAtMeIfChanged(now);
     return {};
   }
 
@@ -474,6 +568,7 @@ export class DingTalkService {
         this.#live.effectiveUnreadCount(conversationId) === 0;
       if (isSameMessageSynced || isRecentClearRedPoint) {
         this.#live.markViewed(conversationId, effectiveLastMessageAt, now);
+        this.#emitAtMeIfChanged(now);
         return {
           ok: true,
           conversationId,
@@ -522,6 +617,7 @@ export class DingTalkService {
       if (changed) {
         this.#emit({ type: "conversations", at: doneAt });
       }
+      this.#emitAtMeIfChanged(doneAt);
       return {
         ok: true,
         conversationId,
@@ -549,6 +645,7 @@ export class DingTalkService {
       const clearedCount = this.#live.markAllViewed(now);
       this.#syncedReads.clear();
       this.#emit({ type: "conversations", at: now });
+      this.#emitAtMeIfChanged(now);
       return {
         ok: true,
         clearedCount,
@@ -819,6 +916,7 @@ export class DingTalkService {
     });
     this.#live.markViewed(input.conversationId, now, now);
     this.#emit({ type: "message", conversationId: input.conversationId, at: now });
+    this.#emitAtMeIfChanged(now);
     void this.#reconcileMessages(input.conversationId, 50);
     return sent;
   }
@@ -876,6 +974,7 @@ export class DingTalkService {
     this.#live.clear();
     this.#searches.clear();
     this.#syncedReads.clear();
+    this.#lastReconcileAttemptAt = null;
     await this.#client.stopEvents();
   }
 
@@ -911,25 +1010,59 @@ export class DingTalkService {
 
   #reconcileConversations(): Promise<void> {
     return this.#dedupe("live:unread", async () => {
+      this.#lastReconcileAttemptAt = this.#now();
       this.#listState = { loading: true, error: null };
       const eventMark = this.#live.eventMark();
-      const unread = await this.#client
-        .unreadConversations(UNREAD_LIMIT)
-        .catch(() => ({ conversations: [], errorCode: "dws_failed" }));
+      const [unread, atMeResult] = await Promise.all([
+        this.#client
+          .unreadConversations(UNREAD_LIMIT)
+          .catch(() => ({ conversations: [], errorCode: "dws_failed" })),
+        this.#client
+          .atMeHits(AT_ME_WINDOW_DAYS, UNREAD_LIMIT)
+          .catch(() => ({ hits: [], errorCode: "dws_failed" })),
+      ]);
       if (unread.errorCode !== null) {
         this.#noteLiveError(unread.errorCode);
         this.#listState = { loading: false, error: unread.errorCode };
         return;
       }
-      const changed = this.#live.applyConversations(unread.conversations, {
-        now: this.#now(),
+      const atMeAvailable = atMeResult.errorCode === null;
+      const atMeHitsByConversation = new Map<string, (number | null)[]>();
+      if (atMeAvailable) {
+        for (const hit of atMeResult.hits) {
+          const list = atMeHitsByConversation.get(hit.conversationId);
+          if (list) list.push(hit.createdAt);
+          else atMeHitsByConversation.set(hit.conversationId, [hit.createdAt]);
+        }
+      }
+      const enriched = unread.conversations.map((row): DingTalkConversation => {
+        if (row.unreadCount <= 0) {
+          return { ...row, atMe: false };
+        }
+        if (!atMeAvailable) {
+          return row;
+        }
+        const viewedAt = this.#live.viewedAt(row.conversationId);
+        const hits = atMeHitsByConversation.get(row.conversationId);
+        const hasAtMeHit =
+          hits?.some((createdAt) =>
+            createdAt === null
+              ? viewedAt === 0 || (row.lastMessageAt ?? 0) > viewedAt
+              : createdAt > viewedAt,
+          ) ?? false;
+        return hasAtMeHit ? { ...row, atMe: true } : row;
+      });
+      const now = this.#now();
+      const changed = this.#live.applyConversations(enriched, {
+        now,
         keep: [...this.#active],
         eventsAfter: eventMark,
       });
       this.#listState = { loading: false, error: null };
       if (changed) {
-        this.#emit({ type: "conversations", at: this.#now() });
+        this.#emit({ type: "conversations", at: now });
       }
+      this.#emitAtMeIfChanged(now);
     }).catch(() => {
       this.#listState = { loading: false, error: "dws_failed" };
     });
@@ -984,6 +1117,11 @@ export class DingTalkService {
     if (/not[_ -]?logged|unauthenticated|unauthorized|login[_ -]?required|auth/iu.test(errorCode)) {
       this.#live.clear();
       this.#syncedReads.clear();
+      this.#lastReconcileAttemptAt = null;
+      if (this.#lastAuth?.authenticated) {
+        this.#lastAuth = { ...this.#lastAuth, authenticated: false, errorCode };
+      }
+      this.#emitAtMeIfChanged();
     }
   }
 
@@ -1036,6 +1174,7 @@ export class DingTalkService {
       now,
     });
     this.#emit({ type: "message", conversationId: record.conversationId, at: now });
+    this.#emitAtMeIfChanged(now);
   }
 
   #dedupe<T>(key: string, run: () => Promise<T>): Promise<T> {

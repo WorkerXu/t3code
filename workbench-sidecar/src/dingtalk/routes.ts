@@ -132,9 +132,15 @@ export async function handleDingTalkRoute(
         connection: "keep-alive",
         "x-accel-buffering": "no",
       });
-      response.write("event: ready\ndata: {}\n\n");
+      response.write(
+        `event: ready\ndata: ${JSON.stringify({ atMe: deps.service.atMeSummary() })}\n\n`,
+      );
       const unsubscribe = deps.service.subscribe((event) => {
         if (response.writableEnded) return;
+        if (event.type === "at-me") {
+          response.write(`event: at-me\ndata: ${JSON.stringify(event.summary)}\n\n`);
+          return;
+        }
         response.write(`event: update\ndata: ${JSON.stringify(event)}\n\n`);
       });
       const heartbeat = setInterval(() => {
@@ -148,6 +154,19 @@ export async function handleDingTalkRoute(
       };
       request.on("close", cleanup);
       response.on("close", cleanup);
+      return;
+    }
+    case "at-me-summary": {
+      if (request.method !== "GET") {
+        throw new SidecarError("method_not_allowed", "Use GET for dingtalk at-me-summary.", 405);
+      }
+      await helpers.requireSessionScope("orchestration:read");
+      await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+      const reconcile = url.searchParams.get("reconcile") === "1";
+      const summary = reconcile
+        ? await deps.service.refreshAtMeSummary()
+        : deps.service.atMeSummary();
+      sendJson(response, 200, summary);
       return;
     }
     case "status": {
