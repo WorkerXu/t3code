@@ -10,7 +10,11 @@ import {
   type PromptHistoryEntryData,
   type PromptHistoryEntryKind,
 } from "../workbench/api";
-import { cleanClientPromptText, extractClientPromptEntries } from "./cleaner";
+import {
+  cleanClientPromptText,
+  extractClientPromptEntries,
+  normalizePromptHistoryKey,
+} from "./cleaner";
 
 export const PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY =
   "t3code:workbench:prompt-autocomplete-enabled-v1";
@@ -21,7 +25,9 @@ const STALE_AFTER_MS = 60_000;
 const PAGES_STALE_AFTER_MS = 60_000;
 const MAX_PAGE_SCOPES = 16;
 const MAX_FULL_ENTRIES = 2_000;
+const MAX_SUFFIX_ENTRIES = 1_500;
 const MAX_CLAUSE_ENTRIES = 3_000;
+const MIN_SUFFIX_COUNT = 2;
 const MAX_PROJECT_IDS = 10;
 
 export interface ProjectPagesAutocompleteBucket {
@@ -67,38 +73,51 @@ function mergeProjectIds(
   return next;
 }
 
+function mergeEntryKind(
+  existing: PromptHistoryEntryKind,
+  incoming: PromptHistoryEntryKind,
+): PromptHistoryEntryKind {
+  if (existing === "full" || incoming === "full") return "full";
+  if (existing === "suffix" || incoming === "suffix") return "suffix";
+  return "clause";
+}
+
 function upsertEntryInMap(
   map: Map<string, PromptHistoryEntryData>,
   text: string,
   kind: PromptHistoryEntryKind,
   timestampIso: string,
   projectId: string | null,
-): void {
-  const key = text.toLowerCase();
+): PromptHistoryEntryData | null {
+  const key = normalizePromptHistoryKey(text);
+  if (key.length === 0) return null;
   const existing = map.get(key);
   if (existing) {
     const existingMs = Date.parse(existing.lastUsedAt);
     const nextMs = Date.parse(timestampIso);
     const useIncoming = !Number.isFinite(existingMs) || nextMs >= existingMs;
-    map.set(key, {
+    const nextEntry: PromptHistoryEntryData = {
       text: useIncoming ? text : existing.text,
-      kind: existing.kind === "full" || kind === "full" ? "full" : "clause",
+      kind: mergeEntryKind(existing.kind, kind),
       count: existing.count + 1,
       lastUsedAt: useIncoming ? timestampIso : existing.lastUsedAt,
       projectIds:
         projectId && projectId.length > 0
           ? mergeProjectIds(existing.projectIds, [projectId])
           : existing.projectIds,
-    });
-    return;
+    };
+    map.set(key, nextEntry);
+    return nextEntry;
   }
-  map.set(key, {
+  const created: PromptHistoryEntryData = {
     text,
     kind,
     count: 1,
     lastUsedAt: timestampIso,
     projectIds: projectId && projectId.length > 0 ? [projectId] : [],
-  });
+  };
+  map.set(key, created);
+  return created;
 }
 
 function mergeServerAndLocalEntries(
@@ -107,10 +126,14 @@ function mergeServerAndLocalEntries(
 ): readonly PromptHistoryEntryData[] {
   const byKey = new Map<string, PromptHistoryEntryData>();
   for (const entry of serverEntries) {
-    byKey.set(entry.text.toLowerCase(), entry);
+    const key = normalizePromptHistoryKey(entry.text);
+    if (key.length > 0) {
+      byKey.set(key, entry);
+    }
   }
   for (const local of localEntries) {
-    const key = local.text.toLowerCase();
+    const key = normalizePromptHistoryKey(local.text);
+    if (key.length === 0) continue;
     const server = byKey.get(key);
     if (!server) {
       byKey.set(key, local);
@@ -121,7 +144,7 @@ function mergeServerAndLocalEntries(
     if (Number.isFinite(localMs) && (!Number.isFinite(serverMs) || localMs > serverMs)) {
       byKey.set(key, {
         text: local.text,
-        kind: server.kind === "full" || local.kind === "full" ? "full" : "clause",
+        kind: mergeEntryKind(server.kind, local.kind),
         count: Math.max(server.count, local.count),
         lastUsedAt: local.lastUsedAt,
         projectIds: mergeProjectIds(server.projectIds, local.projectIds),
@@ -135,19 +158,36 @@ function boundEntries(
   entries: readonly PromptHistoryEntryData[],
 ): readonly PromptHistoryEntryData[] {
   const full: PromptHistoryEntryData[] = [];
+  const suffix: PromptHistoryEntryData[] = [];
   const clause: PromptHistoryEntryData[] = [];
   for (const entry of entries) {
-    if (entry.kind === "full") full.push(entry);
-    else clause.push(entry);
+    if (entry.kind === "full") {
+      full.push(entry);
+    } else if (entry.kind === "suffix") {
+      if (entry.count >= MIN_SUFFIX_COUNT) {
+        suffix.push(entry);
+      }
+    } else {
+      clause.push(entry);
+    }
   }
-  if (full.length <= MAX_FULL_ENTRIES && clause.length <= MAX_CLAUSE_ENTRIES) {
-    return [...full, ...clause];
+  if (
+    full.length <= MAX_FULL_ENTRIES &&
+    suffix.length <= MAX_SUFFIX_ENTRIES &&
+    clause.length <= MAX_CLAUSE_ENTRIES
+  ) {
+    return [...full, ...suffix, ...clause];
   }
   const byRecencyAndCount = (a: PromptHistoryEntryData, b: PromptHistoryEntryData) =>
     Date.parse(b.lastUsedAt) - Date.parse(a.lastUsedAt) || b.count - a.count;
   full.sort(byRecencyAndCount);
+  suffix.sort(byRecencyAndCount);
   clause.sort(byRecencyAndCount);
-  return [...full.slice(0, MAX_FULL_ENTRIES), ...clause.slice(0, MAX_CLAUSE_ENTRIES)];
+  return [
+    ...full.slice(0, MAX_FULL_ENTRIES),
+    ...suffix.slice(0, MAX_SUFFIX_ENTRIES),
+    ...clause.slice(0, MAX_CLAUSE_ENTRIES),
+  ];
 }
 
 const inflightByEnv = new Map<string, Promise<void>>();
@@ -342,17 +382,29 @@ export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, 
     const cleaned = cleanClientPromptText(text);
     if (cleaned.length === 0) return;
     const extracted = extractClientPromptEntries(cleaned);
-    if (extracted.full === null && extracted.clauses.length === 0) return;
+    if (
+      extracted.full === null &&
+      extracted.clauses.length === 0 &&
+      extracted.suffixes.length === 0
+    ) {
+      return;
+    }
 
     const timestampIso = nowIso ?? new Date().toISOString();
     set((state) => {
       const entriesMap = new Map<string, PromptHistoryEntryData>();
       for (const entry of state.entries) {
-        entriesMap.set(entry.text.toLowerCase(), entry);
+        const key = normalizePromptHistoryKey(entry.text);
+        if (key.length > 0) {
+          entriesMap.set(key, entry);
+        }
       }
       const localMap = new Map<string, PromptHistoryEntryData>();
       for (const entry of state.localRecorded) {
-        localMap.set(entry.text.toLowerCase(), entry);
+        const key = normalizePromptHistoryKey(entry.text);
+        if (key.length > 0) {
+          localMap.set(key, entry);
+        }
       }
 
       if (extracted.full !== null) {
@@ -362,6 +414,16 @@ export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, 
       for (const clause of extracted.clauses) {
         upsertEntryInMap(entriesMap, clause, "clause", timestampIso, projectId);
         upsertEntryInMap(localMap, clause, "clause", timestampIso, projectId);
+      }
+      for (const suffix of extracted.suffixes) {
+        const updatedLocal = upsertEntryInMap(localMap, suffix, "suffix", timestampIso, projectId);
+        const suffixKey = normalizePromptHistoryKey(suffix);
+        if (suffixKey.length === 0) continue;
+        if (entriesMap.has(suffixKey)) {
+          upsertEntryInMap(entriesMap, suffix, "suffix", timestampIso, projectId);
+        } else if (updatedLocal && updatedLocal.count >= MIN_SUFFIX_COUNT) {
+          entriesMap.set(suffixKey, updatedLocal);
+        }
       }
 
       return {

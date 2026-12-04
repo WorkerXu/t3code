@@ -332,6 +332,9 @@ export function composerCommandKeyHandler(input: {
         }
         return true;
       }
+      if (key === "Enter" && promptAutocomplete.candidateCount() > 0) {
+        return promptAutocomplete.acceptActive();
+      }
       if (key === "ArrowLeft") {
         promptAutocomplete.switchTab("prev");
         return true;

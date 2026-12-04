@@ -138,6 +138,7 @@ describe("historical prompt autocomplete key priority", () => {
     inCodeBlock?: boolean;
     candidateCount?: number;
     autocompleteActive?: boolean;
+    sendShortcut?: Parameters<typeof composerCommandKeyHandler>[0]["sendShortcut"];
   }) {
     const applyPromptReplacement = vi.fn(() => true);
     const submitComposer = vi.fn();
@@ -164,7 +165,7 @@ describe("historical prompt autocomplete key priority", () => {
         isWeb: true,
         isDesktop: false,
       }),
-      sendShortcut: "enter",
+      sendShortcut: options.sendShortcut ?? "enter",
       composerRichTextEnabled: true,
       routeKind: "draft",
       phase: "ready",
@@ -261,15 +262,20 @@ describe("historical prompt autocomplete key priority", () => {
     };
   }
 
-  it("handles Tab, ArrowLeft/ArrowRight tab switching, ArrowDown/Up, Escape, Ctrl+Space, and never hijacks Enter", () => {
+  it("handles Tab, Enter (accepting active candidate without submitting), ArrowLeft/ArrowRight tab switching, ArrowDown/Up, Escape, and Ctrl+Space", () => {
     const ctx = setupWithAutocomplete({ prompt: "实现时", candidateCount: 3 });
 
     expect(ctx.onKey("Tab", keyEvent("Tab", false))).toBe(true);
     expect(ctx.acceptActive).toHaveBeenCalledTimes(1);
 
+    // Enter with active candidates accepts active candidate and does not submit
+    expect(ctx.onKey("Enter", keyEvent("Enter", false))).toBe(true);
+    expect(ctx.acceptActive).toHaveBeenCalledTimes(2);
+    expect(ctx.submitComposer).not.toHaveBeenCalled();
+
     expect(ctx.onKey("ArrowRight", keyEvent("ArrowRight", false))).toBe(true);
     expect(ctx.switchTab).toHaveBeenLastCalledWith("next");
-    expect(ctx.acceptActive).toHaveBeenCalledTimes(1);
+    expect(ctx.acceptActive).toHaveBeenCalledTimes(2);
 
     expect(ctx.onKey("ArrowLeft", keyEvent("ArrowLeft", false))).toBe(true);
     expect(ctx.switchTab).toHaveBeenLastCalledWith("prev");
@@ -286,15 +292,9 @@ describe("historical prompt autocomplete key priority", () => {
     // Ctrl+Space opens autocomplete manually
     expect(ctx.onKey(" ", keyEvent(" ", false, { ctrlKey: true }))).toBe(true);
     expect(ctx.triggerManual).toHaveBeenCalledTimes(1);
-
-    // Enter must dismiss autocomplete and submit normally, never accept autocomplete
-    expect(ctx.onKey("Enter", keyEvent("Enter", false))).toBe(true);
-    expect(ctx.submitComposer).toHaveBeenCalledTimes(1);
-    expect(ctx.dismiss).toHaveBeenCalledTimes(2);
-    expect(ctx.acceptActive).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps ArrowLeft/Right, ArrowUp/Down, Tab, and Escape handled on an empty active tab without moving focus or history", () => {
+  it("submits normally on Enter when autocomplete is empty, dismissed, or submitted with modifier keys", () => {
     const emptyTab = setupWithAutocomplete({
       prompt: "部署",
       autocompleteActive: true,
@@ -309,8 +309,34 @@ describe("historical prompt autocomplete key priority", () => {
     expect(emptyTab.onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(true);
     expect(emptyTab.onKey("Tab", keyEvent("Tab", false))).toBe(true);
     expect(emptyTab.acceptActive).not.toHaveBeenCalled();
-    expect(emptyTab.onKey("Escape", keyEvent("Escape", false))).toBe(true);
+
+    // Empty popup state: Enter dismisses and submits normally
+    expect(emptyTab.onKey("Enter", keyEvent("Enter", false))).toBe(true);
+    expect(emptyTab.acceptActive).not.toHaveBeenCalled();
     expect(emptyTab.dismiss).toHaveBeenCalledTimes(1);
+    expect(emptyTab.submitComposer).toHaveBeenCalledTimes(1);
+
+    // After Escape closes popup (inactive): Enter submits normally
+    const afterEscape = setupWithAutocomplete({
+      prompt: "实现时",
+      autocompleteActive: false,
+      candidateCount: 3,
+    });
+    expect(afterEscape.onKey("Enter", keyEvent("Enter", false))).toBe(true);
+    expect(afterEscape.acceptActive).not.toHaveBeenCalled();
+    expect(afterEscape.submitComposer).toHaveBeenCalledTimes(1);
+
+    // Modifier-key send (e.g. Ctrl+Enter with mod-enter shortcut) still submits instead of accepting
+    const modifierSend = setupWithAutocomplete({
+      prompt: "实现时",
+      autocompleteActive: true,
+      candidateCount: 3,
+      sendShortcut: "mod-enter",
+    });
+    expect(modifierSend.onKey("Enter", keyEvent("Enter", false, { ctrlKey: true }))).toBe(true);
+    expect(modifierSend.acceptActive).not.toHaveBeenCalled();
+    expect(modifierSend.dismiss).toHaveBeenCalledTimes(1);
+    expect(modifierSend.submitComposer).toHaveBeenCalledTimes(1);
   });
 
   it("delegates Ctrl+Space on empty input to triggerManual and blocks when input starts with /, inside code block, composing, or menu is open", () => {

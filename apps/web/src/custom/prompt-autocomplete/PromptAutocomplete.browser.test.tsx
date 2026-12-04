@@ -472,7 +472,7 @@ describe("PromptAutocomplete 2-tab (历史 + 知识页) UI", () => {
     expect(document.querySelector('[data-prompt-autocomplete-attached="true"]')).toBeNull();
   });
 
-  it("submits cleanly on Enter and dismisses on Escape", async () => {
+  it("accepts active candidate on Enter without submitting, toggles page chip on Enter on 知识页 tab, and submits on Enter when empty or after Escape", async () => {
     using _stores = resetStores(SAMPLE_ENTRIES, { pages: SAMPLE_CUSTOM_PAGES });
     const submitted: string[] = [];
     await using _screen = await render(
@@ -487,20 +487,67 @@ describe("PromptAutocomplete 2-tab (历史 + 知识页) UI", () => {
       expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).not.toBeNull();
     });
 
-    await userEvent.keyboard("{Escape}");
+    // Enter with active history candidates accepts highlighted item instead of submitting
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
+      expect(editor.element().textContent).toBe("实现时注意说明书问题");
+    });
+    expect(submitted).toEqual([]);
+
+    // Reopen on empty history (no matches for current text) -> Enter submits normally
+    await userEvent.type(editor, "无匹配尾部");
+    await userEvent.keyboard("{Control>} {/Control}");
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-prompt-autocomplete-empty="true"]')).not.toBeNull();
+    });
+    await userEvent.keyboard("{Enter}");
+    expect(submitted).toEqual(["实现时注意说明书问题无匹配尾部"]);
     await vi.waitFor(() => {
       expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
     });
 
+    // Open popup with candidates, dismiss via Escape, then Enter submits normally
+    await userEvent.keyboard("{Control>}a{/Control}{Backspace}");
+    await userEvent.type(editor, "实现时");
     await userEvent.keyboard("{Control>} {/Control}");
     await vi.waitFor(() => {
       expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).not.toBeNull();
     });
-    await userEvent.keyboard("{Enter}");
-    expect(submitted).toEqual(["实现时"]);
+    await userEvent.keyboard("{Escape}");
     await vi.waitFor(() => {
       expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
     });
+    await userEvent.keyboard("{Enter}");
+    expect(submitted).toEqual(["实现时注意说明书问题无匹配尾部", "实现时"]);
+
+    // On 知识页 tab, Enter toggles the highlighted page chip without submitting or changing prompt text
+    await userEvent.keyboard("{Control>} {/Control}");
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).not.toBeNull();
+    });
+    await userEvent.keyboard("{ArrowRight}");
+    await vi.waitFor(() => {
+      const popup = document.querySelector('[data-prompt-autocomplete-popup="true"]');
+      expect(popup?.getAttribute("data-prompt-autocomplete-active-tab")).toBe("page");
+    });
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => {
+      expect(
+        useMemoryAssistStore.getState().getSelectedItems("draft-autocomplete-test"),
+      ).toHaveLength(1);
+    });
+    expect(submitted).toEqual(["实现时注意说明书问题无匹配尾部", "实现时"]);
+    expect(editor.element().textContent).toBe("实现时");
+
+    // Pressing Enter again detaches the chip without submitting
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => {
+      expect(
+        useMemoryAssistStore.getState().getSelectedItems("draft-autocomplete-test"),
+      ).toHaveLength(0);
+    });
+    expect(submitted).toEqual(["实现时注意说明书问题无匹配尾部", "实现时"]);
   });
 
   it("renders only main switch and 知识页 sub-switch in settings and tolerates legacy localStorage keys", async () => {

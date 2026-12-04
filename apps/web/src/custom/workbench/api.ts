@@ -1204,7 +1204,7 @@ export async function reflectHindsightMemories(
   });
 }
 
-export type PromptHistoryEntryKind = "full" | "clause";
+export type PromptHistoryEntryKind = "full" | "clause" | "suffix";
 
 export interface PromptHistoryEntryData {
   readonly text: string;

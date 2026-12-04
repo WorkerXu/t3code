@@ -1,5 +1,6 @@
 import type { ProjectCustomPageSummaryData } from "../hindsight-project/api";
 import type { PromptHistoryEntryData, PromptHistoryEntryKind } from "../workbench/api";
+import { normalizePromptHistoryKey } from "./cleaner";
 
 export type PromptAutocompleteMatchTier = "full-prefix" | "clause-prefix" | "substring" | "page";
 
@@ -39,10 +40,195 @@ const MAX_FULL_QUERY_CHARS = 180;
 const DEFAULT_MAX_RESULTS = 10;
 const FRECENCY_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 const PROJECT_MATCH_BOOST = 1.25;
+const ENTRY_KIND_MULTIPLIER: Readonly<Record<PromptHistoryEntryKind, number>> = {
+  suffix: 1.2,
+  full: 1.15,
+  clause: 1.0,
+};
 
 const HARD_CLAUSE_DELIMITERS = new Set(["\n", "，", "。", "；", "！", "？"]);
 const SOFT_ASCII_CLAUSE_DELIMITERS = new Set([",", ";", "!", "?"]);
 const ABBREVIATION_BEFORE_DOT = /(?:^|\s)(?:e\.g|i\.e|etc|vs|mr|mrs|dr)$/i;
+const CJK_CHAR_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const ASCII_ALNUM_PATTERN = /^[a-z0-9]$/;
+const NORMALIZED_CLAUSE_PUNCT = new Set([",", ".", ";", "!", "?"]);
+const PUNCTUATION_NORMALIZATION_MAP: Readonly<Record<string, string>> = {
+  "，": ",",
+  "。": ".",
+  "；": ";",
+  "！": "!",
+  "？": "?",
+};
+
+interface NormalizedCharSpan {
+  readonly origStart: number;
+  readonly origEnd: number;
+}
+
+interface NormalizedTextWithMap {
+  readonly normalized: string;
+  readonly spans: readonly NormalizedCharSpan[];
+}
+
+interface PrefixMatchResult {
+  readonly ghostSuffix: string | null;
+  readonly matchStart: number;
+  readonly matchLength: number;
+}
+
+interface PreparedEntry {
+  readonly entry: PromptHistoryEntryData;
+  readonly lower: string;
+  readonly map: NormalizedTextWithMap;
+}
+
+function normalizeWithSourceMap(text: string): NormalizedTextWithMap {
+  interface RawToken {
+    readonly value: string;
+    readonly isSpace: boolean;
+    readonly isCjk: boolean;
+    readonly isAsciiAlnum: boolean;
+    readonly isClausePunct: boolean;
+    readonly origStart: number;
+    readonly origEnd: number;
+  }
+
+  const rawTokens: RawToken[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const cp = text.codePointAt(i)!;
+    const charLen = cp > 0xffff ? 2 : 1;
+    const ch = text.slice(i, i + charLen);
+    if (/\s/.test(ch)) {
+      const spaceStart = i;
+      i += charLen;
+      while (i < text.length) {
+        const nextCp = text.codePointAt(i)!;
+        const nextLen = nextCp > 0xffff ? 2 : 1;
+        if (!/\s/.test(text.slice(i, i + nextLen))) break;
+        i += nextLen;
+      }
+      if (rawTokens.length > 0) {
+        rawTokens.push({
+          value: " ",
+          isSpace: true,
+          isCjk: false,
+          isAsciiAlnum: false,
+          isClausePunct: false,
+          origStart: spaceStart,
+          origEnd: i,
+        });
+      }
+      continue;
+    }
+
+    const mapped = PUNCTUATION_NORMALIZATION_MAP[ch] ?? ch.toLowerCase();
+    rawTokens.push({
+      value: mapped,
+      isSpace: false,
+      isCjk: CJK_CHAR_PATTERN.test(ch),
+      isAsciiAlnum: ASCII_ALNUM_PATTERN.test(mapped),
+      isClausePunct: NORMALIZED_CLAUSE_PUNCT.has(mapped),
+      origStart: i,
+      origEnd: i + charLen,
+    });
+    i += charLen;
+  }
+
+  while (rawTokens.length > 0 && rawTokens[rawTokens.length - 1]!.isSpace) {
+    rawTokens.pop();
+  }
+
+  const spans: NormalizedCharSpan[] = [];
+  const chars: string[] = [];
+
+  for (let idx = 0; idx < rawTokens.length; idx += 1) {
+    const token = rawTokens[idx]!;
+    if (token.isSpace) {
+      const prev = rawTokens[idx - 1];
+      const next = rawTokens[idx + 1];
+      if (!prev || !next) continue;
+      if (prev.isClausePunct || next.isClausePunct) {
+        continue;
+      }
+      if ((prev.isCjk && next.isAsciiAlnum) || (prev.isAsciiAlnum && next.isCjk)) {
+        continue;
+      }
+    }
+    for (let k = 0; k < token.value.length; k += 1) {
+      chars.push(token.value[k]!);
+      spans.push({ origStart: token.origStart, origEnd: token.origEnd });
+    }
+  }
+
+  return {
+    normalized: chars.join(""),
+    spans,
+  };
+}
+
+function matchPrefix(
+  text: string,
+  entryLower: string,
+  entryMap: NormalizedTextWithMap,
+  query: string,
+  queryLower: string,
+  queryNorm: string,
+): PrefixMatchResult | null {
+  if (text.length > query.length && entryLower.startsWith(queryLower)) {
+    return {
+      ghostSuffix: text.slice(query.length),
+      matchStart: 0,
+      matchLength: query.length,
+    };
+  }
+  if (
+    queryNorm.length > 0 &&
+    entryMap.normalized.length > queryNorm.length &&
+    entryMap.normalized.startsWith(queryNorm)
+  ) {
+    const firstSpan = entryMap.spans[0];
+    const lastSpan = entryMap.spans[queryNorm.length - 1];
+    if (firstSpan && lastSpan) {
+      return {
+        ghostSuffix: null,
+        matchStart: firstSpan.origStart,
+        matchLength: lastSpan.origEnd - firstSpan.origStart,
+      };
+    }
+  }
+  return null;
+}
+
+function matchSubstring(
+  text: string,
+  entryLower: string,
+  entryMap: NormalizedTextWithMap,
+  query: string,
+  queryLower: string,
+  queryNorm: string,
+): { readonly matchStart: number; readonly matchLength: number } | null {
+  if (text.length > query.length) {
+    const matchIndex = entryLower.indexOf(queryLower);
+    if (matchIndex > 0) {
+      return { matchStart: matchIndex, matchLength: query.length };
+    }
+  }
+  if (queryNorm.length > 0 && entryMap.normalized.length > queryNorm.length) {
+    const normIndex = entryMap.normalized.indexOf(queryNorm);
+    if (normIndex > 0) {
+      const firstSpan = entryMap.spans[normIndex];
+      const lastSpan = entryMap.spans[normIndex + queryNorm.length - 1];
+      if (firstSpan && lastSpan) {
+        return {
+          matchStart: firstSpan.origStart,
+          matchLength: lastSpan.origEnd - firstSpan.origStart,
+        };
+      }
+    }
+  }
+  return null;
+}
 
 function isInsideUrlToken(text: string, index: number): boolean {
   let start = index;
@@ -177,66 +363,92 @@ export function matchPromptAutocomplete(
   }
 
   const fullLower = fullQuery?.toLowerCase() ?? "";
+  const fullNorm = fullQuery !== null ? normalizePromptHistoryKey(fullQuery) : "";
   const clauseLower = clauseQuery.toLowerCase();
+  const clauseNorm = normalizePromptHistoryKey(clauseQuery);
   const beforeCaretLower = beforeCaret.toLowerCase();
-  const beforeClauseLower = clauseStart > 0 ? beforeCaret.slice(0, clauseStart).toLowerCase() : "";
+  const beforeCaretNorm = normalizePromptHistoryKey(beforeCaret);
+  const beforeClause = clauseStart > 0 ? beforeCaret.slice(0, clauseStart) : "";
+  const beforeClauseLower = beforeClause.toLowerCase();
+  const beforeClauseNorm = beforeClause.length > 0 ? normalizePromptHistoryKey(beforeClause) : "";
   const currentPromptLower = prompt.toLowerCase();
+  const currentPromptNorm = normalizePromptHistoryKey(prompt);
 
-  const fullPrefixMatches: RankedCandidate[] = [];
-  const clausePrefixMatches: RankedCandidate[] = [];
+  const prefixMatches: RankedCandidate[] = [];
   const substringMatches: RankedCandidate[] = [];
+  const preparedEntries: PreparedEntry[] = [];
 
   for (const entry of entries) {
     const text = entry.text;
     if (text.length === 0) continue;
     const entryLower = text.toLowerCase();
-    if (entryLower === beforeCaretLower || entryLower === currentPromptLower) continue;
-
+    const entryMap = normalizeWithSourceMap(text);
+    const entryNorm = entryMap.normalized;
     if (
-      hasFullQuery &&
-      fullQuery !== null &&
-      entry.kind === "full" &&
-      text.length > fullQuery.length &&
-      entryLower.startsWith(fullLower)
+      entryNorm.length === 0 ||
+      entryLower === beforeCaretLower ||
+      entryLower === currentPromptLower ||
+      entryNorm === beforeCaretNorm ||
+      entryNorm === currentPromptNorm
     ) {
-      const { score, lastUsedMs } = computeCandidateScore(entry, currentProjectId, nowMs);
-      fullPrefixMatches.push({
-        lastUsedMs,
-        candidate: {
-          id: `full-prefix:${entryLower}`,
-          text,
-          entryKind: entry.kind,
-          tier: "full-prefix",
-          replaceStart: 0,
-          replaceEnd: cursor,
-          ghostSuffix: text.slice(fullQuery.length),
-          matchStart: 0,
-          matchLength: fullQuery.length,
-          score,
-          count: entry.count,
-          lastUsedAt: entry.lastUsedAt,
-        },
-      });
       continue;
     }
 
-    if (hasClauseQuery) {
-      if (text.length > clauseQuery.length && entryLower.startsWith(clauseLower)) {
-        if (beforeClauseLower.length > 0 && entryLower.startsWith(beforeClauseLower)) continue;
+    preparedEntries.push({ entry, lower: entryLower, map: entryMap });
+
+    if (hasFullQuery && fullQuery !== null && entry.kind === "full") {
+      const fullMatched = matchPrefix(text, entryLower, entryMap, fullQuery, fullLower, fullNorm);
+      if (fullMatched) {
         const { score, lastUsedMs } = computeCandidateScore(entry, currentProjectId, nowMs);
-        clausePrefixMatches.push({
+        prefixMatches.push({
           lastUsedMs,
           candidate: {
-            id: `clause-prefix:${entryLower}`,
+            id: `full-prefix:${entryNorm}`,
+            text,
+            entryKind: entry.kind,
+            tier: "full-prefix",
+            replaceStart: 0,
+            replaceEnd: cursor,
+            ghostSuffix: fullMatched.ghostSuffix,
+            matchStart: fullMatched.matchStart,
+            matchLength: fullMatched.matchLength,
+            score: score * ENTRY_KIND_MULTIPLIER[entry.kind],
+            count: entry.count,
+            lastUsedAt: entry.lastUsedAt,
+          },
+        });
+        continue;
+      }
+    }
+
+    if (hasClauseQuery) {
+      const startsWithBeforeClause =
+        (beforeClauseLower.length > 0 && entryLower.startsWith(beforeClauseLower)) ||
+        (beforeClauseNorm.length > 0 && entryNorm.startsWith(beforeClauseNorm));
+      const clauseMatched = matchPrefix(
+        text,
+        entryLower,
+        entryMap,
+        clauseQuery,
+        clauseLower,
+        clauseNorm,
+      );
+      if (clauseMatched) {
+        if (startsWithBeforeClause) continue;
+        const { score, lastUsedMs } = computeCandidateScore(entry, currentProjectId, nowMs);
+        prefixMatches.push({
+          lastUsedMs,
+          candidate: {
+            id: `clause-prefix:${entryNorm}`,
             text,
             entryKind: entry.kind,
             tier: "clause-prefix",
             replaceStart: clauseStart,
             replaceEnd: cursor,
-            ghostSuffix: text.slice(clauseQuery.length),
-            matchStart: 0,
-            matchLength: clauseQuery.length,
-            score,
+            ghostSuffix: clauseMatched.ghostSuffix,
+            matchStart: clauseMatched.matchStart,
+            matchLength: clauseMatched.matchLength,
+            score: score * ENTRY_KIND_MULTIPLIER[entry.kind],
             count: entry.count,
             lastUsedAt: entry.lastUsedAt,
           },
@@ -244,26 +456,30 @@ export function matchPromptAutocomplete(
         continue;
       }
 
-      const matchIndex = entryLower.indexOf(clauseLower);
-      if (matchIndex > 0 && text.length > clauseQuery.length) {
-        const replaceStart =
-          beforeClauseLower.length > 0 && entryLower.startsWith(beforeClauseLower)
-            ? 0
-            : clauseStart;
+      const subMatched = matchSubstring(
+        text,
+        entryLower,
+        entryMap,
+        clauseQuery,
+        clauseLower,
+        clauseNorm,
+      );
+      if (subMatched) {
+        const replaceStart = startsWithBeforeClause ? 0 : clauseStart;
         const { score, lastUsedMs } = computeCandidateScore(entry, currentProjectId, nowMs);
         substringMatches.push({
           lastUsedMs,
           candidate: {
-            id: `substring:${entryLower}`,
+            id: `substring:${entryNorm}`,
             text,
             entryKind: entry.kind,
             tier: "substring",
             replaceStart,
             replaceEnd: cursor,
             ghostSuffix: null,
-            matchStart: matchIndex,
-            matchLength: clauseQuery.length,
-            score,
+            matchStart: subMatched.matchStart,
+            matchLength: subMatched.matchLength,
+            score: score * ENTRY_KIND_MULTIPLIER[entry.kind],
             count: entry.count,
             lastUsedAt: entry.lastUsedAt,
           },
@@ -272,8 +488,58 @@ export function matchPromptAutocomplete(
     }
   }
 
-  fullPrefixMatches.sort(compareRanked);
-  clausePrefixMatches.sort(compareRanked);
+  if (prefixMatches.length === 0) {
+    const lastSpaceIndex = Math.max(beforeCaret.lastIndexOf(" "), beforeCaret.lastIndexOf("\t"));
+    const tailStart = lastSpaceIndex + 1;
+    const tailQuery = tailStart > clauseStart ? beforeCaret.slice(tailStart) : "";
+    if (tailQuery.length >= MIN_QUERY_CHARS && !tailQuery.startsWith("/")) {
+      const tailLower = tailQuery.toLowerCase();
+      const tailNorm = normalizePromptHistoryKey(tailQuery);
+      const beforeTail = beforeCaret.slice(0, tailStart);
+      const beforeTailLower = beforeTail.toLowerCase();
+      const beforeTailNorm = normalizePromptHistoryKey(beforeTail);
+
+      for (const { entry, lower: entryLower, map: entryMap } of preparedEntries) {
+        const entryNorm = entryMap.normalized;
+        if (
+          (beforeTailLower.length > 0 && entryLower.startsWith(beforeTailLower)) ||
+          (beforeTailNorm.length > 0 && entryNorm.startsWith(beforeTailNorm))
+        ) {
+          continue;
+        }
+        const tailMatched = matchPrefix(
+          entry.text,
+          entryLower,
+          entryMap,
+          tailQuery,
+          tailLower,
+          tailNorm,
+        );
+        if (!tailMatched) continue;
+
+        const { score, lastUsedMs } = computeCandidateScore(entry, currentProjectId, nowMs);
+        prefixMatches.push({
+          lastUsedMs,
+          candidate: {
+            id: `clause-prefix:${entryNorm}`,
+            text: entry.text,
+            entryKind: entry.kind,
+            tier: "clause-prefix",
+            replaceStart: tailStart,
+            replaceEnd: cursor,
+            ghostSuffix: tailMatched.ghostSuffix,
+            matchStart: tailMatched.matchStart,
+            matchLength: tailMatched.matchLength,
+            score: score * ENTRY_KIND_MULTIPLIER[entry.kind],
+            count: entry.count,
+            lastUsedAt: entry.lastUsedAt,
+          },
+        });
+      }
+    }
+  }
+
+  prefixMatches.sort(compareRanked);
 
   const results: PromptAutocompleteCandidate[] = [];
   const seenTexts = new Set<string>();
@@ -282,16 +548,16 @@ export function matchPromptAutocomplete(
   const appendRanked = (bucket: readonly RankedCandidate[]) => {
     for (const { candidate } of bucket) {
       if (results.length >= maxResults) return;
-      const textKey = candidate.text.toLowerCase();
-      if (seenTexts.has(textKey)) continue;
+      const textKey = normalizePromptHistoryKey(candidate.text);
+      if (textKey.length === 0 || seenTexts.has(textKey)) continue;
       const typedSegment = prompt.slice(candidate.replaceStart, candidate.replaceEnd);
-      if (typedSegment.toLowerCase() === textKey) continue;
-      const outcome = (
+      if (normalizePromptHistoryKey(typedSegment) === textKey) continue;
+      const outcome = normalizePromptHistoryKey(
         prompt.slice(0, candidate.replaceStart) +
-        candidate.text +
-        prompt.slice(candidate.replaceEnd)
-      ).toLowerCase();
-      if (outcome === currentPromptLower || seenOutcomes.has(outcome)) continue;
+          candidate.text +
+          prompt.slice(candidate.replaceEnd),
+      );
+      if (outcome === currentPromptNorm || seenOutcomes.has(outcome)) continue;
 
       seenTexts.add(textKey);
       seenOutcomes.add(outcome);
@@ -299,8 +565,7 @@ export function matchPromptAutocomplete(
     }
   };
 
-  appendRanked(fullPrefixMatches);
-  appendRanked(clausePrefixMatches);
+  appendRanked(prefixMatches);
 
   if (results.length < maxResults && substringMatches.length > 0) {
     substringMatches.sort(compareRanked);

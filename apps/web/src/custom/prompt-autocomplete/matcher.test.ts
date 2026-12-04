@@ -51,7 +51,7 @@ describe("matchPromptAutocomplete", () => {
     const entries: PromptHistoryEntryData[] = [
       makeEntry({ text: "帮我检查一下构建报错", kind: "full", count: 3 }),
       makeEntry({ text: "Run Full Build Check", kind: "full", count: 2 }),
-      makeEntry({ text: "帮我检查一下构建报错的根因", kind: "clause", count: 5 }),
+      makeEntry({ text: "帮我检查一下构建报错的根因", kind: "clause", count: 3 }),
     ];
 
     const cn = matchPromptAutocomplete({
@@ -90,6 +90,190 @@ describe("matchPromptAutocomplete", () => {
       replaceStart: 0,
       replaceEnd: 8,
       ghostSuffix: " Build Check",
+    });
+  });
+
+  it("ranks high-frequency suffix and clause entries above low-frequency full entries in a unified frecency pool", () => {
+    const lowFreqFulls: PromptHistoryEntryData[] = Array.from({ length: 12 }, (_, idx) =>
+      makeEntry({
+        text: `派发任务编号${String(idx + 1)}的临时一次性提示词`,
+        kind: "full",
+        count: 1,
+        lastUsedAt: "2026-12-03T11:50:00.000Z",
+      }),
+    );
+    const entries: PromptHistoryEntryData[] = [
+      ...lowFreqFulls,
+      makeEntry({
+        text: "派发 high 子代理实现，做完回收工作树",
+        kind: "suffix",
+        count: 10,
+        lastUsedAt: "2026-12-03T11:45:00.000Z",
+      }),
+      makeEntry({
+        text: "派发 high 子代理实现",
+        kind: "clause",
+        count: 10,
+        lastUsedAt: "2026-12-03T11:45:00.000Z",
+      }),
+    ];
+
+    const matches = matchPromptAutocomplete({
+      prompt: "派发",
+      cursor: 2,
+      entries,
+      maxResults: 10,
+      nowMs: NOW,
+    });
+    expect(matches.length).toBe(10);
+    expect(matches[0]?.text).toBe("派发 high 子代理实现，做完回收工作树");
+    expect(matches[0]?.entryKind).toBe("suffix");
+    expect(matches[1]?.text).toBe("派发 high 子代理实现");
+    expect(matches[1]?.entryKind).toBe("clause");
+
+    // Equal frequency & recency: suffix (1.2) > full (1.15) > clause (1.0)
+    const tieEntries: PromptHistoryEntryData[] = [
+      makeEntry({ text: "检查清单分句", kind: "clause", count: 4 }),
+      makeEntry({ text: "检查清单整句", kind: "full", count: 4 }),
+      makeEntry({ text: "检查清单尾部，顺便提交", kind: "suffix", count: 4 }),
+    ];
+    const tied = matchPromptAutocomplete({
+      prompt: "检查清单",
+      cursor: 4,
+      entries: tieEntries,
+      nowMs: NOW,
+    });
+    expect(tied.map((c) => c.entryKind)).toEqual(["suffix", "full", "clause"]);
+  });
+
+  it("matches normalized CJK/ASCII spacing and punctuation differences with accurate highlight ranges and null ghostSuffix", () => {
+    const entries: PromptHistoryEntryData[] = [
+      makeEntry({
+        text: "派发 high 子代理实现，做完回收工作树",
+        kind: "suffix",
+        count: 8,
+      }),
+      makeEntry({
+        text: "派发high子代理实现, 做完回收工作树",
+        kind: "clause",
+        count: 2,
+      }),
+    ];
+
+    // Normalized-only prefix match (no space in query vs space in entry): null ghostSuffix + exact highlight
+    const normalizedHit = matchPromptAutocomplete({
+      prompt: "派发high",
+      cursor: "派发high".length,
+      entries,
+      nowMs: NOW,
+    });
+    expect(normalizedHit.length).toBe(1);
+    expect(normalizedHit[0]).toMatchObject({
+      text: "派发 high 子代理实现，做完回收工作树",
+      ghostSuffix: null,
+      matchStart: 0,
+      matchLength: "派发 high".length,
+    });
+    expect(
+      normalizedHit[0]?.text.slice(
+        normalizedHit[0].matchStart,
+        normalizedHit[0].matchStart + normalizedHit[0].matchLength,
+      ),
+    ).toBe("派发 high");
+
+    // Exact prefix match keeps ghostSuffix intact
+    const exactHit = matchPromptAutocomplete({
+      prompt: "派发 high",
+      cursor: "派发 high".length,
+      entries,
+      nowMs: NOW,
+    });
+    expect(exactHit.length).toBe(1);
+    expect(exactHit[0]).toMatchObject({
+      text: "派发 high 子代理实现，做完回收工作树",
+      ghostSuffix: " 子代理实现，做完回收工作树",
+      matchStart: 0,
+      matchLength: "派发 high".length,
+    });
+  });
+
+  it("falls back to matching the trailing token after the last space/tab without overwriting the leading prompt", () => {
+    const entries: PromptHistoryEntryData[] = [
+      makeEntry({
+        text: "派发 high 子代理实现，做完回收工作树",
+        kind: "suffix",
+        count: 10,
+      }),
+      makeEntry({
+        text: "实现xxx需求 完整历史整句",
+        kind: "full",
+        count: 1,
+      }),
+    ];
+
+    // Space-separated trailing token fallback preserves "实现xxx需求 "
+    const afterSpace = matchPromptAutocomplete({
+      prompt: "实现xxx需求 派发",
+      cursor: "实现xxx需求 派发".length,
+      entries,
+      nowMs: NOW,
+    });
+    expect(afterSpace[0]).toMatchObject({
+      text: "派发 high 子代理实现，做完回收工作树",
+      tier: "clause-prefix",
+      replaceStart: "实现xxx需求 ".length,
+      replaceEnd: "实现xxx需求 派发".length,
+      ghostSuffix: " high 子代理实现，做完回收工作树",
+      matchStart: 0,
+      matchLength: 2,
+    });
+
+    // Space-separated trailing token also supports normalized matching
+    const afterSpaceNorm = matchPromptAutocomplete({
+      prompt: "实现xxx需求 派发high",
+      cursor: "实现xxx需求 派发high".length,
+      entries,
+      nowMs: NOW,
+    });
+    expect(afterSpaceNorm[0]).toMatchObject({
+      text: "派发 high 子代理实现，做完回收工作树",
+      replaceStart: "实现xxx需求 ".length,
+      replaceEnd: "实现xxx需求 派发high".length,
+      ghostSuffix: null,
+      matchStart: 0,
+      matchLength: "派发 high".length,
+    });
+
+    // Guards: trailing token < 2 chars or starting with / does not trigger fallback
+    expect(
+      matchPromptAutocomplete({
+        prompt: "实现xxx需求 派",
+        cursor: "实现xxx需求 派".length,
+        entries,
+        nowMs: NOW,
+      }),
+    ).toEqual([]);
+    expect(
+      matchPromptAutocomplete({
+        prompt: "实现xxx需求 /派发",
+        cursor: "实现xxx需求 /派发".length,
+        entries,
+        nowMs: NOW,
+      }),
+    ).toEqual([]);
+
+    // Punctuation-separated partial replacement continues to preserve leading prompt
+    const afterComma = matchPromptAutocomplete({
+      prompt: "实现xxx需求，派发",
+      cursor: "实现xxx需求，派发".length,
+      entries,
+      nowMs: NOW,
+    });
+    expect(afterComma[0]).toMatchObject({
+      text: "派发 high 子代理实现，做完回收工作树",
+      replaceStart: "实现xxx需求，".length,
+      replaceEnd: "实现xxx需求，派发".length,
+      ghostSuffix: " high 子代理实现，做完回收工作树",
     });
   });
 
@@ -289,7 +473,12 @@ describe("matchPromptAutocomplete", () => {
       nowMs: NOW,
     });
     expect(deduped.length).toBe(1);
-    expect(deduped[0]?.tier).toBe("full-prefix");
+    const dedupedCandidate = deduped[0]!;
+    const finalPrompt =
+      "先修这个，实现时".slice(0, dedupedCandidate.replaceStart) +
+      dedupedCandidate.text +
+      "先修这个，实现时".slice(dedupedCandidate.replaceEnd);
+    expect(finalPrompt).toBe("先修这个，实现时注意说明书问题");
   });
 });
 
@@ -390,18 +579,41 @@ describe("usePromptAutocompleteStore local recording, pages cache invalidation &
     usePromptAutocompleteStore
       .getState()
       .recordSentPrompt(
-        "Ultrathink:\n先核对类型定义，实现时注意说明书问题",
+        "Ultrathink:\n先核对类型定义，派发high子代理实现, 做完回收工作树",
         "proj-1",
         "2026-12-03T11:58:00.000Z",
       );
 
+    // Single occurrence of suffix must not be exposed in entries yet
+    expect(
+      usePromptAutocompleteStore
+        .getState()
+        .entries.some((e) => e.kind === "suffix" && e.text.includes("做完回收工作树")),
+    ).toBe(false);
+
+    // Second occurrence with normalized spacing/punctuation variant promotes suffix into entries with latest wording
+    usePromptAutocompleteStore
+      .getState()
+      .recordSentPrompt(
+        "再核对单测，派发 high 子代理实现，做完回收工作树",
+        "proj-1",
+        "2026-12-03T11:59:00.000Z",
+      );
+
     const { entries } = usePromptAutocompleteStore.getState();
     expect(
-      entries.some((e) => e.kind === "full" && e.text === "先核对类型定义，实现时注意说明书问题"),
+      entries.some(
+        (e) => e.kind === "full" && e.text === "再核对单测，派发 high 子代理实现，做完回收工作树",
+      ),
     ).toBe(true);
-    expect(entries.some((e) => e.kind === "clause" && e.text === "实现时注意说明书问题")).toBe(
-      true,
+    const mergedClause = entries.find(
+      (e) => e.kind === "clause" && e.text === "派发 high 子代理实现",
     );
+    expect(mergedClause?.count).toBe(2);
+    const mergedSuffix = entries.find(
+      (e) => e.kind === "suffix" && e.text === "派发 high 子代理实现，做完回收工作树",
+    );
+    expect(mergedSuffix?.count).toBe(2);
 
     expect(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY).toBe(
       "t3code:workbench:prompt-autocomplete-enabled-v1",
