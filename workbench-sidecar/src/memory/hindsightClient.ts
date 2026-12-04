@@ -532,14 +532,18 @@ export class HindsightClient {
   }> {
     const includeEntities = input.includeEntities !== false;
     const includeChunks = input.includeChunks === true;
+    const include: Record<string, unknown> = {};
+    if (includeEntities) {
+      include.entities = { max_tokens: 500 };
+    }
+    if (includeChunks) {
+      include.chunks = { max_tokens: 8192 };
+    }
     const body: Record<string, unknown> = {
       query: input.query,
       budget: input.budget ?? "mid",
       max_tokens: input.maxTokens ?? 4096,
-      include: {
-        entities: includeEntities ? { max_tokens: 500 } : null,
-        chunks: includeChunks ? { max_tokens: 8192 } : null,
-      },
+      include,
     };
     if (input.types && input.types.length > 0) {
       body.types = [...input.types];
@@ -559,6 +563,30 @@ export class HindsightClient {
     if (input.tags && input.tags.length > 0) {
       body.tags = [...input.tags];
       body.tags_match = input.tagsMatch ?? "any";
+    }
+    if (input.minScores) {
+      const minScores: Record<string, number> = {};
+      if (
+        typeof input.minScores.semantic === "number" &&
+        Number.isFinite(input.minScores.semantic)
+      ) {
+        minScores.semantic = input.minScores.semantic;
+      }
+      if (typeof input.minScores.keyword === "number" && Number.isFinite(input.minScores.keyword)) {
+        minScores.keyword = input.minScores.keyword;
+      }
+      if (
+        typeof input.minScores.reranker === "number" &&
+        Number.isFinite(input.minScores.reranker)
+      ) {
+        minScores.reranker = input.minScores.reranker;
+      }
+      if (typeof input.minScores.final === "number" && Number.isFinite(input.minScores.final)) {
+        minScores.final = input.minScores.final;
+      }
+      if (Object.keys(minScores).length > 0) {
+        body.min_scores = minScores;
+      }
     }
 
     const raw = await this.#requestJson<unknown>(
@@ -647,7 +675,7 @@ export class HindsightClient {
     if (!trimmedBankId) return [];
     const raw = await this.#requestJson<unknown>(
       "GET",
-      `/v1/default/banks/${encodeURIComponent(trimmedBankId)}/mental-models`,
+      `/v1/default/banks/${encodeURIComponent(trimmedBankId)}/mental-models?detail=content`,
       { signal, allow404: true, timeoutMs: 8_000 },
     );
     if (raw === null) return [];

@@ -9,7 +9,7 @@ import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
 import type { SidecarConfig } from "../src/config.ts";
 import { SidecarError } from "../src/errors.ts";
 import { HindsightClient } from "../src/memory/hindsightClient.ts";
-import type { HindsightMentalModelItem } from "../src/memory/types.ts";
+import type { HindsightMentalModelItem, HindsightRecallRequest } from "../src/memory/types.ts";
 import {
   KnowledgeAutocompleteService,
   type KnowledgeAutocompleteHindsightClient,
@@ -161,7 +161,11 @@ describe("HindsightClient.resolveBankForCwd & listMentalModels", () => {
       assert.equal(unconfigured.resolveBankForCwd("/some/project"), null);
 
       const { fetch: mockFetch, requests } = recordingFetch((req) => {
-        if (req.url.endsWith("/v1/default/banks/coding-agent%3A%3At3code/mental-models")) {
+        if (
+          req.url.endsWith(
+            "/v1/default/banks/coding-agent%3A%3At3code/mental-models?detail=content",
+          )
+        ) {
           return jsonResponse({
             items: [
               {
@@ -318,6 +322,7 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
       const hindsightMock: KnowledgeAutocompleteHindsightClient = {
         resolveBankForCwd: (cwd) => (cwd?.includes("t3code") ? "coding-agent::t3code" : null),
         listMentalModels: async (bankId) => (bankId === "coding-agent::t3code" ? mentalModels : []),
+        recall: async () => ({ results: [], entitiesCount: 0, chunksCount: 0 }),
       };
 
       const service = new KnowledgeAutocompleteService({
@@ -501,6 +506,9 @@ describe("KnowledgeAutocompleteService compilation, caching & fallback", () => {
       const unreachableHindsight: KnowledgeAutocompleteHindsightClient = {
         resolveBankForCwd: () => "coding-agent::t3code",
         listMentalModels: async () => {
+          throw new SidecarError("hindsight_unreachable", "ECONNREFUSED", 502);
+        },
+        recall: async () => {
           throw new SidecarError("hindsight_unreachable", "ECONNREFUSED", 502);
         },
       };
@@ -707,12 +715,30 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
           },
           body: JSON.stringify({
             environmentId: "env-local",
-            prompt: "abc",
+            prompt: "a",
             matchedCardIds: [hindsightCard.id],
           }),
         },
       );
       assert.equal(tooShortPrompt.status, 400);
+
+      const invalidMode = await fetch(
+        `${running.origin}/api/workbench/prompt-autocomplete/rewrite`,
+        {
+          method: "POST",
+          headers: {
+            cookie: "role=readonly",
+            origin: running.origin,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            environmentId: "env-local",
+            mode: "invalid",
+            prompt: "部署",
+          }),
+        },
+      );
+      assert.equal(invalidMode.status, 400);
 
       const tooManyCards = await fetch(
         `${running.origin}/api/workbench/prompt-autocomplete/rewrite`,
@@ -832,6 +858,335 @@ describe("HTTP routes /api/workbench/prompt-autocomplete/{knowledge,rewrite}", (
       assert.equal(upstreamAborted, true);
     } finally {
       knowledgeService.dispose();
+      await running.close();
+      await mockT3.close();
+      await tmp.cleanup();
+    }
+  });
+
+  it("supports mode=recall: cleans memories, fuses hits, short-circuits on 0 hits, caches personal context for implicit refs, honors unrelated empty return, caches results, and aborts recall", async () => {
+    const tmp = await makeTempDir("wb-knowledge-recall-");
+    const workbenchDataDir = path.join(tmp.path, "wb");
+    const magpieLibraryDir = path.join(tmp.path, "magpie", "library");
+    await seedMagpieLibrary(magpieLibraryDir);
+
+    let nowMs = Date.parse("2026-12-04T01:00:00.000Z");
+    const recallCalls: HindsightRecallRequest[] = [];
+    const modelPrompts: string[] = [];
+    let holdRecallForAbort = false;
+    const recallStarted = deferred<void>();
+    const recallAborted = deferred<void>();
+
+    const makeRecallItem = (id: string, text: string) => ({
+      id,
+      bankId: "coding-agent::t3code",
+      type: "observation",
+      text,
+      context: null,
+      entities: [],
+      tags: [],
+      occurredStart: null,
+      occurredEnd: null,
+      mentionedAt: null,
+      documentId: null,
+      chunkId: null,
+      chunkText: null,
+    });
+
+    const hindsightMock: KnowledgeAutocompleteHindsightClient = {
+      resolveBankForCwd: (cwd) => (cwd?.includes("t3code") ? "coding-agent::t3code" : null),
+      listMentalModels: async () => [],
+      recall: async (req, signal) => {
+        recallCalls.push(req);
+        if (holdRecallForAbort) {
+          recallStarted.resolve();
+          return await new Promise((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => {
+                recallAborted.resolve();
+                reject(new SidecarError("cancelled", "aborted", 400));
+              },
+              { once: true },
+            );
+          });
+        }
+        if (req.query.includes("用户身份")) {
+          return {
+            results: [
+              makeRecallItem(
+                "p1",
+                "REF-ID: conv-1。用户常驻新加坡，平时关注新加坡本地科技与财经新闻 | When: 2026-12-01",
+              ),
+              makeRecallItem("p2", "用户偏好极简中文回复，不用反引号包普通词 | Involving: user"),
+              makeRecallItem("p3", "助手报告已测试 Recall 返回 20 条结果"),
+            ],
+            entitiesCount: 0,
+            chunksCount: 0,
+          };
+        }
+        if (req.query === "部署") {
+          return {
+            results: [
+              makeRecallItem(
+                "r1",
+                "REF-ID: conversation:abc123。t3code 部署前必须跑 vp run --filter @t3tools/web build 与 workbench-sidecar npm run build | When: 2026-12-03 | Involving: user",
+              ),
+              makeRecallItem(
+                "r2",
+                "助手报告已将 Recall 返回 76 条结果的诊断完成，用于测试召回噪音",
+              ),
+              makeRecallItem(
+                "r3",
+                "Agent reported that Hindsight recall diagnostics returned 12 items",
+              ),
+              makeRecallItem(
+                "r4",
+                "t3code 部署前必须跑 vp run --filter @t3tools/web build 与 workbench-sidecar npm run build",
+              ),
+              makeRecallItem("r5", "生产服务禁止未经确认直接重启 systemd"),
+            ],
+            entitiesCount: 0,
+            chunksCount: 0,
+          };
+        }
+        if (req.query === "无关主题测试") {
+          return {
+            results: [makeRecallItem("u1", "用户昨天修改了按钮颜色")],
+            entitiesCount: 0,
+            chunksCount: 0,
+          };
+        }
+        if (req.query === "纯噪音查询") {
+          return {
+            results: [
+              makeRecallItem("n1", "助手核查称 Recall 返回了 15 条记忆诊断结果"),
+              makeRecallItem("n2", "<hindsight_memory> From Hindsight memory internal test"),
+            ],
+            entitiesCount: 0,
+            chunksCount: 0,
+          };
+        }
+        return { results: [], entitiesCount: 0, chunksCount: 0 };
+      },
+    };
+
+    const modelMock: KnowledgeAutocompleteModelClient = {
+      status: async () => makeModelStatus(true),
+      generateContent: async (input: Omit<GeminiGenerateInput, "model">) => {
+        modelPrompts.push(input.prompt);
+        if (input.prompt.includes("用户原句：\n部署")) {
+          return geminiTextResponse({
+            suggestions: [
+              {
+                text: "部署 `t3code` 前先跑 web 和 workbench-sidecar 构建，不要直接重启线上 systemd",
+              },
+              {
+                text: "部署",
+              },
+            ],
+          });
+        }
+        if (input.prompt.includes("用户原句：\n我这里的新闻")) {
+          return geminiTextResponse({
+            suggestions: [{ text: "帮我查一下今天新加坡本地的最新科技和财经新闻" }],
+          });
+        }
+        if (input.prompt.includes("用户原句：\n按之前习惯整理")) {
+          return geminiTextResponse({
+            suggestions: [{ text: "按极简中文风格整理，不要用反引号包普通词" }],
+          });
+        }
+        if (input.prompt.includes("用户原句：\n无关主题测试")) {
+          return geminiTextResponse({ suggestions: [] });
+        }
+        return geminiTextResponse({ suggestions: [] });
+      },
+    };
+
+    const service = new KnowledgeAutocompleteService({
+      workbenchDataDir,
+      magpieLibraryDir,
+      hindsightClient: hindsightMock,
+      modelService: modelMock,
+      now: () => nowMs,
+    });
+
+    const t3Mock = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.url === "/.well-known/t3/environment") {
+        res.end(JSON.stringify({ environmentId: "env-local" }));
+        return;
+      }
+      if (req.url === "/api/auth/session") {
+        res.end(JSON.stringify({ authenticated: true, permissions: ["orchestration:read"] }));
+        return;
+      }
+      res.end("{}");
+    });
+    const mockT3 = await listen(t3Mock);
+    const config: SidecarConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      t3ServerOrigin: mockT3.origin,
+      t3StateDir: tmp.path,
+      t3DatabasePath: path.join(tmp.path, "statev2.sqlite"),
+      workbenchDataDir,
+      homeDir: tmp.path,
+      magpieBaseUrl: "http://127.0.0.1:3430",
+      magpieWebKey: null,
+      magpieConfigDir: path.join(tmp.path, "magpie"),
+      magpieLibraryDir,
+      allowedOrigins: [],
+      trustedProxyProto: false,
+      githubToken: null,
+      geminiTestOrigin: null,
+      fetchTimeoutMs: 5000,
+    };
+    const sidecar = createServer({
+      config,
+      skills: {} as SkillsShService,
+      installer: {} as Installer,
+      auth: new SessionAuthenticator({ origin: mockT3.origin, timeoutMs: 5000 }),
+      localEnvironment: new LocalEnvironmentResolver({ origin: mockT3.origin, timeoutMs: 5000 }),
+      threadLaunchRelations: {
+        listForThread: async () => ({ threadId: "t1", relations: [], truncated: false }),
+      },
+      knowledgeAutocomplete: service,
+    });
+    const running = await listen(sidecar);
+
+    const postRecall = async (
+      payload: Record<string, unknown>,
+      signal?: AbortSignal,
+    ): Promise<PromptAutocompleteRewriteResponse> => {
+      const res = await fetch(`${running.origin}/api/workbench/prompt-autocomplete/rewrite`, {
+        method: "POST",
+        headers: {
+          cookie: "role=readonly",
+          origin: running.origin,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          mode: "recall",
+          ...payload,
+        }),
+        ...(signal ? { signal } : {}),
+      });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { ok: true; data: PromptAutocompleteRewriteResponse };
+      return body.data;
+    };
+
+    try {
+      // 1. Missing or unresolved projectCwd -> silent empty suggestions, zero recall / zero model calls
+      const noCwd = await postRecall({ prompt: "部署" });
+      assert.deepEqual(noCwd.suggestions, []);
+      const unknownCwd = await postRecall({ prompt: "部署", projectCwd: "/work/other" });
+      assert.deepEqual(unknownCwd.suggestions, []);
+      assert.equal(recallCalls.length, 0);
+      assert.equal(modelPrompts.length, 0);
+
+      // 2. Short 2-char Chinese prompt hits recall, cleans metadata/noise, dedupes, strips backticks, returns recall metadata
+      const deployRes = await postRecall({ prompt: "部署", projectCwd: "/work/t3code" });
+      assert.deepEqual(deployRes.suggestions, [
+        {
+          text: "部署 t3code 前先跑 web 和 workbench-sidecar 构建，不要直接重启线上 systemd",
+          cardId: "recall",
+          sourceKind: "recall",
+          sourceLabel: "记忆",
+        },
+      ]);
+      assert.equal(recallCalls.length, 1);
+      assert.deepEqual(recallCalls[0], {
+        bankId: "coding-agent::t3code",
+        query: "部署",
+        types: ["observation"],
+        budget: "low",
+        maxTokens: 800,
+        includeEntities: false,
+        includeChunks: false,
+        minScores: { reranker: 0.12 },
+      });
+      assert.equal(modelPrompts.length, 1);
+      assert.equal(modelPrompts[0]!.includes("REF-ID:"), false);
+      assert.equal(modelPrompts[0]!.includes("| When:"), false);
+      assert.equal(modelPrompts[0]!.includes("76 条结果"), false);
+      assert.equal(modelPrompts[0]!.includes("Agent reported"), false);
+      assert.equal(modelPrompts[0]!.includes("用户个人背景与偏好"), false);
+
+      // 3. Cache hit for identical recall prompt -> zero extra recall & model calls
+      const deployCached = await postRecall({ prompt: "部署", projectCwd: "/work/t3code" });
+      assert.deepEqual(deployCached, deployRes);
+      assert.equal(recallCalls.length, 1);
+      assert.equal(modelPrompts.length, 1);
+
+      // 4. Zero-hit (and noise-only) recall -> zero-model short-circuit
+      const emptyHits = await postRecall({ prompt: "零命中查询", projectCwd: "/work/t3code" });
+      assert.deepEqual(emptyHits.suggestions, []);
+      const noiseOnly = await postRecall({ prompt: "纯噪音查询", projectCwd: "/work/t3code" });
+      assert.deepEqual(noiseOnly.suggestions, []);
+      assert.equal(
+        modelPrompts.length,
+        1,
+        "Gemini must NOT be called when cleaned memories are empty",
+      );
+
+      // 5. Personal-reference prompt triggers lazy personal context cache (even when main recall has 0 hits)
+      const recallCountBeforePersonal = recallCalls.length;
+      const newsRes = await postRecall({ prompt: "我这里的新闻", projectCwd: "/work/t3code" });
+      assert.deepEqual(newsRes.suggestions, [
+        {
+          text: "帮我查一下今天新加坡本地的最新科技和财经新闻",
+          cardId: "recall",
+          sourceKind: "recall",
+          sourceLabel: "记忆",
+        },
+      ]);
+      assert.equal(recallCalls.length, recallCountBeforePersonal + 2);
+      const profileCall = recallCalls.find((call) => call.query.includes("用户身份"));
+      assert.deepEqual(profileCall, {
+        bankId: "coding-agent::t3code",
+        query: "用户身份 所在地 时区 语言偏好 个人习惯",
+        types: ["observation", "world"],
+        budget: "low",
+        maxTokens: 400,
+        includeEntities: false,
+        includeChunks: false,
+        minScores: { reranker: 0.1 },
+      });
+      const newsPrompt = modelPrompts.at(-1)!;
+      assert.ok(newsPrompt.includes("用户个人背景与偏好"));
+      assert.ok(newsPrompt.includes("新加坡"));
+      assert.equal(newsPrompt.includes("REF-ID:"), false);
+      assert.equal(newsPrompt.includes("Recall 返回"), false);
+
+      // Second personal-reference prompt within 10-min TTL reuses cached personal context (only 1 new recall for main query)
+      nowMs += 2 * 60_000;
+      const recallCountBeforeSecondPersonal = recallCalls.length;
+      const habitRes = await postRecall({ prompt: "按之前习惯整理", projectCwd: "/work/t3code" });
+      assert.equal(habitRes.suggestions.length, 1);
+      assert.equal(recallCalls.length, recallCountBeforeSecondPersonal + 1);
+      assert.ok(modelPrompts.at(-1)!.includes("极简中文回复"));
+
+      // 6. Model returns empty suggestions when memories are unrelated
+      const unrelatedRes = await postRecall({ prompt: "无关主题测试", projectCwd: "/work/t3code" });
+      assert.deepEqual(unrelatedRes.suggestions, []);
+
+      // 7. Disconnect aborts in-flight hindsight.recall immediately
+      holdRecallForAbort = true;
+      const abortController = new AbortController();
+      const pending = postRecall(
+        { prompt: "断开中止测试", projectCwd: "/work/t3code" },
+        abortController.signal,
+      ).catch(() => null);
+      await recallStarted.promise;
+      abortController.abort();
+      await recallAborted.promise;
+      await pending;
+    } finally {
+      service.dispose();
       await running.close();
       await mockT3.close();
       await tmp.cleanup();

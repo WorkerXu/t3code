@@ -14,8 +14,12 @@ export const PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY =
   "t3code:workbench:prompt-autocomplete-enabled-v1";
 export const PROMPT_AUTOCOMPLETE_KNOWLEDGE_ENABLED_STORAGE_KEY =
   "t3code:workbench:prompt-autocomplete-knowledge-enabled-v1";
+export const PROMPT_AUTOCOMPLETE_RECALL_ENABLED_STORAGE_KEY =
+  "t3code:workbench:prompt-autocomplete-recall-enabled-v1";
 export const PROMPT_AUTOCOMPLETE_REWRITE_ENABLED_STORAGE_KEY =
   "t3code:workbench:prompt-autocomplete-rewrite-enabled-v1";
+
+export const REWRITE_CACHE_TTL_MS = 5 * 60_000;
 
 const STALE_AFTER_MS = 60_000;
 const KNOWLEDGE_STALE_AFTER_MS = 60_000;
@@ -24,6 +28,11 @@ const MAX_REWRITE_LRU_ENTRIES = 32;
 const MAX_FULL_ENTRIES = 2_000;
 const MAX_CLAUSE_ENTRIES = 3_000;
 const MAX_PROJECT_IDS = 10;
+
+export interface RewriteCacheEntry {
+  readonly suggestions: readonly PromptAutocompleteRewriteSuggestionData[];
+  readonly at: number;
+}
 
 export interface KnowledgeAutocompleteBucket {
   readonly cards: readonly KnowledgeAutocompleteCardData[];
@@ -168,6 +177,7 @@ function trimKnowledgeScopes(
 interface PromptAutocompleteState {
   readonly enabled: boolean;
   readonly knowledgeEnabled: boolean;
+  readonly recallEnabled: boolean;
   readonly rewriteEnabled: boolean;
   readonly entries: readonly PromptHistoryEntryData[];
   readonly localRecorded: readonly PromptHistoryEntryData[];
@@ -176,12 +186,11 @@ interface PromptAutocompleteState {
   readonly revision: number;
   readonly status: "idle" | "loading" | "ready" | "error";
   readonly knowledgeByScope: Readonly<Record<string, KnowledgeAutocompleteBucket>>;
-  readonly rewriteCache: Readonly<
-    Record<string, readonly PromptAutocompleteRewriteSuggestionData[]>
-  >;
+  readonly rewriteCache: Readonly<Record<string, RewriteCacheEntry>>;
 
   setEnabled: (enabled: boolean) => void;
   setKnowledgeEnabled: (enabled: boolean) => void;
+  setRecallEnabled: (enabled: boolean) => void;
   setRewriteEnabled: (enabled: boolean) => void;
   ensureLoaded: (
     environmentId: string,
@@ -195,6 +204,7 @@ interface PromptAutocompleteState {
   cacheRewriteSuggestions: (
     key: string,
     suggestions: readonly PromptAutocompleteRewriteSuggestionData[],
+    nowMs?: number,
   ) => void;
   recordSentPrompt: (text: string, projectId?: string | null, nowIso?: string) => void;
 }
@@ -202,6 +212,7 @@ interface PromptAutocompleteState {
 export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, get) => ({
   enabled: readStoredBoolean(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY),
   knowledgeEnabled: readStoredBoolean(PROMPT_AUTOCOMPLETE_KNOWLEDGE_ENABLED_STORAGE_KEY),
+  recallEnabled: readStoredBoolean(PROMPT_AUTOCOMPLETE_RECALL_ENABLED_STORAGE_KEY),
   rewriteEnabled: readStoredBoolean(PROMPT_AUTOCOMPLETE_REWRITE_ENABLED_STORAGE_KEY),
   entries: [],
   localRecorded: [],
@@ -220,6 +231,11 @@ export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, 
   setKnowledgeEnabled: (knowledgeEnabled) => {
     writeStoredBoolean(PROMPT_AUTOCOMPLETE_KNOWLEDGE_ENABLED_STORAGE_KEY, knowledgeEnabled);
     set({ knowledgeEnabled });
+  },
+
+  setRecallEnabled: (recallEnabled) => {
+    writeStoredBoolean(PROMPT_AUTOCOMPLETE_RECALL_ENABLED_STORAGE_KEY, recallEnabled);
+    set({ recallEnabled });
   },
 
   setRewriteEnabled: (rewriteEnabled) => {
@@ -330,11 +346,15 @@ export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, 
     return request;
   },
 
-  cacheRewriteSuggestions: (key, suggestions) => {
+  cacheRewriteSuggestions: (key, suggestions, nowMs) => {
     if (!key) return;
+    const timestamp = nowMs ?? Date.now();
     set((state) => {
-      const next: Record<string, readonly PromptAutocompleteRewriteSuggestionData[]> = {};
-      const entries = Object.entries(state.rewriteCache).filter(([entryKey]) => entryKey !== key);
+      const next: Record<string, RewriteCacheEntry> = {};
+      const entries = Object.entries(state.rewriteCache).filter(
+        ([entryKey, entryValue]) =>
+          entryKey !== key && timestamp - entryValue.at <= REWRITE_CACHE_TTL_MS,
+      );
       const kept =
         entries.length >= MAX_REWRITE_LRU_ENTRIES
           ? entries.slice(entries.length - MAX_REWRITE_LRU_ENTRIES + 1)
@@ -342,7 +362,7 @@ export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, 
       for (const [entryKey, entryValue] of kept) {
         next[entryKey] = entryValue;
       }
-      next[key] = suggestions;
+      next[key] = { suggestions, at: timestamp };
       return { rewriteCache: next };
     });
   },

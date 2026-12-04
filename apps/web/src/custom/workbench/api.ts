@@ -1288,9 +1288,13 @@ export interface KnowledgeAutocompleteIndexData {
   readonly modelAvailable: boolean;
 }
 
+export type PromptAutocompleteRewriteMode = "cards" | "recall";
+
 export interface PromptAutocompleteRewriteSuggestionData {
   readonly text: string;
   readonly cardId: string;
+  readonly sourceKind?: KnowledgeCardSourceKind | "recall";
+  readonly sourceLabel?: string;
 }
 
 export interface PromptAutocompleteRewriteData {
@@ -1320,11 +1324,13 @@ export async function requestPromptAutocompleteRewrite(
   environmentId: string,
   input: {
     readonly prompt: string;
-    readonly matchedCardIds: readonly string[];
+    readonly mode?: PromptAutocompleteRewriteMode;
+    readonly matchedCardIds?: readonly string[];
     readonly projectCwd?: string | null;
   },
   signal?: AbortSignal,
 ): Promise<PromptAutocompleteRewriteData> {
+  const mode = input.mode ?? "cards";
   const response = await requestJson<{
     readonly ok: true;
     readonly data: PromptAutocompleteRewriteData;
@@ -1332,8 +1338,9 @@ export async function requestPromptAutocompleteRewrite(
     method: "POST",
     body: JSON.stringify({
       environmentId,
+      mode,
       prompt: input.prompt,
-      matchedCardIds: [...input.matchedCardIds],
+      ...(input.matchedCardIds !== undefined ? { matchedCardIds: [...input.matchedCardIds] } : {}),
       ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
     }),
     ...(signal ? { signal } : {}),

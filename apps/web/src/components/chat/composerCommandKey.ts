@@ -259,7 +259,7 @@ export function composerCommandKeyHandler(input: {
         dismissComposerTrigger(trigger);
         return true;
       }
-      if (promptRef.current.length > 0 && promptAutocomplete?.isActive()) {
+      if (promptAutocomplete?.isActive()) {
         promptAutocomplete.dismiss();
         return true;
       }
@@ -300,9 +300,25 @@ export function composerCommandKeyHandler(input: {
       // The typing guard must see this draft, so an approval that lands next is not answered with it.
       return applyPromptReplacement(0, 0, acceptedSuggestion);
     }
+    if (
+      !menuIsActive &&
+      event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.isComposing &&
+      event.keyCode !== 229 &&
+      (key === " " || event.code === "Space") &&
+      !(composerEditorRef.current?.isInCodeBlock?.() ?? false) &&
+      promptRef.current.trim().length > 0 &&
+      !promptRef.current.trimStart().startsWith("/") &&
+      promptAutocomplete?.triggerManual()
+    ) {
+      return true;
+    }
     const historicalAutocompleteActive =
       !menuIsActive &&
-      promptRef.current.length > 0 &&
+      promptRef.current.trim().length > 0 &&
       !event.shiftKey &&
       !event.altKey &&
       !event.metaKey &&
@@ -313,24 +329,20 @@ export function composerCommandKeyHandler(input: {
       (promptAutocomplete?.isActive() ?? false);
     if (historicalAutocompleteActive && promptAutocomplete) {
       if (key === "Tab") {
-        return promptAutocomplete.acceptActive();
-      }
-      if (key === "ArrowRight" && promptAutocomplete.hasGhostSuffix()) {
-        const selection = composerEditorRef.current?.readSelectionRange();
-        const snapshot = readComposerSnapshot();
-        if (!selection || selection.start === selection.end) {
-          const caret = selection ? selection.start : snapshot.value.length;
-          const nextNewline = snapshot.value.indexOf("\n", caret);
-          const restOfLine =
-            nextNewline === -1
-              ? snapshot.value.slice(caret)
-              : snapshot.value.slice(caret, nextNewline);
-          if (restOfLine.trim().length === 0) {
-            return promptAutocomplete.acceptActive();
-          }
+        if (promptAutocomplete.candidateCount() > 0) {
+          return promptAutocomplete.acceptActive();
         }
+        return true;
       }
-      if ((key === "ArrowDown" || key === "ArrowUp") && promptAutocomplete.candidateCount() >= 2) {
+      if (key === "ArrowLeft") {
+        promptAutocomplete.switchTab("prev");
+        return true;
+      }
+      if (key === "ArrowRight") {
+        promptAutocomplete.switchTab("next");
+        return true;
+      }
+      if (key === "ArrowDown" || key === "ArrowUp") {
         promptAutocomplete.cycle(key === "ArrowDown" ? "next" : "prev");
         return true;
       }
@@ -339,6 +351,7 @@ export function composerCommandKeyHandler(input: {
       return navigatePromptHistory(key === "ArrowUp" ? "backward" : "forward", event);
     }
     if (submissionIntent) {
+      promptAutocomplete?.dismiss();
       submitComposer(
         undefined,
         resolveComposerDispatchMode({

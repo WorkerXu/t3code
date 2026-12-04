@@ -9,7 +9,8 @@ export type PromptAutocompleteMatchTier =
   | "clause-prefix"
   | "substring"
   | "knowledge"
-  | "rewrite";
+  | "rewrite"
+  | "recall";
 
 export interface PromptAutocompleteCandidate {
   readonly id: string;
@@ -24,7 +25,7 @@ export interface PromptAutocompleteCandidate {
   readonly score: number;
   readonly count: number;
   readonly lastUsedAt: string;
-  readonly sourceKind?: KnowledgeCardSourceKind;
+  readonly sourceKind?: KnowledgeCardSourceKind | "recall";
   readonly sourceLabel?: string;
   readonly cardId?: string;
 }

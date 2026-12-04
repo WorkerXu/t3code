@@ -278,6 +278,7 @@ import { ComposerMemoryTriggerButton } from "../../custom/memory-assist/Composer
 import { MemoryPickerDialog } from "../../custom/memory-assist/MemoryPickerDialog";
 import { MacFilePickerDialog } from "../../custom/mac-picker/MacFilePickerDialog";
 import { PromptAutocompletePopup } from "../../custom/prompt-autocomplete/PromptAutocompletePopup";
+import { PromptAutocompleteTriggerButton } from "../../custom/prompt-autocomplete/PromptAutocompleteTriggerButton";
 import { usePromptAutocomplete } from "../../custom/prompt-autocomplete/usePromptAutocomplete";
 import { SkillDistillDialog } from "../../custom/skill-distill/SkillDistillDialog";
 import { SkillDistillTriggerButton } from "../../custom/skill-distill/SkillDistillTriggerButton";
@@ -1242,6 +1243,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     pendingUserInputs.length === 0;
 
   const composerEditorRef = useRef<ComposerPromptEditorHandle>(null);
+  const promptAutocompleteDismissRef = useRef<(() => void) | null>(null);
   const pasteAsTextShortcutUntilRef = useRef(0);
   const composerFormRef = useRef<HTMLFormElement>(null);
   const composerAttachInputRef = useRef<HTMLInputElement>(null);
@@ -2623,6 +2625,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     });
     setComposerSubmissionError(submission.validationMessage);
     if (!submission.didDispatch) return false;
+    promptAutocompleteDismissRef.current?.();
     onTypingGuardSend();
     if (shouldBlurMobileComposerOnSubmit()) {
       blurMobileComposerAfterSend();
@@ -2830,10 +2833,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     readComposerSnapshot,
     applyPromptReplacement,
   });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes autocomplete dismiss callback for submitComposer declared earlier in render
+  useLayoutEffect(() => {
+    promptAutocompleteDismissRef.current = promptAutocomplete.dismiss;
+  }, [promptAutocomplete.dismiss]);
   const onEditorPromptChangeStable = useStableCallback(
     (...args: Parameters<typeof onPromptChange>) => {
       onPromptChangeStable(...args);
-      promptAutocomplete.syncEditorCursorState();
+      const [nextPrompt, , expandedCursor, , , textChanged, fromHistory] = args;
+      promptAutocomplete.handlePromptChange(
+        nextPrompt,
+        expandedCursor,
+        textChanged,
+        fromHistory ?? false,
+      );
     },
   );
 
@@ -4280,9 +4293,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 <ComposerCommandMenuLayer anchor={composerMenuAnchor}>
                   <PromptAutocompletePopup
                     listId={promptAutocompleteListId}
+                    tabs={promptAutocomplete.tabs}
+                    activeTab={promptAutocomplete.activeTab}
                     candidates={promptAutocomplete.candidates}
                     activeIndex={promptAutocomplete.activeIndex}
                     isRewriting={promptAutocomplete.isRewriting}
+                    isTabLoading={promptAutocomplete.isTabLoading}
+                    onSelectTab={promptAutocomplete.selectTab}
                     onHighlight={promptAutocomplete.highlightIndex}
                     onAccept={promptAutocomplete.acceptCandidate}
                   />
@@ -4504,6 +4521,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         environmentUnavailable === null
                       }
                       onOpenPicker={() => setMemoryPickerOpen(true)}
+                    />
+                    <PromptAutocompleteTriggerButton
+                      visible={
+                        promptAutocomplete.enabled &&
+                        isLocalWorkbenchEnv &&
+                        !isLiteralPendingAnswer &&
+                        environmentUnavailable === null
+                      }
+                      disabled={
+                        composerEditorDisabled ||
+                        composerMenuOpen ||
+                        prompt.trim().length === 0 ||
+                        prompt.trimStart().startsWith("/")
+                      }
+                      active={promptAutocomplete.popupOpen}
+                      onTrigger={promptAutocomplete.triggerManual}
                     />
                     <SkillDistillTriggerButton
                       visible={skillDistillTrigger.visible}

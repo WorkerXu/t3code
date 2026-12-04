@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type { KnowledgeAutocompleteCardData, PromptHistoryEntryData } from "../workbench/api";
 import {
+  buildRecallCandidates,
   buildRewriteCandidates,
   matchKnowledgeCards,
   mergeAutocompleteCandidates,
@@ -365,5 +366,54 @@ describe("mergeAutocompleteCandidates (10-item cap & confirmed 3-layer ranking)"
     const texts = merged.map((item) => item.text);
     expect(new Set(texts).size).toBe(texts.length);
     expect(merged.length).toBe(10);
+  });
+});
+
+describe("buildRecallCandidates", () => {
+  it("maps recall suggestions with recall tier/sourceKind/sourceLabel, skips identical and duplicates, and caps at 2", () => {
+    const prompt = "我这里的新闻";
+    const candidates = buildRecallCandidates({
+      prompt,
+      cursor: prompt.length,
+      suggestions: [
+        { text: "我这里的新闻", cardId: "recall", sourceKind: "recall", sourceLabel: "记忆" },
+        {
+          text: "帮我查今天新加坡本地的最新新闻",
+          cardId: "recall",
+          sourceKind: "recall",
+          sourceLabel: "记忆",
+        },
+        {
+          text: "帮我查今天新加坡本地的最新新闻",
+          cardId: "recall",
+          sourceKind: "recall",
+          sourceLabel: "记忆",
+        },
+        {
+          text: "汇总今天新加坡科技与财经要闻",
+          cardId: "recall",
+        },
+        {
+          text: "第三条应被截断",
+          cardId: "recall",
+        },
+      ],
+    });
+    expect(candidates.length).toBe(2);
+    expect(candidates[0]).toMatchObject({
+      tier: "recall",
+      sourceKind: "recall",
+      sourceLabel: "记忆",
+      cardId: "recall",
+      replaceStart: 0,
+      replaceEnd: prompt.length,
+      text: "帮我查今天新加坡本地的最新新闻",
+    });
+    expect(candidates[1]).toMatchObject({
+      tier: "recall",
+      sourceKind: "recall",
+      sourceLabel: "记忆",
+      text: "汇总今天新加坡科技与财经要闻",
+    });
   });
 });

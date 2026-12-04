@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { SidecarError } from "../errors.ts";
 import { readJsonBody, readString, sendJson } from "../util.ts";
-import type { KnowledgeAutocompleteServiceLike } from "./types.ts";
+import type { KnowledgeAutocompleteServiceLike, PromptAutocompleteRewriteMode } from "./types.ts";
 
 export interface PromptAutocompleteRouteHelpers {
   readonly requireSessionScope: (
@@ -12,12 +12,18 @@ export interface PromptAutocompleteRouteHelpers {
   readonly requireJsonContentType: (request: IncomingMessage) => void;
 }
 
-const MIN_PROMPT_LENGTH = 4;
+const MIN_PROMPT_LENGTH = 2;
 const MAX_PROMPT_LENGTH = 400;
 const MIN_MATCHED_CARDS = 1;
 const MAX_MATCHED_CARDS = 3;
 const MAX_CARD_ID_LENGTH = 256;
 const MAX_CWD_LENGTH = 1024;
+
+function readRewriteMode(raw: unknown): PromptAutocompleteRewriteMode {
+  if (raw === undefined || raw === null) return "cards";
+  if (raw === "cards" || raw === "recall") return raw;
+  throw new SidecarError("invalid_request", '"mode" must be "cards" or "recall".', 400);
+}
 
 function readOptionalProjectCwd(raw: unknown): string | null {
   if (raw === undefined || raw === null) return null;
@@ -32,12 +38,19 @@ function readOptionalProjectCwd(raw: unknown): string | null {
   return trimmed;
 }
 
-function readMatchedCardIds(body: Readonly<Record<string, unknown>>): readonly string[] {
+function readMatchedCardIds(
+  body: Readonly<Record<string, unknown>>,
+  mode: PromptAutocompleteRewriteMode,
+): readonly string[] {
   const raw = body.matchedCardIds;
-  if (!Array.isArray(raw) || raw.length < MIN_MATCHED_CARDS || raw.length > MAX_MATCHED_CARDS) {
+  if (mode === "recall" && (raw === undefined || raw === null)) {
+    return [];
+  }
+  const minCards = mode === "recall" ? 0 : MIN_MATCHED_CARDS;
+  if (!Array.isArray(raw) || raw.length < minCards || raw.length > MAX_MATCHED_CARDS) {
     throw new SidecarError(
       "invalid_request",
-      `"matchedCardIds" must be an array of ${String(MIN_MATCHED_CARDS)} to ${String(MAX_MATCHED_CARDS)} card IDs.`,
+      `"matchedCardIds" must be an array of ${String(minCards)} to ${String(MAX_MATCHED_CARDS)} card IDs.`,
       400,
     );
   }
@@ -141,13 +154,14 @@ export async function handlePromptAutocompleteRoute(
         400,
       );
     }
-    const matchedCardIds = readMatchedCardIds(body);
+    const mode = readRewriteMode(body.mode);
+    const matchedCardIds = readMatchedCardIds(body, mode);
     const projectCwd = readOptionalProjectCwd(body.projectCwd);
 
     const disconnect = watchDisconnect(response);
     try {
       const data = await service.rewritePrompt(
-        { prompt: rawPrompt, matchedCardIds, projectCwd },
+        { prompt: rawPrompt, mode, matchedCardIds, projectCwd },
         disconnect.signal,
       );
       if (!response.writableEnded && !disconnect.signal.aborted) {

@@ -43,6 +43,13 @@ export interface HindsightTemporalWindow {
   readonly end: string;
 }
 
+export interface HindsightRecallMinScores {
+  readonly semantic?: number;
+  readonly keyword?: number;
+  readonly reranker?: number;
+  readonly final?: number;
+}
+
 export interface HindsightRecallRequest {
   readonly bankId: string;
   readonly query: string;
@@ -56,6 +63,7 @@ export interface HindsightRecallRequest {
   readonly tags?: readonly string[];
   readonly tagsMatch?: HindsightTagsMatch;
   readonly temporalWindow?: HindsightTemporalWindow | null;
+  readonly minScores?: HindsightRecallMinScores;
 }
 
 export interface HindsightRecallItem {

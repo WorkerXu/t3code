@@ -4,6 +4,8 @@ import type { PromptHistoryEntryData } from "../workbench/api";
 import { matchPromptAutocomplete } from "./matcher";
 import {
   PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY,
+  PROMPT_AUTOCOMPLETE_RECALL_ENABLED_STORAGE_KEY,
+  REWRITE_CACHE_TTL_MS,
   usePromptAutocompleteStore,
 } from "./promptAutocompleteStore";
 
@@ -332,5 +334,29 @@ describe("usePromptAutocompleteStore local recording & toggle", () => {
     expect(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY).toBe(
       "t3code:workbench:prompt-autocomplete-enabled-v1",
     );
+    expect(PROMPT_AUTOCOMPLETE_RECALL_ENABLED_STORAGE_KEY).toBe(
+      "t3code:workbench:prompt-autocomplete-recall-enabled-v1",
+    );
+
+    // LRU cap (32 entries) and 5-minute TTL eviction on rewriteCache
+    usePromptAutocompleteStore.setState({ rewriteCache: {} });
+    const baseMs = Date.parse("2026-12-04T00:00:00.000Z");
+    usePromptAutocompleteStore
+      .getState()
+      .cacheRewriteSuggestions("expired-key", [{ text: "旧记忆建议", cardId: "recall" }], baseMs);
+    for (let i = 0; i < 34; i += 1) {
+      usePromptAutocompleteStore
+        .getState()
+        .cacheRewriteSuggestions(
+          `key-${String(i)}`,
+          [{ text: `建议 ${String(i)}`, cardId: "recall" }],
+          baseMs + REWRITE_CACHE_TTL_MS + 1000 + i,
+        );
+    }
+    const cacheKeys = Object.keys(usePromptAutocompleteStore.getState().rewriteCache);
+    expect(cacheKeys.length).toBe(32);
+    expect(cacheKeys.includes("expired-key")).toBe(false);
+    expect(cacheKeys.includes("key-0")).toBe(false);
+    expect(cacheKeys.includes("key-33")).toBe(true);
   });
 });

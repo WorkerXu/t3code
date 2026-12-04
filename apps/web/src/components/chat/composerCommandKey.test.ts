@@ -82,8 +82,18 @@ function setup(prompt: string, composerRichTextEnabled: boolean, planModeUiEnabl
   };
 }
 
-function keyEvent(key: string, shiftKey: boolean) {
-  return { key, shiftKey, ctrlKey: false, metaKey: false, altKey: false } as KeyboardEvent;
+function keyEvent(key: string, shiftKey: boolean, overrides: Partial<KeyboardEvent> = {}) {
+  return {
+    key,
+    code: key === " " ? "Space" : "",
+    shiftKey,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    isComposing: false,
+    keyCode: 0,
+    ...overrides,
+  } as KeyboardEvent;
 }
 
 describe.each([false, true])("composer list keys (rich text: %s)", (richText) => {
@@ -126,7 +136,6 @@ describe("historical prompt autocomplete key priority", () => {
     menuActive?: boolean;
     promptSuggestion?: string | null;
     inCodeBlock?: boolean;
-    hasGhostSuffix?: boolean;
     candidateCount?: number;
     autocompleteActive?: boolean;
   }) {
@@ -135,8 +144,10 @@ describe("historical prompt autocomplete key priority", () => {
     const onSelectComposerItem = vi.fn();
     const dismissComposerTrigger = vi.fn();
     const dismissPromptSuggestion = vi.fn();
+    const triggerManual = vi.fn(() => true);
     const acceptActive = vi.fn(() => true);
     const cycle = vi.fn();
+    const switchTab = vi.fn();
     const dismiss = vi.fn();
 
     const trigger = options.menuActive
@@ -226,10 +237,11 @@ describe("historical prompt autocomplete key priority", () => {
       dismissPromptSuggestion,
       promptAutocomplete: {
         isActive: () => options.autocompleteActive ?? true,
-        hasGhostSuffix: () => options.hasGhostSuffix ?? true,
         candidateCount: () => options.candidateCount ?? 2,
+        triggerManual,
         acceptActive,
         cycle,
+        switchTab,
         dismiss,
       },
     };
@@ -241,20 +253,26 @@ describe("historical prompt autocomplete key priority", () => {
       onSelectComposerItem,
       dismissComposerTrigger,
       dismissPromptSuggestion,
+      triggerManual,
       acceptActive,
       cycle,
+      switchTab,
       dismiss,
     };
   }
 
-  it("handles Tab, ArrowRight, ArrowDown/Up, Escape and never hijacks Enter", () => {
+  it("handles Tab, ArrowLeft/ArrowRight tab switching, ArrowDown/Up, Escape, Ctrl+Space, and never hijacks Enter", () => {
     const ctx = setupWithAutocomplete({ prompt: "实现时", candidateCount: 3 });
 
     expect(ctx.onKey("Tab", keyEvent("Tab", false))).toBe(true);
     expect(ctx.acceptActive).toHaveBeenCalledTimes(1);
 
     expect(ctx.onKey("ArrowRight", keyEvent("ArrowRight", false))).toBe(true);
-    expect(ctx.acceptActive).toHaveBeenCalledTimes(2);
+    expect(ctx.switchTab).toHaveBeenLastCalledWith("next");
+    expect(ctx.acceptActive).toHaveBeenCalledTimes(1);
+
+    expect(ctx.onKey("ArrowLeft", keyEvent("ArrowLeft", false))).toBe(true);
+    expect(ctx.switchTab).toHaveBeenLastCalledWith("prev");
 
     expect(ctx.onKey("ArrowDown", keyEvent("ArrowDown", false))).toBe(true);
     expect(ctx.cycle).toHaveBeenLastCalledWith("next");
@@ -265,10 +283,66 @@ describe("historical prompt autocomplete key priority", () => {
     expect(ctx.onKey("Escape", keyEvent("Escape", false))).toBe(true);
     expect(ctx.dismiss).toHaveBeenCalledTimes(1);
 
-    // Enter must submit normally, never accept autocomplete
+    // Ctrl+Space opens autocomplete manually
+    expect(ctx.onKey(" ", keyEvent(" ", false, { ctrlKey: true }))).toBe(true);
+    expect(ctx.triggerManual).toHaveBeenCalledTimes(1);
+
+    // Enter must dismiss autocomplete and submit normally, never accept autocomplete
     expect(ctx.onKey("Enter", keyEvent("Enter", false))).toBe(true);
     expect(ctx.submitComposer).toHaveBeenCalledTimes(1);
-    expect(ctx.acceptActive).toHaveBeenCalledTimes(2);
+    expect(ctx.dismiss).toHaveBeenCalledTimes(2);
+    expect(ctx.acceptActive).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps ArrowLeft/Right, ArrowUp/Down, Tab, and Escape handled on an empty active tab without moving focus or history", () => {
+    const emptyTab = setupWithAutocomplete({
+      prompt: "部署",
+      autocompleteActive: true,
+      candidateCount: 0,
+    });
+
+    expect(emptyTab.onKey("ArrowRight", keyEvent("ArrowRight", false))).toBe(true);
+    expect(emptyTab.switchTab).toHaveBeenCalledWith("next");
+    expect(emptyTab.onKey("ArrowLeft", keyEvent("ArrowLeft", false))).toBe(true);
+    expect(emptyTab.switchTab).toHaveBeenCalledWith("prev");
+    expect(emptyTab.onKey("ArrowDown", keyEvent("ArrowDown", false))).toBe(true);
+    expect(emptyTab.onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(true);
+    expect(emptyTab.onKey("Tab", keyEvent("Tab", false))).toBe(true);
+    expect(emptyTab.acceptActive).not.toHaveBeenCalled();
+    expect(emptyTab.onKey("Escape", keyEvent("Escape", false))).toBe(true);
+    expect(emptyTab.dismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks Ctrl+Space when input is empty, starts with /, inside code block, composing, or menu is open", () => {
+    const empty = setupWithAutocomplete({ prompt: "   ", autocompleteActive: false });
+    expect(empty.onKey(" ", keyEvent(" ", false, { ctrlKey: true }))).toBe(false);
+    expect(empty.triggerManual).not.toHaveBeenCalled();
+
+    const slash = setupWithAutocomplete({ prompt: "/model", autocompleteActive: false });
+    expect(slash.onKey(" ", keyEvent(" ", false, { ctrlKey: true }))).toBe(false);
+    expect(slash.triggerManual).not.toHaveBeenCalled();
+
+    const inCode = setupWithAutocomplete({
+      prompt: "const a = 1",
+      inCodeBlock: true,
+      autocompleteActive: false,
+    });
+    expect(inCode.onKey(" ", keyEvent(" ", false, { ctrlKey: true }))).toBe(false);
+    expect(inCode.triggerManual).not.toHaveBeenCalled();
+
+    const composing = setupWithAutocomplete({ prompt: "部署", autocompleteActive: false });
+    expect(composing.onKey(" ", keyEvent(" ", false, { ctrlKey: true, isComposing: true }))).toBe(
+      false,
+    );
+    expect(composing.triggerManual).not.toHaveBeenCalled();
+
+    const menuOpen = setupWithAutocomplete({
+      prompt: "/mo",
+      menuActive: true,
+      autocompleteActive: false,
+    });
+    expect(menuOpen.onKey(" ", keyEvent(" ", false, { ctrlKey: true }))).toBe(false);
+    expect(menuOpen.triggerManual).not.toHaveBeenCalled();
   });
 
   it("yields to command menu, empty-composer promptSuggestion, code blocks, and IME composition", () => {
@@ -294,10 +368,7 @@ describe("historical prompt autocomplete key priority", () => {
     expect(inCode.acceptActive).not.toHaveBeenCalled();
 
     const composing = setupWithAutocomplete({ prompt: "实现时" });
-    const imeTab = {
-      ...keyEvent("Tab", false),
-      isComposing: true,
-    } as KeyboardEvent;
+    const imeTab = keyEvent("Tab", false, { isComposing: true });
     expect(composing.onKey("Tab", imeTab)).toBe(false);
     expect(composing.acceptActive).not.toHaveBeenCalled();
   });

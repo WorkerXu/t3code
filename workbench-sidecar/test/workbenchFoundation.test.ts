@@ -9,6 +9,7 @@ import test from "node:test";
 import { deferred } from "./helpers.ts";
 import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
 import { readConfig } from "../src/config.ts";
+import { SidecarError } from "../src/errors.ts";
 import { createServer } from "../src/server.ts";
 import { AsyncJobs } from "../src/shared/asyncJobs.ts";
 import { GeminiClient } from "../src/shared/geminiClient.ts";
@@ -617,6 +618,7 @@ test("ModelService migrates legacy single key, redacts logs, and enforces sequen
         getSettings: () => settingsStore.read(),
         getTestOrigin: async () => mockGemini.origin,
         now: () => nowMs,
+        random: () => 0.99,
       });
 
       const legacyStatus = await service.status();
@@ -758,5 +760,120 @@ test("ModelService migrates legacy single key, redacts logs, and enforces sequen
     } finally {
       await mockGemini.close();
     }
+  });
+});
+
+test("ModelService shuffles available keys randomly, preserves full timeout per attempt, and stops immediately on timeout", async () => {
+  await withTempDir(async (dir) => {
+    const nowMs = 1_700_000_000_000;
+    const secrets = new SecretStore(dir);
+    const logger = new Logger(dir);
+    const settingsStore = new WorkbenchSettingsStore(dir);
+
+    let randomQueue: number[] = [];
+    const observedCalls: Array<{
+      readonly apiKey: string | undefined;
+      readonly timeoutMs: number | undefined;
+    }> = [];
+    let nextBehavior: (apiKey: string | undefined) => Promise<unknown> = async () => ({
+      candidates: [{ content: { parts: [{ text: "ok" }] } }],
+    });
+
+    const fakeGemini = {
+      generateContent: async (input: { readonly apiKey?: string; readonly timeoutMs?: number }) => {
+        observedCalls.push({ apiKey: input.apiKey, timeoutMs: input.timeoutMs });
+        return await nextBehavior(input.apiKey);
+      },
+      decisions: async (request: { readonly apiKey?: string }, timeoutMs?: number) => {
+        observedCalls.push({ apiKey: request.apiKey, timeoutMs });
+        return await nextBehavior(request.apiKey);
+      },
+      test: async () => ({ ok: true, latencyMs: 1, errorCode: null }),
+    } as unknown as GeminiClient;
+
+    const service = new ModelService({
+      secrets,
+      logger,
+      getSettings: () => settingsStore.read(),
+      gemini: fakeGemini,
+      now: () => nowMs,
+      random: () => randomQueue.shift() ?? 0.99,
+    });
+
+    await service.addKey("SyntheticRandomKey0001", "k1");
+    await service.addKey("SyntheticRandomKey0002", "k2");
+    await service.addKey("SyntheticRandomKey0003", "k3");
+
+    // 1. Deterministic Fisher-Yates shuffle distributes across all 3 available keys
+    // Initial order: [k1, k2, k3]
+    // i=2, r=0.99 -> j=2 ([k1, k2, k3]); i=1, r=0.99 -> j=1 ([k1, k2, k3]) => picks k1
+    randomQueue = [0.99, 0.99];
+    observedCalls.length = 0;
+    await service.generateContent({ prompt: "pick-1", timeoutMs: 9_000 });
+    assert.equal(observedCalls.length, 1);
+    assert.equal(observedCalls[0]?.apiKey, "SyntheticRandomKey0001");
+    // Full timeoutMs passed without dividing by 3 keys
+    assert.equal(observedCalls[0]?.timeoutMs, 9_000);
+
+    // i=2, r=0.99 -> j=2 ([k1, k2, k3]); i=1, r=0.0 -> j=0 ([k2, k1, k3]) => picks k2
+    randomQueue = [0.99, 0.0];
+    observedCalls.length = 0;
+    await service.generateContent({ prompt: "pick-2", timeoutMs: 8_000 });
+    assert.equal(observedCalls.length, 1);
+    assert.equal(observedCalls[0]?.apiKey, "SyntheticRandomKey0002");
+    assert.equal(observedCalls[0]?.timeoutMs, 8_000);
+
+    // i=2, r=0.0 -> j=0 ([k3, k2, k1]); i=1, r=0.99 -> j=1 ([k3, k2, k1]) => picks k3
+    randomQueue = [0.0, 0.99];
+    observedCalls.length = 0;
+    await service.decisions({ input: "pick-3", questions: {} }, 12_000);
+    assert.equal(observedCalls.length, 1);
+    assert.equal(observedCalls[0]?.apiKey, "SyntheticRandomKey0003");
+    assert.equal(observedCalls[0]?.timeoutMs, 12_000);
+
+    // 2. Timeout throws immediately and NEVER calls a second key
+    randomQueue = [0.99, 0.99];
+    observedCalls.length = 0;
+    nextBehavior = async () => {
+      throw new SidecarError("timeout", "The Gemini request timed out.", 502);
+    };
+    await assert.rejects(
+      () => service.generateContent({ prompt: "slow", timeoutMs: 8_000 }),
+      (error: unknown) => error instanceof SidecarError && error.code === "timeout",
+    );
+    assert.equal(observedCalls.length, 1);
+    assert.equal(observedCalls[0]?.apiKey, "SyntheticRandomKey0001");
+    assert.equal(observedCalls[0]?.timeoutMs, 8_000);
+    const afterTimeoutStatus = await service.status();
+    assert.equal(afterTimeoutStatus.keys[0]?.cooldownUntil, null);
+
+    // 3. Non-timeout fast failures (429 / 401 / 402 / 500) still cool down and fail over to next key
+    randomQueue = [0.99, 0.99];
+    observedCalls.length = 0;
+    nextBehavior = async (apiKey) => {
+      if (apiKey === "SyntheticRandomKey0001") {
+        throw new SidecarError("rate_limited", "429", 502);
+      }
+      if (apiKey === "SyntheticRandomKey0002") {
+        throw new SidecarError("provider_failed", "500", 502);
+      }
+      return { candidates: [{ content: { parts: [{ text: "ok-k3" }] } }] };
+    };
+    const failoverResult = await service.generateContent({ prompt: "failover", timeoutMs: 8_000 });
+    assert.ok(failoverResult);
+    assert.deepEqual(
+      observedCalls.map((call) => call.apiKey),
+      ["SyntheticRandomKey0001", "SyntheticRandomKey0002", "SyntheticRandomKey0003"],
+    );
+    assert.deepEqual(
+      observedCalls.map((call) => call.timeoutMs),
+      [8_000, 8_000, 8_000],
+    );
+    const afterFailoverStatus = await service.status();
+    assert.equal(afterFailoverStatus.keys[0]?.cooldownUntil, nowMs + 60_000);
+    assert.equal(afterFailoverStatus.keys[1]?.cooldownUntil, nowMs + 15_000);
+    assert.equal(afterFailoverStatus.keys[2]?.cooldownUntil, null);
+
+    await logger.close();
   });
 });

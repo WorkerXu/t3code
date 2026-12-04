@@ -632,7 +632,7 @@ export function buildRewriteCandidates(input: {
 
   for (const suggestion of suggestions) {
     const text = suggestion.text.trim();
-    if (text.length < 4) continue;
+    if (text.length < 2) continue;
     const key = normalizeTextKey(text);
     if (key === currentPromptKey || seen.has(key)) continue;
     const card = cardsById.get(suggestion.cardId);
@@ -657,6 +657,48 @@ export function buildRewriteCandidates(input: {
       sourceKind: card.sourceKind,
       sourceLabel: rewriteLabel,
       cardId: card.id,
+    });
+    if (out.length >= 2) break;
+  }
+
+  return out;
+}
+
+export function buildRecallCandidates(input: {
+  readonly prompt: string;
+  readonly cursor: number;
+  readonly suggestions: readonly PromptAutocompleteRewriteSuggestionData[];
+}): PromptAutocompleteCandidate[] {
+  const { prompt, cursor, suggestions } = input;
+  if (suggestions.length === 0) return [];
+  const currentPromptKey = normalizeTextKey(prompt);
+  const out: PromptAutocompleteCandidate[] = [];
+  const seen = new Set<string>();
+
+  for (const suggestion of suggestions) {
+    const text = suggestion.text.trim();
+    if (text.length < 2) continue;
+    const key = normalizeTextKey(text);
+    if (key === currentPromptKey || seen.has(key)) continue;
+    seen.add(key);
+
+    out.push({
+      id: `recall:${String(out.length + 1)}:${key}`,
+      text,
+      entryKind: "full",
+      tier: "recall",
+      replaceStart: 0,
+      replaceEnd: cursor,
+      ghostSuffix: null,
+      matchStart: 0,
+      matchLength: 0,
+      score: 1000 - out.length,
+      count: 1,
+      lastUsedAt: "",
+      sourceKind: "recall",
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- Chinese-only custom recall badge label
+      sourceLabel: suggestion.sourceLabel?.trim() || "记忆",
+      cardId: suggestion.cardId.trim() || "recall",
     });
     if (out.length >= 2) break;
   }

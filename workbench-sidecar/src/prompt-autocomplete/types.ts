@@ -48,9 +48,13 @@ export interface KnowledgeAutocompleteIndexData {
   readonly modelAvailable: boolean;
 }
 
+export type PromptAutocompleteRewriteMode = "cards" | "recall";
+
 export interface PromptAutocompleteRewriteSuggestion {
   readonly text: string;
   readonly cardId: string;
+  readonly sourceKind?: KnowledgeCardSourceKind | "recall";
+  readonly sourceLabel?: string;
 }
 
 export interface PromptAutocompleteRewriteResponse {
@@ -64,7 +68,8 @@ export interface KnowledgeAutocompleteServiceLike {
   rewritePrompt(
     input: {
       readonly prompt: string;
-      readonly matchedCardIds: readonly string[];
+      readonly mode?: PromptAutocompleteRewriteMode;
+      readonly matchedCardIds?: readonly string[];
       readonly projectCwd?: string | null;
     },
     signal?: AbortSignal,

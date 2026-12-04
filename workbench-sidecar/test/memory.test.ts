@@ -434,6 +434,31 @@ describe("Hindsight memory service & sidecar routes", () => {
       assert.equal(modelCalls.length, 1);
       assert.ok(!modelCalls[0]!.systemInstruction.includes("无需再调用记忆工具"));
       assert.ok(modelCalls[0]!.prompt.includes("记忆条目 #10"));
+
+      // 7. Direct HindsightClient.recall forwards min_scores and empty include: {} when entities & chunks disabled
+      const minScoreRecall = await hindsightClient.recall({
+        bankId: "coding-agent::t3-scratch",
+        query: "过滤低分",
+        types: ["observation"],
+        budget: "low",
+        maxTokens: 800,
+        includeEntities: false,
+        includeChunks: false,
+        minScores: { reranker: 0.12, semantic: 0.25 },
+      });
+      assert.equal(minScoreRecall.results.length, 12);
+      const lastRecallReq = [...recorded].reverse().find((r) => r.url.endsWith("/memories/recall"));
+      assert.deepEqual(lastRecallReq?.body, {
+        query: "过滤低分",
+        types: ["observation"],
+        budget: "low",
+        max_tokens: 800,
+        include: {},
+        min_scores: {
+          reranker: 0.12,
+          semantic: 0.25,
+        },
+      });
     } finally {
       await sidecar.close();
       await hindsightListener.close();

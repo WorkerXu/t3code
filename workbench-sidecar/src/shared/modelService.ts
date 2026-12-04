@@ -31,7 +31,6 @@ const FAILOVER_CODES: ReadonlySet<string> = new Set([
   "quota_exhausted",
   "unauthorized",
   "provider_failed",
-  "timeout",
   "network",
 ]);
 
@@ -112,6 +111,7 @@ export class ModelService {
   readonly #logger: Logger;
   readonly #getSettings: () => Promise<WorkbenchSettings>;
   readonly #now: () => number;
+  readonly #random: () => number;
   readonly #runtimeState = new Map<string, KeyRuntimeState>();
   #writeChain: Promise<void> = Promise.resolve();
   #testJob: ModelTestJob = { state: "idle" };
@@ -124,11 +124,13 @@ export class ModelService {
     readonly getTestOrigin?: () => Promise<string | null>;
     readonly gemini?: GeminiClient;
     readonly now?: () => number;
+    readonly random?: () => number;
   }) {
     this.#secrets = options.secrets;
     this.#logger = options.logger;
     this.#getSettings = options.getSettings;
     this.#now = options.now ?? Date.now;
+    this.#random = options.random ?? Math.random;
     this.#gemini =
       options.gemini ??
       new GeminiClient({
@@ -449,12 +451,7 @@ export class ModelService {
       if (index > 0 && remainingMs <= 0) {
         break;
       }
-      const candidatesLeft = candidates.length - index;
-      const effectiveRemaining = Math.max(50, remainingMs);
-      const attemptTimeoutMs =
-        candidatesLeft > 1
-          ? Math.max(50, Math.floor(effectiveRemaining / candidatesLeft))
-          : effectiveRemaining;
+      const attemptTimeoutMs = Math.max(50, remainingMs);
 
       try {
         const result = await options.invoke(candidate.key, attemptTimeoutMs, combinedSignal);
@@ -520,7 +517,17 @@ export class ModelService {
       }
     }
 
-    if (available.length > 0) return available;
+    if (available.length > 0) {
+      for (let i = available.length - 1; i > 0; i -= 1) {
+        const raw = this.#random();
+        const clamped = Number.isFinite(raw) ? Math.max(0, raw) : 0;
+        const j = Math.min(i, Math.floor(clamped * (i + 1)));
+        const current = available[i]!;
+        available[i] = available[j]!;
+        available[j] = current;
+      }
+      return available;
+    }
     cooling.sort((a, b) => a.cooldownUntil - b.cooldownUntil || a.index - b.index);
     return cooling.map((item) => item.entry);
   }
