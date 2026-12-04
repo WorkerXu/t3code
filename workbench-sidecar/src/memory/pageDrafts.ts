@@ -20,6 +20,17 @@ import type {
   ProjectCustomTreeNode,
   ProjectMemoryService,
 } from "./projectMemory.ts";
+import {
+  HINDSIGHT_BUDGETS,
+  HINDSIGHT_FACT_TYPES,
+  HINDSIGHT_PAGE_TRIGGER_MODES,
+  HINDSIGHT_TAGS_MATCHES,
+  type HindsightBudget,
+  type HindsightFactType,
+  type HindsightPageTrigger,
+  type HindsightPageTriggerMode,
+  type HindsightTagsMatch,
+} from "./types.ts";
 
 const DRAFT_DIR_NAME = "hindsight-page-drafts";
 const DRAFT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{3,79}$/u;
@@ -44,7 +55,7 @@ export interface HindsightPageDraft {
   readonly consultScenario: string;
   readonly tags: readonly string[];
   readonly maxTokens: number | null;
-  readonly trigger: Readonly<Record<string, unknown>> | null;
+  readonly trigger: HindsightPageTrigger | null;
   readonly preview: ProjectCustomPagePreviewResponse | null;
   readonly createdAt: string | null;
   readonly appliedAt: string | null;
@@ -89,6 +100,7 @@ export interface HindsightPageDraftCurrentPage {
   readonly consultScenario: string;
   readonly tags: readonly string[];
   readonly maxTokens: number | null;
+  readonly trigger: HindsightPageTrigger | null;
   readonly lastRefreshedAt: string | null;
 }
 
@@ -162,6 +174,144 @@ function readOptionalNonNegativeInt(value: unknown): number | null {
 function readOptionalNonNegativeNumber(value: unknown): number | null {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
   return value;
+}
+
+function readTriggerField(
+  raw: Record<string, unknown>,
+  camelKey: string,
+  snakeKey?: string,
+): { readonly present: boolean; readonly value: unknown } {
+  if (camelKey in raw && raw[camelKey] !== undefined) {
+    return { present: true, value: raw[camelKey] };
+  }
+  if (snakeKey && snakeKey in raw && raw[snakeKey] !== undefined) {
+    return { present: true, value: raw[snakeKey] };
+  }
+  return { present: false, value: undefined };
+}
+
+function parseDraftTrigger(raw: unknown): HindsightPageTrigger | null {
+  if (!isRecord(raw)) return null;
+  const out: Record<string, unknown> = {};
+
+  const mode = readTriggerField(raw, "mode");
+  if (mode.present) {
+    if (mode.value === null) {
+      out.mode = null;
+    } else if (
+      typeof mode.value === "string" &&
+      (HINDSIGHT_PAGE_TRIGGER_MODES as readonly string[]).includes(mode.value)
+    ) {
+      out.mode = mode.value as HindsightPageTriggerMode;
+    }
+  }
+
+  for (const [camelKey, snakeKey] of [
+    ["refreshAfterConsolidation", "refresh_after_consolidation"],
+    ["excludeMentalModels", "exclude_mental_models"],
+    ["includeChunks", "include_chunks"],
+    ["reflectSearchObservationsIncludeEntities", "reflect_search_observations_include_entities"],
+    ["keepTrace", "keep_trace"],
+  ] as const) {
+    const field = readTriggerField(raw, camelKey, snakeKey);
+    if (field.present && (field.value === null || typeof field.value === "boolean")) {
+      out[camelKey] = field.value;
+    }
+  }
+
+  for (const [camelKey, snakeKey] of [
+    ["refreshCron", "refresh_cron"],
+    ["fullRefreshCron", "full_refresh_cron"],
+  ] as const) {
+    const field = readTriggerField(raw, camelKey, snakeKey);
+    if (field.present) {
+      if (field.value === null) {
+        out[camelKey] = null;
+      } else if (typeof field.value === "string") {
+        const trimmed = field.value.trim();
+        out[camelKey] = trimmed.length > 0 ? trimmed : null;
+      }
+    }
+  }
+
+  for (const [camelKey, snakeKey, minVal] of [
+    ["minRefreshIntervalSeconds", "min_refresh_interval_seconds", 0],
+    ["recallMaxTokens", "recall_max_tokens", 1],
+    ["recallChunksMaxTokens", "recall_chunks_max_tokens", 1],
+    ["reflectSearchObservationsMaxTokens", "reflect_search_observations_max_tokens", 1],
+  ] as const) {
+    const field = readTriggerField(raw, camelKey, snakeKey);
+    if (field.present) {
+      if (field.value === null) {
+        out[camelKey] = null;
+      } else if (typeof field.value === "number" && Number.isFinite(field.value)) {
+        const rounded = Math.round(field.value);
+        if (rounded >= minVal) {
+          out[camelKey] = rounded;
+        }
+      }
+    }
+  }
+
+  const factTypes = readTriggerField(raw, "factTypes", "fact_types");
+  if (factTypes.present) {
+    if (factTypes.value === null) {
+      out.factTypes = null;
+    } else if (Array.isArray(factTypes.value)) {
+      const seen = new Set<HindsightFactType>();
+      const valid: HindsightFactType[] = [];
+      for (const entry of factTypes.value) {
+        if (
+          typeof entry === "string" &&
+          (HINDSIGHT_FACT_TYPES as readonly string[]).includes(entry)
+        ) {
+          const ft = entry as HindsightFactType;
+          if (!seen.has(ft)) {
+            seen.add(ft);
+            valid.push(ft);
+          }
+        }
+      }
+      if (valid.length > 0) {
+        out.factTypes = valid;
+      }
+    }
+  }
+
+  const excludeIds = readTriggerField(raw, "excludeMentalModelIds", "exclude_mental_model_ids");
+  if (excludeIds.present) {
+    if (excludeIds.value === null) {
+      out.excludeMentalModelIds = null;
+    } else if (Array.isArray(excludeIds.value)) {
+      out.excludeMentalModelIds = readTags(excludeIds.value);
+    }
+  }
+
+  const tagsMatch = readTriggerField(raw, "tagsMatch", "tags_match");
+  if (tagsMatch.present) {
+    if (tagsMatch.value === null) {
+      out.tagsMatch = null;
+    } else if (
+      typeof tagsMatch.value === "string" &&
+      (HINDSIGHT_TAGS_MATCHES as readonly string[]).includes(tagsMatch.value)
+    ) {
+      out.tagsMatch = tagsMatch.value as HindsightTagsMatch;
+    }
+  }
+
+  const budget = readTriggerField(raw, "budget");
+  if (budget.present) {
+    if (budget.value === null) {
+      out.budget = null;
+    } else if (
+      typeof budget.value === "string" &&
+      (HINDSIGHT_BUDGETS as readonly string[]).includes(budget.value)
+    ) {
+      out.budget = budget.value as HindsightBudget;
+    }
+  }
+
+  return Object.keys(out).length > 0 ? (out as HindsightPageTrigger) : null;
 }
 
 function capacityLevelFromRatio(ratio: number | null): ProjectCustomPageCapacityLevel {
@@ -432,7 +582,7 @@ function parseDraftObject(raw: unknown, fileDraftId: string): HindsightPageDraft
   const consultScenario = readStringOrEmpty(raw.consultScenario);
   const tags = readTags(raw.tags);
   const maxTokens = readOptionalMaxTokens(raw.maxTokens);
-  const trigger = isRecord(raw.trigger) ? { ...raw.trigger } : null;
+  const trigger = parseDraftTrigger(raw.trigger);
   const preview = parsePreview(raw.preview, bankId, maxTokens);
   const createdAt = readOptionalTrimmedString(raw.createdAt);
   const appliedAt = readOptionalTrimmedString(raw.appliedAt);
@@ -683,6 +833,7 @@ export async function resolveProjectPageDraftPayload(input: {
               consultScenario: detail.consultScenario,
               tags: detail.tags,
               maxTokens: detail.maxTokens,
+              trigger: detail.trigger,
               lastRefreshedAt: detail.lastRefreshedAt,
             },
             bankId: detail.bankId,

@@ -126,8 +126,8 @@ describe("HindsightPageDraftStore", () => {
     assert.equal(editDraft.mode, "edit");
     assert.deepEqual(editDraft.tags, ["tools", "ops"]);
     assert.deepEqual(editDraft.trigger, {
-      refresh_cron: "15 * * * *",
-      fact_types: ["world", "experience"],
+      refreshCron: "15 * * * *",
+      factTypes: ["world", "experience"],
     });
     assert.ok(editDraft.preview && editDraft.preview.mode === "edit-diff");
     assert.equal(editDraft.preview.bankId, "主工作区");
@@ -228,7 +228,7 @@ describe("HindsightPageDraftStore", () => {
       bankId: "主工作区",
       name: "视频提取与本地转写",
       sourceQuery: "整理视频提取流程",
-      trigger: { custom_flag: true },
+      trigger: { tagsMatch: "any_strict", keep_trace: true, custom_flag: true },
     });
 
     const updated = await store.markApplied("draft-20261204-video", {
@@ -238,7 +238,7 @@ describe("HindsightPageDraftStore", () => {
 
     assert.equal(updated.appliedAt, "2026-12-04T12:30:00.000Z");
     assert.equal(updated.appliedPageId, "kp-video-99");
-    assert.deepEqual(updated.trigger, { custom_flag: true });
+    assert.deepEqual(updated.trigger, { tagsMatch: "any_strict", keepTrace: true });
 
     const filePath = path.join(store.draftDir, "draft-20261204-video.json");
     const mode = statSync(filePath).mode & 0o777;
@@ -246,6 +246,11 @@ describe("HindsightPageDraftStore", () => {
     const persisted = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
     assert.equal(persisted.appliedAt, "2026-12-04T12:30:00.000Z");
     assert.equal(persisted.appliedPageId, "kp-video-99");
+    assert.deepEqual(persisted.trigger, {
+      tagsMatch: "any_strict",
+      keep_trace: true,
+      custom_flag: true,
+    });
   });
 });
 
@@ -496,17 +501,29 @@ describe("Hindsight page-draft routes", () => {
         { id: "kf-nested", label: "工具目录/音视频" },
       ]);
 
-      // 2. GET edit draft loads currentPage metadata
+      // 2. GET edit draft loads currentPage metadata including trigger
       const res2 = await fetch(
         `${base}/api/workbench/hindsight/project/page-draft?environmentId=env-local&draftId=draft-edit-existing`,
         { headers: { cookie: "t3_session=ok" } },
       );
       assert.equal(res2.status, 200);
       const body2 = (await res2.json()) as {
-        currentPage: { id: string; mentalModelId: string; name: string } | null;
+        currentPage: {
+          id: string;
+          mentalModelId: string;
+          name: string;
+          trigger: {
+            refreshCron?: string | null;
+            factTypes?: string[] | null;
+            tagsMatch?: string | null;
+          } | null;
+        } | null;
       };
       assert.equal(body2.currentPage?.id, "kp-existing");
       assert.equal(body2.currentPage?.mentalModelId, "mm-existing");
+      assert.equal(body2.currentPage?.trigger?.refreshCron, "10 * * * *");
+      assert.deepEqual(body2.currentPage?.trigger?.factTypes, ["world"]);
+      assert.equal(body2.currentPage?.trigger?.tagsMatch, "all");
 
       // 3. GET edit draft whose target page was deleted returns warning without crashing
       const res3 = await fetch(
