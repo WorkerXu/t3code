@@ -10,6 +10,8 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 
 import { SidecarError } from "../errors.ts";
 import { isRecord } from "../util.ts";
@@ -1958,6 +1960,58 @@ function buildCustomTreeAndFlatPages(
   return { tree, pages: flatOut };
 }
 
+function isHindsightFirstTurnPagesAutoInjectActive(
+  rawConfig: Record<string, unknown>,
+  bankId: string,
+): boolean {
+  if (rawConfig.disabled === true) return false;
+  const bankEntry = readBankEntry(rawConfig, bankId);
+  if (bankEntry?.disabled === true) return false;
+  const effectiveAutoInject =
+    bankEntry && "autoInject" in bankEntry ? bankEntry.autoInject : rawConfig.autoInject;
+  return effectiveAutoInject === "pages";
+}
+
+function wasInjectedMessageUndelivered(
+  t3StateDir: string,
+  threadId: string,
+  messageId: string | null,
+): boolean {
+  if (!t3StateDir || !messageId) return false;
+  const dbPath = path.join(t3StateDir, "statev2.sqlite");
+  if (!existsSync(dbPath)) return false;
+  let db: DatabaseSync | null = null;
+  try {
+    const url = pathToFileURL(dbPath);
+    url.searchParams.set("mode", "ro");
+    db = new DatabaseSync(url.href, { readOnly: true, timeout: 250 });
+    db.exec("PRAGMA query_only = ON");
+    db.exec("PRAGMA busy_timeout = 250");
+    const row = db
+      .prepare(
+        `SELECT status
+         FROM orchestration_v2_projection_runs
+         WHERE thread_id = ?
+           AND json_extract(payload_json, '$.userMessageId') = ?
+         ORDER BY ordinal DESC
+         LIMIT 1`,
+      )
+      .get(threadId, messageId) as { status?: unknown } | undefined;
+    const status = typeof row?.status === "string" ? row.status : null;
+    return status === "cancelled" || status === "failed" || status === "rolled_back";
+  } catch {
+    return false;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 export class ProjectMemoryService {
   readonly #configPath: string;
   readonly #homeDir: string;
@@ -3644,6 +3698,7 @@ export class ProjectMemoryService {
       readonly foldersById: ReadonlyMap<string, IndexedPinnedFolder>;
     };
     readonly latestCompactionId?: string | null;
+    readonly providerInstanceId?: string | null;
   }): ThreadPinnedPagesResponse {
     const store = this.#requirePinnedPagesStore();
     const threadState = store.getThreadState(input.threadId);
@@ -3653,18 +3708,33 @@ export class ProjectMemoryService {
       : store.getDefaultPinnedItems(input.bankId);
     const items = hydratePinnedItems(effectiveRefs, input.indexed);
     const currentSignature = computePinnedPagesSignature(items);
-    const lastInjectedSignature = hasThreadRecord ? threadState.lastInjectedSignature : null;
+    const rawLastInjectedSignature = hasThreadRecord ? threadState.lastInjectedSignature : null;
     const lastInjectedCompactionId = hasThreadRecord ? threadState.lastInjectedCompactionId : null;
+    const lastInjectedProviderInstanceId = hasThreadRecord
+      ? threadState.lastInjectedProviderInstanceId
+      : null;
+    const lastInjectedMessageId = hasThreadRecord ? threadState.lastInjectedMessageId : null;
+    const lastInjectedReason = hasThreadRecord ? threadState.lastInjectedReason : null;
     const lastInjectedAt = hasThreadRecord ? threadState.lastInjectedAt : null;
+    const undelivered =
+      rawLastInjectedSignature !== null &&
+      wasInjectedMessageUndelivered(this.#t3StateDir, input.threadId, lastInjectedMessageId);
+    const lastInjectedSignature = undelivered ? null : rawLastInjectedSignature;
     const trimmedCompactionId = input.latestCompactionId?.trim() || null;
+    const trimmedProviderInstanceId = input.providerInstanceId?.trim() || null;
     const compactionChanged =
       trimmedCompactionId !== null &&
       trimmedCompactionId !== lastInjectedCompactionId &&
       currentSignature !== "";
+    const providerChanged =
+      trimmedProviderInstanceId !== null &&
+      lastInjectedProviderInstanceId !== null &&
+      trimmedProviderInstanceId !== lastInjectedProviderInstanceId &&
+      currentSignature !== "";
     const pendingInjection =
       lastInjectedSignature === null
         ? currentSignature !== ""
-        : currentSignature !== lastInjectedSignature || compactionChanged;
+        : currentSignature !== lastInjectedSignature || compactionChanged || providerChanged;
 
     return {
       bound: true,
@@ -3672,7 +3742,8 @@ export class ProjectMemoryService {
       items,
       usingProjectDefaults: !hasThreadRecord,
       pendingInjection,
-      lastInjectedAt,
+      lastInjectedAt: undelivered ? null : lastInjectedAt,
+      ...(!undelivered && lastInjectedReason ? { lastInjectedReason } : {}),
     };
   }
 
@@ -3681,6 +3752,7 @@ export class ProjectMemoryService {
     readonly bankId?: string | null;
     readonly workspaceRoot?: string | null;
     readonly latestCompactionId?: string | null;
+    readonly providerInstanceId?: string | null;
     readonly signal?: AbortSignal;
   }): Promise<ThreadPinnedPagesResponse> {
     const threadId = validateThreadId(input.threadId);
@@ -3708,6 +3780,9 @@ export class ProjectMemoryService {
       ...(input.latestCompactionId !== undefined
         ? { latestCompactionId: input.latestCompactionId }
         : {}),
+      ...(input.providerInstanceId !== undefined
+        ? { providerInstanceId: input.providerInstanceId }
+        : {}),
     });
   }
 
@@ -3717,6 +3792,7 @@ export class ProjectMemoryService {
     readonly workspaceRoot?: string | null;
     readonly items: unknown;
     readonly latestCompactionId?: string | null;
+    readonly providerInstanceId?: string | null;
     readonly signal?: AbortSignal;
   }): Promise<ThreadPinnedPagesResponse> {
     const threadId = validateThreadId(input.threadId);
@@ -3760,6 +3836,9 @@ export class ProjectMemoryService {
       ...(input.latestCompactionId !== undefined
         ? { latestCompactionId: input.latestCompactionId }
         : {}),
+      ...(input.providerInstanceId !== undefined
+        ? { providerInstanceId: input.providerInstanceId }
+        : {}),
     });
   }
 
@@ -3787,7 +3866,10 @@ export class ProjectMemoryService {
     readonly bankId?: string | null;
     readonly workspaceRoot?: string | null;
     readonly latestCompactionId?: string | null;
+    readonly providerInstanceId?: string | null;
     readonly freshSession?: boolean;
+    readonly forceCompaction?: boolean;
+    readonly isFirstTurn?: boolean;
     readonly excludePageIds?: readonly string[];
     readonly autoSearchQuery?: string | null;
     readonly autoSearchLimit?: number;
@@ -3811,9 +3893,18 @@ export class ProjectMemoryService {
     const validItems = hydrated.filter((item) => item.exists);
     const currentSignature = computePinnedPagesSignature(validItems);
 
-    const lastInjectedSignature = hasThreadRecord ? threadState.lastInjectedSignature : null;
+    const rawLastInjectedSignature = hasThreadRecord ? threadState.lastInjectedSignature : null;
     const lastInjectedCompactionId = hasThreadRecord ? threadState.lastInjectedCompactionId : null;
+    const lastInjectedProviderInstanceId = hasThreadRecord
+      ? threadState.lastInjectedProviderInstanceId
+      : null;
+    const lastInjectedMessageId = hasThreadRecord ? threadState.lastInjectedMessageId : null;
+    const undelivered =
+      rawLastInjectedSignature !== null &&
+      wasInjectedMessageUndelivered(this.#t3StateDir, threadId, lastInjectedMessageId);
+    const lastInjectedSignature = undelivered ? null : rawLastInjectedSignature;
     const latestCompactionId = input.latestCompactionId?.trim() || null;
+    const providerInstanceId = input.providerInstanceId?.trim() || null;
 
     const excludeSet = new Set(
       (input.excludePageIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
@@ -3821,6 +3912,7 @@ export class ProjectMemoryService {
 
     let pinnedReason: Exclude<ThreadPinnedPagesPrepareReason, "auto_search"> | null = null;
     let pinnedBlock: { readonly filename: string; readonly text: string } | null = null;
+    let pinnedCount = 0;
     let pinnedCommitState: ThreadPinnedPagesPrepareResponse["commitState"];
 
     if (!(lastInjectedSignature === null && currentSignature === "")) {
@@ -3828,12 +3920,21 @@ export class ProjectMemoryService {
         pinnedReason = "first_turn";
       } else if (input.freshSession === true && currentSignature !== "") {
         pinnedReason = "fresh_session";
+      } else if (input.forceCompaction === true && currentSignature !== "") {
+        pinnedReason = "compaction";
       } else if (
         latestCompactionId !== null &&
         latestCompactionId !== lastInjectedCompactionId &&
         currentSignature !== ""
       ) {
         pinnedReason = "compaction";
+      } else if (
+        providerInstanceId !== null &&
+        lastInjectedProviderInstanceId !== null &&
+        providerInstanceId !== lastInjectedProviderInstanceId &&
+        currentSignature !== ""
+      ) {
+        pinnedReason = "provider_changed";
       } else if (currentSignature !== lastInjectedSignature) {
         if (currentSignature !== "") {
           pinnedReason = "changed";
@@ -3844,10 +3945,13 @@ export class ProjectMemoryService {
 
       if (pinnedReason === "cleared") {
         pinnedBlock = buildClearedPinnedPagesGuideBlock();
+        pinnedCount = 0;
         pinnedCommitState = {
           bankId,
           signature: "",
           compactionId: latestCompactionId,
+          providerInstanceId,
+          reason: pinnedReason,
         };
       } else if (pinnedReason !== null) {
         const renderItems =
@@ -3865,10 +3969,13 @@ export class ProjectMemoryService {
 
         if (renderItems.length > 0) {
           pinnedBlock = formatPinnedPagesGuideBlock(renderItems);
+          pinnedCount = renderItems.length;
           pinnedCommitState = {
             bankId,
             signature: currentSignature,
             compactionId: latestCompactionId,
+            providerInstanceId,
+            reason: pinnedReason,
           };
         } else {
           pinnedReason = null;
@@ -3877,8 +3984,16 @@ export class ProjectMemoryService {
     }
 
     let autoBlock: { readonly filename: string; readonly text: string } | null = null;
+    let autoMatchedCount = 0;
+    let autoSearchSkippedReason: "first_turn_hook_active" | undefined;
     const rawAutoQuery = input.autoSearchQuery?.trim() ?? "";
-    if (rawAutoQuery.length > 0) {
+    const skipFirstTurnAutoSearch =
+      rawAutoQuery.length > 0 &&
+      input.isFirstTurn === true &&
+      isHindsightFirstTurnPagesAutoInjectActive(rawConfig, bankId);
+    if (skipFirstTurnAutoSearch) {
+      autoSearchSkippedReason = "first_turn_hook_active";
+    } else if (rawAutoQuery.length > 0) {
       const bankEntry = readBankEntry(rawConfig, bankId);
       const configuredLimit =
         typeof bankEntry?.pageSearchLimit === "number" && Number.isFinite(bankEntry.pageSearchLimit)
@@ -3919,6 +4034,7 @@ export class ProjectMemoryService {
           })
           .slice(0, targetLimit);
         if (matched.length > 0) {
+          autoMatchedCount = matched.length;
           autoBlock = formatAutoMatchedPagesBlock(matched);
         }
       } catch {
@@ -3930,6 +4046,8 @@ export class ProjectMemoryService {
       return {
         shouldInject: true,
         reason: pinnedReason,
+        pinnedCount,
+        autoMatchedCount,
         block: {
           filename: pinnedBlock.filename,
           text: `${pinnedBlock.text}\n\n${autoBlock.text}`,
@@ -3942,6 +4060,8 @@ export class ProjectMemoryService {
       return {
         shouldInject: true,
         reason: pinnedReason,
+        pinnedCount,
+        ...(autoSearchSkippedReason ? { autoSearchSkippedReason } : {}),
         block: pinnedBlock,
         ...(pinnedCommitState ? { commitState: pinnedCommitState } : {}),
       };
@@ -3951,11 +4071,15 @@ export class ProjectMemoryService {
       return {
         shouldInject: true,
         reason: "auto_search",
+        autoMatchedCount,
         block: autoBlock,
       };
     }
 
-    return { shouldInject: false };
+    return {
+      shouldInject: false,
+      ...(autoSearchSkippedReason ? { autoSearchSkippedReason } : {}),
+    };
   }
 
   async markThreadPinnedPagesInjected(input: {
@@ -3963,12 +4087,18 @@ export class ProjectMemoryService {
     readonly bankId: string;
     readonly signature: string;
     readonly compactionId?: string | null;
+    readonly providerInstanceId?: string | null;
+    readonly messageId?: string | null;
+    readonly reason?: ThreadPinnedPagesPrepareReason | null;
   }): Promise<{
     readonly ok: true;
     readonly threadId: string;
     readonly bankId: string;
     readonly lastInjectedSignature: string;
     readonly lastInjectedCompactionId: string | null;
+    readonly lastInjectedProviderInstanceId: string | null;
+    readonly lastInjectedMessageId: string | null;
+    readonly lastInjectedReason: ThreadPinnedPagesPrepareReason | null;
     readonly lastInjectedAt: string;
   }> {
     const threadId = validateThreadId(input.threadId);
@@ -3979,6 +4109,11 @@ export class ProjectMemoryService {
       bankId,
       signature: input.signature,
       compactionId: input.compactionId ?? null,
+      ...(input.providerInstanceId !== undefined
+        ? { providerInstanceId: input.providerInstanceId }
+        : {}),
+      ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
     });
     return {
       ok: true,
@@ -3986,6 +4121,9 @@ export class ProjectMemoryService {
       bankId,
       lastInjectedSignature: state.lastInjectedSignature ?? "",
       lastInjectedCompactionId: state.lastInjectedCompactionId,
+      lastInjectedProviderInstanceId: state.lastInjectedProviderInstanceId,
+      lastInjectedMessageId: state.lastInjectedMessageId,
+      lastInjectedReason: state.lastInjectedReason,
       lastInjectedAt: state.lastInjectedAt ?? state.updatedAt,
     };
   }

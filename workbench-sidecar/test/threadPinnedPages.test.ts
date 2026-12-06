@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync }
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 
 import type { SidecarConfig } from "../src/config.ts";
@@ -446,6 +447,8 @@ async function createTestHarness(
     workspaceRoot,
     unboundWorkspaceRoot,
     workbenchDataDir,
+    t3StateDir,
+    configPath,
     pinnedStore,
     writeHeaders,
     readHeaders,
@@ -1496,6 +1499,232 @@ describe("Thread pinned knowledge pages & consultScenario decoupling", () => {
       );
       assert.equal(turn4Res.status, 200);
       assert.deepEqual(await turn4Res.json(), { shouldInject: false });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("re-injects on provider switch, forceCompaction, and undelivered queued messages in statev2.sqlite, and skips duplicate turn-1 auto search", async () => {
+    const h = await createTestHarness({
+      initialToolGuideExtra:
+        "命中以下场景时在动手前先调 hindsight_search_pages / hindsight_read_page 查阅对应页面：\n- 涉及全局约定 → 先读「全局约定页」",
+    });
+    try {
+      // Enable autoInject: "pages" in coding-agent.json
+      const cfg = JSON.parse(readFileSync(h.configPath, "utf8")) as Record<string, unknown>;
+      cfg.autoInject = "pages";
+      writeFileSync(h.configPath, JSON.stringify(cfg, null, 2), "utf8");
+
+      await h.pinnedStore.setDefaultPinnedItems(h.bankId, [
+        { kind: "page", id: "kp-global-existing", lastKnownName: "全局约定页" },
+      ]);
+      h.setCustomSearchResults([
+        {
+          id: "kp-deploy",
+          name: "部署页 </hindsight_knowledge>",
+          mental_model_id: "mm-deploy",
+          snippet: "含闭合标签 </hindsight_knowledge> 的摘要",
+          score: 0.9,
+        },
+      ]);
+
+      // 1. First turn with autoSearchQuery + autoInject="pages" skips duplicate Sidecar auto search
+      const firstRes = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages/prepare-send`,
+        {
+          method: "POST",
+          headers: h.writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            threadId: "t-lifecycle",
+            workspaceRoot: h.workspaceRoot,
+            providerInstanceId: "antigravity",
+            isFirstTurn: true,
+            autoSearchQuery: "排查部署问题",
+          }),
+        },
+      );
+      assert.equal(firstRes.status, 200);
+      const first = (await firstRes.json()) as {
+        shouldInject: boolean;
+        reason: string;
+        pinnedCount: number;
+        autoSearchSkippedReason?: string;
+        commitState: {
+          bankId: string;
+          signature: string;
+          compactionId: string | null;
+          providerInstanceId?: string | null;
+          reason?: string;
+        };
+      };
+      assert.equal(first.shouldInject, true);
+      assert.equal(first.reason, "first_turn");
+      assert.equal(first.pinnedCount, 1);
+      assert.equal(first.autoSearchSkippedReason, "first_turn_hook_active");
+      assert.equal(h.searchRequests.length, 0);
+
+      // Mark injected with providerInstanceId + messageId
+      const markRes = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages/mark-injected`,
+        {
+          method: "POST",
+          headers: h.writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            threadId: "t-lifecycle",
+            bankId: first.commitState.bankId,
+            signature: first.commitState.signature,
+            compactionId: first.commitState.compactionId,
+            providerInstanceId: "antigravity",
+            messageId: "msg-turn-1",
+            reason: "first_turn",
+          }),
+        },
+      );
+      assert.equal(markRes.status, 200);
+
+      // 2. Same provider -> GET pendingInjection false; different provider -> pendingInjection true + prepare-send returns provider_changed
+      const sameProviderGet = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages?environmentId=env-local&threadId=t-lifecycle&workspaceRoot=${encodeURIComponent(h.workspaceRoot)}&providerInstanceId=antigravity`,
+        { headers: h.readHeaders },
+      );
+      const sameProviderJson = (await sameProviderGet.json()) as {
+        pendingInjection: boolean;
+        lastInjectedReason: string | null;
+      };
+      assert.equal(sameProviderJson.pendingInjection, false);
+      assert.equal(sameProviderJson.lastInjectedReason, "first_turn");
+
+      const switchedProviderGet = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages?environmentId=env-local&threadId=t-lifecycle&workspaceRoot=${encodeURIComponent(h.workspaceRoot)}&providerInstanceId=codex`,
+        { headers: h.readHeaders },
+      );
+      assert.equal(
+        ((await switchedProviderGet.json()) as { pendingInjection: boolean }).pendingInjection,
+        true,
+      );
+
+      const switchedPrepareRes = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages/prepare-send`,
+        {
+          method: "POST",
+          headers: h.writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            threadId: "t-lifecycle",
+            workspaceRoot: h.workspaceRoot,
+            providerInstanceId: "codex",
+            isFirstTurn: false,
+            autoSearchQuery: "排查部署问题",
+          }),
+        },
+      );
+      const switchedPrepare = (await switchedPrepareRes.json()) as {
+        shouldInject: boolean;
+        reason: string;
+        pinnedCount: number;
+        autoMatchedCount: number;
+        block: { text: string };
+      };
+      assert.equal(switchedPrepare.shouldInject, true);
+      assert.equal(switchedPrepare.reason, "provider_changed");
+      assert.equal(switchedPrepare.pinnedCount, 1);
+      assert.equal(switchedPrepare.autoMatchedCount, 1);
+      assert.equal(h.searchRequests.length, 1);
+      // Closing tag inside page name/snippet must be sanitized so it cannot break outer tag
+      assert.doesNotMatch(switchedPrepare.block.text, /<\/hindsight_knowledge>/i);
+      assert.match(switchedPrepare.block.text, /<\\\/hindsight_knowledge>/i);
+
+      // 3. forceCompaction triggers compaction re-injection even with same provider and null compactionId
+      const forceCompactRes = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages/prepare-send`,
+        {
+          method: "POST",
+          headers: h.writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            threadId: "t-lifecycle",
+            workspaceRoot: h.workspaceRoot,
+            providerInstanceId: "antigravity",
+            forceCompaction: true,
+          }),
+        },
+      );
+      const forceCompact = (await forceCompactRes.json()) as {
+        shouldInject: boolean;
+        reason: string;
+      };
+      assert.equal(forceCompact.shouldInject, true);
+      assert.equal(forceCompact.reason, "compaction");
+
+      // 4. Create statev2.sqlite with msg-turn-1 marked cancelled -> invalidates previous injection
+      mkdirSync(h.t3StateDir, { recursive: true });
+      const dbPath = path.join(h.t3StateDir, "statev2.sqlite");
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        CREATE TABLE orchestration_v2_projection_runs (
+          run_id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          payload_json TEXT NOT NULL
+        );
+      `);
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, payload_json) VALUES (?, ?, ?, ?, ?)",
+      ).run(
+        "run-1",
+        "t-lifecycle",
+        1,
+        "cancelled",
+        JSON.stringify({ userMessageId: "msg-turn-1" }),
+      );
+      db.close();
+
+      const afterCancelRes = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages/prepare-send`,
+        {
+          method: "POST",
+          headers: h.writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            threadId: "t-lifecycle",
+            workspaceRoot: h.workspaceRoot,
+            providerInstanceId: "antigravity",
+          }),
+        },
+      );
+      const afterCancel = (await afterCancelRes.json()) as {
+        shouldInject: boolean;
+        reason: string;
+      };
+      assert.equal(afterCancel.shouldInject, true);
+      assert.equal(afterCancel.reason, "first_turn");
+
+      // Updating the run status to completed restores delivered state
+      const db2 = new DatabaseSync(dbPath);
+      db2
+        .prepare(
+          "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run-1'",
+        )
+        .run();
+      db2.close();
+
+      const afterCompleteRes = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages/prepare-send`,
+        {
+          method: "POST",
+          headers: h.writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            threadId: "t-lifecycle",
+            workspaceRoot: h.workspaceRoot,
+            providerInstanceId: "antigravity",
+          }),
+        },
+      );
+      assert.deepEqual(await afterCompleteRes.json(), { shouldInject: false });
     } finally {
       await h.close();
     }

@@ -19,6 +19,7 @@ const MAX_ID_LENGTH = 256;
 const MAX_NAME_LENGTH = 256;
 const MAX_FOLDER_PATH_LENGTH = 512;
 const MAX_SCENARIO_LENGTH = 300;
+const MAX_GUIDE_BLOCK_CHARS = 48_000;
 const THREAD_GUIDE_FILENAME = "thread-knowledge-guide.txt";
 const AUTO_MATCHED_PAGES_FILENAME = "auto-matched-pages.txt";
 const THREAD_GUIDE_HEADER =
@@ -26,6 +27,7 @@ const THREAD_GUIDE_HEADER =
 const AUTO_MATCHED_PAGES_HEADER =
   "本轮按提问自动匹配的知识页（如与当前问题相关，请调 hindsight_read_page 按 page_id 读取全文）：";
 const THREAD_GUIDE_CLEARED_TEXT = "本对话常驻知识页已清空，后续按常规检索处理即可。";
+const CLOSING_HINDSIGHT_TAG_RE = /<\/(hindsight_knowledge|hindsight_memory)\b/giu;
 
 export type ThreadPinnedKnowledgeItemKind = "page" | "folder";
 
@@ -47,6 +49,9 @@ export interface ThreadPinnedKnowledgeState {
   readonly items: readonly ThreadPinnedKnowledgeItemRef[];
   readonly lastInjectedSignature: string | null;
   readonly lastInjectedCompactionId: string | null;
+  readonly lastInjectedProviderInstanceId: string | null;
+  readonly lastInjectedMessageId: string | null;
+  readonly lastInjectedReason: ThreadPinnedPagesPrepareReason | null;
   readonly lastInjectedAt: string | null;
   readonly updatedAt: string;
 }
@@ -74,12 +79,14 @@ export interface ThreadPinnedPagesResponse {
   readonly usingProjectDefaults: boolean;
   readonly pendingInjection: boolean;
   readonly lastInjectedAt: string | null;
+  readonly lastInjectedReason?: ThreadPinnedPagesPrepareReason | null;
 }
 
 export type ThreadPinnedPagesPrepareReason =
   | "first_turn"
   | "fresh_session"
   | "compaction"
+  | "provider_changed"
   | "changed"
   | "cleared"
   | "auto_search";
@@ -87,6 +94,9 @@ export type ThreadPinnedPagesPrepareReason =
 export interface ThreadPinnedPagesPrepareResponse {
   readonly shouldInject: boolean;
   readonly reason?: ThreadPinnedPagesPrepareReason;
+  readonly pinnedCount?: number;
+  readonly autoMatchedCount?: number;
+  readonly autoSearchSkippedReason?: "first_turn_hook_active";
   readonly block?: {
     readonly filename: string;
     readonly text: string;
@@ -95,6 +105,8 @@ export interface ThreadPinnedPagesPrepareResponse {
     readonly bankId: string;
     readonly signature: string;
     readonly compactionId: string | null;
+    readonly providerInstanceId?: string | null;
+    readonly reason?: ThreadPinnedPagesPrepareReason;
   };
 }
 
@@ -224,6 +236,26 @@ function parseBankData(raw: unknown): BankPinnedKnowledgeData | null {
   };
 }
 
+const PREPARE_REASONS: ReadonlySet<string> = new Set<ThreadPinnedPagesPrepareReason>([
+  "first_turn",
+  "fresh_session",
+  "compaction",
+  "provider_changed",
+  "changed",
+  "cleared",
+  "auto_search",
+]);
+
+function parseOptionalNullableString(raw: unknown): string | null {
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+function parseOptionalReason(raw: unknown): ThreadPinnedPagesPrepareReason | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return PREPARE_REASONS.has(trimmed) ? (trimmed as ThreadPinnedPagesPrepareReason) : null;
+}
+
 function parseThreadState(raw: unknown): ThreadPinnedKnowledgeState | null {
   if (!isRecord(raw)) return null;
   const bankId = typeof raw.bankId === "string" ? raw.bankId.trim() : "";
@@ -231,14 +263,13 @@ function parseThreadState(raw: unknown): ThreadPinnedKnowledgeState | null {
   const items = normalizePinnedItemRefs(raw.items, { strict: false });
   const lastInjectedSignature =
     typeof raw.lastInjectedSignature === "string" ? raw.lastInjectedSignature : null;
-  const lastInjectedCompactionId =
-    typeof raw.lastInjectedCompactionId === "string" && raw.lastInjectedCompactionId.trim()
-      ? raw.lastInjectedCompactionId.trim()
-      : null;
-  const lastInjectedAt =
-    typeof raw.lastInjectedAt === "string" && raw.lastInjectedAt.trim()
-      ? raw.lastInjectedAt.trim()
-      : null;
+  const lastInjectedCompactionId = parseOptionalNullableString(raw.lastInjectedCompactionId);
+  const lastInjectedProviderInstanceId = parseOptionalNullableString(
+    raw.lastInjectedProviderInstanceId,
+  );
+  const lastInjectedMessageId = parseOptionalNullableString(raw.lastInjectedMessageId);
+  const lastInjectedReason = parseOptionalReason(raw.lastInjectedReason);
+  const lastInjectedAt = parseOptionalNullableString(raw.lastInjectedAt);
   const updatedAt =
     typeof raw.updatedAt === "string" && raw.updatedAt.trim()
       ? raw.updatedAt.trim()
@@ -248,6 +279,9 @@ function parseThreadState(raw: unknown): ThreadPinnedKnowledgeState | null {
     items,
     lastInjectedSignature,
     lastInjectedCompactionId,
+    lastInjectedProviderInstanceId,
+    lastInjectedMessageId,
+    lastInjectedReason,
     lastInjectedAt,
     updatedAt,
   };
@@ -336,6 +370,17 @@ export function computePinnedPagesSignature(
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
+function sanitizeGuideSegment(value: string): string {
+  return value.replace(CLOSING_HINDSIGHT_TAG_RE, "<\\/$1");
+}
+
+function truncateGuideText(text: string, maxChars = MAX_GUIDE_BLOCK_CHARS): string {
+  if (text.length <= maxChars) return text;
+  const suffix = "\n…（指引清单已按单轮上限截断）";
+  const keep = Math.max(0, maxChars - suffix.length);
+  return `${text.slice(0, keep).trimEnd()}${suffix}`;
+}
+
 export function formatPinnedPagesGuideBlock(items: readonly HydratedThreadPinnedKnowledgeItem[]): {
   readonly filename: string;
   readonly text: string;
@@ -343,17 +388,19 @@ export function formatPinnedPagesGuideBlock(items: readonly HydratedThreadPinned
   const lines: string[] = [THREAD_GUIDE_HEADER];
   for (const item of items) {
     if (!item.exists) continue;
-    const scenario = item.consultScenario.trim();
+    const scenario = sanitizeGuideSegment(item.consultScenario.trim());
+    const safeName = sanitizeGuideSegment(item.name);
+    const safeFolderPath = sanitizeGuideSegment(item.folderPath);
     if (item.kind === "page") {
-      const folderSuffix = item.folderPath ? `（目录：${item.folderPath}）` : "";
+      const folderSuffix = safeFolderPath ? `（目录：${safeFolderPath}）` : "";
       if (scenario) {
-        lines.push(`- ${scenario} → 先读「${item.name}」(page_id: ${item.id})${folderSuffix}`);
+        lines.push(`- ${scenario} → 先读「${safeName}」(page_id: ${item.id})${folderSuffix}`);
       } else {
-        lines.push(`- 「${item.name}」(page_id: ${item.id})${folderSuffix}`);
+        lines.push(`- 「${safeName}」(page_id: ${item.id})${folderSuffix}`);
       }
       continue;
     }
-    const folderLabel = item.folderPath || item.name;
+    const folderLabel = safeFolderPath || safeName;
     if (scenario) {
       lines.push(`- ${scenario} → 先查「${folderLabel}」目录下的知识页`);
     } else {
@@ -362,7 +409,7 @@ export function formatPinnedPagesGuideBlock(items: readonly HydratedThreadPinned
   }
   return {
     filename: THREAD_GUIDE_FILENAME,
-    text: lines.join("\n"),
+    text: truncateGuideText(lines.join("\n")),
   };
 }
 
@@ -388,12 +435,13 @@ export function formatAutoMatchedPagesBlock(
 } {
   const lines: string[] = [AUTO_MATCHED_PAGES_HEADER];
   for (const hit of hits) {
-    const cleanSnippet = hit.snippet.replace(/\s+/gu, " ").trim();
-    lines.push(`- ${hit.name} (${hit.id})${cleanSnippet ? `: ${cleanSnippet}` : ""}`);
+    const safeName = sanitizeGuideSegment(hit.name);
+    const cleanSnippet = sanitizeGuideSegment(hit.snippet.replace(/\s+/gu, " ").trim());
+    lines.push(`- ${safeName} (${hit.id})${cleanSnippet ? `: ${cleanSnippet}` : ""}`);
   }
   return {
     filename: AUTO_MATCHED_PAGES_FILENAME,
-    text: lines.join("\n"),
+    text: truncateGuideText(lines.join("\n")),
   };
 }
 
@@ -626,6 +674,9 @@ export class ThreadPinnedPagesStore {
         items: normalized,
         lastInjectedSignature: sameBank ? existing.lastInjectedSignature : null,
         lastInjectedCompactionId: sameBank ? existing.lastInjectedCompactionId : null,
+        lastInjectedProviderInstanceId: sameBank ? existing.lastInjectedProviderInstanceId : null,
+        lastInjectedMessageId: sameBank ? existing.lastInjectedMessageId : null,
+        lastInjectedReason: sameBank ? existing.lastInjectedReason : null,
         lastInjectedAt: sameBank ? existing.lastInjectedAt : null,
         updatedAt: new Date(this.#now()).toISOString(),
       };
@@ -647,25 +698,42 @@ export class ThreadPinnedPagesStore {
     readonly bankId: string;
     readonly signature: string;
     readonly compactionId: string | null;
+    readonly providerInstanceId?: string | null;
+    readonly messageId?: string | null;
+    readonly reason?: ThreadPinnedPagesPrepareReason | null;
   }): Promise<ThreadPinnedKnowledgeState> {
     const threadId = validateThreadId(input.threadId);
-    const compactionId =
-      typeof input.compactionId === "string" && input.compactionId.trim().length > 0
-        ? input.compactionId.trim()
-        : null;
+    const compactionId = parseOptionalNullableString(input.compactionId);
+    const providerInstanceId = parseOptionalNullableString(input.providerInstanceId);
+    const messageId = parseOptionalNullableString(input.messageId);
+    const reason = parseOptionalReason(input.reason);
     return this.#withLock(() => {
       const data = readStoreFile(this.#filePath);
       const existing = data.threads[threadId];
       const nowIso = new Date(this.#now()).toISOString();
-      const items =
-        existing !== undefined && existing.bankId === input.bankId
-          ? existing.items
-          : [...(data.banks[input.bankId]?.defaultPinnedItems ?? [])];
+      const sameBank = existing !== undefined && existing.bankId === input.bankId;
+      const items = sameBank
+        ? existing.items
+        : [...(data.banks[input.bankId]?.defaultPinnedItems ?? [])];
       const nextState: ThreadPinnedKnowledgeState = {
         bankId: input.bankId,
         items,
         lastInjectedSignature: input.signature,
         lastInjectedCompactionId: compactionId,
+        lastInjectedProviderInstanceId:
+          input.providerInstanceId !== undefined
+            ? providerInstanceId
+            : sameBank
+              ? existing.lastInjectedProviderInstanceId
+              : null,
+        lastInjectedMessageId:
+          input.messageId !== undefined
+            ? messageId
+            : sameBank
+              ? existing.lastInjectedMessageId
+              : null,
+        lastInjectedReason:
+          input.reason !== undefined ? reason : sameBank ? existing.lastInjectedReason : null,
         lastInjectedAt: nowIso,
         updatedAt: nowIso,
       };

@@ -818,6 +818,7 @@ export async function handleProjectMemoryRoute(
       const bankId = url.searchParams.get("bankId")?.trim() || null;
       const workspaceRoot = url.searchParams.get("workspaceRoot")?.trim() || null;
       const latestCompactionId = url.searchParams.get("latestCompactionId")?.trim() || null;
+      const providerInstanceId = url.searchParams.get("providerInstanceId")?.trim() || null;
       const disconnect = watchDisconnect(response);
       try {
         const result = await projectMemory.getThreadPinnedPages({
@@ -825,6 +826,7 @@ export async function handleProjectMemoryRoute(
           bankId,
           workspaceRoot,
           ...(latestCompactionId ? { latestCompactionId } : {}),
+          ...(providerInstanceId ? { providerInstanceId } : {}),
           signal: disconnect.signal,
         });
         sendJson(response, 200, result);
@@ -847,6 +849,7 @@ export async function handleProjectMemoryRoute(
       const bankId = readString(body, "bankId");
       const workspaceRoot = readString(body, "workspaceRoot");
       const latestCompactionId = readOptionalNullableId(body, "latestCompactionId");
+      const providerInstanceId = readOptionalNullableId(body, "providerInstanceId");
       const disconnect = watchDisconnect(response);
       try {
         const result = await projectMemory.setThreadPinnedPages({
@@ -855,6 +858,7 @@ export async function handleProjectMemoryRoute(
           ...(workspaceRoot !== null ? { workspaceRoot } : {}),
           items: body.items,
           ...(latestCompactionId !== undefined ? { latestCompactionId } : {}),
+          ...(providerInstanceId !== undefined ? { providerInstanceId } : {}),
           signal: disconnect.signal,
         });
         sendJson(response, 200, result);
@@ -891,7 +895,10 @@ export async function handleProjectMemoryRoute(
     const bankId = readString(body, "bankId");
     const workspaceRoot = readString(body, "workspaceRoot");
     const latestCompactionId = readOptionalNullableId(body, "latestCompactionId");
+    const providerInstanceId = readOptionalNullableId(body, "providerInstanceId");
     const freshSession = readOptionalBoolean(body, "freshSession") ?? false;
+    const forceCompaction = readOptionalBoolean(body, "forceCompaction") ?? false;
+    const isFirstTurn = readOptionalBoolean(body, "isFirstTurn") ?? false;
     const excludePageIds = readOptionalStringArray(body, "excludePageIds");
     const autoSearchQuery = readString(body, "autoSearchQuery");
     const autoSearchLimit = readOptionalInt(body, "autoSearchLimit");
@@ -902,7 +909,10 @@ export async function handleProjectMemoryRoute(
         ...(bankId !== null ? { bankId } : {}),
         ...(workspaceRoot !== null ? { workspaceRoot } : {}),
         ...(latestCompactionId !== undefined ? { latestCompactionId } : {}),
+        ...(providerInstanceId !== undefined ? { providerInstanceId } : {}),
         freshSession,
+        forceCompaction,
+        isFirstTurn,
         ...(excludePageIds !== undefined ? { excludePageIds } : {}),
         ...(autoSearchQuery !== null ? { autoSearchQuery } : {}),
         ...(autoSearchLimit !== undefined ? { autoSearchLimit } : {}),
@@ -937,11 +947,27 @@ export async function handleProjectMemoryRoute(
       throw new SidecarError("invalid_request", '"signature" must be a string.', 400);
     }
     const compactionId = readOptionalNullableId(body, "compactionId");
+    const providerInstanceId = readOptionalNullableId(body, "providerInstanceId");
+    const messageId = readOptionalNullableId(body, "messageId");
+    const reasonRaw = readString(body, "reason");
+    const reason =
+      reasonRaw === "first_turn" ||
+      reasonRaw === "fresh_session" ||
+      reasonRaw === "compaction" ||
+      reasonRaw === "provider_changed" ||
+      reasonRaw === "changed" ||
+      reasonRaw === "cleared" ||
+      reasonRaw === "auto_search"
+        ? reasonRaw
+        : undefined;
     const result = await projectMemory.markThreadPinnedPagesInjected({
       threadId,
       bankId,
       signature: body.signature,
       ...(compactionId !== undefined ? { compactionId } : {}),
+      ...(providerInstanceId !== undefined ? { providerInstanceId } : {}),
+      ...(messageId !== undefined ? { messageId } : {}),
+      ...(reason !== undefined ? { reason } : {}),
     });
     sendJson(response, 200, result);
     return;
