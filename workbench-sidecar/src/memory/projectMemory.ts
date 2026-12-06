@@ -3886,7 +3886,7 @@ export class ProjectMemoryService {
           : typeof rawConfig.pageSearchLimit === "number" &&
               Number.isFinite(rawConfig.pageSearchLimit)
             ? rawConfig.pageSearchLimit
-            : 5;
+            : 10;
       const targetLimit = Math.max(
         1,
         Math.min(10, Math.round(input.autoSearchLimit ?? configuredLimit)),
