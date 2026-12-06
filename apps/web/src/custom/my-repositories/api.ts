@@ -416,3 +416,74 @@ export async function cloneGitLabRepository(input: {
   const message = describeWorkbenchError(code, job.error?.message);
   throw new WorkbenchApiError(code, message, 500);
 }
+
+export interface ProjectFolderDeleteBlockerData {
+  readonly code: string;
+  readonly message: string;
+  readonly details?: readonly string[];
+}
+
+export interface ProjectFolderDeletePreflightData {
+  readonly canDelete: boolean;
+  readonly requiresForce: boolean;
+  readonly folderPath: string;
+  readonly folderName: string;
+  readonly workspaceRoot: string;
+  readonly isGitRepo: boolean;
+  readonly hasRemote: boolean;
+  readonly branch: string | null;
+  readonly entryCount: number;
+  readonly dirtyFiles: readonly { readonly xy: string; readonly path: string }[];
+  readonly dirtyFileCount: number;
+  readonly unpushedBranches: readonly {
+    readonly branch: string;
+    readonly ahead: number;
+    readonly upstream: string;
+  }[];
+  readonly localOnlyBranches: readonly string[];
+  readonly linkedWorktrees: readonly { readonly path: string; readonly branch: string | null }[];
+  readonly occupyingPids: readonly number[];
+  readonly blockers: readonly ProjectFolderDeleteBlockerData[];
+}
+
+export interface ProjectFolderDeleteExecuteData {
+  readonly deleted: true;
+  readonly deletedPath: string;
+  readonly folderName: string;
+}
+
+export async function preflightDeleteProjectFolder(input: {
+  readonly environmentId: string;
+  readonly workspaceRoot: string;
+  readonly folderPath: string;
+  readonly signal?: AbortSignal;
+}): Promise<ProjectFolderDeletePreflightData> {
+  return requestReposJson<ProjectFolderDeletePreflightData>("/folder-delete/preflight", {
+    method: "POST",
+    ...(input.signal ? { signal: input.signal } : {}),
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      workspaceRoot: input.workspaceRoot,
+      folderPath: input.folderPath,
+    }),
+  });
+}
+
+export async function executeDeleteProjectFolder(input: {
+  readonly environmentId: string;
+  readonly workspaceRoot: string;
+  readonly folderPath: string;
+  readonly confirmName: string;
+  readonly force?: boolean;
+}): Promise<ProjectFolderDeleteExecuteData> {
+  return requestReposJson<ProjectFolderDeleteExecuteData>("/folder-delete", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      workspaceRoot: input.workspaceRoot,
+      folderPath: input.folderPath,
+      confirmName: input.confirmName,
+      ...(input.force === true ? { force: true } : {}),
+    }),
+  });
+}

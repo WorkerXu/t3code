@@ -15,6 +15,11 @@ import {
   AddProjectFolderDialog,
   type ClonedProjectFolderResult,
 } from "../../custom/my-repositories/AddProjectFolderDialog";
+import {
+  DeleteProjectFolderDialog,
+  DeleteProjectFolderTriggerButton,
+  type DeleteProjectFolderTarget,
+} from "../../custom/my-repositories/DeleteProjectFolderDialog";
 import { checkProjectAccess, reportProjectFailure } from "../../hooks/useProjectGroupUpdate";
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { useEnvironments } from "../../state/environments";
@@ -89,6 +94,7 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
   });
   const [isSaving, setIsSaving] = useState(false);
   const [isAddingFolder, setIsAddingFolder] = useState(false);
+  const [deletingFolder, setDeletingFolder] = useState<DeleteProjectFolderTarget | null>(null);
   // A save builds on the listed folders, so it waits for the list that follows the last one.
   const disabled = !canEdit || !isConnected || isSaving || listQuery.isPending;
   const gt = useGT();
@@ -186,7 +192,15 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
             }
             control={
               // A repository inside the project folder is there for as long as it is on disk.
-              folder.discovered === true ? null : (
+              folder.discovered === true ? (
+                isLocalEnvironment && folder.state !== "missing" ? (
+                  <DeleteProjectFolderTriggerButton
+                    folderName={folder.name}
+                    disabled={disabled}
+                    onClick={() => setDeletingFolder({ path: folder.path, name: folder.name })}
+                  />
+                ) : null
+              ) : (
                 <Button
                   size="xs"
                   variant="ghost"
@@ -250,6 +264,21 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
           onAddLocal={(folder) => void addFolder(folder)}
           onCloned={handleClonedFolder}
           onClose={() => setIsAddingFolder(false)}
+        />
+      ) : null}
+      {isLocalEnvironment ? (
+        <DeleteProjectFolderDialog
+          environmentId={environmentId}
+          workspaceRoot={member.workspaceRoot}
+          target={deletingFolder}
+          onOpenChange={(open) => {
+            if (!open) setDeletingFolder(null);
+          }}
+          onDeleted={() => {
+            listQuery.refresh();
+            scanQuery.refresh();
+            notifyProjectMemoryChanged(member.workspaceRoot);
+          }}
         />
       ) : null}
     </>
