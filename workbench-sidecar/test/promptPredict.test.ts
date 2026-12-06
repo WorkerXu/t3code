@@ -11,6 +11,7 @@ import type { SidecarConfig } from "../src/config.ts";
 import { SidecarError } from "../src/errors.ts";
 import { ThreadPinnedPagesStore } from "../src/memory/threadPinnedPages.ts";
 import {
+  cleanPrefixForPrediction,
   extractConversationContext,
   PromptPredictService,
   sanitizePredictedCompletion,
@@ -50,13 +51,13 @@ const SCHEMA = `
   );
 `;
 
-function geminiJsonResponse(payload: Record<string, unknown>): unknown {
+function geminiTextResponse(text: string): unknown {
   return {
     candidates: [
       {
         finishReason: "STOP",
         content: {
-          parts: [{ text: JSON.stringify(payload) }],
+          parts: [{ text }],
         },
       },
     ],
@@ -76,6 +77,24 @@ function makeModelStatus(
   };
 }
 
+describe("cleanPrefixForPrediction", () => {
+  it("extracts model mention chips into metadata and leaves clean prose prefix", () => {
+    const cleaned = cleanPrefixForPrediction(
+      "model:codex/eshetang/gpt-6.2-astra model:antigravity/claude-opus-5-5 派发两个子任务，结合当前",
+    );
+    assert.equal(cleaned.prosePrefix, "派发两个子任务，结合当前");
+    assert.deepEqual(cleaned.mentionedModels, ["gpt-6.2-astra", "claude-opus-5-5"]);
+  });
+
+  it("returns empty prosePrefix when only model chips are present", () => {
+    const cleaned = cleanPrefixForPrediction(
+      "model:codex/eshetang/gpt-6.2-astra model:antigravity/claude-opus-5-5 ",
+    );
+    assert.equal(cleaned.prosePrefix.trim(), "");
+    assert.deepEqual(cleaned.mentionedModels, ["gpt-6.2-astra", "claude-opus-5-5"]);
+  });
+});
+
 describe("sanitizePredictedCompletion", () => {
   it("trims duplicated prefix tail and full prefix echoes", () => {
     assert.equal(
@@ -91,7 +110,7 @@ describe("sanitizePredictedCompletion", () => {
     );
   });
 
-  it("strips quotes, markdown fences, and extra lines", () => {
+  it("strips quotes, markdown fences, extra lines, and <NONE> abstention sentinel", () => {
     assert.equal(
       sanitizePredictedCompletion(
         "```\n“也不好看，默认显示3个再展开”\n第二行忽略\n```",
@@ -99,6 +118,8 @@ describe("sanitizePredictedCompletion", () => {
       ),
       "也不好看，默认显示3个再展开",
     );
+    assert.equal(sanitizePredictedCompletion("<NONE>", "随便输入"), "");
+    assert.equal(sanitizePredictedCompletion("NONE", "随便输入"), "");
   });
 
   it("rejects assistant-voiced answers", () => {
@@ -127,10 +148,10 @@ describe("sanitizePredictedCompletion", () => {
 });
 
 describe("selectRelevantHistoryExamples", () => {
-  it("prefers overlapping and same-project full/clause prompts while excluding exact prefixes and suffixes", () => {
+  it("prefers overlapping and same-project full/clause prompts while excluding exact self and suffixes", () => {
     const entries: PromptHistoryEntry[] = [
       {
-        text: "项目设置里的文件夹多了也不好看",
+        text: "项目设置里的文件夹多了",
         kind: "full",
         count: 5,
         lastUsedAt: "2026-12-06T12:00:00.000Z",
@@ -167,7 +188,7 @@ describe("selectRelevantHistoryExamples", () => {
     ];
 
     const selected = selectRelevantHistoryExamples(entries, "项目设置里的文件夹多了", "p-1", 5);
-    assert.ok(!selected.includes("项目设置里的文件夹多了也不好看"));
+    assert.ok(!selected.includes("项目设置里的文件夹多了"));
     assert.ok(!selected.includes("后缀片段应忽略"));
     assert.equal(selected[0], "项目设置里的其他页面检查一下");
     assert.ok(selected.includes("右侧常驻知识页超过3个就折叠展开"));
@@ -282,7 +303,7 @@ describe("extractConversationContext & PromptPredictService", () => {
     }
   });
 
-  it("predicts contextually, reuses exact & prefix-continuation cache, and handles confidence/fallback/degradation", async () => {
+  it("predicts via low-latency plain text + stopSequences, strips model chips, reuses cache, and handles abstention/fallback/degradation", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-prompt-predict-svc-"));
     try {
       const dbPath = path.join(tmpDir, "statev2.sqlite");
@@ -301,10 +322,7 @@ describe("extractConversationContext & PromptPredictService", () => {
       const promptHistory = new PromptHistoryService({ databasePath: dbPath });
       const calls: Array<Omit<GeminiGenerateInput, "model">> = [];
       let nextResponse: () => Promise<unknown> = async () =>
-        geminiJsonResponse({
-          completion: "也不好看，可以也默认只显示几个再展开吗",
-          confidence: "high",
-        });
+        geminiTextResponse("也不好看，可以也默认只显示几个再展开吗");
 
       const service = new PromptPredictService({
         databasePath: dbPath,
@@ -319,7 +337,7 @@ describe("extractConversationContext & PromptPredictService", () => {
       });
 
       const first = await service.predict({
-        prefix: "项目设置里的文件夹多了",
+        prefix: "model:codex/eshetang/gpt-6.2-astra 项目设置里的文件夹多了",
         threadId: "t-1",
         projectId: "p-1",
       });
@@ -327,11 +345,14 @@ describe("extractConversationContext & PromptPredictService", () => {
       assert.equal(first.cached, false);
       assert.equal(calls.length, 1);
       assert.equal(calls[0]?.thinkingLevel, "minimal");
-      assert.ok(calls[0]?.prompt.includes("把右侧常驻知识页做成默认只显示3个再展开"));
+      assert.deepEqual(calls[0]?.stopSequences, ["\n"]);
+      assert.equal(calls[0]?.responseSchema, undefined);
+      assert.ok(calls[0]?.prompt.includes("本条提及模型:gpt-6.2-astra"));
+      assert.ok(calls[0]?.prompt.includes("<prefix>项目设置里的文件夹多了</prefix>"));
 
       // Exact cache hit -> no model call.
       const exactCached = await service.predict({
-        prefix: "项目设置里的文件夹多了",
+        prefix: "model:codex/eshetang/gpt-6.2-astra 项目设置里的文件夹多了",
         threadId: "t-1",
         projectId: "p-1",
       });
@@ -341,7 +362,7 @@ describe("extractConversationContext & PromptPredictService", () => {
 
       // Prefix-continuation cache hit -> user typed "也不好看，" matching the prediction start.
       const continued = await service.predict({
-        prefix: "项目设置里的文件夹多了也不好看，",
+        prefix: "model:codex/eshetang/gpt-6.2-astra 项目设置里的文件夹多了也不好看，",
         threadId: "t-1",
         projectId: "p-1",
       });
@@ -349,22 +370,14 @@ describe("extractConversationContext & PromptPredictService", () => {
       assert.equal(continued.cached, true);
       assert.equal(calls.length, 1);
 
-      // Low confidence abstains in auto mode, but surfaces in manual mode.
-      nextResponse = async () =>
-        geminiJsonResponse({ completion: "加个过滤框吧", confidence: "low" });
-      const autoLow = await service.predict({
+      // <NONE> abstention returns empty.
+      nextResponse = async () => geminiTextResponse("<NONE>");
+      const abstained = await service.predict({
         prefix: "随便试试新前缀",
         threadId: "t-1",
         projectId: "p-1",
       });
-      assert.equal(autoLow.completion, "");
-      const manualLow = await service.predict({
-        prefix: "随便试试新前缀",
-        threadId: "t-1",
-        projectId: "p-1",
-        manual: true,
-      });
-      assert.equal(manualLow.completion, "加个过滤框吧");
+      assert.equal(abstained.completion, "");
 
       // Fallback when thinkingLevel triggers invalid_params.
       let attempt = 0;
@@ -373,7 +386,7 @@ describe("extractConversationContext & PromptPredictService", () => {
         if (attempt === 1) {
           throw new SidecarError("invalid_params", "thinkingConfig unsupported", 400);
         }
-        return geminiJsonResponse({ completion: "再跑一遍单测", confidence: "medium" });
+        return geminiTextResponse("再跑一遍单测");
       };
       const fallbackResult = await service.predict({
         prefix: "改完以后记得",
@@ -382,6 +395,13 @@ describe("extractConversationContext & PromptPredictService", () => {
       });
       assert.equal(fallbackResult.completion, "再跑一遍单测");
       assert.equal(attempt, 2);
+
+      // Model chips alone without prose return empty without calling model.
+      const chipsOnly = await service.predict({
+        prefix: "model:codex/eshetang/gpt-6.2-astra ",
+        threadId: "t-1",
+      });
+      assert.equal(chipsOnly.completion, "");
 
       // Degraded missing_key returns cleanly without throwing.
       const noKeyService = new PromptPredictService({

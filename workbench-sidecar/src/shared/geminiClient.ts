@@ -27,6 +27,7 @@ export interface GeminiGenerateInput {
   readonly responseSchema?: Readonly<Record<string, unknown>>;
   readonly temperature?: number;
   readonly maxOutputTokens?: number;
+  readonly stopSequences?: readonly string[];
   readonly thinkingLevel?: "minimal" | "low";
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
@@ -107,6 +108,9 @@ export class GeminiClient {
           : {}),
         ...(input.temperature === undefined ? {} : { temperature: input.temperature }),
         ...(input.maxOutputTokens === undefined ? {} : { maxOutputTokens: input.maxOutputTokens }),
+        ...(input.stopSequences && input.stopSequences.length > 0
+          ? { stopSequences: input.stopSequences }
+          : {}),
         ...(input.thinkingLevel === undefined
           ? {}
           : { thinkingConfig: { thinkingLevel: input.thinkingLevel } }),
