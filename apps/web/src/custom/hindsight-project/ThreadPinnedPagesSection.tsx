@@ -5,7 +5,14 @@ import {
   type EnvironmentId,
   type ThreadId,
 } from "@t3tools/contracts";
-import { BookOpenIcon, FolderIcon, PlusIcon, XIcon } from "lucide-react";
+import {
+  BookOpenIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  FolderIcon,
+  PlusIcon,
+  XIcon,
+} from "lucide-react";
 import { useEffect, useId, useState } from "react";
 
 import { ThreadDetailsControl } from "../../components/chat/ThreadDetailsControl";
@@ -25,6 +32,8 @@ import {
 import { ProjectCustomPageViewDialog, type FolderOption } from "./ProjectCustomPageDialog";
 import { ThreadPinnedPagesPickerDialog } from "./ThreadPinnedPagesPickerDialog";
 import { threadPinnedPagesKey, useThreadPinnedPagesStore } from "./threadPinnedPagesStore";
+
+const PINNED_PAGES_DEFAULT_VISIBLE = 3;
 
 function collectFolderOptions(
   nodes: readonly ProjectCustomTreeNodeData[],
@@ -61,6 +70,7 @@ export function ThreadPinnedPagesSection({
   latestCompactionId = null,
 }: ThreadPinnedPagesSectionProps) {
   const headingId = useId();
+  const listId = `${headingId}-list`;
   const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const trimmedRoot = workspaceRoot?.trim() || null;
@@ -79,6 +89,7 @@ export function ThreadPinnedPagesSection({
     : null;
 
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [expandedThreadKey, setExpandedThreadKey] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [viewingPage, setViewingPage] = useState<{
@@ -160,8 +171,15 @@ export function ThreadPinnedPagesSection({
 
   const activeBankId = data.bankId;
   const items = data.items;
+  const showAll = expandedThreadKey === threadKey;
+  const hasOverflow = items.length > PINNED_PAGES_DEFAULT_VISIBLE;
+  const visibleItems = showAll ? items : items.slice(0, PINNED_PAGES_DEFAULT_VISIBLE);
+  const hiddenCount = items.length - visibleItems.length;
 
-  const persistItems = async (nextItems: readonly ThreadPinnedKnowledgeItemRefData[]) => {
+  const persistItems = async (
+    nextItems: readonly ThreadPinnedKnowledgeItemRefData[],
+    options?: { readonly expandOnOverflow?: boolean },
+  ) => {
     if (!canOperate || saving) return;
     setSaving(true);
     setSaveError(null);
@@ -181,12 +199,20 @@ export function ThreadPinnedPagesSection({
           error: null,
         });
       }
+      if (updated.items.length <= PINNED_PAGES_DEFAULT_VISIBLE) {
+        setExpandedThreadKey((current) => (current === threadKey ? null : current));
+      } else if (options?.expandOnOverflow) {
+        setExpandedThreadKey(threadKey);
+      }
       setPickerOpen(false);
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : "保存常驻知识页失败。");
     }
     setSaving(false);
   };
+
+  const handleSaveFromPicker = (nextItems: readonly ThreadPinnedKnowledgeItemRefData[]) =>
+    persistItems(nextItems, { expandOnOverflow: true });
 
   const handleRemoveItem = async (target: HydratedThreadPinnedKnowledgeItemData) => {
     const remaining = items
@@ -259,109 +285,137 @@ export function ThreadPinnedPagesSection({
             暂无常驻页
           </div>
         ) : (
-          <div
-            data-thread-details-pinned-list="true"
-            className="flex max-h-56 flex-col overflow-y-auto"
-          >
-            {items.map((item) => {
-              const displayName = item.kind === "folder" ? item.folderPath || item.name : item.name;
-              const canOpenPage = item.kind === "page" && item.exists;
-              const scenario = item.exists ? item.consultScenario.trim() : "";
+          <>
+            <div
+              id={listId}
+              data-thread-details-pinned-list="true"
+              className="flex max-h-56 flex-col overflow-y-auto"
+            >
+              {visibleItems.map((item) => {
+                const displayName =
+                  item.kind === "folder" ? item.folderPath || item.name : item.name;
+                const canOpenPage = item.kind === "page" && item.exists;
+                const scenario = item.exists ? item.consultScenario.trim() : "";
 
-              const content = (
-                <>
-                  {item.kind === "folder" ? (
-                    <FolderIcon
-                      className={cn(
-                        "mt-0.5 size-3.5 shrink-0 text-muted-foreground",
-                        !item.exists && "opacity-55",
-                      )}
-                      aria-hidden
-                    />
-                  ) : (
-                    <BookOpenIcon
-                      className={cn(
-                        "mt-0.5 size-3.5 shrink-0 text-muted-foreground",
-                        !item.exists && "opacity-55",
-                      )}
-                      aria-hidden
-                    />
-                  )}
-                  <span className="min-w-0 flex-1">
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <span
+                const content = (
+                  <>
+                    {item.kind === "folder" ? (
+                      <FolderIcon
                         className={cn(
-                          "min-w-0 truncate text-xs font-medium",
-                          item.exists ? "text-foreground/85" : "text-muted-foreground line-through",
+                          "mt-0.5 size-3.5 shrink-0 text-muted-foreground",
+                          !item.exists && "opacity-55",
                         )}
-                      >
-                        {displayName}
+                        aria-hidden
+                      />
+                    ) : (
+                      <BookOpenIcon
+                        className={cn(
+                          "mt-0.5 size-3.5 shrink-0 text-muted-foreground",
+                          !item.exists && "opacity-55",
+                        )}
+                        aria-hidden
+                      />
+                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className={cn(
+                            "min-w-0 truncate text-xs font-medium",
+                            item.exists
+                              ? "text-foreground/85"
+                              : "text-muted-foreground line-through",
+                          )}
+                        >
+                          {displayName}
+                        </span>
+                        {!item.exists ? (
+                          <Badge data-pinned-item-missing="true" variant="error" size="sm">
+                            已失效
+                          </Badge>
+                        ) : null}
                       </span>
-                      {!item.exists ? (
-                        <Badge data-pinned-item-missing="true" variant="error" size="sm">
-                          已失效
-                        </Badge>
+                      {scenario ? (
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <span
+                                data-pinned-item-scenario="true"
+                                className="mt-0.5 block truncate text-2xs text-muted-foreground"
+                              >
+                                {scenario}
+                              </span>
+                            }
+                          />
+                          <TooltipPopup side="left">{scenario}</TooltipPopup>
+                        </Tooltip>
                       ) : null}
                     </span>
-                    {scenario ? (
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <span
-                              data-pinned-item-scenario="true"
-                              className="mt-0.5 block truncate text-2xs text-muted-foreground"
-                            >
-                              {scenario}
-                            </span>
-                          }
-                        />
-                        <TooltipPopup side="left">{scenario}</TooltipPopup>
-                      </Tooltip>
-                    ) : null}
-                  </span>
-                </>
-              );
+                  </>
+                );
 
-              return (
-                <div
-                  key={`${item.kind}:${item.id}`}
-                  data-pinned-item-kind={item.kind}
-                  data-pinned-item-id={item.id}
-                  data-pinned-item-exists={item.exists ? "true" : "false"}
-                  className="group/pinned flex items-center gap-1 rounded-lg px-2 py-1.5 transition-colors hover:bg-black/[0.035] dark:hover:bg-white/[0.08]"
-                >
-                  {canOpenPage ? (
-                    <button
-                      type="button"
-                      onClick={() => setViewingPage({ id: item.id, name: item.name })}
-                      className="flex min-w-0 flex-1 cursor-pointer items-start gap-2 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    >
-                      {content}
-                    </button>
-                  ) : (
-                    <div className="flex min-w-0 flex-1 items-start gap-2">{content}</div>
-                  )}
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <ThreadDetailsControl
-                          part="icon"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={`移除 ${displayName}`}
-                          disabled={!canOperate || saving}
-                          onClick={() => void handleRemoveItem(item)}
-                        >
-                          <XIcon className="size-3.5 text-muted-foreground" aria-hidden />
-                        </ThreadDetailsControl>
-                      }
-                    />
-                    <TooltipPopup side="top">移除</TooltipPopup>
-                  </Tooltip>
-                </div>
-              );
-            })}
-          </div>
+                return (
+                  <div
+                    key={`${item.kind}:${item.id}`}
+                    data-pinned-item-kind={item.kind}
+                    data-pinned-item-id={item.id}
+                    data-pinned-item-exists={item.exists ? "true" : "false"}
+                    className="group/pinned flex items-center gap-1 rounded-lg px-2 py-1.5 transition-colors hover:bg-black/[0.035] dark:hover:bg-white/[0.08]"
+                  >
+                    {canOpenPage ? (
+                      <button
+                        type="button"
+                        onClick={() => setViewingPage({ id: item.id, name: item.name })}
+                        className="flex min-w-0 flex-1 cursor-pointer items-start gap-2 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      >
+                        {content}
+                      </button>
+                    ) : (
+                      <div className="flex min-w-0 flex-1 items-start gap-2">{content}</div>
+                    )}
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <ThreadDetailsControl
+                            part="icon"
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`移除 ${displayName}`}
+                            disabled={!canOperate || saving}
+                            onClick={() => void handleRemoveItem(item)}
+                          >
+                            <XIcon className="size-3.5 text-muted-foreground" aria-hidden />
+                          </ThreadDetailsControl>
+                        }
+                      />
+                      <TooltipPopup side="top">移除</TooltipPopup>
+                    </Tooltip>
+                  </div>
+                );
+              })}
+            </div>
+            {hasOverflow ? (
+              <ThreadDetailsControl
+                size="sm"
+                variant="ghost"
+                part="row"
+                tone="muted"
+                aria-expanded={showAll}
+                aria-controls={listId}
+                data-pinned-pages-toggle="true"
+                className="mt-0.5 active:scale-100"
+                onClick={() => setExpandedThreadKey(showAll ? null : threadKey)}
+              >
+                {showAll ? (
+                  <ChevronUpIcon className="size-3.5 shrink-0" aria-hidden />
+                ) : (
+                  <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden />
+                )}
+                <span className="text-xs">
+                  {showAll ? "收起" : `展开其余 ${String(hiddenCount)} 项`}
+                </span>
+              </ThreadDetailsControl>
+            ) : null}
+          </>
         )}
       </section>
 
@@ -374,7 +428,7 @@ export function ThreadPinnedPagesSection({
           saving={saving}
           saveError={saveError}
           onClose={() => setPickerOpen(false)}
-          onSave={persistItems}
+          onSave={handleSaveFromPicker}
         />
       ) : null}
 

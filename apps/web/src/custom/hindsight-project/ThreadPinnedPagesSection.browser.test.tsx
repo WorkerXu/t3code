@@ -164,6 +164,9 @@ function stubPinnedPagesBackend(
     readonly pages?: readonly MockPage[];
     readonly defaultPinned?: readonly ThreadPinnedKnowledgeItemRefData[];
     readonly initialThreadItems?: readonly ThreadPinnedKnowledgeItemRefData[];
+    readonly initialThreadItemsByThread?: Readonly<
+      Record<string, readonly ThreadPinnedKnowledgeItemRefData[]>
+    >;
     readonly initialLastInjectedSignature?: string | null;
     readonly initialLastInjectedCompactionId?: string | null;
     readonly prepareShouldFail?: boolean;
@@ -176,6 +179,12 @@ function stubPinnedPagesBackend(
   let defaultPinned: ThreadPinnedKnowledgeItemRefData[] = [...(options.defaultPinned ?? [])];
   let threadItems: ThreadPinnedKnowledgeItemRefData[] | null =
     options.initialThreadItems !== undefined ? [...options.initialThreadItems] : null;
+  const threadItemsByThread = new Map<string, ThreadPinnedKnowledgeItemRefData[]>(
+    Object.entries(options.initialThreadItemsByThread ?? {}).map(([key, value]) => [
+      key,
+      [...value],
+    ]),
+  );
   let lastInjectedSignature: string | null = options.initialLastInjectedSignature ?? null;
   let lastInjectedCompactionId: string | null = options.initialLastInjectedCompactionId ?? null;
   let lastInjectedAt: string | null = lastInjectedSignature ? "2026-12-06T09:00:00Z" : null;
@@ -306,7 +315,7 @@ function stubPinnedPagesBackend(
     );
   };
 
-  const threadResponse = (latestCompactionId?: string | null) => {
+  const threadResponse = (latestCompactionId?: string | null, reqThreadId?: string | null) => {
     if (!bound || !bankId) {
       return {
         bound: false,
@@ -317,7 +326,8 @@ function stubPinnedPagesBackend(
         lastInjectedAt: null,
       };
     }
-    const effective = threadItems ?? defaultPinned;
+    const threadScoped = reqThreadId ? threadItemsByThread.get(reqThreadId) : undefined;
+    const effective = threadScoped ?? threadItems ?? defaultPinned;
     const hydrated = hydrate(effective);
     const sig = signatureFor(hydrated);
     const compactionChanged =
@@ -330,7 +340,7 @@ function stubPinnedPagesBackend(
       bound: true,
       bankId,
       items: hydrated,
-      usingProjectDefaults: threadItems === null,
+      usingProjectDefaults: threadScoped === undefined && threadItems === null,
       pendingInjection,
       lastInjectedAt,
     };
@@ -510,17 +520,25 @@ function stubPinnedPagesBackend(
 
     if (url.pathname === "/api/workbench/hindsight/thread/pinned-pages" && method === "GET") {
       const latestCompactionId = url.searchParams.get("latestCompactionId");
-      return jsonResponse(threadResponse(latestCompactionId));
+      const reqThreadId = url.searchParams.get("threadId");
+      return jsonResponse(threadResponse(latestCompactionId, reqThreadId));
     }
 
     if (url.pathname === "/api/workbench/hindsight/thread/pinned-pages" && method === "PUT") {
       putThreadPayloads.push(body);
-      threadItems = Array.isArray(body.items)
+      const nextItems = Array.isArray(body.items)
         ? (body.items as ThreadPinnedKnowledgeItemRefData[])
         : [];
+      const reqThreadId = typeof body.threadId === "string" ? body.threadId : null;
+      if (reqThreadId && threadItemsByThread.has(reqThreadId)) {
+        threadItemsByThread.set(reqThreadId, nextItems);
+      } else {
+        threadItems = nextItems;
+      }
       return jsonResponse(
         threadResponse(
           typeof body.latestCompactionId === "string" ? body.latestCompactionId : null,
+          reqThreadId,
         ),
       );
     }
@@ -800,6 +818,314 @@ describe("ThreadPinnedPagesSection & settings & send integration (mocked API)", 
     });
     await expect.element(page.getByText("发布与回滚手册")).toBeVisible();
     await expect.element(page.getByText("前端规范")).toBeVisible();
+    expect(document.querySelector('[data-pinned-pages-toggle="true"]')).toBeNull();
+  });
+
+  it("folds overflow items beyond 3 by default, toggles expand and collapse, and resets on threadId switch", async () => {
+    const threadA = ThreadId.make("thread-fold-a");
+    const threadB = ThreadId.make("thread-fold-b");
+    const samplePages: MockPage[] = [
+      {
+        id: "kp-1",
+        mentalModelId: "mm-1",
+        name: "T3 工作台开发与上线约定",
+        parentId: null,
+        sourceQuery: "开发与上线约定",
+        consultScenario: "涉及 t3code 二开、静态检查或同步上线",
+        globalConsult: false,
+        body: "# T3 工作台开发与上线约定",
+      },
+      {
+        id: "kp-2",
+        mentalModelId: "mm-2",
+        name: "页面与交互实现规范",
+        parentId: null,
+        sourceQuery: "交互实现规范",
+        consultScenario: "涉及 Web 组件、弹窗、样式或文案改动",
+        globalConsult: false,
+        body: "# 页面与交互实现规范",
+      },
+      {
+        id: "kp-3",
+        mentalModelId: "mm-3",
+        name: "本机工具清单与运维经验",
+        parentId: null,
+        sourceQuery: "本机工具清单",
+        consultScenario: "涉及本机服务、MCP 或补丁维护",
+        globalConsult: false,
+        body: "# 本机工具清单与运维经验",
+      },
+      {
+        id: "kp-4",
+        mentalModelId: "mm-4",
+        name: "视频提取与本地转写",
+        parentId: null,
+        sourceQuery: "视频转写",
+        consultScenario: "涉及视频下载、抽帧或本地语音转写",
+        globalConsult: false,
+        body: "# 视频提取与本地转写",
+      },
+      {
+        id: "kp-5",
+        mentalModelId: "mm-5",
+        name: "工作树移除与分支清理约定",
+        parentId: null,
+        sourceQuery: "工作树移除",
+        consultScenario: "涉及 worktree 清理或分支合并",
+        globalConsult: false,
+        body: "# 工作树移除与分支清理约定",
+      },
+      {
+        id: "kp-b1",
+        mentalModelId: "mm-b1",
+        name: "对话二知识页 1",
+        parentId: null,
+        sourceQuery: "对话二 1",
+        consultScenario: "对话二场景 1",
+        globalConsult: false,
+        body: "# 对话二知识页 1",
+      },
+      {
+        id: "kp-b2",
+        mentalModelId: "mm-b2",
+        name: "对话二知识页 2",
+        parentId: null,
+        sourceQuery: "对话二 2",
+        consultScenario: "对话二场景 2",
+        globalConsult: false,
+        body: "# 对话二知识页 2",
+      },
+      {
+        id: "kp-b3",
+        mentalModelId: "mm-b3",
+        name: "对话二知识页 3",
+        parentId: null,
+        sourceQuery: "对话二 3",
+        consultScenario: "对话二场景 3",
+        globalConsult: false,
+        body: "# 对话二知识页 3",
+      },
+      {
+        id: "kp-b4",
+        mentalModelId: "mm-b4",
+        name: "对话二知识页 4",
+        parentId: null,
+        sourceQuery: "对话二 4",
+        consultScenario: "对话二场景 4",
+        globalConsult: false,
+        body: "# 对话二知识页 4",
+      },
+      {
+        id: "kp-b5",
+        mentalModelId: "mm-b5",
+        name: "对话二知识页 5",
+        parentId: null,
+        sourceQuery: "对话二 5",
+        consultScenario: "对话二场景 5",
+        globalConsult: false,
+        body: "# 对话二知识页 5",
+      },
+    ];
+
+    using _env = stubPinnedPagesBackend({
+      pages: samplePages,
+      initialThreadItemsByThread: {
+        [threadA]: [
+          { kind: "page", id: "kp-1" },
+          { kind: "page", id: "kp-2" },
+          { kind: "page", id: "kp-3" },
+          { kind: "page", id: "kp-4" },
+          { kind: "page", id: "kp-5" },
+        ],
+        [threadB]: [
+          { kind: "page", id: "kp-b1" },
+          { kind: "page", id: "kp-b2" },
+          { kind: "page", id: "kp-b3" },
+          { kind: "page", id: "kp-b4" },
+          { kind: "page", id: "kp-b5" },
+        ],
+      },
+    });
+
+    await using screen = await render(
+      <div className="w-[280px] rounded-xl border border-border bg-card">
+        <ThreadPinnedPagesSection
+          environmentId={LOCAL_ENV_ID}
+          threadId={threadA}
+          workspaceRoot="/work/agent"
+        />
+      </div>,
+    );
+
+    await expect.element(page.getByText("T3 工作台开发与上线约定")).toBeVisible();
+    await expect.element(page.getByText("页面与交互实现规范")).toBeVisible();
+    await expect.element(page.getByText("本机工具清单与运维经验")).toBeVisible();
+    expect(document.querySelector('[data-pinned-pages-count="true"]')?.textContent).toBe("5");
+    expect(document.querySelectorAll("[data-pinned-item-id]")).toHaveLength(3);
+    expect(document.querySelector('[data-pinned-item-id="kp-4"]')).toBeNull();
+    expect(document.querySelector('[data-pinned-item-id="kp-5"]')).toBeNull();
+
+    const expandBtn = page.getByRole("button", { name: "展开其余 2 项" });
+    await expect.element(expandBtn).toBeVisible();
+    await expect.element(expandBtn).toHaveAttribute("aria-expanded", "false");
+
+    // Expand shows all 5 items and switches label to "收起"
+    await userEvent.click(expandBtn);
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll("[data-pinned-item-id]")).toHaveLength(5);
+    });
+    await expect.element(page.getByText("视频提取与本地转写")).toBeVisible();
+    await expect.element(page.getByText("工作树移除与分支清理约定")).toBeVisible();
+    const collapseBtn = page.getByRole("button", { name: "收起" });
+    await expect.element(collapseBtn).toBeVisible();
+    await expect.element(collapseBtn).toHaveAttribute("aria-expanded", "true");
+
+    // Collapse folds back to first 3 items
+    await userEvent.click(collapseBtn);
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll("[data-pinned-item-id]")).toHaveLength(3);
+    });
+    expect(document.querySelector('[data-pinned-item-id="kp-4"]')).toBeNull();
+    await expect
+      .element(page.getByRole("button", { name: "展开其余 2 项" }))
+      .toHaveAttribute("aria-expanded", "false");
+
+    // Expand again, then switch threadId -> automatically resets to collapsed state
+    await userEvent.click(page.getByRole("button", { name: "展开其余 2 项" }));
+    await expect
+      .element(page.getByRole("button", { name: "收起" }))
+      .toHaveAttribute("aria-expanded", "true");
+
+    await screen.rerender(
+      <div className="w-[280px] rounded-xl border border-border bg-card">
+        <ThreadPinnedPagesSection
+          environmentId={LOCAL_ENV_ID}
+          threadId={threadB}
+          workspaceRoot="/work/agent"
+        />
+      </div>,
+    );
+
+    await expect.element(page.getByText("对话二知识页 1")).toBeVisible();
+    await expect.element(page.getByText("对话二知识页 2")).toBeVisible();
+    await expect.element(page.getByText("对话二知识页 3")).toBeVisible();
+    expect(document.querySelectorAll("[data-pinned-item-id]")).toHaveLength(3);
+    expect(document.querySelector('[data-pinned-item-id="kp-b4"]')).toBeNull();
+    expect(document.querySelector('[data-pinned-item-id="kp-b5"]')).toBeNull();
+    await expect
+      .element(page.getByRole("button", { name: "展开其余 2 项" }))
+      .toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("auto-expands when picker saves more than 3 items and hides toggle when removed back to 3", async () => {
+    using env = stubPinnedPagesBackend({
+      pages: [
+        {
+          id: "kp-1",
+          mentalModelId: "mm-1",
+          name: "知识页 1",
+          parentId: null,
+          sourceQuery: "查询 1",
+          consultScenario: "场景 1",
+          globalConsult: false,
+          body: "# 知识页 1",
+        },
+        {
+          id: "kp-2",
+          mentalModelId: "mm-2",
+          name: "知识页 2",
+          parentId: null,
+          sourceQuery: "查询 2",
+          consultScenario: "场景 2",
+          globalConsult: false,
+          body: "# 知识页 2",
+        },
+        {
+          id: "kp-3",
+          mentalModelId: "mm-3",
+          name: "知识页 3",
+          parentId: null,
+          sourceQuery: "查询 3",
+          consultScenario: "场景 3",
+          globalConsult: false,
+          body: "# 知识页 3",
+        },
+        {
+          id: "kp-4",
+          mentalModelId: "mm-4",
+          name: "知识页 4",
+          parentId: null,
+          sourceQuery: "查询 4",
+          consultScenario: "场景 4",
+          globalConsult: false,
+          body: "# 知识页 4",
+        },
+        {
+          id: "kp-5",
+          mentalModelId: "mm-5",
+          name: "知识页 5",
+          parentId: null,
+          sourceQuery: "查询 5",
+          consultScenario: "场景 5",
+          globalConsult: false,
+          body: "# 知识页 5",
+        },
+      ],
+      initialThreadItems: [
+        { kind: "page", id: "kp-1" },
+        { kind: "page", id: "kp-2" },
+        { kind: "page", id: "kp-3" },
+      ],
+    });
+
+    await using _screen = await render(
+      <div className="w-[280px] rounded-xl border border-border bg-card">
+        <ThreadPinnedPagesSection
+          environmentId={LOCAL_ENV_ID}
+          threadId={THREAD_ID}
+          workspaceRoot="/work/agent"
+        />
+      </div>,
+    );
+
+    // 3 items: all visible, no expand button
+    await expect.element(page.getByText("知识页 1")).toBeVisible();
+    await expect.element(page.getByText("知识页 2")).toBeVisible();
+    await expect.element(page.getByText("知识页 3")).toBeVisible();
+    expect(document.querySelector('[data-pinned-pages-toggle="true"]')).toBeNull();
+
+    // Add 4th & 5th items via picker dialog -> auto-expands so newly added items are immediately visible
+    await userEvent.click(page.getByRole("button", { name: "添加常驻知识页" }));
+    await expect.element(page.getByRole("dialog", { name: "添加常驻知识页" })).toBeVisible();
+    await userEvent.click(page.getByRole("checkbox", { name: /知识页 4/ }));
+    await userEvent.click(page.getByRole("checkbox", { name: /知识页 5/ }));
+    await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
+
+    await vi.waitFor(() => expect(env.putThreadPayloads).toHaveLength(1));
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll("[data-pinned-item-id]")).toHaveLength(5);
+    });
+    await expect.element(page.getByText("知识页 4")).toBeVisible();
+    await expect.element(page.getByText("知识页 5")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "收起" }))
+      .toHaveAttribute("aria-expanded", "true");
+
+    // Removing down to 3 items hides the expand/collapse button
+    await userEvent.click(page.getByRole("button", { name: "移除 知识页 5" }));
+    await vi.waitFor(() => expect(env.putThreadPayloads).toHaveLength(2));
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-pinned-pages-count="true"]')?.textContent).toBe("4");
+    });
+    await expect.element(page.getByRole("button", { name: "收起" })).toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "移除 知识页 4" }));
+    await vi.waitFor(() => expect(env.putThreadPayloads).toHaveLength(3));
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-pinned-pages-count="true"]')?.textContent).toBe("3");
+    });
+    expect(document.querySelector('[data-pinned-pages-toggle="true"]')).toBeNull();
+    expect(document.querySelectorAll("[data-pinned-item-id]")).toHaveLength(3);
   });
 
   it("shows conditional globalConsult switch in page/folder dialogs and toggles defaultPinned pins in settings", async () => {
