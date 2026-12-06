@@ -207,12 +207,14 @@ export function ThreadPinnedPagesSection({
             className="flex min-w-0 items-center gap-1.5 text-2xs font-medium text-muted-foreground select-none"
           >
             <span className="truncate">常驻知识页</span>
-            <span
-              data-pinned-pages-count="true"
-              className="shrink-0 tabular-nums text-muted-foreground/80"
-            >
-              {items.length}
-            </span>
+            {items.length > 0 ? (
+              <span
+                data-pinned-pages-count="true"
+                className="shrink-0 tabular-nums text-muted-foreground/80"
+              >
+                {items.length}
+              </span>
+            ) : null}
           </h3>
           <div className="flex shrink-0 items-center gap-1">
             {data.pendingInjection ? (
@@ -253,23 +255,8 @@ export function ThreadPinnedPagesSection({
         ) : null}
 
         {items.length === 0 ? (
-          <div
-            data-pinned-pages-empty="true"
-            className="flex items-center justify-between gap-2 px-2.5 py-1"
-          >
-            <span className="text-xs text-muted-foreground">暂无常驻页</span>
-            <ThreadDetailsControl
-              part="meta"
-              variant="ghost"
-              size="xs"
-              disabled={!canOperate || saving}
-              onClick={() => {
-                setSaveError(null);
-                setPickerOpen(true);
-              }}
-            >
-              添加
-            </ThreadDetailsControl>
+          <div data-pinned-pages-empty="true" className="px-2.5 py-1 text-xs text-muted-foreground">
+            暂无常驻页
           </div>
         ) : (
           <div
