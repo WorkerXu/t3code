@@ -48,6 +48,7 @@ import {
 } from "./api";
 import { inspectUtcCron } from "./cronUtils";
 import { exportPageAsPdf } from "./pagePrintExport";
+import { useThreadPinnedPagesStore } from "./threadPinnedPagesStore";
 
 export interface FolderOption {
   readonly id: string;
@@ -316,6 +317,7 @@ export function ProjectCustomPageViewDialog({
           parentId: detail.parentId,
           sourceQuery: detail.sourceQuery,
           consultScenario: detail.consultScenario,
+          ...(detail.globalConsult !== undefined ? { globalConsult: detail.globalConsult } : {}),
           tags: detail.tags,
           ...(detail.maxTokens !== null ? { maxTokens: detail.maxTokens } : {}),
           ...(detail.trigger ? { trigger: detail.trigger } : {}),
@@ -955,6 +957,7 @@ interface ProjectCustomPageFormDialogProps {
     readonly parentId?: string | null;
     readonly sourceQuery?: string;
     readonly consultScenario?: string;
+    readonly globalConsult?: boolean;
     readonly tags?: readonly string[];
     readonly maxTokens?: number;
     readonly trigger?: HindsightPageTriggerData | null;
@@ -1006,6 +1009,9 @@ export function ProjectCustomPageFormDialog({
   );
   const [sourceQuery, setSourceQuery] = useState(initial?.sourceQuery ?? "");
   const [consultScenario, setConsultScenario] = useState(initial?.consultScenario ?? "");
+  const [globalConsult, setGlobalConsult] = useState(
+    mode === "edit" ? initial?.globalConsult === true : false,
+  );
   const [maxTokensText, setMaxTokensText] = useState(String(initial?.maxTokens ?? 4096));
 
   // Trigger / Options state
@@ -1363,6 +1369,8 @@ export function ProjectCustomPageFormDialog({
 
       let savedPageId: string | undefined = initial?.pageId;
       let savedName: string | undefined = trimmedName;
+      const trimmedScenario = consultScenario.trim();
+      const effectiveGlobalConsult = trimmedScenario.length > 0 ? globalConsult : false;
       if (mode === "create") {
         const created = await createProjectCustomPage({
           environmentId,
@@ -1371,7 +1379,8 @@ export function ProjectCustomPageFormDialog({
           name: trimmedName,
           sourceQuery: trimmedQuery,
           parentId: normalizedParentId,
-          consultScenario: consultScenario.trim(),
+          consultScenario: trimmedScenario,
+          globalConsult: effectiveGlobalConsult,
           tags,
           maxTokens: parsedMaxTokens,
           ...(triggerCheck.trigger ? { trigger: triggerCheck.trigger } : {}),
@@ -1388,7 +1397,8 @@ export function ProjectCustomPageFormDialog({
           name: trimmedName,
           parentId: normalizedParentId,
           sourceQuery: trimmedQuery,
-          consultScenario: consultScenario.trim(),
+          consultScenario: trimmedScenario,
+          globalConsult: effectiveGlobalConsult,
           tags,
           maxTokens: parsedMaxTokens,
           ...(triggerCheck.trigger ? { trigger: triggerCheck.trigger } : {}),
@@ -1396,6 +1406,7 @@ export function ProjectCustomPageFormDialog({
         savedPageId = updated.page.id;
         savedName = updated.page.name;
       }
+      useThreadPinnedPagesStore.getState().notifyBankChanged();
       await onSaved?.({
         ...(savedPageId ? { pageId: savedPageId } : {}),
         ...(savedName ? { name: savedName } : {}),
@@ -1572,6 +1583,27 @@ export function ProjectCustomPageFormDialog({
                   onChange={(event) => setConsultScenario(event.currentTarget.value)}
                   placeholder="如：涉及前端页面、弹窗或样式改动"
                 />
+                {consultScenario.trim().length > 0 ? (
+                  <div
+                    data-page-global-consult-row="true"
+                    className="flex items-center justify-between gap-2 pt-1"
+                  >
+                    <label
+                      htmlFor="custom-page-global-consult"
+                      className="cursor-pointer text-xs text-muted-foreground select-none"
+                    >
+                      同步到全局
+                    </label>
+                    <Switch
+                      id="custom-page-global-consult"
+                      size="sm"
+                      aria-label="同步到全局"
+                      checked={globalConsult}
+                      disabled={saving}
+                      onCheckedChange={setGlobalConsult}
+                    />
+                  </div>
+                ) : null}
               </div>
 
               <div className="space-y-1.5">

@@ -41,6 +41,8 @@ export interface ProjectCustomPageSummaryData {
   readonly folderPath: string;
   readonly sourceQuery: string;
   readonly consultScenario: string;
+  readonly globalConsult?: boolean;
+  readonly defaultPinned?: boolean;
   readonly tags: readonly string[];
   readonly isStale: boolean;
   readonly lastRefreshedAt: string | null;
@@ -61,6 +63,8 @@ export interface ProjectCustomFolderNodeData {
   readonly parentId: string | null;
   readonly folderPath: string;
   readonly consultScenario?: string;
+  readonly globalConsult?: boolean;
+  readonly defaultPinned?: boolean;
   readonly timestamp: string | null;
   readonly children: readonly ProjectCustomTreeNodeData[];
 }
@@ -135,6 +139,57 @@ export type ProjectCustomPagePreviewResponseData =
       readonly overlappingPages: readonly ProjectCustomPagePreviewOverlapData[];
       readonly warnings: readonly string[];
     };
+
+export interface ThreadPinnedKnowledgeItemRefData {
+  readonly kind: "page" | "folder";
+  readonly id: string;
+  readonly lastKnownName?: string;
+  readonly lastKnownFolderPath?: string;
+}
+
+export interface HydratedThreadPinnedKnowledgeItemData {
+  readonly kind: "page" | "folder";
+  readonly id: string;
+  readonly name: string;
+  readonly folderPath: string;
+  readonly consultScenario: string;
+  readonly globalConsult: boolean;
+  readonly exists: boolean;
+}
+
+export interface ThreadPinnedPagesResponseData {
+  readonly bound: boolean;
+  readonly bankId: string | null;
+  readonly items: readonly HydratedThreadPinnedKnowledgeItemData[];
+  readonly usingProjectDefaults: boolean;
+  readonly pendingInjection: boolean;
+  readonly lastInjectedAt: string | null;
+}
+
+export interface ThreadPinnedPagesCommitStateData {
+  readonly bankId: string;
+  readonly signature: string;
+  readonly compactionId: string | null;
+}
+
+export interface ThreadPinnedPagesPrepareResponseData {
+  readonly shouldInject: boolean;
+  readonly reason?: "first_turn" | "fresh_session" | "compaction" | "changed" | "cleared";
+  readonly block?: {
+    readonly filename: string;
+    readonly text: string;
+  };
+  readonly commitState?: ThreadPinnedPagesCommitStateData;
+}
+
+interface ThreadPinnedPagesMarkInjectedResponseData {
+  readonly ok: true;
+  readonly threadId: string;
+  readonly bankId: string;
+  readonly lastInjectedSignature: string;
+  readonly lastInjectedCompactionId: string | null;
+  readonly lastInjectedAt: string;
+}
 
 type ProjectMemoryChangeListener = (workspaceRoot: string) => void;
 const changeListeners = new Set<ProjectMemoryChangeListener>();
@@ -308,6 +363,7 @@ export async function createProjectCustomPage(input: {
   readonly sourceQuery: string;
   readonly parentId?: string | null;
   readonly consultScenario?: string;
+  readonly globalConsult?: boolean;
   readonly tags?: readonly string[];
   readonly maxTokens?: number;
   readonly trigger?: HindsightPageTriggerData | null;
@@ -325,6 +381,7 @@ export async function createProjectCustomPage(input: {
       sourceQuery: input.sourceQuery,
       ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
       ...(input.consultScenario !== undefined ? { consultScenario: input.consultScenario } : {}),
+      ...(input.globalConsult !== undefined ? { globalConsult: input.globalConsult } : {}),
       ...(input.tags !== undefined ? { tags: [...input.tags] } : {}),
       ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
       ...(input.trigger !== undefined ? { trigger: input.trigger } : {}),
@@ -342,6 +399,7 @@ export async function updateProjectCustomPage(input: {
   readonly parentId?: string | null;
   readonly sourceQuery?: string;
   readonly consultScenario?: string;
+  readonly globalConsult?: boolean;
   readonly tags?: readonly string[];
   readonly maxTokens?: number;
   readonly trigger?: HindsightPageTriggerData | null;
@@ -358,6 +416,7 @@ export async function updateProjectCustomPage(input: {
       ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
       ...(input.sourceQuery !== undefined ? { sourceQuery: input.sourceQuery } : {}),
       ...(input.consultScenario !== undefined ? { consultScenario: input.consultScenario } : {}),
+      ...(input.globalConsult !== undefined ? { globalConsult: input.globalConsult } : {}),
       ...(input.tags !== undefined ? { tags: [...input.tags] } : {}),
       ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
       ...(input.trigger !== undefined ? { trigger: input.trigger } : {}),
@@ -420,6 +479,7 @@ export async function createProjectCustomFolder(input: {
   readonly name: string;
   readonly parentId?: string | null;
   readonly consultScenario?: string;
+  readonly globalConsult?: boolean;
 }): Promise<{ readonly folder: ProjectCustomFolderNodeData }> {
   return requestHindsightJson<{ readonly folder: ProjectCustomFolderNodeData }>(
     "/project/folders",
@@ -432,6 +492,7 @@ export async function createProjectCustomFolder(input: {
         name: input.name,
         ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
         ...(input.consultScenario !== undefined ? { consultScenario: input.consultScenario } : {}),
+        ...(input.globalConsult !== undefined ? { globalConsult: input.globalConsult } : {}),
       }),
     },
   );
@@ -445,6 +506,7 @@ export async function updateProjectCustomFolder(input: {
   readonly name?: string;
   readonly parentId?: string | null;
   readonly consultScenario?: string;
+  readonly globalConsult?: boolean;
 }): Promise<{ readonly folder: ProjectCustomFolderNodeData }> {
   return requestHindsightJson<{ readonly folder: ProjectCustomFolderNodeData }>(
     "/project/folders",
@@ -458,6 +520,7 @@ export async function updateProjectCustomFolder(input: {
         ...(input.name !== undefined ? { name: input.name } : {}),
         ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
         ...(input.consultScenario !== undefined ? { consultScenario: input.consultScenario } : {}),
+        ...(input.globalConsult !== undefined ? { globalConsult: input.globalConsult } : {}),
       }),
     },
   );
@@ -543,4 +606,125 @@ export async function previewProjectCustomPage(input: {
       ...(input.trigger !== undefined ? { trigger: input.trigger } : {}),
     }),
   });
+}
+
+export async function fetchThreadPinnedPages(input: {
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly latestCompactionId?: string | null;
+  readonly signal?: AbortSignal;
+}): Promise<ThreadPinnedPagesResponseData> {
+  const params = new URLSearchParams({
+    environmentId: input.environmentId,
+    threadId: input.threadId,
+  });
+  if (input.bankId?.trim()) params.set("bankId", input.bankId.trim());
+  if (input.workspaceRoot?.trim()) params.set("workspaceRoot", input.workspaceRoot.trim());
+  if (input.latestCompactionId?.trim()) {
+    params.set("latestCompactionId", input.latestCompactionId.trim());
+  }
+  return requestHindsightJson<ThreadPinnedPagesResponseData>(
+    `/thread/pinned-pages?${params.toString()}`,
+    {
+      method: "GET",
+      ...(input.signal ? { signal: input.signal } : {}),
+    },
+  );
+}
+
+export async function updateThreadPinnedPages(input: {
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly latestCompactionId?: string | null;
+  readonly items: readonly ThreadPinnedKnowledgeItemRefData[];
+}): Promise<ThreadPinnedPagesResponseData> {
+  return requestHindsightJson<ThreadPinnedPagesResponseData>("/thread/pinned-pages", {
+    method: "PUT",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      threadId: input.threadId,
+      ...(input.bankId ? { bankId: input.bankId } : {}),
+      ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      ...(input.latestCompactionId ? { latestCompactionId: input.latestCompactionId } : {}),
+      items: input.items,
+    }),
+  });
+}
+
+export async function updateProjectDefaultPinnedPages(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly items: readonly ThreadPinnedKnowledgeItemRefData[];
+}): Promise<{
+  readonly bankId: string;
+  readonly items: readonly ThreadPinnedKnowledgeItemRefData[];
+}> {
+  return requestHindsightJson("/project/default-pinned-pages", {
+    method: "PUT",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      ...(input.bankId ? { bankId: input.bankId } : {}),
+      ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      items: input.items,
+    }),
+  });
+}
+
+export async function prepareThreadPinnedPagesForSend(input: {
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly latestCompactionId?: string | null;
+  readonly freshSession?: boolean;
+  readonly excludePageIds?: readonly string[];
+  readonly signal?: AbortSignal;
+}): Promise<ThreadPinnedPagesPrepareResponseData> {
+  return requestHindsightJson<ThreadPinnedPagesPrepareResponseData>(
+    "/thread/pinned-pages/prepare-send",
+    {
+      method: "POST",
+      ...(input.signal ? { signal: input.signal } : {}),
+      body: JSON.stringify({
+        environmentId: input.environmentId,
+        threadId: input.threadId,
+        ...(input.bankId ? { bankId: input.bankId } : {}),
+        ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+        ...(input.latestCompactionId !== undefined
+          ? { latestCompactionId: input.latestCompactionId }
+          : {}),
+        ...(input.freshSession !== undefined ? { freshSession: input.freshSession } : {}),
+        ...(input.excludePageIds && input.excludePageIds.length > 0
+          ? { excludePageIds: [...input.excludePageIds] }
+          : {}),
+      }),
+    },
+  );
+}
+
+export async function markThreadPinnedPagesInjected(input: {
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly bankId: string;
+  readonly signature: string;
+  readonly compactionId?: string | null;
+}): Promise<ThreadPinnedPagesMarkInjectedResponseData> {
+  return requestHindsightJson<ThreadPinnedPagesMarkInjectedResponseData>(
+    "/thread/pinned-pages/mark-injected",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        environmentId: input.environmentId,
+        threadId: input.threadId,
+        bankId: input.bankId,
+        signature: input.signature,
+        ...(input.compactionId !== undefined ? { compactionId: input.compactionId } : {}),
+      }),
+    },
+  );
 }

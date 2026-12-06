@@ -1622,6 +1622,10 @@ export default function ChatView(props: ChatViewProps) {
       item.runId === activeRuntime?.activeRunId &&
       item.status === "running",
   );
+  const latestCompactionId =
+    serverVisibleTurnItems.findLast(
+      ({ item }) => item.type === "compaction" && item.status === "completed",
+    )?.item.id ?? null;
   const compactCommandIsActive = compactRequestIsActive && !compactionSettled;
   const isCompacting =
     (isSendBusy || phase === "connecting" || phase === "running") &&
@@ -3228,6 +3232,8 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadKey,
     activeThreadBranch,
     activeProject,
+    workspaceRoot: activeProject?.workspaceRoot ?? null,
+    latestCompactionId,
     activeProjectIsScratch,
     activeProjectDefaultModelSelection,
     activeProposedPlan,
@@ -4311,6 +4317,8 @@ export default function ChatView(props: ChatViewProps) {
                     contextWindow: activeContextWindow,
                   }}
                   taskList={findLatestTaskList(serverProjection)}
+                  workspaceRoot={activeProject?.workspaceRoot ?? null}
+                  latestCompactionId={latestCompactionId}
                 />
 
                 <PullRequestThreadDialogHost

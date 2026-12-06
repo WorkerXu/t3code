@@ -1,0 +1,997 @@
+import "~/index.css";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import { render } from "../../../test/render";
+import type { ComposerFileAttachment } from "../../composerDraftStore";
+import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import type { SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
+import { clearMemoryBankOptionsCache } from "../memory-assist/useMemoryBankOptions";
+import type {
+  HydratedThreadPinnedKnowledgeItemData,
+  ProjectCustomFolderNodeData,
+  ProjectCustomTreeNodeData,
+  ProjectMemoryStatusData,
+  ThreadPinnedKnowledgeItemRefData,
+} from "./api";
+import { ProjectHindsightMemorySettings } from "./ProjectHindsightMemorySettings";
+import {
+  commitThreadPinnedPagesInjection,
+  prepareThreadPinnedPagesAttachmentForSend,
+} from "./threadPinnedPagesSend";
+import { ThreadPinnedPagesSection } from "./ThreadPinnedPagesSection";
+import { useThreadPinnedPagesStore } from "./threadPinnedPagesStore";
+
+const LOCAL_ENV_ID = EnvironmentId.make("env-local");
+const THREAD_ID = ThreadId.make("thread-pinned-1");
+
+const uploadMocks = vi.hoisted(() => ({
+  localEnvId: "env-local",
+  started: [] as ComposerFileAttachment[],
+  released: [] as string[],
+  shouldFailUpload: false,
+}));
+
+vi.mock(import("@effect/atom-react"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    useAtomValue: (atom: unknown) =>
+      atom === localEnvironmentIdAtom
+        ? (uploadMocks.localEnvId as never)
+        : actual.useAtomValue(atom as never),
+  };
+});
+
+vi.mock(import("../../rpc/atomRegistry"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    appAtomRegistry: {
+      ...actual.appAtomRegistry,
+      get: (atom: unknown) =>
+        atom === localEnvironmentIdAtom
+          ? (uploadMocks.localEnvId as never)
+          : actual.appAtomRegistry.get(atom as never),
+    },
+  };
+});
+
+vi.mock(import("../../state/environments"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  useEnvironments: (() => ({
+    environments: [
+      {
+        environmentId: uploadMocks.localEnvId,
+        connection: { phase: "connected" },
+      },
+    ],
+  })) as never,
+}));
+
+vi.mock(import("../../state/session"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  useEnvironmentScope: () => true,
+}));
+
+vi.mock(import("../../lib/attachmentUploadQueue"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    startAttachmentUpload: ((input: { image: ComposerFileAttachment }) => {
+      uploadMocks.started.push(input.image);
+    }) as never,
+    awaitAttachmentUploads: (async () => undefined) as never,
+    getUploadedAttachments: ((input: { images: readonly ComposerFileAttachment[] }) => {
+      if (uploadMocks.shouldFailUpload) return null;
+      return input.images.map((image, idx) => ({
+        type: "file" as const,
+        id: `uploaded-${String(idx)}`,
+        name: image.name,
+        mimeType: image.mimeType,
+        sizeBytes: image.sizeBytes,
+      }));
+    }) as never,
+    releaseAttachmentUpload: ((id: string) => {
+      uploadMocks.released.push(id);
+    }) as never,
+  };
+});
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function makeMember(): SidebarProjectGroupMember {
+  return {
+    id: ProjectId.make("proj-1"),
+    environmentId: LOCAL_ENV_ID,
+    physicalProjectKey: "env-local:/work/agent",
+    name: "agent",
+    workspaceRoot: "/work/agent",
+    isScratch: false,
+    trackedFolders: [],
+  } as unknown as SidebarProjectGroupMember;
+}
+
+function makeStatus(overrides: Partial<ProjectMemoryStatusData> = {}): ProjectMemoryStatusData {
+  return {
+    workspaceRoot: "/work/agent",
+    isScratch: false,
+    bound: true,
+    bankId: "主工作区",
+    defaultBankId: "coding-agent::agent",
+    worktreePath: "/home/test/.t3/worktrees/agent",
+    worktreeMapped: true,
+    retainTags: ["project:{gitProject}"],
+    hasExternalFolders: false,
+    externalFolderPaths: [],
+    ...overrides,
+  };
+}
+
+interface MockPage {
+  id: string;
+  mentalModelId: string | null;
+  name: string;
+  parentId: string | null;
+  sourceQuery: string;
+  consultScenario: string;
+  globalConsult: boolean;
+  body: string;
+}
+
+interface MockFolder {
+  id: string;
+  name: string;
+  parentId: string | null;
+  consultScenario: string;
+  globalConsult: boolean;
+}
+
+function stubPinnedPagesBackend(
+  options: {
+    readonly bound?: boolean;
+    readonly folders?: readonly MockFolder[];
+    readonly pages?: readonly MockPage[];
+    readonly defaultPinned?: readonly ThreadPinnedKnowledgeItemRefData[];
+    readonly initialThreadItems?: readonly ThreadPinnedKnowledgeItemRefData[];
+    readonly initialLastInjectedSignature?: string | null;
+    readonly initialLastInjectedCompactionId?: string | null;
+    readonly prepareShouldFail?: boolean;
+  } = {},
+) {
+  const bound = options.bound ?? true;
+  const bankId = bound ? "主工作区" : null;
+  const folders: MockFolder[] = [...(options.folders ?? [])];
+  const pages: MockPage[] = [...(options.pages ?? [])];
+  let defaultPinned: ThreadPinnedKnowledgeItemRefData[] = [...(options.defaultPinned ?? [])];
+  let threadItems: ThreadPinnedKnowledgeItemRefData[] | null =
+    options.initialThreadItems !== undefined ? [...options.initialThreadItems] : null;
+  let lastInjectedSignature: string | null = options.initialLastInjectedSignature ?? null;
+  let lastInjectedCompactionId: string | null = options.initialLastInjectedCompactionId ?? null;
+  let lastInjectedAt: string | null = lastInjectedSignature ? "2026-12-06T09:00:00Z" : null;
+  let seq = 50;
+  let prepareShouldFail = options.prepareShouldFail ?? false;
+
+  const createdPages: Array<Record<string, unknown>> = [];
+  const updatedPages: Array<Record<string, unknown>> = [];
+  const createdFolders: Array<Record<string, unknown>> = [];
+  const updatedFolders: Array<Record<string, unknown>> = [];
+  const putThreadPayloads: Array<Record<string, unknown>> = [];
+  const putDefaultPayloads: Array<Record<string, unknown>> = [];
+  const preparePayloads: Array<Record<string, unknown>> = [];
+  const markPayloads: Array<Record<string, unknown>> = [];
+  clearMemoryBankOptionsCache();
+
+  const folderPathFor = (folderId: string | null): string => {
+    if (!folderId) return "";
+    const parts: string[] = [];
+    let cursor: string | null = folderId;
+    while (cursor) {
+      const f = folders.find((entry) => entry.id === cursor);
+      if (!f) break;
+      parts.unshift(f.name);
+      cursor = f.parentId;
+    }
+    return parts.join("/");
+  };
+
+  const isDefaultPinned = (kind: "page" | "folder", id: string) =>
+    defaultPinned.some((item) => item.kind === kind && item.id === id);
+
+  const buildTree = (parentId: string | null): ProjectCustomTreeNodeData[] => {
+    const out: ProjectCustomTreeNodeData[] = [];
+    for (const folder of folders.filter((entry) => entry.parentId === parentId)) {
+      const node: ProjectCustomFolderNodeData = {
+        kind: "folder",
+        id: folder.id,
+        name: folder.name,
+        parentId: folder.parentId,
+        folderPath: folderPathFor(folder.id),
+        consultScenario: folder.consultScenario,
+        globalConsult: folder.globalConsult,
+        defaultPinned: isDefaultPinned("folder", folder.id),
+        timestamp: "2026-12-06T08:00:00Z",
+        children: buildTree(folder.id),
+      };
+      out.push(node);
+    }
+    for (const pg of pages.filter((entry) => entry.parentId === parentId)) {
+      out.push({
+        kind: "page",
+        id: pg.id,
+        mentalModelId: pg.mentalModelId,
+        name: pg.name,
+        parentId: pg.parentId,
+        folderPath: folderPathFor(pg.parentId),
+        sourceQuery: pg.sourceQuery,
+        consultScenario: pg.consultScenario,
+        globalConsult: pg.globalConsult,
+        defaultPinned: isDefaultPinned("page", pg.id),
+        tags: [],
+        isStale: false,
+        lastRefreshedAt: "2026-12-06T08:00:00Z",
+        lastRefreshFailedAt: null,
+        refreshCron: "15 * * * *",
+        maxTokens: 4096,
+      });
+    }
+    return out;
+  };
+
+  const hydrate = (
+    refs: readonly ThreadPinnedKnowledgeItemRefData[],
+  ): HydratedThreadPinnedKnowledgeItemData[] =>
+    refs.map((ref) => {
+      if (ref.kind === "page") {
+        const live = pages.find((p) => p.id === ref.id);
+        if (live) {
+          return {
+            kind: "page",
+            id: live.id,
+            name: live.name,
+            folderPath: folderPathFor(live.parentId),
+            consultScenario: live.consultScenario,
+            globalConsult: live.globalConsult,
+            exists: true,
+          };
+        }
+        return {
+          kind: "page",
+          id: ref.id,
+          name: ref.lastKnownName || ref.id,
+          folderPath: ref.lastKnownFolderPath || "",
+          consultScenario: "",
+          globalConsult: false,
+          exists: false,
+        };
+      }
+      const live = folders.find((f) => f.id === ref.id);
+      if (live) {
+        return {
+          kind: "folder",
+          id: live.id,
+          name: live.name,
+          folderPath: folderPathFor(live.id),
+          consultScenario: live.consultScenario,
+          globalConsult: live.globalConsult,
+          exists: true,
+        };
+      }
+      return {
+        kind: "folder",
+        id: ref.id,
+        name: ref.lastKnownName || ref.id,
+        folderPath: ref.lastKnownFolderPath || "",
+        consultScenario: "",
+        globalConsult: false,
+        exists: false,
+      };
+    });
+
+  const signatureFor = (items: readonly HydratedThreadPinnedKnowledgeItemData[]): string => {
+    const valid = items.filter((item) => item.exists);
+    if (valid.length === 0) return "";
+    return JSON.stringify(
+      valid.map((item) => [item.kind, item.id, item.name, item.folderPath, item.consultScenario]),
+    );
+  };
+
+  const threadResponse = (latestCompactionId?: string | null) => {
+    if (!bound || !bankId) {
+      return {
+        bound: false,
+        bankId: null,
+        items: [],
+        usingProjectDefaults: false,
+        pendingInjection: false,
+        lastInjectedAt: null,
+      };
+    }
+    const effective = threadItems ?? defaultPinned;
+    const hydrated = hydrate(effective);
+    const sig = signatureFor(hydrated);
+    const compactionChanged =
+      Boolean(latestCompactionId) && latestCompactionId !== lastInjectedCompactionId && sig !== "";
+    const pendingInjection =
+      lastInjectedSignature === null
+        ? sig !== ""
+        : sig !== lastInjectedSignature || compactionChanged;
+    return {
+      bound: true,
+      bankId,
+      items: hydrated,
+      usingProjectDefaults: threadItems === null,
+      pendingInjection,
+      lastInjectedAt,
+    };
+  };
+
+  const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+    const urlStr =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const url = new URL(urlStr, "http://127.0.0.1");
+    const method = (init?.method ?? "GET").toUpperCase();
+    const body =
+      typeof init?.body === "string" && init.body.length > 0
+        ? (JSON.parse(init.body) as Record<string, unknown>)
+        : {};
+
+    if (url.pathname === "/api/workbench/memory/bank-options") {
+      return jsonResponse({ tags: [], mentalModels: [] });
+    }
+
+    if (url.pathname === "/api/workbench/hindsight/project" && method === "GET") {
+      return jsonResponse(makeStatus({ bound, bankId }));
+    }
+
+    if (url.pathname === "/api/workbench/hindsight/project/pages" && method === "GET") {
+      return jsonResponse({
+        bankId,
+        tree: buildTree(null),
+        pages: pages.map((pg) => ({
+          id: pg.id,
+          mentalModelId: pg.mentalModelId,
+          name: pg.name,
+          parentId: pg.parentId,
+          folderPath: folderPathFor(pg.parentId),
+          sourceQuery: pg.sourceQuery,
+          consultScenario: pg.consultScenario,
+          globalConsult: pg.globalConsult,
+          defaultPinned: isDefaultPinned("page", pg.id),
+          tags: [],
+          isStale: false,
+          lastRefreshedAt: "2026-12-06T08:00:00Z",
+          lastRefreshFailedAt: null,
+          refreshCron: "15 * * * *",
+          maxTokens: 4096,
+        })),
+      });
+    }
+
+    if (url.pathname === "/api/workbench/hindsight/project/page" && method === "GET") {
+      const pageId = url.searchParams.get("pageId") ?? "";
+      const found = pages.find((p) => p.id === pageId);
+      if (!found || !bankId) {
+        return jsonResponse({ error: { code: "not_found", message: "未找到页面" } }, 404);
+      }
+      return jsonResponse({
+        bankId,
+        id: found.id,
+        mentalModelId: found.mentalModelId,
+        name: found.name,
+        parentId: found.parentId,
+        folderPath: folderPathFor(found.parentId),
+        sourceQuery: found.sourceQuery,
+        consultScenario: found.consultScenario,
+        globalConsult: found.globalConsult,
+        defaultPinned: isDefaultPinned("page", found.id),
+        tags: [],
+        isStale: false,
+        lastRefreshedAt: "2026-12-06T08:00:00Z",
+        lastRefreshFailedAt: null,
+        refreshCron: "15 * * * *",
+        maxTokens: 4096,
+        body: found.body,
+        markdown: found.body,
+        createdAt: "2026-12-06T08:00:00Z",
+        lastFullRefreshedAt: null,
+      });
+    }
+
+    if (url.pathname === "/api/workbench/hindsight/project/pages" && method === "POST") {
+      createdPages.push(body);
+      seq += 1;
+      const newPage: MockPage = {
+        id: `kp-${String(seq)}`,
+        mentalModelId: `mm-${String(seq)}`,
+        name: String(body.name ?? ""),
+        parentId: typeof body.parentId === "string" ? body.parentId : null,
+        sourceQuery: String(body.sourceQuery ?? ""),
+        consultScenario: String(body.consultScenario ?? ""),
+        globalConsult: body.globalConsult === true && String(body.consultScenario ?? "").length > 0,
+        body: `# ${String(body.name ?? "")}`,
+      };
+      pages.push(newPage);
+      return jsonResponse({
+        page: {
+          ...newPage,
+          folderPath: folderPathFor(newPage.parentId),
+          defaultPinned: false,
+          tags: [],
+          isStale: false,
+          lastRefreshedAt: null,
+          lastRefreshFailedAt: null,
+          refreshCron: "15 * * * *",
+        },
+        operationId: "op-1",
+      });
+    }
+
+    if (url.pathname === "/api/workbench/hindsight/project/pages" && method === "PATCH") {
+      updatedPages.push(body);
+      const found = pages.find((p) => p.id === body.pageId);
+      if (found) {
+        if (typeof body.name === "string") found.name = body.name;
+        if (typeof body.consultScenario === "string") found.consultScenario = body.consultScenario;
+        if (typeof body.globalConsult === "boolean") {
+          found.globalConsult = body.globalConsult && found.consultScenario.length > 0;
+        }
+      }
+      return jsonResponse({ page: found });
+    }
+
+    if (url.pathname === "/api/workbench/hindsight/project/folders" && method === "POST") {
+      createdFolders.push(body);
+      seq += 1;
+      const newFolder: MockFolder = {
+        id: `kf-${String(seq)}`,
+        name: String(body.name ?? ""),
+        parentId: typeof body.parentId === "string" ? body.parentId : null,
+        consultScenario: String(body.consultScenario ?? ""),
+        globalConsult: body.globalConsult === true && String(body.consultScenario ?? "").length > 0,
+      };
+      folders.push(newFolder);
+      return jsonResponse({
+        folder: {
+          kind: "folder",
+          ...newFolder,
+          folderPath: folderPathFor(newFolder.id),
+          defaultPinned: false,
+          timestamp: "2026-12-06T08:00:00Z",
+          children: [],
+        },
+      });
+    }
+
+    if (url.pathname === "/api/workbench/hindsight/project/folders" && method === "PATCH") {
+      updatedFolders.push(body);
+      const found = folders.find((f) => f.id === body.folderId);
+      if (found) {
+        if (typeof body.name === "string") found.name = body.name;
+        if (typeof body.consultScenario === "string") found.consultScenario = body.consultScenario;
+        if (typeof body.globalConsult === "boolean") {
+          found.globalConsult = body.globalConsult && found.consultScenario.length > 0;
+        }
+      }
+      return jsonResponse({
+        folder: found
+          ? {
+              kind: "folder",
+              ...found,
+              folderPath: folderPathFor(found.id),
+              defaultPinned: isDefaultPinned("folder", found.id),
+              timestamp: "2026-12-06T08:00:00Z",
+              children: [],
+            }
+          : null,
+      });
+    }
+
+    if (
+      url.pathname === "/api/workbench/hindsight/project/default-pinned-pages" &&
+      method === "PUT"
+    ) {
+      putDefaultPayloads.push(body);
+      defaultPinned = Array.isArray(body.items)
+        ? (body.items as ThreadPinnedKnowledgeItemRefData[])
+        : [];
+      return jsonResponse({ bankId, items: defaultPinned });
+    }
+
+    if (url.pathname === "/api/workbench/hindsight/thread/pinned-pages" && method === "GET") {
+      const latestCompactionId = url.searchParams.get("latestCompactionId");
+      return jsonResponse(threadResponse(latestCompactionId));
+    }
+
+    if (url.pathname === "/api/workbench/hindsight/thread/pinned-pages" && method === "PUT") {
+      putThreadPayloads.push(body);
+      threadItems = Array.isArray(body.items)
+        ? (body.items as ThreadPinnedKnowledgeItemRefData[])
+        : [];
+      return jsonResponse(
+        threadResponse(
+          typeof body.latestCompactionId === "string" ? body.latestCompactionId : null,
+        ),
+      );
+    }
+
+    if (
+      url.pathname === "/api/workbench/hindsight/thread/pinned-pages/prepare-send" &&
+      method === "POST"
+    ) {
+      preparePayloads.push(body);
+      if (prepareShouldFail) {
+        return jsonResponse({ error: { code: "internal_error", message: "服务异常" } }, 500);
+      }
+      if (!bound || !bankId) return jsonResponse({ shouldInject: false });
+      const effective = threadItems ?? defaultPinned;
+      const hydrated = hydrate(effective);
+      const valid = hydrated.filter((item) => item.exists);
+      const currentSig = signatureFor(valid);
+      const latestCompactionId =
+        typeof body.latestCompactionId === "string" ? body.latestCompactionId : null;
+      const freshSession = body.freshSession === true;
+      const excludeSet = new Set(
+        Array.isArray(body.excludePageIds) ? (body.excludePageIds as string[]) : [],
+      );
+
+      let reason: string | null = null;
+      if (lastInjectedSignature === null && currentSig !== "") {
+        reason = "first_turn";
+      } else if (freshSession && currentSig !== "") {
+        reason = "fresh_session";
+      } else if (
+        latestCompactionId &&
+        latestCompactionId !== lastInjectedCompactionId &&
+        currentSig !== ""
+      ) {
+        reason = "compaction";
+      } else if (currentSig !== lastInjectedSignature) {
+        if (currentSig !== "") reason = "changed";
+        else if (lastInjectedSignature && lastInjectedSignature !== "") reason = "cleared";
+      }
+      if (!reason) return jsonResponse({ shouldInject: false });
+      if (reason === "cleared") {
+        return jsonResponse({
+          shouldInject: true,
+          reason: "cleared",
+          block: {
+            filename: "thread-knowledge-guide.txt",
+            text: "本对话常驻知识页已清空，后续按常规检索处理即可。",
+          },
+          commitState: { bankId, signature: "", compactionId: latestCompactionId },
+        });
+      }
+      const renderItems = valid.filter(
+        (item) => !(item.kind === "page" && excludeSet.has(item.id)),
+      );
+      if (renderItems.length === 0) return jsonResponse({ shouldInject: false });
+      const lines = [
+        "本对话常驻知识页（命中以下场景时调 hindsight_read_page / hindsight_search_pages 查阅）：",
+        ...renderItems.map((item) =>
+          item.kind === "page"
+            ? item.consultScenario
+              ? `- ${item.consultScenario} → 先读「${item.name}」(page_id: ${item.id})`
+              : `- 「${item.name}」(page_id: ${item.id})`
+            : item.consultScenario
+              ? `- ${item.consultScenario} → 先查「${item.folderPath}」目录下的知识页`
+              : `- 目录「${item.folderPath}」下的知识页`,
+        ),
+      ];
+      return jsonResponse({
+        shouldInject: true,
+        reason,
+        block: { filename: "thread-knowledge-guide.txt", text: lines.join("\n") },
+        commitState: { bankId, signature: currentSig, compactionId: latestCompactionId },
+      });
+    }
+
+    if (
+      url.pathname === "/api/workbench/hindsight/thread/pinned-pages/mark-injected" &&
+      method === "POST"
+    ) {
+      markPayloads.push(body);
+      lastInjectedSignature = String(body.signature ?? "");
+      lastInjectedCompactionId = typeof body.compactionId === "string" ? body.compactionId : null;
+      lastInjectedAt = "2026-12-06T09:30:00Z";
+      if (threadItems === null) threadItems = [...defaultPinned];
+      return jsonResponse({
+        ok: true,
+        threadId: String(body.threadId ?? ""),
+        bankId: String(body.bankId ?? ""),
+        lastInjectedSignature,
+        lastInjectedCompactionId,
+        lastInjectedAt,
+      });
+    }
+
+    return jsonResponse({ error: { code: "not_found", message: url.pathname } }, 404);
+  });
+
+  vi.stubGlobal("fetch", fetchMock);
+  return {
+    createdPages,
+    updatedPages,
+    createdFolders,
+    updatedFolders,
+    putThreadPayloads,
+    putDefaultPayloads,
+    preparePayloads,
+    markPayloads,
+    setThreadItems: (next: readonly ThreadPinnedKnowledgeItemRefData[]) => {
+      threadItems = [...next];
+    },
+    setPrepareShouldFail: (next: boolean) => {
+      prepareShouldFail = next;
+    },
+    [Symbol.dispose]() {
+      uploadMocks.started.length = 0;
+      uploadMocks.released.length = 0;
+      uploadMocks.shouldFailUpload = false;
+      useThreadPinnedPagesStore.setState({
+        entries: {},
+        revisionByThread: {},
+        bankRevision: 0,
+      });
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
+describe("ThreadPinnedPagesSection & settings & send integration (mocked API)", () => {
+  it("renders nothing when the project is unbound to Hindsight", async () => {
+    using _env = stubPinnedPagesBackend({ bound: false });
+    await using _screen = await render(
+      <ThreadPinnedPagesSection
+        environmentId={LOCAL_ENV_ID}
+        threadId={THREAD_ID}
+        workspaceRoot="/work/agent"
+      />,
+    );
+    await vi.waitFor(() => {
+      expect(
+        useThreadPinnedPagesStore.getState().entries[`${LOCAL_ENV_ID}\0${THREAD_ID}`]?.data?.bound,
+      ).toBe(false);
+    });
+    expect(document.querySelector('[data-thread-pinned-pages-section="true"]')).toBeNull();
+  });
+
+  it("displays pinned pages/folders, missing item badge, opens page viewer, removes items, and adds via picker dialog", async () => {
+    using env = stubPinnedPagesBackend({
+      folders: [
+        {
+          id: "kf-fe",
+          name: "前端规范",
+          parentId: null,
+          consultScenario: "涉及 UI 与弹窗改动",
+          globalConsult: false,
+        },
+      ],
+      pages: [
+        {
+          id: "kp-modal",
+          mentalModelId: "mm-modal",
+          name: "弹窗交互约定",
+          parentId: "kf-fe",
+          sourceQuery: "整理弹窗焦点约定",
+          consultScenario: "涉及弹窗叠层与焦点管理",
+          globalConsult: false,
+          body: "# 弹窗交互约定\n\n弹窗必须挂载到 document.body。",
+        },
+        {
+          id: "kp-deploy",
+          mentalModelId: "mm-deploy",
+          name: "发布与回滚手册",
+          parentId: null,
+          sourceQuery: "整理发布回滚流程",
+          consultScenario: "涉及生产部署或重启",
+          globalConsult: true,
+          body: "# 发布与回滚手册",
+        },
+      ],
+      initialThreadItems: [
+        { kind: "page", id: "kp-modal" },
+        { kind: "page", id: "kp-gone", lastKnownName: "已删旧页面" },
+      ],
+    });
+
+    await using _screen = await render(
+      <div className="w-[280px] rounded-xl border border-border bg-card">
+        <ThreadPinnedPagesSection
+          environmentId={LOCAL_ENV_ID}
+          threadId={THREAD_ID}
+          workspaceRoot="/work/agent"
+        />
+      </div>,
+    );
+
+    await expect.element(page.getByText("弹窗交互约定")).toBeVisible();
+    await expect.element(page.getByText("已删旧页面")).toBeVisible();
+    expect(document.querySelector('[data-pinned-pages-count="true"]')?.textContent).toBe("2");
+    expect(document.querySelector('[data-pinned-pages-pending="true"]')?.textContent).toBe(
+      "下轮生效",
+    );
+    expect(document.querySelector('[data-pinned-item-missing="true"]')?.textContent).toBe("已失效");
+
+    // Clicking a valid page opens ProjectCustomPageViewDialog with page content
+    await userEvent.click(page.getByRole("button", { name: /^弹窗交互约定/ }));
+    await expect.element(page.getByText("弹窗必须挂载到 document.body。")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "关闭" }));
+
+    // One-click remove deletes the missing item
+    await userEvent.click(page.getByRole("button", { name: "移除 已删旧页面" }));
+    await vi.waitFor(() => expect(env.putThreadPayloads).toHaveLength(1));
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-pinned-pages-count="true"]')?.textContent).toBe("1");
+    });
+
+    // Open picker dialog via "+" button, search, select folder & another page, and save
+    await userEvent.click(page.getByRole("button", { name: "添加常驻知识页" }));
+    await expect.element(page.getByRole("dialog", { name: "添加常驻知识页" })).toBeVisible();
+
+    const searchInput = page.getByLabelText("搜索知识页或目录");
+    await userEvent.fill(searchInput, "生产部署");
+    await expect.element(page.getByRole("checkbox", { name: /发布与回滚手册/ })).toBeVisible();
+    expect(document.querySelector('[data-picker-item-id="kf-fe"]')).toBeNull();
+    await userEvent.click(page.getByRole("checkbox", { name: /发布与回滚手册/ }));
+
+    await userEvent.click(page.getByRole("button", { name: "清空搜索" }));
+    await userEvent.click(page.getByRole("checkbox", { name: /前端规范/ }));
+    expect(document.querySelector('[data-picker-selected-count="true"]')?.textContent).toBe(
+      "已选 3 项",
+    );
+
+    await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
+    await vi.waitFor(() => expect(env.putThreadPayloads).toHaveLength(2));
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-pinned-pages-count="true"]')?.textContent).toBe("3");
+    });
+    await expect.element(page.getByText("发布与回滚手册")).toBeVisible();
+    await expect.element(page.getByText("前端规范")).toBeVisible();
+  });
+
+  it("shows conditional globalConsult switch in page/folder dialogs and toggles defaultPinned pins in settings", async () => {
+    using env = stubPinnedPagesBackend({
+      folders: [
+        {
+          id: "kf-ops",
+          name: "运维",
+          parentId: null,
+          consultScenario: "涉及本机服务运维",
+          globalConsult: true,
+        },
+      ],
+      pages: [
+        {
+          id: "kp-guide",
+          mentalModelId: "mm-guide",
+          name: "开发约定",
+          parentId: null,
+          sourceQuery: "总结开发约定",
+          consultScenario: "涉及代码规范",
+          globalConsult: true,
+          body: "# 开发约定",
+        },
+      ],
+      defaultPinned: [],
+    });
+
+    await using _screen = await render(<ProjectHindsightMemorySettings members={[makeMember()]} />);
+    await expect.element(page.getByText("开发约定")).toBeVisible();
+
+    // 1. Create page dialog: "同步到全局" switch is hidden when scenario is empty, appears (off by default) when filled
+    await userEvent.click(page.getByRole("button", { name: "新建页面" }).first());
+    await expect.element(page.getByRole("dialog", { name: "新建自定义知识页" })).toBeVisible();
+    expect(document.querySelector('[data-page-global-consult-row="true"]')).toBeNull();
+
+    await userEvent.fill(page.getByLabelText("页面名称"), "本地业务页");
+    await userEvent.fill(page.getByLabelText("源查询"), "总结本地业务");
+    await userEvent.fill(page.getByLabelText("自动查阅场景（选填）"), "涉及本地业务流程");
+    const pageSwitch = page.getByRole("switch", { name: "同步到全局" });
+    await expect.element(pageSwitch).toBeVisible();
+    await expect.element(pageSwitch).toHaveAttribute("aria-checked", "false");
+
+    await userEvent.click(page.getByRole("button", { name: "创建", exact: true }));
+    await vi.waitFor(() => expect(env.createdPages).toHaveLength(1));
+    expect(env.createdPages[0]).toMatchObject({
+      name: "本地业务页",
+      consultScenario: "涉及本地业务流程",
+      globalConsult: false,
+    });
+
+    // 2. Folder edit dialog preserves globalConsult: true and allows toggling off
+    await userEvent.click(page.getByRole("button", { name: "编辑文件夹 运维" }));
+    await expect.element(page.getByRole("dialog", { name: "编辑文件夹" })).toBeVisible();
+    const folderSwitch = page.getByRole("switch", { name: "同步到全局" });
+    await expect.element(folderSwitch).toHaveAttribute("aria-checked", "true");
+    await userEvent.click(folderSwitch);
+    await expect.element(folderSwitch).toHaveAttribute("aria-checked", "false");
+    await userEvent.click(page.getByRole("button", { name: "保存", exact: true }).last());
+    await vi.waitFor(() => expect(env.updatedFolders).toHaveLength(1));
+    expect(env.updatedFolders[0]).toMatchObject({
+      folderId: "kf-ops",
+      globalConsult: false,
+    });
+
+    // 3. Toggle defaultPinned pin icon on folder and page
+    const folderPinBtn = document.querySelector<HTMLButtonElement>(
+      '[data-custom-folder-id="kf-ops"] button[aria-label="设为新对话默认常驻"]',
+    );
+    expect(folderPinBtn).not.toBeNull();
+    await userEvent.click(folderPinBtn!);
+    await vi.waitFor(() => expect(env.putDefaultPayloads).toHaveLength(1));
+    expect(env.putDefaultPayloads[0]).toMatchObject({
+      items: [{ kind: "folder", id: "kf-ops", lastKnownName: "运维", lastKnownFolderPath: "运维" }],
+    });
+    await vi.waitFor(() => {
+      const activeBtn = document.querySelector<HTMLButtonElement>(
+        '[data-custom-folder-id="kf-ops"] button[aria-label="取消新对话默认常驻"]',
+      );
+      expect(activeBtn?.getAttribute("data-default-pin-active")).toBe("true");
+    });
+
+    const pagePinBtn = document.querySelector<HTMLButtonElement>(
+      '[data-custom-page-id="kp-guide"] button[aria-label="设为新对话默认常驻"]',
+    );
+    expect(pagePinBtn).not.toBeNull();
+    await userEvent.click(pagePinBtn!);
+    await vi.waitFor(() => expect(env.putDefaultPayloads).toHaveLength(2));
+    expect(env.putDefaultPayloads[1]?.items).toHaveLength(2);
+  });
+
+  it("injects on first turn, skips unchanged follow-up, re-injects on change/compaction/clear, clears panel pending badge, and degrades safely on error", async () => {
+    using env = stubPinnedPagesBackend({
+      pages: [
+        {
+          id: "kp-1",
+          mentalModelId: "mm-1",
+          name: "架构指南",
+          parentId: null,
+          sourceQuery: "架构",
+          consultScenario: "涉及架构改动",
+          globalConsult: false,
+          body: "# 架构指南",
+        },
+        {
+          id: "kp-2",
+          mentalModelId: "mm-2",
+          name: "测试约定",
+          parentId: null,
+          sourceQuery: "测试",
+          consultScenario: "涉及测试改动",
+          globalConsult: false,
+          body: "# 测试约定",
+        },
+      ],
+      initialThreadItems: [{ kind: "page", id: "kp-1" }],
+    });
+
+    await using _screen = await render(
+      <ThreadPinnedPagesSection
+        environmentId={LOCAL_ENV_ID}
+        threadId={THREAD_ID}
+        workspaceRoot="/work/agent"
+      />,
+    );
+    await expect.element(page.getByText("架构指南")).toBeVisible();
+    expect(document.querySelector('[data-pinned-pages-pending="true"]')?.textContent).toBe(
+      "下轮生效",
+    );
+
+    // 1. First turn injects merged attachment and mark-injected immediately clears "下轮生效" badge
+    const firstTurn = await prepareThreadPinnedPagesAttachmentForSend({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      workspaceRoot: "/work/agent",
+      latestCompactionId: null,
+      freshSession: false,
+      usesAttachmentUploads: true,
+    });
+    expect(firstTurn.attachment?.name).toBe("thread-knowledge-guide.txt");
+    expect(firstTurn.attachment?.mimeType).toBe("text/plain");
+    expect(uploadMocks.started).toHaveLength(1);
+    expect(firstTurn.commitState).not.toBeNull();
+
+    await commitThreadPinnedPagesInjection({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      commitState: firstTurn.commitState!,
+    });
+    expect(env.markPayloads).toHaveLength(1);
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-pinned-pages-pending="true"]')).toBeNull();
+    });
+
+    // 2. Unchanged follow-up turn does NOT inject
+    const followUp = await prepareThreadPinnedPagesAttachmentForSend({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      workspaceRoot: "/work/agent",
+      latestCompactionId: null,
+      freshSession: false,
+      usesAttachmentUploads: true,
+    });
+    expect(followUp.attachment).toBeNull();
+    expect(followUp.commitState).toBeNull();
+    expect(uploadMocks.started).toHaveLength(1);
+
+    // 3. Modifying pinned items triggers re-injection and forwards excludePageIds
+    env.setThreadItems([
+      { kind: "page", id: "kp-1" },
+      { kind: "page", id: "kp-2" },
+    ]);
+    const manualPage: SelectedMemoryItem = {
+      key: "page:主工作区:kp-2",
+      ref: { kind: "page", bankId: "主工作区", id: "kp-2" },
+      badge: "知识页",
+      bankId: "主工作区",
+      title: "测试约定",
+      text: "",
+      context: null,
+    };
+    const afterModify = await prepareThreadPinnedPagesAttachmentForSend({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      workspaceRoot: "/work/agent",
+      latestCompactionId: null,
+      freshSession: false,
+      memoryItems: [manualPage],
+      usesAttachmentUploads: true,
+    });
+    expect(afterModify.attachment?.name).toBe("thread-knowledge-guide.txt");
+    expect(env.preparePayloads.at(-1)?.excludePageIds).toEqual(["kp-2"]);
+    await commitThreadPinnedPagesInjection({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      commitState: afterModify.commitState!,
+    });
+
+    // 4. Compaction triggers re-injection with compactionId
+    const afterCompaction = await prepareThreadPinnedPagesAttachmentForSend({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      workspaceRoot: "/work/agent",
+      latestCompactionId: "comp-1",
+      freshSession: false,
+      usesAttachmentUploads: true,
+    });
+    expect(afterCompaction.attachment?.name).toBe("thread-knowledge-guide.txt");
+    expect(afterCompaction.commitState?.compactionId).toBe("comp-1");
+    await commitThreadPinnedPagesInjection({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      commitState: afterCompaction.commitState!,
+    });
+
+    // 5. /clear (freshSession: true) triggers re-injection
+    const afterClear = await prepareThreadPinnedPagesAttachmentForSend({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      workspaceRoot: "/work/agent",
+      latestCompactionId: "comp-1",
+      freshSession: true,
+      usesAttachmentUploads: true,
+    });
+    expect(afterClear.attachment?.name).toBe("thread-knowledge-guide.txt");
+    expect(env.preparePayloads.at(-1)?.freshSession).toBe(true);
+
+    // 6. Failure degrades gracefully without blocking message send
+    env.setPrepareShouldFail(true);
+    const degraded = await prepareThreadPinnedPagesAttachmentForSend({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      workspaceRoot: "/work/agent",
+      latestCompactionId: "comp-2",
+      freshSession: false,
+      usesAttachmentUploads: true,
+    });
+    expect(degraded).toEqual({ attachment: null, commitState: null });
+  });
+});

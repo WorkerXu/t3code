@@ -271,6 +271,9 @@ function HindsightPageDraftChip({
               draft.parentId ?? (draft.newFolderName ? null : (currentPage?.parentId ?? null)),
             sourceQuery: draft.sourceQuery || currentPage?.sourceQuery || "",
             consultScenario: draft.consultScenario || currentPage?.consultScenario || "",
+            ...(currentPage?.globalConsult !== undefined
+              ? { globalConsult: currentPage.globalConsult }
+              : {}),
             tags: draft.tags.length > 0 ? draft.tags : (currentPage?.tags ?? []),
             maxTokens: draft.maxTokens ?? currentPage?.maxTokens ?? 4096,
             ...(mergedTrigger ? { trigger: mergedTrigger } : {}),

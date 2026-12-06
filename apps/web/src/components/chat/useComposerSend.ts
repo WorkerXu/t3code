@@ -1,4 +1,8 @@
 import { useMemoryAssistStore } from "../../custom/memory-assist/memoryAssistStore";
+import {
+  commitThreadPinnedPagesInjection,
+  prepareThreadPinnedPagesAttachmentForSend,
+} from "../../custom/hindsight-project/threadPinnedPagesSend";
 import { usePromptAutocompleteStore } from "../../custom/prompt-autocomplete/promptAutocompleteStore";
 import { expandWorkbenchMentionsForSend } from "../../custom/workbench-mentions/expandWorkbenchMentionsForSend";
 import { useWorkbenchMentionStore } from "../../custom/workbench-mentions/workbenchMentionStore";
@@ -230,6 +234,8 @@ interface ComposerSendInput {
   readonly activeThreadKey: string | null;
   readonly activeThreadBranch: string | null;
   readonly activeProject: EnvironmentProject | null;
+  readonly workspaceRoot?: string | null;
+  readonly latestCompactionId?: string | null;
   readonly activeProjectIsScratch: boolean;
   readonly activeProjectDefaultModelSelection: ModelSelection | null;
   readonly activeProposedPlan: LatestProposedPlanState | null;
@@ -338,6 +344,8 @@ export function useComposerSend(input: ComposerSendInput) {
     activeThreadKey,
     activeThreadBranch,
     activeProject,
+    workspaceRoot,
+    latestCompactionId,
     activeProjectIsScratch,
     activeProjectDefaultModelSelection,
     activeProposedPlan,
@@ -1628,6 +1636,18 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       expandedWorkbenchAttachments = expanded.attachments;
     }
+    const pinnedPrepared = await prepareThreadPinnedPagesAttachmentForSend({
+      environmentId,
+      threadId: threadIdForSend,
+      workspaceRoot: workspaceRoot ?? activeProject.workspaceRoot,
+      latestCompactionId: latestCompactionId ?? null,
+      freshSession: freshArm !== undefined,
+      memoryItems: selectedMemoriesSnapshot,
+      usesAttachmentUploads: turnUsesAttachmentUploads,
+    });
+    if (pinnedPrepared.attachment) {
+      expandedWorkbenchAttachments = [...expandedWorkbenchAttachments, pinnedPrepared.attachment];
+    }
     const effectiveAttachmentsSnapshot =
       expandedWorkbenchAttachments.length > 0
         ? [...composerAttachmentsSnapshot, ...expandedWorkbenchAttachments]
@@ -1894,6 +1914,13 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
+        if (pinnedPrepared.commitState) {
+          void commitThreadPinnedPagesInjection({
+            environmentId,
+            threadId: threadIdForSend,
+            commitState: pinnedPrepared.commitState,
+          });
+        }
         if (isSkillReloadCommand(trimmed)) {
           void refreshProviders({
             environmentId,

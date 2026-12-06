@@ -20,6 +20,7 @@ interface HindsightPageDraftData {
   readonly newFolderName: string | null;
   readonly sourceQuery: string;
   readonly consultScenario: string;
+  readonly globalConsult?: boolean;
   readonly tags: readonly string[];
   readonly maxTokens: number | null;
   readonly trigger: HindsightPageTriggerData | null;
@@ -38,6 +39,7 @@ interface ProjectPageDraftCurrentPageData {
   readonly folderPath: string;
   readonly sourceQuery: string;
   readonly consultScenario: string;
+  readonly globalConsult?: boolean;
   readonly tags: readonly string[];
   readonly maxTokens: number | null;
   readonly trigger?: HindsightPageTriggerData | null;

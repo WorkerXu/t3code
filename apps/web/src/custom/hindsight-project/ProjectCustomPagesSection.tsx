@@ -10,6 +10,7 @@ import {
   FolderIcon,
   FolderPlusIcon,
   PencilIcon,
+  PinIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -22,6 +23,7 @@ import { createPortal } from "react-dom";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
+import { Switch } from "../../components/ui/switch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../components/ui/tooltip";
 import {
   createProjectCustomFolder,
@@ -31,10 +33,12 @@ import {
   fetchProjectCustomPages,
   searchProjectCustomPages,
   updateProjectCustomFolder,
+  updateProjectDefaultPinnedPages,
   type ProjectCustomFolderNodeData,
   type ProjectCustomPageSearchHitData,
   type ProjectCustomPageSummaryData,
   type ProjectCustomTreeNodeData,
+  type ThreadPinnedKnowledgeItemRefData,
 } from "./api";
 import {
   ProjectCustomPageFormDialog,
@@ -43,6 +47,7 @@ import {
   formatShortTimestamp,
   type FolderOption,
 } from "./ProjectCustomPageDialog";
+import { useThreadPinnedPagesStore } from "./threadPinnedPagesStore";
 
 function collectFolderOptions(
   nodes: readonly ProjectCustomTreeNodeData[],
@@ -69,12 +74,33 @@ function countSubtreeItems(folder: ProjectCustomFolderNodeData): number {
   return count;
 }
 
+function collectDefaultPinnedRefs(
+  nodes: readonly ProjectCustomTreeNodeData[],
+  out: ThreadPinnedKnowledgeItemRefData[] = [],
+): ThreadPinnedKnowledgeItemRefData[] {
+  for (const node of nodes) {
+    if (node.defaultPinned) {
+      out.push({
+        kind: node.kind,
+        id: node.id,
+        lastKnownName: node.name,
+        ...(node.folderPath ? { lastKnownFolderPath: node.folderPath } : {}),
+      });
+    }
+    if (node.kind === "folder") {
+      collectDefaultPinnedRefs(node.children, out);
+    }
+  }
+  return out;
+}
+
 interface FolderModalState {
   readonly mode: "create" | "edit";
   readonly folderId?: string;
   readonly name: string;
   readonly parentId: string | null;
   readonly consultScenario: string;
+  readonly globalConsult: boolean;
 }
 
 interface ProjectCustomPagesSectionProps {
@@ -268,8 +294,46 @@ export function ProjectCustomPagesSection({
       }
       setPendingDelete(null);
       setReloadNonce((n) => n + 1);
+      useThreadPinnedPagesStore.getState().notifyBankChanged();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "删除失败。");
+    }
+    setBusyId(null);
+  };
+
+  const handleToggleDefaultPin = async (target: {
+    readonly kind: "page" | "folder";
+    readonly id: string;
+    readonly name: string;
+    readonly folderPath: string;
+    readonly defaultPinned?: boolean;
+  }) => {
+    if (!canOperate || busyId) return;
+    setBusyId(`pin:${target.kind}:${target.id}`);
+    setActionError(null);
+    const currentRefs = collectDefaultPinnedRefs(tree);
+    const nextRefs = target.defaultPinned
+      ? currentRefs.filter((item) => !(item.kind === target.kind && item.id === target.id))
+      : [
+          ...currentRefs,
+          {
+            kind: target.kind,
+            id: target.id,
+            lastKnownName: target.name,
+            ...(target.folderPath ? { lastKnownFolderPath: target.folderPath } : {}),
+          },
+        ];
+    try {
+      await updateProjectDefaultPinnedPages({
+        environmentId,
+        bankId,
+        workspaceRoot,
+        items: nextRefs,
+      });
+      setReloadNonce((n) => n + 1);
+      useThreadPinnedPagesStore.getState().notifyBankChanged();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "更新默认常驻失败。");
     }
     setBusyId(null);
   };
@@ -285,6 +349,7 @@ export function ProjectCustomPagesSection({
     setFolderModalSaving(true);
     setFolderModalError(null);
     const trimmedScenario = folderModal.consultScenario.trim();
+    const effectiveGlobalConsult = trimmedScenario.length > 0 ? folderModal.globalConsult : false;
     try {
       if (folderModal.mode === "create") {
         await createProjectCustomFolder({
@@ -294,6 +359,7 @@ export function ProjectCustomPagesSection({
           name: trimmedName,
           parentId: folderModal.parentId,
           consultScenario: trimmedScenario,
+          globalConsult: effectiveGlobalConsult,
         });
       } else if (folderModal.folderId) {
         await updateProjectCustomFolder({
@@ -304,10 +370,12 @@ export function ProjectCustomPagesSection({
           name: trimmedName,
           parentId: folderModal.parentId,
           consultScenario: trimmedScenario,
+          globalConsult: effectiveGlobalConsult,
         });
       }
       setFolderModal(null);
       setReloadNonce((n) => n + 1);
+      useThreadPinnedPagesStore.getState().notifyBankChanged();
     } catch (err) {
       setFolderModalError(err instanceof Error ? err.message : "保存文件夹失败。");
     }
@@ -365,6 +433,45 @@ export function ProjectCustomPagesSection({
                 ) : null}
               </div>
               <div className="flex shrink-0 items-center gap-0.5">
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        disabled={!canOperate || busyId !== null}
+                        aria-label={
+                          node.defaultPinned ? "取消新对话默认常驻" : "设为新对话默认常驻"
+                        }
+                        aria-pressed={node.defaultPinned === true}
+                        data-default-pin-active={node.defaultPinned ? "true" : "false"}
+                        onClick={() =>
+                          void handleToggleDefaultPin({
+                            kind: "folder",
+                            id: node.id,
+                            name: node.name,
+                            folderPath: node.folderPath,
+                            ...(node.defaultPinned !== undefined
+                              ? { defaultPinned: node.defaultPinned }
+                              : {}),
+                          })
+                        }
+                      >
+                        <PinIcon
+                          className={
+                            node.defaultPinned
+                              ? "size-3.5 fill-current text-primary"
+                              : "size-3.5 text-muted-foreground"
+                          }
+                        />
+                      </Button>
+                    }
+                  />
+                  <TooltipPopup side="top">
+                    {node.defaultPinned ? "取消新对话默认常驻" : "设为新对话默认常驻"}
+                  </TooltipPopup>
+                </Tooltip>
                 <Button
                   type="button"
                   size="icon-xs"
@@ -390,6 +497,7 @@ export function ProjectCustomPagesSection({
                       name: "",
                       parentId: node.id,
                       consultScenario: "",
+                      globalConsult: false,
                     });
                   }}
                 >
@@ -410,6 +518,7 @@ export function ProjectCustomPagesSection({
                       name: node.name,
                       parentId: node.parentId,
                       consultScenario: node.consultScenario ?? "",
+                      globalConsult: node.globalConsult === true,
                     });
                   }}
                 >
@@ -525,6 +634,43 @@ export function ProjectCustomPagesSection({
               ) : null}
             </button>
             <div className="flex shrink-0 items-center gap-0.5">
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      disabled={!canOperate || busyId !== null}
+                      aria-label={node.defaultPinned ? "取消新对话默认常驻" : "设为新对话默认常驻"}
+                      aria-pressed={node.defaultPinned === true}
+                      data-default-pin-active={node.defaultPinned ? "true" : "false"}
+                      onClick={() =>
+                        void handleToggleDefaultPin({
+                          kind: "page",
+                          id: node.id,
+                          name: node.name,
+                          folderPath: node.folderPath,
+                          ...(node.defaultPinned !== undefined
+                            ? { defaultPinned: node.defaultPinned }
+                            : {}),
+                        })
+                      }
+                    >
+                      <PinIcon
+                        className={
+                          node.defaultPinned
+                            ? "size-3.5 fill-current text-primary"
+                            : "size-3.5 text-muted-foreground"
+                        }
+                      />
+                    </Button>
+                  }
+                />
+                <TooltipPopup side="top">
+                  {node.defaultPinned ? "取消新对话默认常驻" : "设为新对话默认常驻"}
+                </TooltipPopup>
+              </Tooltip>
               <Button
                 type="button"
                 size="icon-xs"
@@ -634,7 +780,13 @@ export function ProjectCustomPagesSection({
             disabled={!canOperate}
             onClick={() => {
               setFolderModalError(null);
-              setFolderModal({ mode: "create", name: "", parentId: null, consultScenario: "" });
+              setFolderModal({
+                mode: "create",
+                name: "",
+                parentId: null,
+                consultScenario: "",
+                globalConsult: false,
+              });
             }}
           >
             <FolderPlusIcon className="size-3.5" />
@@ -938,6 +1090,32 @@ export function ProjectCustomPagesSection({
                       }
                       placeholder="如：涉及本机 CLI、视频或 MCP 工具"
                     />
+                    {folderModal.consultScenario.trim().length > 0 ? (
+                      <div
+                        data-folder-global-consult-row="true"
+                        className="flex items-center justify-between gap-2 pt-1"
+                      >
+                        <label
+                          htmlFor="custom-folder-global-consult"
+                          className="cursor-pointer text-xs text-muted-foreground select-none"
+                        >
+                          同步到全局
+                        </label>
+                        <Switch
+                          id="custom-folder-global-consult"
+                          size="sm"
+                          aria-label="同步到全局"
+                          checked={folderModal.globalConsult}
+                          disabled={folderModalSaving}
+                          onCheckedChange={(checked) =>
+                            setFolderModal({
+                              ...folderModal,
+                              globalConsult: checked,
+                            })
+                          }
+                        />
+                      </div>
+                    ) : null}
                   </div>
 
                   {folderModalError ? (
