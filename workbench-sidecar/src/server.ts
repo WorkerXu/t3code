@@ -26,6 +26,7 @@ import { handleProjectMemoryRoute } from "./memory/projectMemoryRoutes.ts";
 import type { MemoryService } from "./memory/service.ts";
 import { ThreadPinnedPagesStore } from "./memory/threadPinnedPages.ts";
 import type { PromptHistoryServiceLike } from "./prompt-history/types.ts";
+import { ProjectFolderDeleteService } from "./repos/folderDelete.ts";
 import { handleReposRoute } from "./repos/routes.ts";
 import type { RepositoryService } from "./repos/service.ts";
 import { extractGeminiText } from "./shared/geminiClient.ts";
@@ -54,6 +55,7 @@ export interface ServerDependencies {
   readonly pageDrafts?: HindsightPageDraftStore;
   readonly threadPinnedPages?: ThreadPinnedPagesStore;
   readonly repos?: RepositoryService;
+  readonly projectFolderDelete?: ProjectFolderDeleteService;
   readonly worktree?: WorktreeRemovalService;
   readonly worktreeAddBranch?: WorktreeAddBranchService;
   readonly fsPicker?: FsPickerService;
@@ -380,6 +382,8 @@ export function createServer(dependencies: ServerDependencies): http.Server {
     }
   }
   const mentionController = new MentionExpandController();
+  const projectFolderDelete =
+    dependencies.projectFolderDelete ?? new ProjectFolderDeleteService({ homeDir: config.homeDir });
   const skillTranslations = new Map<string, string>();
   const MAX_TRANSLATION_CACHE = 64;
   const MAX_TRANSLATE_CHARS = 64 * 1024;
@@ -752,13 +756,6 @@ export function createServer(dependencies: ServerDependencies): http.Server {
     }
 
     if (pathname.startsWith(REPOS_PREFIX)) {
-      if (!dependencies.repos) {
-        throw new SidecarError(
-          "service_unavailable",
-          "Repositories module is not configured.",
-          503,
-        );
-      }
       await handleReposRoute(
         pathname.slice(REPOS_PREFIX.length),
         request,
@@ -772,6 +769,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
           },
           requireJsonContentType,
         },
+        projectFolderDelete,
       );
       return;
     }

@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { SidecarError } from "../errors.ts";
 import { readJsonBody, readString, sendJson } from "../util.ts";
+import type { ProjectFolderDeleteService } from "./folderDelete.ts";
 import type { RepositoryService } from "./service.ts";
 
 export interface ReposRouteHelpers {
@@ -25,9 +26,81 @@ export async function handleReposRoute(
   request: IncomingMessage,
   response: ServerResponse,
   url: URL,
-  service: RepositoryService,
+  service: RepositoryService | undefined,
   helpers: ReposRouteHelpers,
+  folderDelete?: ProjectFolderDeleteService,
 ): Promise<void> {
+  if (action === "folder-delete/preflight") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for folder delete preflight.", 405);
+    }
+    if (!folderDelete) {
+      throw new SidecarError(
+        "service_unavailable",
+        "Project folder delete service is not configured.",
+        503,
+      );
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId");
+    const workspaceRoot = readString(body, "workspaceRoot");
+    const folderPath = readString(body, "folderPath");
+    if (!environmentId || !workspaceRoot || !folderPath) {
+      throw new SidecarError(
+        "invalid_request",
+        '"environmentId", "workspaceRoot", and "folderPath" are required.',
+        400,
+      );
+    }
+    await helpers.requireLocalEnv(environmentId);
+    const result = await folderDelete.preflight({ workspaceRoot, folderPath });
+    sendJson(response, 200, result);
+    return;
+  }
+
+  if (action === "folder-delete") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for folder delete.", 405);
+    }
+    if (!folderDelete) {
+      throw new SidecarError(
+        "service_unavailable",
+        "Project folder delete service is not configured.",
+        503,
+      );
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId");
+    const workspaceRoot = readString(body, "workspaceRoot");
+    const folderPath = readString(body, "folderPath");
+    const confirmName = readString(body, "confirmName");
+    if (!environmentId || !workspaceRoot || !folderPath || !confirmName) {
+      throw new SidecarError(
+        "invalid_request",
+        '"environmentId", "workspaceRoot", "folderPath", and "confirmName" are required.',
+        400,
+      );
+    }
+    const force = body.force === true;
+    await helpers.requireLocalEnv(environmentId);
+    const result = await folderDelete.deleteFolder({
+      workspaceRoot,
+      folderPath,
+      confirmName,
+      force,
+    });
+    sendJson(response, 200, result);
+    return;
+  }
+
+  if (!service) {
+    throw new SidecarError("service_unavailable", "Repositories module is not configured.", 503);
+  }
+
   if (action === "search") {
     if (request.method !== "GET") {
       throw new SidecarError("method_not_allowed", "Use GET for repository search.", 405);
