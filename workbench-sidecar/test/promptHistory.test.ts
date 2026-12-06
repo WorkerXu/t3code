@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
-import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
-import type { SidecarConfig } from "../src/config.ts";
 import {
   cleanPromptText,
   extractHumanMessageText,
@@ -15,12 +12,9 @@ import {
   looksLikeStacktraceOrLogLine,
   normalizePromptHistoryKey,
   splitLineIntoClauses,
+  visiblePromptLength,
 } from "../src/prompt-history/cleaner.ts";
 import { PromptHistoryService } from "../src/prompt-history/service.ts";
-import type { PromptHistoryIndexData } from "../src/prompt-history/types.ts";
-import { createServer } from "../src/server.ts";
-import type { Installer } from "../src/skills/installer.ts";
-import type { SkillsShService } from "../src/skills/skills-sh.ts";
 
 const SCHEMA = `
   CREATE TABLE orchestration_v2_projection_threads (
@@ -89,24 +83,6 @@ function insertMessage(
     createdAt,
     JSON.stringify(input.payload),
   );
-}
-
-function listen(server: http.Server): Promise<{ origin: string; close: () => Promise<void> }> {
-  return new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (!address || typeof address === "string") {
-        reject(new Error("Unexpected server address"));
-        return;
-      }
-      resolve({
-        origin: `http://127.0.0.1:${String(address.port)}`,
-        close: () =>
-          new Promise<void>((res, rej) => server.close((err) => (err ? rej(err) : res()))),
-      });
-    });
-  });
 }
 
 describe("prompt-history cleaner & clause splitter", () => {
@@ -208,24 +184,22 @@ describe("prompt-history cleaner & clause splitter", () => {
     );
   });
 
-  it("extracts full + clause + suffix entries while excluding short noise, duplicate clauses, long dumps, code fences, and stacktraces", () => {
+  it("extracts full + clause entries while excluding short noise, duplicate clauses, long dumps, code fences, and stacktraces", () => {
     // Short noisy prompts (< 4 chars) are excluded
-    assert.deepEqual(extractPromptEntries("好的"), { full: null, clauses: [], suffixes: [] });
-    assert.deepEqual(extractPromptEntries("继续"), { full: null, clauses: [], suffixes: [] });
-    assert.deepEqual(extractPromptEntries("好的。"), { full: null, clauses: [], suffixes: [] });
+    assert.deepEqual(extractPromptEntries("好的"), { full: null, clauses: [] });
+    assert.deepEqual(extractPromptEntries("继续"), { full: null, clauses: [] });
+    assert.deepEqual(extractPromptEntries("好的。"), { full: null, clauses: [] });
 
-    // Single-sentence prompt should NOT duplicate itself as a clause or suffix
+    // Single-sentence prompt should NOT duplicate itself as a clause
     assert.deepEqual(extractPromptEntries("实现时注意说明书问题。"), {
       full: "实现时注意说明书问题。",
       clauses: [],
-      suffixes: [],
     });
 
-    // Multi-clause prompt extracts full, distinct clauses, and trailing multi-clause suffix (skipping suffix identical to full)
+    // Multi-clause prompt extracts full and distinct clauses
     assert.deepEqual(extractPromptEntries("先排查构建报错，实现时注意说明书问题，最后跑完整测试"), {
       full: "先排查构建报错，实现时注意说明书问题，最后跑完整测试",
       clauses: ["先排查构建报错", "实现时注意说明书问题", "最后跑完整测试"],
-      suffixes: ["实现时注意说明书问题，最后跑完整测试"],
     });
 
     // Prompts with code fences or stacktraces skip full and skip code/stack lines for clauses
@@ -241,7 +215,6 @@ describe("prompt-history cleaner & clause splitter", () => {
     assert.deepEqual(extractPromptEntries(withStacktrace), {
       full: null,
       clauses: ["帮我看看为什么启动失败", "修复后补齐单测"],
-      suffixes: [],
     });
 
     // Prompts > 280 chars or > 5 lines skip full
@@ -256,19 +229,14 @@ describe("prompt-history cleaner & clause splitter", () => {
     const extractedSix = extractPromptEntries(sixLines);
     assert.equal(extractedSix.full, null);
     assert.equal(extractedSix.clauses.length, 6);
-    assert.deepEqual(extractedSix.suffixes, []);
 
     const longOneLine = `${"实现时注意接口兼容性，".repeat(30)}`;
     const extractedLong = extractPromptEntries(longOneLine);
     assert.equal(extractedLong.full, null);
     assert.deepEqual(extractedLong.clauses, ["实现时注意接口兼容性"]);
-    assert.deepEqual(extractedLong.suffixes, [
-      "实现时注意接口兼容性，实现时注意接口兼容性",
-      "实现时注意接口兼容性，实现时注意接口兼容性，实现时注意接口兼容性",
-    ]);
   });
 
-  it("normalizes CJK/ASCII spacing and punctuation deterministically and extracts 2- and 3-clause suffixes preserving original delimiters", () => {
+  it("normalizes CJK/ASCII spacing and punctuation, filters DingTalk/skill boilerplate, and counts model chips by visible length", () => {
     assert.equal(
       normalizePromptHistoryKey("派发 high 子代理，做完回收工作树"),
       normalizePromptHistoryKey("派发high子代理, 做完回收工作树"),
@@ -277,25 +245,31 @@ describe("prompt-history cleaner & clause splitter", () => {
       normalizePromptHistoryKey("检查  API  和  v2 版本！是否需要重启？"),
       normalizePromptHistoryKey("检查API和v2版本! 是否需要重启?"),
     );
-    // Spaces between ASCII words remain intact
     assert.notEqual(
       normalizePromptHistoryKey("run full build"),
       normalizePromptHistoryKey("runfullbuild"),
     );
 
-    const fourClauses = "先修登录报错，再补齐单测, 派发 high 子代理实现; 做完回收工作树。";
-    const extracted = extractPromptEntries(fourClauses);
-    assert.equal(extracted.full, fourClauses);
-    assert.deepEqual(extracted.suffixes, [
-      "派发 high 子代理实现; 做完回收工作树",
-      "再补齐单测, 派发 high 子代理实现; 做完回收工作树",
-    ]);
+    // DingTalk dispatch and skill template prompts are excluded
+    assert.equal(
+      extractHumanMessageText({
+        role: "user",
+        payload: { text: "[codexhost DingTalk dispatch]\n收到任务" },
+      }),
+      null,
+    );
+    assert.deepEqual(
+      extractPromptEntries("请严格按以下步骤执行：\n- 问题 1（多选）：勾选模块"),
+      { full: null, clauses: [] },
+    );
 
-    // Suffix longer than 120 chars is skipped while shorter 2-clause tail is kept
-    const longMiddle = "这是一段非常长非常长的中间需求描述内容".repeat(7);
-    const withLongTail = `开头，${longMiddle}，派发 high 子代理，做完回收工作树`;
-    const longTailExtracted = extractPromptEntries(withLongTail);
-    assert.deepEqual(longTailExtracted.suffixes, ["派发 high 子代理，做完回收工作树"]);
+    // Multi-model prompts remain eligible based on visible length rather than raw token length
+    const dualModelPrompt =
+      "model:codex/eshetang/gpt-6.2-astra model:antigravity/claude-opus-5-5 派发两个子任务，给当前改造方案做独立审查，给出优先修复顺序，选high";
+    assert.ok(dualModelPrompt.length > 100);
+    assert.ok(visiblePromptLength(dualModelPrompt) < 100);
+    const extractedDual = extractPromptEntries(dualModelPrompt);
+    assert.equal(extractedDual.full, dualModelPrompt);
   });
 
   it("filters pasted chat-log lines with optional bullet prefixes while keeping normal date/time questions", () => {
@@ -310,7 +284,7 @@ describe("prompt-history cleaner & clause splitter", () => {
     ];
     for (const line of chatLogLines) {
       assert.equal(looksLikeStacktraceOrLogLine(line), true, `should filter chat log: ${line}`);
-      assert.deepEqual(extractPromptEntries(line), { full: null, clauses: [], suffixes: [] });
+      assert.deepEqual(extractPromptEntries(line), { full: null, clauses: [] });
     }
 
     // Mixed prompt containing user instruction + pasted chat-log lines: keep only user instruction clause
@@ -322,7 +296,6 @@ describe("prompt-history cleaner & clause splitter", () => {
     assert.deepEqual(extractPromptEntries(mixed), {
       full: null,
       clauses: ["帮我根据下面聊天记录梳理待办"],
-      suffixes: [],
     });
 
     // Normal user prompts mentioning dates or times must NOT be filtered
@@ -538,19 +511,7 @@ describe("PromptHistoryService SQLite scanning & caching", () => {
 
       const snapshot = await service.getIndex();
 
-      // Repeated suffix merged across CJK/ASCII space & punctuation differences, keeping latest wording
-      const repeatedSuffix = snapshot.entries.find(
-        (e) =>
-          e.kind === "suffix" &&
-          normalizePromptHistoryKey(e.text) ===
-            normalizePromptHistoryKey("派发high子代理实现,做完回收工作树"),
-      );
-      assert.ok(repeatedSuffix);
-      assert.equal(repeatedSuffix.text, "派发 high 子代理实现，做完回收工作树");
-      assert.equal(repeatedSuffix.count, 2);
-      assert.equal(repeatedSuffix.lastUsedAt, "2026-12-03T11:00:00.000Z");
-
-      // Clauses also merge across CJK/ASCII space variants and keep latest wording
+      // Clauses merge across CJK/ASCII space variants and keep latest wording
       const repeatedClause = snapshot.entries.find(
         (e) =>
           e.kind === "clause" &&
@@ -559,128 +520,8 @@ describe("PromptHistoryService SQLite scanning & caching", () => {
       assert.ok(repeatedClause);
       assert.equal(repeatedClause.text, "派发 high 子代理实现");
       assert.equal(repeatedClause.count, 2);
-
-      // Single-occurrence suffix must be filtered out of snapshot
-      assert.equal(
-        snapshot.entries.some((e) => e.kind === "suffix" && e.text.includes("临时检查一下脚本")),
-        false,
-      );
+      assert.equal(repeatedClause.lastUsedAt, "2026-12-03T11:00:00.000Z");
     } finally {
-      await tmp.cleanup();
-    }
-  });
-});
-
-describe("GET /api/workbench/prompt-history/index HTTP route", () => {
-  it("enforces session auth, local environment check, GET method, and returns index payload", async () => {
-    const tmp = await makeTempDir();
-    const dbPath = path.join(tmp.path, "statev2.sqlite");
-    const db = createTempDb(dbPath);
-    insertThread(db, "t-1", "proj-1");
-    insertMessage(db, {
-      messageId: "m-1",
-      threadId: "t-1",
-      createdAt: "2026-12-03T11:00:00.000Z",
-      payload: { text: "帮我检查一下打包产物，注意不要重启服务" },
-    });
-    db.close();
-
-    const t3Mock = http.createServer((req, res) => {
-      if (req.url === "/.well-known/t3/environment") {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ environmentId: "env-local" }));
-        return;
-      }
-      if (req.url === "/api/auth/session") {
-        res.writeHead(200, { "content-type": "application/json" });
-        const cookie = req.headers.cookie ?? "";
-        if (cookie.includes("role=readonly")) {
-          res.end(JSON.stringify({ authenticated: true, permissions: ["orchestration:read"] }));
-          return;
-        }
-        res.end(JSON.stringify({ authenticated: false }));
-        return;
-      }
-      res.writeHead(404);
-      res.end();
-    });
-    const mockT3 = await listen(t3Mock);
-
-    const config: SidecarConfig = {
-      host: "127.0.0.1",
-      port: 0,
-      t3ServerOrigin: mockT3.origin,
-      t3StateDir: tmp.path,
-      t3DatabasePath: dbPath,
-      workbenchDataDir: path.join(tmp.path, "wb"),
-      homeDir: tmp.path,
-      magpieBaseUrl: "http://127.0.0.1:3430",
-      magpieWebKey: null,
-      magpieConfigDir: path.join(tmp.path, "magpie"),
-      magpieLibraryDir: path.join(tmp.path, "magpie", "library"),
-      allowedOrigins: [],
-      trustedProxyProto: false,
-      githubToken: null,
-      geminiTestOrigin: null,
-      fetchTimeoutMs: 5000,
-    };
-
-    const promptHistory = new PromptHistoryService({ databasePath: dbPath });
-    const sidecar = createServer({
-      config,
-      skills: {} as SkillsShService,
-      installer: {} as Installer,
-      auth: new SessionAuthenticator({ origin: mockT3.origin, timeoutMs: 5000 }),
-      localEnvironment: new LocalEnvironmentResolver({ origin: mockT3.origin, timeoutMs: 5000 }),
-      threadLaunchRelations: {
-        listForThread: async () => ({ threadId: "t1", relations: [], truncated: false }),
-      },
-      promptHistory,
-    });
-    const running = await listen(sidecar);
-
-    try {
-      const unauth = await fetch(
-        `${running.origin}/api/workbench/prompt-history/index?environmentId=env-local`,
-      );
-      assert.equal(unauth.status, 401);
-
-      const wrongMethod = await fetch(
-        `${running.origin}/api/workbench/prompt-history/index?environmentId=env-local`,
-        {
-          method: "POST",
-          headers: { cookie: "role=readonly", origin: running.origin },
-        },
-      );
-      assert.equal(wrongMethod.status, 405);
-
-      const remoteEnv = await fetch(
-        `${running.origin}/api/workbench/prompt-history/index?environmentId=env-remote`,
-        { headers: { cookie: "role=readonly" } },
-      );
-      assert.equal(remoteEnv.status, 400);
-
-      const okRes = await fetch(
-        `${running.origin}/api/workbench/prompt-history/index?environmentId=env-local`,
-        { headers: { cookie: "role=readonly" } },
-      );
-      assert.equal(okRes.status, 200);
-      const body = (await okRes.json()) as { ok: true; data: PromptHistoryIndexData };
-      assert.equal(body.ok, true);
-      assert.equal(typeof body.data.updatedAt, "string");
-      assert.equal(body.data.revision, 1);
-      assert.ok(
-        body.data.entries.some(
-          (e) => e.kind === "full" && e.text === "帮我检查一下打包产物，注意不要重启服务",
-        ),
-      );
-      assert.ok(
-        body.data.entries.some((e) => e.kind === "clause" && e.text === "注意不要重启服务"),
-      );
-    } finally {
-      promptHistory.close();
-      await running.close();
-      await mockT3.close();
       await tmp.cleanup();
     }
   });

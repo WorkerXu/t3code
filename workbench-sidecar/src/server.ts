@@ -25,7 +25,7 @@ import type { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { handleProjectMemoryRoute } from "./memory/projectMemoryRoutes.ts";
 import type { MemoryService } from "./memory/service.ts";
 import { ThreadPinnedPagesStore } from "./memory/threadPinnedPages.ts";
-import type { PromptHistoryServiceLike, PromptPredictServiceLike } from "./prompt-history/types.ts";
+import type { PromptPredictServiceLike } from "./prompt-history/types.ts";
 import { ProjectFolderDeleteService } from "./repos/folderDelete.ts";
 import { handleReposRoute } from "./repos/routes.ts";
 import type { RepositoryService } from "./repos/service.ts";
@@ -60,7 +60,6 @@ export interface ServerDependencies {
   readonly worktreeAddBranch?: WorktreeAddBranchService;
   readonly fsPicker?: FsPickerService;
   readonly hostDisk?: HostDiskServiceLike;
-  readonly promptHistory?: PromptHistoryServiceLike;
   readonly promptPredict?: PromptPredictServiceLike;
   /** Shared with the installer so both see the same live Magpie state. */
   readonly resolveTargets?: (
@@ -75,7 +74,6 @@ export interface ServerDependencies {
 const HEALTH_PATH = "/api/workbench/health";
 const HOST_DISK_PATH = "/api/workbench/host-disk";
 const THREAD_LAUNCHES_PATH = "/api/workbench/thread-launches";
-const PROMPT_HISTORY_INDEX_PATH = "/api/workbench/prompt-history/index";
 const PROMPT_HISTORY_PREDICT_PATH = "/api/workbench/prompt-history/predict";
 const SETTINGS_PATH = "/api/workbench/settings";
 const MODEL_SERVICE_PREFIX = "/api/workbench/model-service/";
@@ -491,27 +489,6 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       return;
     }
 
-    if (pathname === PROMPT_HISTORY_INDEX_PATH) {
-      if (!dependencies.promptHistory) {
-        throw new SidecarError(
-          "service_unavailable",
-          "Prompt history module is not configured.",
-          503,
-        );
-      }
-      if (request.method !== "GET") {
-        throw new SidecarError("method_not_allowed", "Use GET for prompt history index.", 405);
-      }
-      await requireSessionScope("orchestration:read");
-      const environmentId = requireQueryString(url, "environmentId");
-      requireLocalEnvironment(environmentId, await localEnvironment.get());
-      sendJson(response, 200, {
-        ok: true,
-        data: await dependencies.promptHistory.getIndex(),
-      });
-      return;
-    }
-
     if (pathname === PROMPT_HISTORY_PREDICT_PATH) {
       if (!dependencies.promptPredict) {
         throw new SidecarError(
@@ -523,42 +500,50 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       if (request.method !== "POST") {
         throw new SidecarError("method_not_allowed", "Use POST for prompt prediction.", 405);
       }
-      await requireSessionScope("orchestration:read");
-      const body = await readJsonBody(request);
-      const environmentId = requireString(body, "environmentId");
-      requireLocalEnvironment(environmentId, await localEnvironment.get());
-      const prefix = typeof body.prefix === "string" ? body.prefix : "";
-      if (prefix.length > 4_000) {
-        throw new SidecarError("invalid_request", '"prefix" is too long.', 400);
-      }
-      const suffix = typeof body.suffix === "string" ? body.suffix.slice(0, 500) : "";
-      const threadId = readString(body, "threadId");
-      const projectId = readString(body, "projectId");
-      const workspaceRoot = readString(body, "workspaceRoot");
-      const manual = body.manual === true;
-
       const controller = new AbortController();
       const onClose = () => {
-        if (!response.writableEnded) {
+        if (!response.writableFinished) {
           controller.abort();
         }
       };
-      request.once("close", onClose);
+      if (response.destroyed || response.writableEnded) {
+        controller.abort();
+      } else {
+        response.once("close", onClose);
+      }
       try {
+        await requireSessionScope("orchestration:operate");
+        requireJsonContentType(request);
+        const body = await readJsonBody(request);
+        const environmentId = requireString(body, "environmentId");
+        requireLocalEnvironment(environmentId, await localEnvironment.get());
+        const prefix = typeof body.prefix === "string" ? body.prefix : "";
+        if (prefix.length > 4_000) {
+          throw new SidecarError("invalid_request", '"prefix" is too long.', 400);
+        }
+        const suffix = typeof body.suffix === "string" ? body.suffix.slice(0, 500) : "";
+        const threadId = readString(body, "threadId");
+        const projectId = readString(body, "projectId");
+        const freshSession = body.freshSession === true;
+        const manual = body.manual === true;
+
+        if (controller.signal.aborted) {
+          return;
+        }
         const data = await dependencies.promptPredict.predict({
           prefix,
           suffix,
           threadId,
           projectId,
-          workspaceRoot,
+          freshSession,
           manual,
           signal: controller.signal,
         });
-        if (!response.writableEnded) {
+        if (!response.writableEnded && !response.destroyed) {
           sendJson(response, 200, { ok: true, data });
         }
       } finally {
-        request.off("close", onClose);
+        response.off("close", onClose);
       }
       return;
     }

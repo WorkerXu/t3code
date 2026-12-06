@@ -12,7 +12,9 @@ import { SidecarError } from "../src/errors.ts";
 import { ThreadPinnedPagesStore } from "../src/memory/threadPinnedPages.ts";
 import {
   cleanPrefixForPrediction,
+  containsSensitiveCredential,
   extractConversationContext,
+  parseAndSanitizePrediction,
   PromptPredictService,
   sanitizePredictedCompletion,
   selectRelevantHistoryExamples,
@@ -78,25 +80,26 @@ function makeModelStatus(
 }
 
 describe("cleanPrefixForPrediction", () => {
-  it("extracts model mention chips into metadata and leaves clean prose prefix", () => {
+  it("replaces model chips in-place with readable short names and preserves sentence grammar", () => {
     const cleaned = cleanPrefixForPrediction(
-      "model:codex/eshetang/gpt-6.2-astra model:antigravity/claude-opus-5-5 派发两个子任务，结合当前",
+      "让 model:codex/eshetang/gpt-6.2-astra 和 (model:antigravity/claude-opus-5-5), 对比一下",
     );
-    assert.equal(cleaned.prosePrefix, "派发两个子任务，结合当前");
+    assert.equal(cleaned.prosePrefix, "让 [模型:gpt-6.2-astra] 和 ([模型:claude-opus-5-5]), 对比一下");
     assert.deepEqual(cleaned.mentionedModels, ["gpt-6.2-astra", "claude-opus-5-5"]);
+    assert.equal(cleaned.hasProse, true);
   });
 
-  it("returns empty prosePrefix when only model chips are present", () => {
+  it("reports hasProse=false when only model chips are present", () => {
     const cleaned = cleanPrefixForPrediction(
       "model:codex/eshetang/gpt-6.2-astra model:antigravity/claude-opus-5-5 ",
     );
-    assert.equal(cleaned.prosePrefix.trim(), "");
+    assert.equal(cleaned.hasProse, false);
     assert.deepEqual(cleaned.mentionedModels, ["gpt-6.2-astra", "claude-opus-5-5"]);
   });
 });
 
-describe("sanitizePredictedCompletion", () => {
-  it("trims duplicated prefix tail and full prefix echoes", () => {
+describe("parseAndSanitizePrediction & sanitizePredictedCompletion", () => {
+  it("trims duplicated Chinese prefix tail and full prefix echoes", () => {
     assert.equal(
       sanitizePredictedCompletion("文件夹多了也不好看，也默认折叠吧", "项目设置里的文件夹多了"),
       "也不好看，也默认折叠吧",
@@ -110,7 +113,78 @@ describe("sanitizePredictedCompletion", () => {
     );
   });
 
-  it("strips quotes, markdown fences, extra lines, and <NONE> abstention sentinel", () => {
+  it("handles English word-boundary overlap, raw leading spaces, and punctuation joining without corrupting words", () => {
+    assert.equal(
+      "update the " + sanitizePredictedCompletion(" theme colors", "update the "),
+      "update the theme colors",
+    );
+    assert.equal(
+      "check the" + sanitizePredictedCompletion(" api boundary cases", "check the"),
+      "check the api boundary cases",
+    );
+    assert.equal(
+      "make sure" + sanitizePredictedCompletion(" really works", "make sure"),
+      "make sure really works",
+    );
+    assert.equal(
+      "please check the command " +
+        sanitizePredictedCompletion("and review", "please check the command "),
+      "please check the command and review",
+    );
+    assert.equal(
+      "add logging in" + sanitizePredictedCompletion(" index.ts", "add logging in"),
+      "add logging in index.ts",
+    );
+    assert.equal(
+      "use the" + sanitizePredictedCompletion(" then() api", "use the"),
+      "use the then() api",
+    );
+    assert.equal(
+      "Fix the login bug." + sanitizePredictedCompletion("Then add tests", "Fix the login bug."),
+      "Fix the login bug. Then add tests",
+    );
+    assert.equal(
+      "文件夹太多了，" + sanitizePredictedCompletion("，可以默认折叠", "文件夹太多了，"),
+      "文件夹太多了，可以默认折叠",
+    );
+    assert.equal(
+      sanitizePredictedCompletion(" api boundary cases", "check the", "cases carefully"),
+      " api boundary ",
+    );
+  });
+
+  it("parses <REPLACE:origTail> typo/shorthand corrections, narrows shared prefix, and inserts valid delimiter before model tokens", () => {
+    const typo = parseAndSanitizePrediction(
+      "<REPLACE:排两个>派发两个子任务审查你的方案，模型用model:codex/eshetang/gpt-6.2-astra 和 model:antigravity/claude-opus-5-5",
+      "排两个",
+    );
+    assert.equal(typo.replaceChars, 3);
+    assert.equal(
+      typo.completion,
+      "派发两个子任务审查你的方案，模型用 model:codex/eshetang/gpt-6.2-astra 和 model:antigravity/claude-opus-5-5",
+    );
+
+    const narrowed = parseAndSanitizePrediction(
+      "<REPLACE:方案不错，排两个>方案不错，派发两个子任务审查你的方案",
+      "方案不错，排两个",
+    );
+    assert.equal(narrowed.replaceChars, 3);
+    assert.equal(narrowed.completion, "派发两个子任务审查你的方案");
+
+    // Rejects mismatched <REPLACE:...> tail safely
+    const invalid = parseAndSanitizePrediction("<REPLACE:不存在>替换内容", "排两个");
+    assert.deepEqual(invalid, { completion: "", replaceChars: 0 });
+  });
+
+  it("preserves full dual-model completions without slicing on dots inside model slugs or filenames", () => {
+    const dualModel =
+      "审查你的方案，模型用 model:codex/eshetang/gpt-6.2-astra 和 model:antigravity/claude-opus-5-5";
+    const result = sanitizePredictedCompletion(dualModel, "派发两个子任务");
+    assert.equal(result, dualModel);
+    assert.ok(!result.endsWith("gpt-6."));
+  });
+
+  it("strips quotes, markdown fences, extra lines, assistant voice, and partial <NONE> abstentions", () => {
     assert.equal(
       sanitizePredictedCompletion(
         "```\n“也不好看，默认显示3个再展开”\n第二行忽略\n```",
@@ -119,102 +193,68 @@ describe("sanitizePredictedCompletion", () => {
       "也不好看，默认显示3个再展开",
     );
     assert.equal(sanitizePredictedCompletion("<NONE>", "随便输入"), "");
+    assert.equal(sanitizePredictedCompletion("<NONE> 线索不足", "随便输入"), "");
     assert.equal(sanitizePredictedCompletion("NONE", "随便输入"), "");
-  });
-
-  it("rejects assistant-voiced answers", () => {
     assert.equal(sanitizePredictedCompletion("好的，我来帮你改成折叠列表", "文件夹多了"), "");
     assert.equal(sanitizePredictedCompletion("Sure, I can help with that", "Please update"), "");
   });
 
-  it("preserves single leading space between ASCII words and trims suffix overlap", () => {
-    assert.equal(
-      sanitizePredictedCompletion(" api boundary cases", "check the", "cases carefully"),
-      " api boundary ",
-    );
-    assert.equal(
-      sanitizePredictedCompletion("也不好看，默认折叠", "文件夹多了", "默认折叠吧"),
-      "也不好看，",
-    );
-  });
-
-  it("caps long completions at a clause boundary", () => {
-    const longText =
-      "也不好看，可以像右侧常驻知识页那样默认只显示前3项，超出的再点展开，另外还要记得测亮暗主题和切项目重置";
-    const result = sanitizePredictedCompletion(longText, "项目设置里的文件夹多了");
-    assert.ok(result.length <= 48, `expected <= 48 chars, got ${String(result.length)}: ${result}`);
-    assert.ok(result.endsWith("，") || result.endsWith("。"), `got: ${result}`);
+  it("detects sensitive credentials before sending to model", () => {
+    assert.equal(containsSensitiveCredential("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9"), true);
+    assert.equal(containsSensitiveCredential("api_key=sk-1234567890abcdefghij"), true);
+    assert.equal(containsSensitiveCredential("帮我查一下登录接口的报错"), false);
   });
 });
 
-describe("selectRelevantHistoryExamples", () => {
-  it("prefers overlapping and same-project full/clause prompts while excluding exact self and suffixes", () => {
+describe("selectRelevantHistoryExamples (cross-project + homophone fuzzy recall)", () => {
+  it("recalls dual-model dispatch habits via Chinese homophone matching across projects while excluding credentials", () => {
     const entries: PromptHistoryEntry[] = [
       {
-        text: "项目设置里的文件夹多了",
+        text: "派发两个子任务审查你的方案， 模型用model:codex/eshetang/gpt-6.2-astra 和 model:antigravity/claude-opus-5-5",
         kind: "full",
-        count: 5,
-        lastUsedAt: "2026-12-06T12:00:00.000Z",
-        projectIds: ["p-1"],
-      },
-      {
-        text: "右侧常驻知识页超过3个就折叠展开",
-        kind: "full",
-        count: 3,
-        lastUsedAt: "2026-12-06T11:00:00.000Z",
-        projectIds: ["p-1"],
-      },
-      {
-        text: "合并到本地 main 不要推远端",
-        kind: "full",
-        count: 8,
-        lastUsedAt: "2026-12-06T10:00:00.000Z",
-        projectIds: ["p-1"],
-      },
-      {
-        text: "后缀片段应忽略",
-        kind: "suffix",
-        count: 10,
-        lastUsedAt: "2026-12-06T12:00:00.000Z",
-        projectIds: ["p-1"],
-      },
-      {
-        text: "项目设置里的其他页面检查一下",
-        kind: "clause",
         count: 2,
-        lastUsedAt: "2026-12-05T10:00:00.000Z",
-        projectIds: ["p-2"],
+        lastUsedAt: "2026-12-06T12:00:00.000Z",
+        projectIds: ["p-main"],
+      },
+      {
+        text: "派发子任务 xhigh 去干",
+        kind: "full",
+        count: 7,
+        lastUsedAt: "2026-12-06T11:00:00.000Z",
+        projectIds: ["p-main"],
+      },
+      {
+        text: "请用 Authorization: Bearer sk-secret-token-1234567890 登录",
+        kind: "full",
+        count: 9,
+        lastUsedAt: "2026-12-06T12:30:00.000Z",
+        projectIds: ["p-other"],
       },
     ];
 
-    const selected = selectRelevantHistoryExamples(entries, "项目设置里的文件夹多了", "p-1", 5);
-    assert.ok(!selected.includes("项目设置里的文件夹多了"));
-    assert.ok(!selected.includes("后缀片段应忽略"));
-    assert.equal(selected[0], "项目设置里的其他页面检查一下");
-    assert.ok(selected.includes("右侧常驻知识页超过3个就折叠展开"));
-    assert.ok(selected.includes("合并到本地 main 不要推远端"));
+    const selected = selectRelevantHistoryExamples(entries, "排两个", "p-other", 5);
+    assert.ok(
+      selected.some((item) => item.includes("派发两个子任务审查你的方案")),
+      `expected homophone recall for 排两个, got: ${JSON.stringify(selected)}`,
+    );
+    assert.ok(selected.some((item) => item.includes("派发子任务 xhigh 去干")));
+    assert.ok(!selected.some((item) => item.includes("Bearer")));
   });
 });
 
 describe("extractConversationContext & PromptPredictService", () => {
-  it("extracts recent thread turns, collapses assistant progress updates per run, and loads project & pinned context", async () => {
+  it("preserves latest user turn even when a single run has >30 assistant progress updates and honors freshSession", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-prompt-predict-"));
     try {
       const workspaceDir = path.join(tmpDir, "workspace");
       await fs.mkdir(path.join(workspaceDir, "t3code"), { recursive: true });
-      await fs.mkdir(path.join(workspaceDir, "saas-bff"), { recursive: true });
 
       const dbPath = path.join(tmpDir, "statev2.sqlite");
       const db = new DatabaseSync(dbPath);
       db.exec(SCHEMA);
       db.prepare(
         "INSERT INTO projection_projects (project_id, title, workspace_root, tracked_folders_json) VALUES (?, ?, ?, ?)",
-      ).run(
-        "proj-main",
-        "主工作区",
-        workspaceDir,
-        JSON.stringify([{ name: "Luxury", path: "/x/Luxury" }]),
-      );
+      ).run("proj-main", "主工作区", workspaceDir, JSON.stringify([{ name: "Luxury", path: "/x/Luxury" }]));
       db.prepare(
         "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, payload_json) VALUES (?, ?, ?, '{}')",
       ).run("thread-1", "proj-main", "工作台优化");
@@ -225,7 +265,7 @@ describe("extractConversationContext & PromptPredictService", () => {
          VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
       );
       insertMsg.run(
-        "m1",
+        "u1",
         "thread-1",
         "run-1",
         "user",
@@ -233,77 +273,66 @@ describe("extractConversationContext & PromptPredictService", () => {
         "2026-12-06T10:00:00.000Z",
         JSON.stringify({ text: "把右侧常驻知识页超过3项的折叠起来" }),
       );
-      insertMsg.run(
-        "m2",
-        "thread-1",
-        "run-1",
-        "assistant",
-        "2026-12-06T10:00:10.000Z",
-        "2026-12-06T10:00:10.000Z",
-        JSON.stringify({ text: "正在跑测试..." }),
-      );
-      insertMsg.run(
-        "m3",
-        "thread-1",
-        "run-1",
-        "assistant",
-        "2026-12-06T10:00:30.000Z",
-        "2026-12-06T10:00:30.000Z",
-        JSON.stringify({
-          text: "已在 [ThreadPinnedPagesSection.tsx](file:///home/ubuntu/t3code/ThreadPinnedPagesSection.tsx) 实现默认展示前3项并支持展开收起。",
-        }),
-      );
-      insertMsg.run(
-        "m4",
-        "thread-1",
-        null,
-        "user",
-        "2026-12-06T10:01:00.000Z",
-        "2026-12-06T10:01:00.000Z",
-        JSON.stringify({ text: "/compact" }),
-      );
+      // 35 assistant progress messages in the same run
+      for (let i = 1; i <= 35; i += 1) {
+        const sec = String(i).padStart(2, "0");
+        insertMsg.run(
+          `a-${String(i)}`,
+          "thread-1",
+          "run-1",
+          "assistant",
+          `2026-12-06T10:01:${sec}.000Z`,
+          `2026-12-06T10:01:${sec}.000Z`,
+          JSON.stringify({
+            text:
+              i === 35
+                ? "已在 [ThreadPinnedPagesSection.tsx](file:///home/ubuntu/t3code/ThreadPinnedPagesSection.tsx) 完成折叠，需要我继续改项目设置吗？"
+                : `进度更新 ${String(i)}...`,
+          }),
+        );
+      }
       db.close();
 
       const pinnedStore = new ThreadPinnedPagesStore({ dataDir: tmpDir });
       await pinnedStore.setThreadPinnedItems({
         threadId: "thread-1",
         bankId: "bank-1",
-        items: [
-          {
-            kind: "page",
-            id: "kp-1",
-            lastKnownName: "T3 工作台开发与上线约定",
-          },
-        ],
+        items: [{ kind: "page", id: "kp-1", lastKnownName: "T3 工作台开发与上线约定" }],
       });
 
+      // Authoritative projectId from thread overrides mismatched client projectId
       const ctx = extractConversationContext({
         databasePath: dbPath,
         threadId: "thread-1",
-        projectId: null,
-        workspaceRoot: null,
+        projectId: "proj-wrong-client",
         threadPinnedPages: pinnedStore,
       });
-
       assert.equal(ctx.projectId, "proj-main");
       assert.equal(ctx.projectTitle, "主工作区");
       assert.equal(ctx.threadTitle, "工作台优化");
       assert.deepEqual(ctx.pinnedNames, ["T3 工作台开发与上线约定"]);
-      assert.ok(ctx.folderNames.includes("Luxury"));
-      assert.ok(ctx.folderNames.includes("t3code"));
       assert.equal(ctx.turns.length, 2);
       assert.equal(ctx.turns[0]?.role, "user");
       assert.equal(ctx.turns[0]?.text, "把右侧常驻知识页超过3项的折叠起来");
       assert.equal(ctx.turns[1]?.role, "assistant");
-      assert.ok(ctx.turns[1]?.text.includes("ThreadPinnedPagesSection.tsx"));
-      assert.ok(!ctx.turns[1]?.text.includes("file:///"));
-      assert.ok(!ctx.turns[1]?.text.includes("正在跑测试"));
+      assert.ok(ctx.turns[1]?.text.includes("需要我继续改项目设置吗"));
+
+      // After /clear (freshSession=true), prior turns are skipped
+      const freshCtx = extractConversationContext({
+        databasePath: dbPath,
+        threadId: "thread-1",
+        projectId: "proj-main",
+        freshSession: true,
+        threadPinnedPages: pinnedStore,
+      });
+      assert.equal(freshCtx.turns.length, 0);
+      assert.ok(freshCtx.contextVersion.startsWith("fresh|"));
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 
-  it("predicts via low-latency plain text + stopSequences, strips model chips, reuses cache, and handles abstention/fallback/degradation", async () => {
+  it("deduplicates concurrent requests, remembers thinkingLevel fallback, preserves English leading spaces, skips secrets, and reuses cache", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-prompt-predict-svc-"));
     try {
       const dbPath = path.join(tmpDir, "statev2.sqlite");
@@ -336,31 +365,35 @@ describe("extractConversationContext & PromptPredictService", () => {
         },
       });
 
-      const first = await service.predict({
+      // Concurrent identical requests coalesce into a single Gemini call
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      nextResponse = async () => {
+        await firstGate;
+        return geminiTextResponse("也不好看，可以也默认只显示几个再展开吗");
+      };
+      const p1 = service.predict({
         prefix: "model:codex/eshetang/gpt-6.2-astra 项目设置里的文件夹多了",
         threadId: "t-1",
         projectId: "p-1",
       });
-      assert.equal(first.completion, "也不好看，可以也默认只显示几个再展开吗");
-      assert.equal(first.cached, false);
-      assert.equal(calls.length, 1);
-      assert.equal(calls[0]?.thinkingLevel, "minimal");
-      assert.deepEqual(calls[0]?.stopSequences, ["\n"]);
-      assert.equal(calls[0]?.responseSchema, undefined);
-      assert.ok(calls[0]?.prompt.includes("本条提及模型:gpt-6.2-astra"));
-      assert.ok(calls[0]?.prompt.includes("<prefix>项目设置里的文件夹多了</prefix>"));
-
-      // Exact cache hit -> no model call.
-      const exactCached = await service.predict({
+      const p2 = service.predict({
         prefix: "model:codex/eshetang/gpt-6.2-astra 项目设置里的文件夹多了",
         threadId: "t-1",
         projectId: "p-1",
       });
-      assert.equal(exactCached.completion, first.completion);
-      assert.equal(exactCached.cached, true);
+      releaseFirst();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(r1.completion, "也不好看，可以也默认只显示几个再展开吗");
+      assert.equal(r2.completion, r1.completion);
       assert.equal(calls.length, 1);
+      assert.ok(calls[0]?.prompt.includes("当前对话:项目设置优化"));
+      assert.ok(calls[0]?.prompt.includes("本条已选模型:gpt-6.2-astra"));
+      assert.ok(calls[0]?.prompt.includes("[模型:gpt-6.2-astra] 项目设置里的文件夹多了"));
 
-      // Prefix-continuation cache hit -> user typed "也不好看，" matching the prediction start.
+      // Prefix-continuation cache hit
       const continued = await service.predict({
         prefix: "model:codex/eshetang/gpt-6.2-astra 项目设置里的文件夹多了也不好看，",
         threadId: "t-1",
@@ -370,40 +403,51 @@ describe("extractConversationContext & PromptPredictService", () => {
       assert.equal(continued.cached, true);
       assert.equal(calls.length, 1);
 
-      // <NONE> abstention returns empty.
-      nextResponse = async () => geminiTextResponse("<NONE>");
-      const abstained = await service.predict({
-        prefix: "随便试试新前缀",
+      // End-to-end English leading space preservation from raw Gemini parts
+      nextResponse = async () => geminiTextResponse(" api boundary cases");
+      const english = await service.predict({
+        prefix: "check the",
         threadId: "t-1",
-        projectId: "p-1",
       });
-      assert.equal(abstained.completion, "");
+      assert.equal("check the" + english.completion, "check the api boundary cases");
 
-      // Fallback when thinkingLevel triggers invalid_params.
-      let attempt = 0;
+      // Sensitive credential input skips Gemini completely
+      const callsBeforeSecret = calls.length;
+      const secretRes = await service.predict({
+        prefix: "Authorization: Bearer sk-1234567890abcdef",
+        threadId: "t-1",
+      });
+      assert.equal(secretRes.completion, "");
+      assert.equal(calls.length, callsBeforeSecret);
+
+      // thinkingLevel invalid_params fallback is remembered for subsequent calls on the same model
+      let failOnce = true;
       nextResponse = async () => {
-        attempt += 1;
-        if (attempt === 1) {
+        if (failOnce) {
+          failOnce = false;
           throw new SidecarError("invalid_params", "thinkingConfig unsupported", 400);
         }
         return geminiTextResponse("再跑一遍单测");
       };
-      const fallbackResult = await service.predict({
-        prefix: "改完以后记得",
-        threadId: "t-1",
-        projectId: "p-1",
-      });
-      assert.equal(fallbackResult.completion, "再跑一遍单测");
-      assert.equal(attempt, 2);
+      const fb1 = await service.predict({ prefix: "改完以后记得", threadId: "t-1" });
+      assert.equal(fb1.completion, "再跑一遍单测");
+      const callsAfterFb1 = calls.length;
+      nextResponse = async () => geminiTextResponse("再检查一下日志");
+      const fb2 = await service.predict({ prefix: "上线之前还要", threadId: "t-1" });
+      assert.equal(fb2.completion, "再检查一下日志");
+      assert.equal(calls.length, callsAfterFb1 + 1);
+      assert.equal(calls.at(-1)?.thinkingLevel, undefined);
 
-      // Model chips alone without prose return empty without calling model.
+      // Model chips alone without prose return empty without calling model
+      const callsBeforeChips = calls.length;
       const chipsOnly = await service.predict({
         prefix: "model:codex/eshetang/gpt-6.2-astra ",
         threadId: "t-1",
       });
       assert.equal(chipsOnly.completion, "");
+      assert.equal(calls.length, callsBeforeChips);
 
-      // Degraded missing_key returns cleanly without throwing.
+      // Degraded missing_key returns cleanly
       const noKeyService = new PromptPredictService({
         databasePath: dbPath,
         promptHistory,
@@ -427,7 +471,7 @@ describe("extractConversationContext & PromptPredictService", () => {
 });
 
 describe("POST /api/workbench/prompt-history/predict", () => {
-  it("validates method/auth/environment and returns predicted completion", async () => {
+  it("enforces operate scope, JSON content-type, propagates client disconnect abort, and rejects removed /index route", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-prompt-predict-http-"));
     let server: http.Server | null = null;
     try {
@@ -449,14 +493,21 @@ describe("POST /api/workbench/prompt-history/predict", () => {
         geminiTestOrigin: null,
         fetchTimeoutMs: 5_000,
       };
-      const fakeFetch: typeof fetch = async (input) => {
+      const fakeFetch: typeof fetch = async (input, init) => {
         const url =
           typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
         if (url.endsWith("/api/auth/session")) {
-          return new Response(
-            JSON.stringify({ authenticated: true, scopes: ["orchestration:read"] }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
+          const cookie =
+            init?.headers && typeof init.headers === "object" && "cookie" in init.headers
+              ? String((init.headers as Record<string, string>).cookie)
+              : "";
+          const scopes = cookie.includes("readonly")
+            ? ["orchestration:read"]
+            : ["orchestration:read", "orchestration:operate"];
+          return new Response(JSON.stringify({ authenticated: true, scopes }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
         }
         if (url.endsWith("/.well-known/t3/environment")) {
           return new Response(JSON.stringify({ environmentId: "env-local" }), {
@@ -467,7 +518,16 @@ describe("POST /api/workbench/prompt-history/predict", () => {
         return new Response("not found", { status: 404 });
       };
 
-      const received: unknown[] = [];
+      const received: Array<{ readonly prefix: string; readonly freshSession?: boolean }> = [];
+      let signalAbortedResolve: (() => void) | null = null;
+      const signalAbortedPromise = new Promise<void>((resolve) => {
+        signalAbortedResolve = resolve;
+      });
+      let predictStartedResolve: (() => void) | null = null;
+      const predictStartedPromise = new Promise<void>((resolve) => {
+        predictStartedResolve = resolve;
+      });
+
       server = createServer({
         config,
         skills: {} as SkillsShService,
@@ -488,9 +548,29 @@ describe("POST /api/workbench/prompt-history/predict", () => {
         } as never,
         promptPredict: {
           predict: async (req) => {
-            received.push(req);
+            received.push({ prefix: req.prefix, ...(req.freshSession ? { freshSession: true } : {}) });
+            if (req.prefix === "__hang_for_abort__") {
+              predictStartedResolve?.();
+              await new Promise<void>((resolve) => {
+                if (req.signal?.aborted) {
+                  signalAbortedResolve?.();
+                  resolve();
+                  return;
+                }
+                req.signal?.addEventListener(
+                  "abort",
+                  () => {
+                    signalAbortedResolve?.();
+                    resolve();
+                  },
+                  { once: true },
+                );
+              });
+              return { completion: "", replaceChars: 0, cached: false, model: null };
+            }
             return {
-              completion: "也像右侧常驻知识页一样默认折叠吧",
+              completion: "派发两个子任务审查你的方案",
+              replaceChars: 3,
               cached: false,
               model: "gemini-3.5-flash-lite",
             };
@@ -503,11 +583,43 @@ describe("POST /api/workbench/prompt-history/predict", () => {
       assert.ok(addr && typeof addr === "object");
       const baseUrl = `http://127.0.0.1:${String(addr.port)}`;
 
+      // Removed /index route returns 404
+      const removedIndex = await fetch(
+        `${baseUrl}/api/workbench/prompt-history/index?environmentId=env-local`,
+        { headers: { cookie: "t3_session=valid" } },
+      );
+      assert.equal(removedIndex.status, 404);
+
       const getRes = await fetch(`${baseUrl}/api/workbench/prompt-history/predict`, {
         method: "GET",
       });
       assert.equal(getRes.status, 405);
 
+      // Readonly session cannot invoke paid Gemini prediction
+      const readonlyRes = await fetch(`${baseUrl}/api/workbench/prompt-history/predict`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: "t3_session=readonly",
+          origin: config.t3ServerOrigin,
+        },
+        body: JSON.stringify({ environmentId: "env-local", prefix: "排两个" }),
+      });
+      assert.equal(readonlyRes.status, 403);
+
+      // Missing JSON Content-Type is rejected
+      const badContentType = await fetch(`${baseUrl}/api/workbench/prompt-history/predict`, {
+        method: "POST",
+        headers: {
+          "content-type": "text/plain",
+          cookie: "t3_session=valid",
+          origin: config.t3ServerOrigin,
+        },
+        body: JSON.stringify({ environmentId: "env-local", prefix: "排两个" }),
+      });
+      assert.equal(badContentType.status, 415);
+
+      // Valid request returns completion + replaceChars and forwards freshSession
       const okRes = await fetch(`${baseUrl}/api/workbench/prompt-history/predict`, {
         method: "POST",
         headers: {
@@ -517,19 +629,47 @@ describe("POST /api/workbench/prompt-history/predict", () => {
         },
         body: JSON.stringify({
           environmentId: "env-local",
-          prefix: "项目设置里的文件夹多了",
+          prefix: "排两个",
           threadId: "thread-1",
           projectId: "proj-1",
+          freshSession: true,
         }),
       });
       assert.equal(okRes.status, 200);
       const body = (await okRes.json()) as {
         ok: boolean;
-        data: { completion: string; cached: boolean; model: string };
+        data: { completion: string; replaceChars: number; cached: boolean; model: string };
       };
       assert.equal(body.ok, true);
-      assert.equal(body.data.completion, "也像右侧常驻知识页一样默认折叠吧");
-      assert.equal(received.length, 1);
+      assert.equal(body.data.completion, "派发两个子任务审查你的方案");
+      assert.equal(body.data.replaceChars, 3);
+      assert.equal(received[0]?.freshSession, true);
+
+      // Client disconnect after body finishes propagates abort to promptPredict.predict via response.close
+      const abortController = new AbortController();
+      const hangingFetch = fetch(`${baseUrl}/api/workbench/prompt-history/predict`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: "t3_session=valid",
+          origin: config.t3ServerOrigin,
+        },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          prefix: "__hang_for_abort__",
+        }),
+        signal: abortController.signal,
+      }).catch(() => undefined);
+
+      await predictStartedPromise;
+      abortController.abort();
+      await Promise.race([
+        signalAbortedPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Expected server abort signal on client disconnect")), 2_000),
+        ),
+      ]);
+      await hangingFetch;
     } finally {
       if (server) {
         await new Promise<void>((resolve) => server!.close(() => resolve()));

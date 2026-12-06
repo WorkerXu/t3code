@@ -2,14 +2,15 @@ import { isRecord } from "../util.ts";
 
 export const PROMPT_HISTORY_MIN_CHARS = 4;
 export const PROMPT_HISTORY_MAX_FULL_CHARS = 180;
+export const PROMPT_HISTORY_MAX_FULL_RAW_CHARS = 340;
 export const PROMPT_HISTORY_MAX_FULL_LINES = 3;
 export const PROMPT_HISTORY_MAX_PROMPT_CHARS = 280;
 export const PROMPT_HISTORY_MAX_PROMPT_LINES = 5;
 export const PROMPT_HISTORY_MAX_CLAUSE_CHARS = 100;
-export const PROMPT_HISTORY_MAX_SUFFIX_CHARS = 120;
+export const PROMPT_HISTORY_MAX_CLAUSE_RAW_CHARS = 240;
 
-const MAX_CLAUSE_SCAN_CHARS = 4_000;
-const MAX_CLAUSE_SCAN_LINES = 60;
+const MAX_CLAUSE_SCAN_CHARS = 600;
+const MAX_CLAUSE_SCAN_LINES = 6;
 
 const ATTACHMENT_ONLY_BOOTSTRAP_PROMPT =
   "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
@@ -17,6 +18,14 @@ const PLAN_IMPLEMENTATION_PROMPT_PREFIX = "PLEASE IMPLEMENT THIS PLAN:\n";
 
 const ULTRATHINK_PREFIX = /^Ultrathink:[ \t]*\n/i;
 const LEGACY_AUTOMATION_PREFIX = /^\[Triggered by schedule task: [^\r\n]+\](?:\r?\n|$)/;
+const DINGTALK_DISPATCH_PREFIX = /^\[codexhost\s+DingTalk\s+dispatch\]/i;
+const SKILL_TEMPLATE_PATTERNS: readonly RegExp[] = [
+  /请严格按以下步骤执行[：:]/u,
+  /技能沉淀提案卡/u,
+  /严禁修改任何全局规则文件/u,
+  /^-\s*问题\s*\d+[（(](?:单选|多选)[）)][：:]/mu,
+];
+const MODEL_MENTION_LENGTH_PATTERN = /(?<![^\s,(["'])model:[a-zA-Z][a-zA-Z0-9_-]*\/[^\s,"']+/gu;
 const LEGACY_AUTOMATION_MESSAGE_ID = /^scheduled-task-message:.+:\d+:(?:scheduled|manual)$/;
 
 const REVIEW_COMMENT_BLOCK_PATTERN = /<review_comment\b[^>]*>[\s\S]*?<\/review_comment>/g;
@@ -107,8 +116,9 @@ export function extractHumanMessageText(input: HumanPromptRowInput): string | nu
     return null;
   }
 
-  // Exclude legacy automation messages.
+  // Exclude legacy automation & DingTalk dispatch messages.
   if (LEGACY_AUTOMATION_PREFIX.test(payload.text)) return null;
+  if (DINGTALK_DISPATCH_PREFIX.test(payload.text.trimStart())) return null;
   if (typeof input.messageId === "string" && LEGACY_AUTOMATION_MESSAGE_ID.test(input.messageId)) {
     return null;
   }
@@ -347,15 +357,27 @@ export function splitLineIntoClauses(line: string): string[] {
   return splitLineIntoClauseSegments(line).map((segment) => segment.text);
 }
 
+export function visiblePromptLength(text: string): number {
+  return text.replace(MODEL_MENTION_LENGTH_PATTERN, "0123456789ab").length;
+}
+
+function looksLikeSkillOrTemplatePrompt(text: string): boolean {
+  return SKILL_TEMPLATE_PATTERNS.some((pattern) => pattern.test(text));
+}
+
 export interface ExtractedPromptEntries {
   readonly full: string | null;
   readonly clauses: readonly string[];
-  readonly suffixes: readonly string[];
 }
 
 export function extractPromptEntries(cleanedPrompt: string): ExtractedPromptEntries {
-  if (cleanedPrompt.length < PROMPT_HISTORY_MIN_CHARS || cleanedPrompt.startsWith("/")) {
-    return { full: null, clauses: [], suffixes: [] };
+  if (
+    cleanedPrompt.length < PROMPT_HISTORY_MIN_CHARS ||
+    cleanedPrompt.startsWith("/") ||
+    DINGTALK_DISPATCH_PREFIX.test(cleanedPrompt) ||
+    looksLikeSkillOrTemplatePrompt(cleanedPrompt)
+  ) {
+    return { full: null, clauses: [] };
   }
 
   const rawLines = cleanedPrompt.split("\n");
@@ -389,21 +411,22 @@ export function extractPromptEntries(cleanedPrompt: string): ExtractedPromptEntr
     nonCodeLines.push(line);
   }
 
+  const visibleLen = visiblePromptLength(cleanedPrompt);
   const fullEligible =
     !hasCodeFence &&
     !hasStacktraceLine &&
-    cleanedPrompt.length >= PROMPT_HISTORY_MIN_CHARS &&
-    cleanedPrompt.length <= PROMPT_HISTORY_MAX_FULL_CHARS &&
-    cleanedPrompt.length <= PROMPT_HISTORY_MAX_PROMPT_CHARS &&
+    visibleLen >= PROMPT_HISTORY_MIN_CHARS &&
+    visibleLen <= PROMPT_HISTORY_MAX_FULL_CHARS &&
+    cleanedPrompt.length <= PROMPT_HISTORY_MAX_FULL_RAW_CHARS &&
     rawLines.length <= PROMPT_HISTORY_MAX_FULL_LINES &&
     rawLines.length <= PROMPT_HISTORY_MAX_PROMPT_LINES &&
     hasEnoughMeaningfulChars(cleanedPrompt);
 
   const full = fullEligible ? cleanedPrompt : null;
 
-  // Skip clause extraction on gigantic pasted dumps.
-  if (cleanedPrompt.length > MAX_CLAUSE_SCAN_CHARS || rawLines.length > MAX_CLAUSE_SCAN_LINES) {
-    return { full, clauses: [], suffixes: [] };
+  // Skip clause extraction on large pasted dumps or multi-section templates.
+  if (visibleLen > MAX_CLAUSE_SCAN_CHARS || nonCodeLines.length > MAX_CLAUSE_SCAN_LINES) {
+    return { full, clauses: [] };
   }
 
   const fullKey = full ? normalizePromptHistoryKey(full) : null;
@@ -412,17 +435,17 @@ export function extractPromptEntries(cleanedPrompt: string): ExtractedPromptEntr
     : null;
 
   const clauses: string[] = [];
-  const suffixes: string[] = [];
   const seenClauseKeys = new Set<string>();
-  const seenSuffixKeys = new Set<string>();
 
   for (const line of nonCodeLines) {
     const segments = splitLineIntoClauseSegments(line);
     for (const segment of segments) {
       const clause = segment.text;
+      const clauseVisibleLen = visiblePromptLength(clause);
       if (
-        clause.length < PROMPT_HISTORY_MIN_CHARS ||
-        clause.length > PROMPT_HISTORY_MAX_CLAUSE_CHARS
+        clauseVisibleLen < PROMPT_HISTORY_MIN_CHARS ||
+        clauseVisibleLen > PROMPT_HISTORY_MAX_CLAUSE_CHARS ||
+        clause.length > PROMPT_HISTORY_MAX_CLAUSE_RAW_CHARS
       ) {
         continue;
       }
@@ -437,32 +460,7 @@ export function extractPromptEntries(cleanedPrompt: string): ExtractedPromptEntr
       seenClauseKeys.add(key);
       clauses.push(clause);
     }
-
-    if (segments.length >= 2) {
-      for (const tailLen of [2, 3] as const) {
-        if (segments.length < tailLen) continue;
-        const first = segments[segments.length - tailLen]!;
-        const last = segments[segments.length - 1]!;
-        const suffix = cleanClauseSlice(line.slice(first.start, last.end));
-        if (
-          suffix.length < PROMPT_HISTORY_MIN_CHARS ||
-          suffix.length > PROMPT_HISTORY_MAX_SUFFIX_CHARS
-        ) {
-          continue;
-        }
-        if (suffix.startsWith("/")) continue;
-        if (looksLikeStacktraceOrLogLine(suffix)) continue;
-        if (!hasEnoughMeaningfulChars(suffix)) continue;
-
-        const key = normalizePromptHistoryKey(suffix);
-        if (key.length === 0 || key === fullKey || key === fullWithoutTrailingPunctKey) continue;
-        if (seenClauseKeys.has(key) || seenSuffixKeys.has(key)) continue;
-
-        seenSuffixKeys.add(key);
-        suffixes.push(suffix);
-      }
-    }
   }
 
-  return { full, clauses, suffixes };
+  return { full, clauses };
 }

@@ -205,7 +205,7 @@ export class GeminiClient {
   }
 }
 
-export function extractGeminiText(response: unknown): string | null {
+export function extractGeminiRawText(response: unknown): string | null {
   if (!isRecord(response) || !Array.isArray(response.candidates)) return null;
   const first = response.candidates[0];
   if (!isRecord(first) || !isRecord(first.content) || !Array.isArray(first.content.parts)) {
@@ -217,8 +217,15 @@ export function extractGeminiText(response: unknown): string | null {
       chunks.push(part.text);
     }
   }
-  const combined = chunks.join("").trim();
+  const combined = chunks.join("");
   return combined.length > 0 ? combined : null;
+}
+
+export function extractGeminiText(response: unknown): string | null {
+  const raw = extractGeminiRawText(response);
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function mapGeminiError(error: unknown): string {

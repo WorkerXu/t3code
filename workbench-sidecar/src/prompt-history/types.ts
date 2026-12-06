@@ -1,4 +1,4 @@
-export type PromptHistoryEntryKind = "full" | "clause" | "suffix";
+export type PromptHistoryEntryKind = "full" | "clause";
 
 export interface PromptHistoryEntry {
   readonly text: string;
@@ -31,12 +31,14 @@ export interface PromptPredictRequest {
   readonly threadId?: string | null;
   readonly projectId?: string | null;
   readonly workspaceRoot?: string | null;
+  readonly freshSession?: boolean;
   readonly manual?: boolean;
   readonly signal?: AbortSignal;
 }
 
 export interface PromptPredictResult {
   readonly completion: string;
+  readonly replaceChars: number;
   readonly cached: boolean;
   readonly model: string | null;
   readonly degraded?: PromptPredictDegradedCode;

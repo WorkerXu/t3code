@@ -417,6 +417,22 @@ export class ModelService {
     });
   }
 
+  async warmUp(): Promise<void> {
+    try {
+      const keys = await this.#loadKeys();
+      if (keys.length === 0) return;
+      await this.generateContent({
+        prompt: "ok",
+        maxOutputTokens: 1,
+        temperature: 0,
+        timeoutMs: 3_000,
+        thinkingLevel: "minimal",
+      });
+    } catch {
+      // Best-effort connection warm-up on startup; never surface errors.
+    }
+  }
+
   async #executeWithFailover(options: {
     readonly totalTimeoutMs: number;
     readonly signal?: AbortSignal;

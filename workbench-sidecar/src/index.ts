@@ -306,7 +306,6 @@ const server = createServer({
   worktreeAddBranch: worktreeAddBranchService,
   fsPicker: fsPickerService,
   hostDisk: hostDiskService,
-  promptHistory: promptHistoryService,
   promptPredict: promptPredictService,
 });
 
@@ -317,6 +316,8 @@ server.listen(config.port, config.host, () => {
   void dingtalkService.warmUp();
   void dingtalkDispatcher.recover();
   jarvisService.warmUpProjects();
+  void modelService.warmUp();
+  void promptHistoryService.getIndex().catch(() => undefined);
 });
 
 const shutdown = (signal: NodeJS.Signals) => {
