@@ -9,7 +9,7 @@ import {
 } from "./aiPrediction";
 
 describe("aiPrediction helpers", () => {
-  it("gates auto-trigger by cursor end, slash commands, and minimum meaningful length", () => {
+  it("gates auto-trigger by cursor end, slash commands, model chips, and minimum meaningful prose length", () => {
     expect(shouldAutoTriggerAiPrediction("项目设置", 4)).toBe(true);
     expect(shouldAutoTriggerAiPrediction("项目设置里的文件夹多了", 11)).toBe(true);
     expect(shouldAutoTriggerAiPrediction("项目设置里的文件夹多了", 5)).toBe(false);
@@ -18,6 +18,14 @@ describe("aiPrediction helpers", () => {
     expect(shouldAutoTriggerAiPrediction("hi", 2)).toBe(false);
     expect(shouldAutoTriggerAiPrediction("/compact now", 12)).toBe(false);
     expect(shouldAutoTriggerAiPrediction("项目设置\n", 5)).toBe(false);
+
+    // Model chips alone must NOT trigger prediction until enough actual prose is typed.
+    const chipsOnly = "model:codex/eshetang/gpt-6.2-astra model:antigravity/claude-opus-5-5 ";
+    expect(shouldAutoTriggerAiPrediction(chipsOnly, chipsOnly.length)).toBe(false);
+    const chipsShort = `${chipsOnly}帮我`;
+    expect(shouldAutoTriggerAiPrediction(chipsShort, chipsShort.length)).toBe(false);
+    const chipsEnough = `${chipsOnly}派发两个子任务`;
+    expect(shouldAutoTriggerAiPrediction(chipsEnough, chipsEnough.length)).toBe(true);
   });
 
   it("splits partial accept chunks cleanly at clause punctuation, ASCII words, or 4-char CJK boundaries", () => {
@@ -47,7 +55,6 @@ describe("aiPrediction helpers", () => {
     expect(lookupClientPredictionCache(cache, scope, "项目设置里的文件夹多了加搜索", 2_500)).toBe(
       null,
     );
-    // Expired after TTL
     expect(lookupClientPredictionCache(cache, scope, "项目设置里的文件夹多了", 70_000)).toBe(null);
   });
 });

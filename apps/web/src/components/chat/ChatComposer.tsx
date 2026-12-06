@@ -280,7 +280,6 @@ import { KnowledgePageSearchDialog } from "../../custom/memory-assist/KnowledgeP
 import { MemoryPickerDialog } from "../../custom/memory-assist/MemoryPickerDialog";
 import { MacFilePickerDialog } from "../../custom/mac-picker/MacFilePickerDialog";
 import { ComposerAutoPageSearchToggleButton } from "../../custom/hindsight-project/ComposerAutoPageSearchToggleButton";
-import { PromptAutocompletePopup } from "../../custom/prompt-autocomplete/PromptAutocompletePopup";
 import { usePromptAutocomplete } from "../../custom/prompt-autocomplete/usePromptAutocomplete";
 import { SkillSearchDialog } from "../../custom/skill-search/SkillSearchDialog";
 import { WorkbenchMentionChips } from "../../custom/workbench-mentions/WorkbenchMentionChips";
@@ -1197,7 +1196,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const isLocalWorkbenchEnv = useWorkbenchLocalEnvironment(environmentId);
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
-  const promptAutocompleteListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-prompt-autocomplete`;
   const promptHistoryPositionRef = useRef<{
     targetKey: string;
     position: ComposerPromptHistoryPosition;
@@ -4263,17 +4261,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   onSelect={onSelectComposerItemStable}
                 />
               </DeferredComposerCommandMenuLayer>
-              {promptAutocomplete.popupOpen && !composerSuggestionsVisible && !isStashMenuOpen ? (
-                <ComposerCommandMenuLayer anchor={composerMenuAnchor}>
-                  <PromptAutocompletePopup
-                    listId={promptAutocompleteListId}
-                    candidates={promptAutocomplete.candidates}
-                    activeIndex={promptAutocomplete.activeIndex}
-                    onHighlight={promptAutocomplete.highlightIndex}
-                    onAccept={promptAutocomplete.acceptCandidate}
-                  />
-                </ComposerCommandMenuLayer>
-              ) : null}
 
               {!isComposerCollapsedMobile &&
                 activeEditingQueuedAttachments !== null &&
@@ -4361,6 +4348,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     skills={selectedProviderSkills}
                     className={cn(showMobilePendingAnswerActions && "max-sm:pb-12")}
                     inlineAutocompleteSuffix={promptAutocomplete.inlineAutocompleteSuffix}
+                    onAcceptInlineAutocomplete={promptAutocomplete.acceptInlinePredictionFull}
                     onChange={onEditorPromptChangeStable}
                     onVisibleSelectionChange={promptAutocomplete.syncEditorCursorState}
                     onCompositionChange={promptAutocomplete.onCompositionChange}

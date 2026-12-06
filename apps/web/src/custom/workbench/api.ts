@@ -1371,37 +1371,6 @@ export async function reflectHindsightMemories(
   });
 }
 
-export type PromptHistoryEntryKind = "full" | "clause" | "suffix";
-
-export interface PromptHistoryEntryData {
-  readonly text: string;
-  readonly kind: PromptHistoryEntryKind;
-  readonly count: number;
-  readonly lastUsedAt: string;
-  readonly projectIds: readonly string[];
-}
-
-export interface PromptHistoryIndexData {
-  readonly entries: readonly PromptHistoryEntryData[];
-  readonly updatedAt: string;
-  readonly revision: number;
-}
-
-export async function fetchPromptHistoryIndex(
-  environmentId: string,
-  signal?: AbortSignal,
-): Promise<PromptHistoryIndexData> {
-  const params = new URLSearchParams({ environmentId });
-  const response = await requestJson<{ readonly ok: true; readonly data: PromptHistoryIndexData }>(
-    `/prompt-history/index?${params.toString()}`,
-    {
-      method: "GET",
-      ...(signal ? { signal } : {}),
-    },
-  );
-  return response.data;
-}
-
 export interface PredictPromptCompletionInput {
   readonly environmentId: string;
   readonly prefix: string;

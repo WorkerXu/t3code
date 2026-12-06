@@ -2,8 +2,11 @@ const CJK_CHAR_PATTERN =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
 const CLAUSE_PUNCT_PATTERN = /[，。；！？、,.!?;:：]/u;
 const ASCII_WORD_CHUNK_PATTERN = /^[ \t]*[a-zA-Z0-9._/-]+(?:[ \t](?=[a-zA-Z0-9]))?/u;
+const MODEL_MENTION_PATTERN = /(?<![^\s,(["'])model:[a-zA-Z][a-zA-Z0-9_-]*\/[^\s,"']+/gu;
+const CONTEXT_LINK_PATTERN =
+  /!?\[[^[\]\n]{0,200}\]\(t3-context:\/\/v1\/[a-z][a-z0-9-]{0,39}\/[a-z0-9_-]{1,128}\)/gi;
 
-export const AI_PREDICTION_DEFAULT_DEBOUNCE_MS = 300;
+export const AI_PREDICTION_DEFAULT_DEBOUNCE_MS = 160;
 const AI_PREDICTION_CACHE_TTL_MS = 60_000;
 const AI_PREDICTION_MAX_CACHE_ENTRIES = 24;
 const MIN_AUTO_CJK_CHARS = 4;
@@ -16,6 +19,10 @@ export interface ClientPredictionCacheEntry {
   readonly expiresAt: number;
 }
 
+function stripInlineChipsForLengthCheck(prompt: string): string {
+  return prompt.replace(MODEL_MENTION_PATTERN, " ").replace(CONTEXT_LINK_PATTERN, " ").trim();
+}
+
 export function shouldAutoTriggerAiPrediction(prompt: string, expandedCursor: number): boolean {
   if (expandedCursor !== prompt.length) return false;
   const trimmed = prompt.trim();
@@ -23,11 +30,14 @@ export function shouldAutoTriggerAiPrediction(prompt: string, expandedCursor: nu
   // Ignore trailing line break right after Enter / Shift+Enter.
   if (/\r?\n$/u.test(prompt)) return false;
 
-  const cjkMatches = trimmed.match(CJK_CHAR_PATTERN);
+  const prose = stripInlineChipsForLengthCheck(prompt);
+  if (prose.length === 0) return false;
+
+  const cjkMatches = prose.match(CJK_CHAR_PATTERN);
   if (cjkMatches && cjkMatches.length >= MIN_AUTO_CJK_CHARS) {
     return true;
   }
-  const nonSpaceChars = trimmed.replace(/\s+/gu, "").length;
+  const nonSpaceChars = prose.replace(/\s+/gu, "").length;
   return nonSpaceChars >= MIN_AUTO_NON_SPACE_CHARS;
 }
 

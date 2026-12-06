@@ -201,6 +201,8 @@ export interface ComposerPromptEditorProps {
   placeholderSuffix?: ReactNode;
   /** Ghost suffix rendered inline after the caret without mutating the ProseMirror document. */
   inlineAutocompleteSuffix?: string | null;
+  /** Accepts the active inline ghost suffix when tapped or clicked (e.g. on touch devices without Tab). */
+  onAcceptInlineAutocomplete?: () => void;
   ariaLabel?: string | undefined;
   suggestionListId?: string | undefined;
   activeSuggestionId?: string | undefined;
@@ -885,7 +887,7 @@ function createInlineAutocompleteGhostDom(suffix: string): HTMLElement {
   wrapper.setAttribute("aria-hidden", "true");
   wrapper.setAttribute("data-composer-inline-autocomplete", "true");
   wrapper.className =
-    "pointer-events-none select-none whitespace-pre-wrap break-words text-muted-foreground/55";
+    "pointer-events-auto cursor-pointer select-none whitespace-pre-wrap break-words text-muted-foreground/55 transition-colors hover:text-muted-foreground/80";
 
   const textSpan = document.createElement("span");
   textSpan.setAttribute("data-composer-inline-autocomplete-text", "true");
@@ -896,7 +898,7 @@ function createInlineAutocompleteGhostDom(suffix: string): HTMLElement {
   const hint = document.createElement("kbd");
   hint.setAttribute("data-composer-inline-autocomplete-kbd", "true");
   hint.className =
-    "ml-1.5 inline-flex items-center rounded border border-border/70 bg-muted/40 px-1 py-0.5 align-baseline font-sans text-xs leading-none text-muted-foreground/75";
+    "ml-1.5 inline-flex items-center rounded border border-border/70 bg-muted/40 px-1 py-0.5 align-baseline font-sans text-xs leading-none text-muted-foreground/75 pointer-coarse:px-1.5 pointer-coarse:py-1";
   hint.textContent = "Tab";
   wrapper.appendChild(hint);
 
@@ -1166,6 +1168,7 @@ function ComposerPromptEditorTiptapInner(
     placeholderClassName,
     placeholderSuffix,
     inlineAutocompleteSuffix,
+    onAcceptInlineAutocomplete,
     onChange,
     onVisibleSelectionChange,
     onCompositionChange,
@@ -1199,6 +1202,7 @@ function ComposerPromptEditorTiptapInner(
     onCompositionChange,
     onFocusChange,
     onCommandKeyDown,
+    onAcceptInlineAutocomplete,
     isPathQueryActive,
     importContextFragment,
   }));
@@ -1486,6 +1490,36 @@ function ComposerPromptEditorTiptapInner(
               return true;
             }
             return hasCommandForKeyDown(event);
+          },
+          pointerdown: (_view, event) => {
+            if (event.button !== 0 && event.pointerType === "mouse") return false;
+            const target = event.target;
+            if (
+              target instanceof Element &&
+              target.closest('[data-composer-inline-autocomplete="true"]')
+            ) {
+              const accept = readCallbacks().onAcceptInlineAutocomplete;
+              if (accept) {
+                event.preventDefault();
+                event.stopPropagation();
+                accept();
+                return true;
+              }
+            }
+            return false;
+          },
+          mousedown: (_view, event) => {
+            const target = event.target;
+            if (
+              target instanceof Element &&
+              target.closest('[data-composer-inline-autocomplete="true"]') &&
+              readCallbacks().onAcceptInlineAutocomplete
+            ) {
+              event.preventDefault();
+              event.stopPropagation();
+              return true;
+            }
+            return false;
           },
           focus: (view) => {
             const pluginState = InlineAutocompletePluginKey.getState(view.state);
