@@ -20,8 +20,11 @@ const MAX_NAME_LENGTH = 256;
 const MAX_FOLDER_PATH_LENGTH = 512;
 const MAX_SCENARIO_LENGTH = 300;
 const THREAD_GUIDE_FILENAME = "thread-knowledge-guide.txt";
+const AUTO_MATCHED_PAGES_FILENAME = "auto-matched-pages.txt";
 const THREAD_GUIDE_HEADER =
   "本对话常驻知识页（命中以下场景时调 hindsight_read_page / hindsight_search_pages 查阅）：";
+const AUTO_MATCHED_PAGES_HEADER =
+  "本轮按提问自动匹配的知识页（如与当前问题相关，请调 hindsight_read_page 按 page_id 读取全文）：";
 const THREAD_GUIDE_CLEARED_TEXT = "本对话常驻知识页已清空，后续按常规检索处理即可。";
 
 export type ThreadPinnedKnowledgeItemKind = "page" | "folder";
@@ -78,7 +81,8 @@ export type ThreadPinnedPagesPrepareReason =
   | "fresh_session"
   | "compaction"
   | "changed"
-  | "cleared";
+  | "cleared"
+  | "auto_search";
 
 export interface ThreadPinnedPagesPrepareResponse {
   readonly shouldInject: boolean;
@@ -369,6 +373,27 @@ export function buildClearedPinnedPagesGuideBlock(): {
   return {
     filename: THREAD_GUIDE_FILENAME,
     text: THREAD_GUIDE_CLEARED_TEXT,
+  };
+}
+
+export function formatAutoMatchedPagesBlock(
+  hits: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly snippet: string;
+  }[],
+): {
+  readonly filename: string;
+  readonly text: string;
+} {
+  const lines: string[] = [AUTO_MATCHED_PAGES_HEADER];
+  for (const hit of hits) {
+    const cleanSnippet = hit.snippet.replace(/\s+/gu, " ").trim();
+    lines.push(`- ${hit.name} (${hit.id})${cleanSnippet ? `: ${cleanSnippet}` : ""}`);
+  }
+  return {
+    filename: AUTO_MATCHED_PAGES_FILENAME,
+    text: lines.join("\n"),
   };
 }
 

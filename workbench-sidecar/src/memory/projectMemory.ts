@@ -17,6 +17,7 @@ import type { HindsightClient } from "./hindsightClient.ts";
 import {
   buildClearedPinnedPagesGuideBlock,
   computePinnedPagesSignature,
+  formatAutoMatchedPagesBlock,
   formatPinnedPagesGuideBlock,
   normalizePinnedItemRefs,
   validateThreadId,
@@ -3788,6 +3789,8 @@ export class ProjectMemoryService {
     readonly latestCompactionId?: string | null;
     readonly freshSession?: boolean;
     readonly excludePageIds?: readonly string[];
+    readonly autoSearchQuery?: string | null;
+    readonly autoSearchLimit?: number;
     readonly signal?: AbortSignal;
   }): Promise<ThreadPinnedPagesPrepareResponse> {
     const threadId = validateThreadId(input.threadId);
@@ -3812,76 +3815,147 @@ export class ProjectMemoryService {
     const lastInjectedCompactionId = hasThreadRecord ? threadState.lastInjectedCompactionId : null;
     const latestCompactionId = input.latestCompactionId?.trim() || null;
 
-    if (lastInjectedSignature === null && currentSignature === "") {
-      return { shouldInject: false };
-    }
-
-    let reason: ThreadPinnedPagesPrepareReason | null = null;
-    if (lastInjectedSignature === null && currentSignature !== "") {
-      reason = "first_turn";
-    } else if (input.freshSession === true && currentSignature !== "") {
-      reason = "fresh_session";
-    } else if (
-      latestCompactionId !== null &&
-      latestCompactionId !== lastInjectedCompactionId &&
-      currentSignature !== ""
-    ) {
-      reason = "compaction";
-    } else if (currentSignature !== lastInjectedSignature) {
-      if (currentSignature !== "") {
-        reason = "changed";
-      } else if (lastInjectedSignature !== "") {
-        reason = "cleared";
-      }
-    }
-
-    if (reason === null) {
-      return { shouldInject: false };
-    }
-
-    if (reason === "cleared") {
-      return {
-        shouldInject: true,
-        reason: "cleared",
-        block: buildClearedPinnedPagesGuideBlock(),
-        commitState: {
-          bankId,
-          signature: "",
-          compactionId: latestCompactionId,
-        },
-      };
-    }
-
     const excludeSet = new Set(
       (input.excludePageIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
     );
-    const renderItems =
-      excludeSet.size > 0
-        ? validItems.filter((item) => {
-            if (item.kind !== "page") return true;
-            if (excludeSet.has(item.id)) return false;
-            const livePage = indexed.pagesById.get(item.id);
-            if (livePage?.mentalModelId && excludeSet.has(livePage.mentalModelId)) {
-              return false;
-            }
-            return true;
-          })
-        : validItems;
 
-    if (renderItems.length === 0) {
-      return { shouldInject: false };
+    let pinnedReason: Exclude<ThreadPinnedPagesPrepareReason, "auto_search"> | null = null;
+    let pinnedBlock: { readonly filename: string; readonly text: string } | null = null;
+    let pinnedCommitState: ThreadPinnedPagesPrepareResponse["commitState"];
+
+    if (!(lastInjectedSignature === null && currentSignature === "")) {
+      if (lastInjectedSignature === null && currentSignature !== "") {
+        pinnedReason = "first_turn";
+      } else if (input.freshSession === true && currentSignature !== "") {
+        pinnedReason = "fresh_session";
+      } else if (
+        latestCompactionId !== null &&
+        latestCompactionId !== lastInjectedCompactionId &&
+        currentSignature !== ""
+      ) {
+        pinnedReason = "compaction";
+      } else if (currentSignature !== lastInjectedSignature) {
+        if (currentSignature !== "") {
+          pinnedReason = "changed";
+        } else if (lastInjectedSignature !== "") {
+          pinnedReason = "cleared";
+        }
+      }
+
+      if (pinnedReason === "cleared") {
+        pinnedBlock = buildClearedPinnedPagesGuideBlock();
+        pinnedCommitState = {
+          bankId,
+          signature: "",
+          compactionId: latestCompactionId,
+        };
+      } else if (pinnedReason !== null) {
+        const renderItems =
+          excludeSet.size > 0
+            ? validItems.filter((item) => {
+                if (item.kind !== "page") return true;
+                if (excludeSet.has(item.id)) return false;
+                const livePage = indexed.pagesById.get(item.id);
+                if (livePage?.mentalModelId && excludeSet.has(livePage.mentalModelId)) {
+                  return false;
+                }
+                return true;
+              })
+            : validItems;
+
+        if (renderItems.length > 0) {
+          pinnedBlock = formatPinnedPagesGuideBlock(renderItems);
+          pinnedCommitState = {
+            bankId,
+            signature: currentSignature,
+            compactionId: latestCompactionId,
+          };
+        } else {
+          pinnedReason = null;
+        }
+      }
     }
 
-    return {
-      shouldInject: true,
-      reason,
-      block: formatPinnedPagesGuideBlock(renderItems),
-      commitState: {
-        bankId,
-        signature: currentSignature,
-        compactionId: latestCompactionId,
-      },
-    };
+    let autoBlock: { readonly filename: string; readonly text: string } | null = null;
+    const rawAutoQuery = input.autoSearchQuery?.trim() ?? "";
+    if (rawAutoQuery.length > 0) {
+      const bankEntry = readBankEntry(rawConfig, bankId);
+      const configuredLimit =
+        typeof bankEntry?.pageSearchLimit === "number" && Number.isFinite(bankEntry.pageSearchLimit)
+          ? bankEntry.pageSearchLimit
+          : typeof rawConfig.pageSearchLimit === "number" &&
+              Number.isFinite(rawConfig.pageSearchLimit)
+            ? rawConfig.pageSearchLimit
+            : 5;
+      const targetLimit = Math.max(
+        1,
+        Math.min(10, Math.round(input.autoSearchLimit ?? configuredLimit)),
+      );
+      const skipIds = new Set<string>(excludeSet);
+      let pinnedPageCount = 0;
+      for (const item of validItems) {
+        if (item.kind !== "page") continue;
+        pinnedPageCount += 1;
+        skipIds.add(item.id);
+        const livePage = indexed.pagesById.get(item.id);
+        if (livePage?.mentalModelId) {
+          skipIds.add(livePage.mentalModelId);
+        }
+      }
+      const fetchLimit = Math.min(20, targetLimit + pinnedPageCount + excludeSet.size);
+      try {
+        const hindsight = this.#requireHindsight();
+        const searchHits = await hindsight.searchPages(
+          bankId,
+          rawAutoQuery.slice(0, 500),
+          fetchLimit,
+          input.signal,
+        );
+        const matched = searchHits
+          .filter((hit) => {
+            if (skipIds.has(hit.id)) return false;
+            if (hit.mentalModelId && skipIds.has(hit.mentalModelId)) return false;
+            return true;
+          })
+          .slice(0, targetLimit);
+        if (matched.length > 0) {
+          autoBlock = formatAutoMatchedPagesBlock(matched);
+        }
+      } catch {
+        // Degrade gracefully when live search fails so send is never blocked.
+      }
+    }
+
+    if (pinnedBlock && pinnedReason && autoBlock) {
+      return {
+        shouldInject: true,
+        reason: pinnedReason,
+        block: {
+          filename: pinnedBlock.filename,
+          text: `${pinnedBlock.text}\n\n${autoBlock.text}`,
+        },
+        ...(pinnedCommitState ? { commitState: pinnedCommitState } : {}),
+      };
+    }
+
+    if (pinnedBlock && pinnedReason) {
+      return {
+        shouldInject: true,
+        reason: pinnedReason,
+        block: pinnedBlock,
+        ...(pinnedCommitState ? { commitState: pinnedCommitState } : {}),
+      };
+    }
+
+    if (autoBlock) {
+      return {
+        shouldInject: true,
+        reason: "auto_search",
+        block: autoBlock,
+      };
+    }
+
+    return { shouldInject: false };
   }
 
   async markThreadPinnedPagesInjected(input: {

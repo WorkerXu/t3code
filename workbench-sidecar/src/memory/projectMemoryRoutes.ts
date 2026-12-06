@@ -893,6 +893,8 @@ export async function handleProjectMemoryRoute(
     const latestCompactionId = readOptionalNullableId(body, "latestCompactionId");
     const freshSession = readOptionalBoolean(body, "freshSession") ?? false;
     const excludePageIds = readOptionalStringArray(body, "excludePageIds");
+    const autoSearchQuery = readString(body, "autoSearchQuery");
+    const autoSearchLimit = readOptionalInt(body, "autoSearchLimit");
     const disconnect = watchDisconnect(response);
     try {
       const result = await projectMemory.prepareThreadPinnedPagesSend({
@@ -902,6 +904,8 @@ export async function handleProjectMemoryRoute(
         ...(latestCompactionId !== undefined ? { latestCompactionId } : {}),
         freshSession,
         ...(excludePageIds !== undefined ? { excludePageIds } : {}),
+        ...(autoSearchQuery !== null ? { autoSearchQuery } : {}),
+        ...(autoSearchLimit !== undefined ? { autoSearchLimit } : {}),
         signal: disconnect.signal,
       });
       sendJson(response, 200, result);

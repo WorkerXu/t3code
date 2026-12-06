@@ -166,6 +166,16 @@ async function createTestHarness(
     body: "# 全局约定页\n\n正文内容",
   });
 
+  let searchShouldFail = false;
+  const searchRequests: Array<{ q: string; limit: number }> = [];
+  let customSearchResults: Array<{
+    id: string;
+    name: string;
+    mental_model_id?: string | null;
+    snippet: string;
+    score: number;
+  }> | null = null;
+
   const fakeHindsight = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = reqUrl.pathname;
@@ -178,6 +188,31 @@ async function createTestHarness(
     if (req.method === "GET" && pathname === `${bankPrefix}/pages/tree`) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ roots: buildNestedTree(nodes, null) }));
+      return;
+    }
+
+    if (req.method === "GET" && pathname === `${bankPrefix}/pages/search`) {
+      const q = reqUrl.searchParams.get("q") ?? "";
+      const limit = Number(reqUrl.searchParams.get("limit") ?? "10");
+      searchRequests.push({ q, limit });
+      if (searchShouldFail) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ detail: "search boom" }));
+        return;
+      }
+      const results =
+        customSearchResults ??
+        [...nodes.values()]
+          .filter((n) => n.kind === "page")
+          .map((n, index) => ({
+            id: n.id,
+            name: n.name,
+            mental_model_id: n.mental_model_id,
+            snippet: n.description ?? n.name,
+            score: 0.9 - index * 0.1,
+          }));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ results: results.slice(0, Math.max(1, limit)) }));
       return;
     }
 
@@ -415,6 +450,21 @@ async function createTestHarness(
     writeHeaders,
     readHeaders,
     readCodingAgentGuide,
+    searchRequests,
+    setSearchShouldFail: (next: boolean) => {
+      searchShouldFail = next;
+    },
+    setCustomSearchResults: (
+      next: Array<{
+        id: string;
+        name: string;
+        mental_model_id?: string | null;
+        snippet: string;
+        score: number;
+      }> | null,
+    ) => {
+      customSearchResults = next;
+    },
     setPermissions: (next: ReadonlySet<string> | null) => {
       currentPermissions = next;
     },
@@ -1258,6 +1308,194 @@ describe("Thread pinned knowledge pages & consultScenario decoupling", () => {
         },
       );
       assert.equal(markRes.status, 403);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("supports one-shot autoSearchQuery in prepare-send (merged, standalone, deduped, graceful degradation)", async () => {
+    const h = await createTestHarness();
+    try {
+      h.setCustomSearchResults([
+        {
+          id: "kp-global-existing",
+          name: "全局约定页",
+          mental_model_id: "mm-global-existing",
+          snippet: "已常驻的页不应重复出现",
+          score: 0.99,
+        },
+        {
+          id: "kp-manual-excluded",
+          name: "手动已选页",
+          mental_model_id: "mm-manual-excluded",
+          snippet: "手动 chip 已选也不应重复出现",
+          score: 0.95,
+        },
+        {
+          id: "kp-deploy",
+          name: "部署与上线流程",
+          mental_model_id: "mm-deploy",
+          snippet: "本地 build 与 rsync\n更新静态资源",
+          score: 0.9,
+        },
+        {
+          id: "kp-auth",
+          name: "认证与权限",
+          mental_model_id: "mm-auth",
+          snippet: "session 权限与 origin 校验",
+          score: 0.85,
+        },
+        {
+          id: "kp-extra",
+          name: "额外知识页",
+          mental_model_id: "mm-extra",
+          snippet: "超出 limit 应截断",
+          score: 0.7,
+        },
+      ]);
+
+      // Pin kp-global-existing on thread t-auto
+      await fetch(`${h.base}/api/workbench/hindsight/thread/pinned-pages`, {
+        method: "PUT",
+        headers: h.writeHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          threadId: "t-auto",
+          workspaceRoot: h.workspaceRoot,
+          items: [{ kind: "page", id: "kp-global-existing" }],
+        }),
+      });
+
+      // 1. Turn 1: pinned + autoSearchQuery merge into 1 thread-knowledge-guide.txt attachment with commitState
+      const turn1Res = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages/prepare-send`,
+        {
+          method: "POST",
+          headers: h.writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            threadId: "t-auto",
+            workspaceRoot: h.workspaceRoot,
+            excludePageIds: ["mm-manual-excluded"],
+            autoSearchQuery: "检查部署与认证流程",
+            autoSearchLimit: 2,
+          }),
+        },
+      );
+      assert.equal(turn1Res.status, 200);
+      const turn1 = (await turn1Res.json()) as {
+        shouldInject: boolean;
+        reason: string;
+        block: { filename: string; text: string };
+        commitState?: { bankId: string; signature: string; compactionId: string | null };
+      };
+      assert.equal(turn1.shouldInject, true);
+      assert.equal(turn1.reason, "first_turn");
+      assert.equal(turn1.block.filename, "thread-knowledge-guide.txt");
+      assert.ok(turn1.commitState, "merged turn1 must preserve pinned commitState");
+      assert.match(turn1.block.text, /本对话常驻知识页/);
+      assert.match(turn1.block.text, /本轮按提问自动匹配的知识页/);
+      assert.match(
+        turn1.block.text,
+        /- 部署与上线流程 \(kp-deploy\): 本地 build 与 rsync 更新静态资源/,
+      );
+      assert.match(turn1.block.text, /- 认证与权限 \(kp-auth\): session 权限与 origin 校验/);
+      assert.doesNotMatch(turn1.block.text, /kp-manual-excluded/);
+      assert.doesNotMatch(turn1.block.text, /kp-extra/);
+      // kp-global-existing appears only once (in pinned block, not duplicated in auto-matched block)
+      assert.equal(turn1.block.text.split("kp-global-existing").length - 1, 1);
+
+      // Mark pinned injected
+      await fetch(`${h.base}/api/workbench/hindsight/thread/pinned-pages/mark-injected`, {
+        method: "POST",
+        headers: h.writeHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          threadId: "t-auto",
+          bankId: turn1.commitState.bankId,
+          signature: turn1.commitState.signature,
+          compactionId: turn1.commitState.compactionId,
+        }),
+      });
+
+      // 2. Turn 2: pinned already injected, standalone autoSearchQuery returns auto-matched-pages.txt without commitState
+      const longQuery = "排查部署问题".repeat(120);
+      const turn2Res = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages/prepare-send`,
+        {
+          method: "POST",
+          headers: h.writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            threadId: "t-auto",
+            workspaceRoot: h.workspaceRoot,
+            excludePageIds: ["kp-manual-excluded"],
+            autoSearchQuery: longQuery,
+            autoSearchLimit: 2,
+          }),
+        },
+      );
+      assert.equal(turn2Res.status, 200);
+      const turn2 = (await turn2Res.json()) as {
+        shouldInject: boolean;
+        reason: string;
+        block: { filename: string; text: string };
+        commitState?: unknown;
+      };
+      assert.equal(turn2.shouldInject, true);
+      assert.equal(turn2.reason, "auto_search");
+      assert.equal(turn2.block.filename, "auto-matched-pages.txt");
+      assert.equal(turn2.commitState, undefined);
+      assert.doesNotMatch(turn2.block.text, /kp-global-existing/);
+      assert.doesNotMatch(turn2.block.text, /kp-manual-excluded/);
+      assert.match(turn2.block.text, /- 部署与上线流程 \(kp-deploy\)/);
+      assert.match(turn2.block.text, /- 认证与权限 \(kp-auth\)/);
+      assert.equal(h.searchRequests.at(-1)?.q.length, 500);
+
+      // 3. Turn 3: live search error degrades gracefully without blocking send
+      h.setSearchShouldFail(true);
+      const turn3Res = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages/prepare-send`,
+        {
+          method: "POST",
+          headers: h.writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            threadId: "t-auto",
+            workspaceRoot: h.workspaceRoot,
+            autoSearchQuery: "还会失败吗",
+          }),
+        },
+      );
+      assert.equal(turn3Res.status, 200);
+      assert.deepEqual(await turn3Res.json(), { shouldInject: false });
+
+      // 4. Turn 4: all search hits already pinned/excluded -> shouldInject false
+      h.setSearchShouldFail(false);
+      h.setCustomSearchResults([
+        {
+          id: "kp-global-existing",
+          name: "全局约定页",
+          mental_model_id: "mm-global-existing",
+          snippet: "已常驻",
+          score: 0.99,
+        },
+      ]);
+      const turn4Res = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages/prepare-send`,
+        {
+          method: "POST",
+          headers: h.writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            threadId: "t-auto",
+            workspaceRoot: h.workspaceRoot,
+            autoSearchQuery: "全部被去重",
+          }),
+        },
+      );
+      assert.equal(turn4Res.status, 200);
+      assert.deepEqual(await turn4Res.json(), { shouldInject: false });
     } finally {
       await h.close();
     }
