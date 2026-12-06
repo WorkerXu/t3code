@@ -8,7 +8,7 @@ import {
 } from "@t3tools/contracts";
 import { PlusIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 
 import { notifyProjectMemoryChanged } from "../../custom/hindsight-project/api";
 import {
@@ -20,6 +20,10 @@ import {
   DeleteProjectFolderTriggerButton,
   type DeleteProjectFolderTarget,
 } from "../../custom/my-repositories/DeleteProjectFolderDialog";
+import {
+  PROJECT_FOLDERS_DEFAULT_VISIBLE,
+  ProjectFoldersOverflowToggle,
+} from "../../custom/my-repositories/ProjectFoldersOverflowToggle";
 import { checkProjectAccess, reportProjectFailure } from "../../hooks/useProjectGroupUpdate";
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { useEnvironments } from "../../state/environments";
@@ -92,9 +96,15 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
   const updateProject = useOrchestrationCommand(projectEnvironment.update, {
     reportFailure: false,
   });
+  const folderListId = useId();
   const [isSaving, setIsSaving] = useState(false);
   const [isAddingFolder, setIsAddingFolder] = useState(false);
   const [deletingFolder, setDeletingFolder] = useState<DeleteProjectFolderTarget | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const hasOverflow = folders.length > PROJECT_FOLDERS_DEFAULT_VISIBLE;
+  const showAll = hasOverflow && expanded;
+  const visibleFolders = showAll ? folders : folders.slice(0, PROJECT_FOLDERS_DEFAULT_VISIBLE);
+  const hiddenCount = folders.length - visibleFolders.length;
   // A save builds on the listed folders, so it waits for the list that follows the last one.
   const disabled = !canEdit || !isConnected || isSaving || listQuery.isPending;
   const gt = useGT();
@@ -122,6 +132,11 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
       reportProjectFailure(failureTitle, result);
       return false;
     }
+    if ("track" in change && folders.length + 1 > PROJECT_FOLDERS_DEFAULT_VISIBLE) {
+      setExpanded(true);
+    } else if ("untrack" in change && folders.length - 1 <= PROJECT_FOLDERS_DEFAULT_VISIBLE) {
+      setExpanded(false);
+    }
     listQuery.refresh();
     notifyProjectMemoryChanged(member.workspaceRoot);
     return true;
@@ -133,6 +148,9 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
 
   const handleClonedFolder = async (cloned: ClonedProjectFolderResult) => {
     if (cloned.autoDiscovered) {
+      if (folders.length + 1 > PROJECT_FOLDERS_DEFAULT_VISIBLE) {
+        setExpanded(true);
+      }
       listQuery.refresh();
       notifyProjectMemoryChanged(member.workspaceRoot);
       setIsAddingFolder(false);
@@ -149,7 +167,19 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
   return (
     <>
       <SettingsRow
-        title={member.environmentLabel ?? gt("Environment")}
+        title={
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 truncate">{member.environmentLabel ?? gt("Environment")}</span>
+            {folders.length > 0 ? (
+              <span
+                data-project-folders-count="true"
+                className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground"
+              >
+                {folders.length}
+              </span>
+            ) : null}
+          </span>
+        }
         description={member.workspaceRoot}
         control={
           <Button
@@ -171,49 +201,67 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
           </T>
         </p>
       ) : (
-        folders.map((folder) => (
-          <SettingsRow
-            key={folder.path}
-            className="py-2"
-            title={
-              <span className="flex min-w-0 items-center gap-2">
-                <span className="min-w-0 truncate">{folder.name}</span>
-                {folder.state ? (
-                  <Badge size="sm" variant={folder.state === "missing" ? "warning" : "outline"}>
-                    {m(FOLDER_STATE_LABELS[folder.state])}
-                  </Badge>
-                ) : null}
-              </span>
-            }
-            description={
-              <code className="block max-w-full truncate font-mono">
-                {trackedFolderDisplayPath(folder.path, member.workspaceRoot)}
-              </code>
-            }
-            control={
-              // A repository inside the project folder is there for as long as it is on disk.
-              folder.discovered === true ? (
-                isLocalEnvironment && folder.state !== "missing" ? (
-                  <DeleteProjectFolderTriggerButton
-                    folderName={folder.name}
-                    disabled={disabled}
-                    onClick={() => setDeletingFolder({ path: folder.path, name: folder.name })}
-                  />
-                ) : null
-              ) : (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={disabled}
-                  aria-label={gt("Remove {name} from the project", { name: folder.name })}
-                  onClick={() => void save({ untrack: folder.path }, gt("Failed to remove folder"))}
-                >
-                  <T>Remove</T>
-                </Button>
-              )
-            }
-          />
-        ))
+        <>
+          <div
+            id={folderListId}
+            data-project-folders-list="true"
+            className="*:not-first:border-t *:not-first:border-border/50 [&>[data-slot=settings-row]]:rounded-none"
+          >
+            {visibleFolders.map((folder) => (
+              <SettingsRow
+                key={folder.path}
+                className="py-2"
+                title={
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span className="min-w-0 truncate">{folder.name}</span>
+                    {folder.state ? (
+                      <Badge size="sm" variant={folder.state === "missing" ? "warning" : "outline"}>
+                        {m(FOLDER_STATE_LABELS[folder.state])}
+                      </Badge>
+                    ) : null}
+                  </span>
+                }
+                description={
+                  <code className="block max-w-full truncate font-mono">
+                    {trackedFolderDisplayPath(folder.path, member.workspaceRoot)}
+                  </code>
+                }
+                control={
+                  // A repository inside the project folder is there for as long as it is on disk.
+                  folder.discovered === true ? (
+                    isLocalEnvironment && folder.state !== "missing" ? (
+                      <DeleteProjectFolderTriggerButton
+                        folderName={folder.name}
+                        disabled={disabled}
+                        onClick={() => setDeletingFolder({ path: folder.path, name: folder.name })}
+                      />
+                    ) : null
+                  ) : (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={disabled}
+                      aria-label={gt("Remove {name} from the project", { name: folder.name })}
+                      onClick={() =>
+                        void save({ untrack: folder.path }, gt("Failed to remove folder"))
+                      }
+                    >
+                      <T>Remove</T>
+                    </Button>
+                  )
+                }
+              />
+            ))}
+          </div>
+          {hasOverflow ? (
+            <ProjectFoldersOverflowToggle
+              expanded={showAll}
+              hiddenCount={hiddenCount}
+              controlsId={folderListId}
+              onToggle={() => setExpanded(!showAll)}
+            />
+          ) : null}
+        </>
       )}
       {suggested.map((folder) => (
         <SettingsRow
@@ -275,6 +323,9 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
             if (!open) setDeletingFolder(null);
           }}
           onDeleted={() => {
+            if (folders.length - 1 <= PROJECT_FOLDERS_DEFAULT_VISIBLE) {
+              setExpanded(false);
+            }
             listQuery.refresh();
             scanQuery.refresh();
             notifyProjectMemoryChanged(member.workspaceRoot);
