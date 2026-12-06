@@ -1,8 +1,12 @@
 import { useMemoryAssistStore } from "../../custom/memory-assist/memoryAssistStore";
 import {
+  appendKnowledgeContextReferences,
+  mergeMessageContextWithRecords,
+} from "../../custom/hindsight-project/knowledgeContextRecords";
+import {
   clearThreadAutoPageSearch,
   commitThreadPinnedPagesInjection,
-  prepareThreadPinnedPagesAttachmentForSend,
+  prepareThreadPinnedPagesContextForSend,
 } from "../../custom/hindsight-project/threadPinnedPagesSend";
 import { usePromptAutocompleteStore } from "../../custom/prompt-autocomplete/promptAutocompleteStore";
 import { expandWorkbenchMentionsForSend } from "../../custom/workbench-mentions/expandWorkbenchMentionsForSend";
@@ -34,6 +38,7 @@ import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 import { isSkillReloadCommand } from "@t3tools/client-runtime/providerSkills";
 import {
   AuthOrchestrationOperateScope,
+  type ComposerContextRecord,
   DEFAULT_MODEL,
   type EnvironmentId,
   type ModelSelection,
@@ -1620,6 +1625,7 @@ export function useComposerSend(input: ComposerSendInput) {
       .getState()
       .getSelectedItems(workbenchDraftKey);
     let expandedWorkbenchAttachments: readonly ComposerFileAttachment[] = [];
+    let expandedWorkbenchContextRecords: readonly ComposerContextRecord[] = [];
     if (workbenchMentionsSnapshot.length > 0 || selectedMemoriesSnapshot.length > 0) {
       const expanded = await expandWorkbenchMentionsForSend({
         environmentId,
@@ -1636,21 +1642,38 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
       expandedWorkbenchAttachments = expanded.attachments;
+      expandedWorkbenchContextRecords = expanded.contextRecords;
     }
-    const pinnedPrepared = await prepareThreadPinnedPagesAttachmentForSend({
+    const pinnedPrepared = await prepareThreadPinnedPagesContextForSend({
       environmentId,
       threadId: threadIdForSend,
       draftKey: workbenchDraftKey,
       promptText: promptAtSend,
       workspaceRoot: workspaceRoot ?? activeProject.workspaceRoot,
       latestCompactionId: latestCompactionId ?? null,
+      providerInstanceId: ctxSelectedModelSelection.instanceId,
       freshSession: freshArm !== undefined,
+      forceCompaction: compactBeforeSend,
+      isFirstTurn: !isServerThread || activeMessageCount === 0 || freshArm !== undefined,
       memoryItems: selectedMemoriesSnapshot,
-      usesAttachmentUploads: turnUsesAttachmentUploads,
     });
-    if (pinnedPrepared.attachment) {
-      expandedWorkbenchAttachments = [...expandedWorkbenchAttachments, pinnedPrepared.attachment];
-    }
+    const extraKnowledgeContextRecords = [
+      ...expandedWorkbenchContextRecords,
+      ...pinnedPrepared.contextRecords,
+    ];
+    const effectiveOutgoingMessageText = appendKnowledgeContextReferences(
+      outgoingMessageText,
+      extraKnowledgeContextRecords,
+    );
+    const effectiveBuildOutgoingMessageContext = (attachmentIds: ReadonlyArray<string>) =>
+      mergeMessageContextWithRecords(
+        buildOutgoingMessageContext(attachmentIds),
+        extraKnowledgeContextRecords,
+      );
+    const effectiveOutgoingMessageContext = mergeMessageContextWithRecords(
+      outgoingMessageContext,
+      extraKnowledgeContextRecords,
+    );
     const effectiveAttachmentsSnapshot =
       expandedWorkbenchAttachments.length > 0
         ? [...composerAttachmentsSnapshot, ...expandedWorkbenchAttachments]
@@ -1682,18 +1705,25 @@ export function useComposerSend(input: ComposerSendInput) {
     });
     if (multipleModelSelections !== null) {
       usePromptAutocompleteStore.getState().recordSentPrompt(promptAtSend, activeProject.id);
+      const multipleTargetsWithContext =
+        extraKnowledgeContextRecords.length > 0
+          ? multipleTargets.map((target) => ({
+              ...target,
+              text: appendKnowledgeContextReferences(target.text, extraKnowledgeContextRecords),
+            }))
+          : multipleTargets;
       await sendToMultipleModels({
         threadId: threadIdForSend,
         project: activeProject,
         branch: activeThreadBranch!,
         selections: multipleModelSelections,
-        targets: multipleTargets,
+        targets: multipleTargetsWithContext,
         sendSnapshot,
         createdAt: messageCreatedAt,
         attachmentsPromise: turnAttachmentsPromise,
         usesAttachmentUploads: turnUsesAttachmentUploads,
         readFileBlockReason: () => readLiveAttachmentCapabilities().fileBlockReason,
-        buildOutgoingMessageContext,
+        buildOutgoingMessageContext: effectiveBuildOutgoingMessageContext,
         isCurrentSend: () => composerSendGenerationRef.current === sendGeneration,
         draftChangedDuringPreparation,
       });
@@ -1709,9 +1739,11 @@ export function useComposerSend(input: ComposerSendInput) {
     const optimisticMessage: ChatMessage = {
       id: messageIdForSend,
       role: "user",
-      text: outgoingMessageText,
+      text: effectiveOutgoingMessageText,
       ...(optimisticAttachments.length > 0 ? { attachments: optimisticAttachments } : {}),
-      ...(outgoingMessageContext !== undefined ? { context: outgoingMessageContext } : {}),
+      ...(effectiveOutgoingMessageContext !== undefined
+        ? { context: effectiveOutgoingMessageContext }
+        : {}),
       runId: null,
       createdAt: messageCreatedAt,
       updatedAt: messageCreatedAt,
@@ -1873,8 +1905,8 @@ export function useComposerSend(input: ComposerSendInput) {
             role: "user",
             attachments: turnAttachmentsResult.value,
             ...withMessageContext({
-              text: outgoingMessageText,
-              context: buildOutgoingMessageContext(
+              text: effectiveOutgoingMessageText,
+              context: effectiveBuildOutgoingMessageContext(
                 boundAttachmentIds(turnAttachmentsResult.value, composerAttachmentsSnapshot),
               ),
             }),
@@ -1917,14 +1949,16 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
-        if (pinnedPrepared.autoSearchArmed) {
-          clearThreadAutoPageSearch(workbenchDraftKey);
+        if (pinnedPrepared.autoSearchConsumed) {
+          clearThreadAutoPageSearch(workbenchDraftKey, pinnedPrepared.autoSearchRevision);
         }
         if (pinnedPrepared.commitState) {
           void commitThreadPinnedPagesInjection({
             environmentId,
             threadId: threadIdForSend,
             commitState: pinnedPrepared.commitState,
+            messageId: messageIdForSend,
+            providerInstanceId: ctxSelectedModelSelection.instanceId,
           });
         }
         if (isSkillReloadCommand(trimmed)) {

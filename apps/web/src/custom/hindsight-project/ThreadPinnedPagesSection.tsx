@@ -61,6 +61,7 @@ interface ThreadPinnedPagesSectionProps {
   readonly threadId: ThreadId;
   readonly workspaceRoot: string | null;
   readonly latestCompactionId?: string | null;
+  readonly providerInstanceId?: string | null;
 }
 
 export function ThreadPinnedPagesSection({
@@ -68,6 +69,7 @@ export function ThreadPinnedPagesSection({
   threadId,
   workspaceRoot,
   latestCompactionId = null,
+  providerInstanceId = null,
 }: ThreadPinnedPagesSectionProps) {
   const headingId = useId();
   const listId = `${headingId}-list`;
@@ -85,7 +87,7 @@ export function ThreadPinnedPagesSection({
   const bankRevision = useThreadPinnedPagesStore((state) => state.bankRevision);
 
   const requestKey = isLocalWorkbench
-    ? `${environmentId}\0${threadId}\0${trimmedRoot}\0${latestCompactionId ?? ""}\0${String(threadRevision)}\0${String(bankRevision)}`
+    ? `${environmentId}\0${threadId}\0${trimmedRoot}\0${latestCompactionId ?? ""}\0${providerInstanceId ?? ""}\0${String(threadRevision)}\0${String(bankRevision)}`
     : null;
 
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -107,6 +109,7 @@ export function ThreadPinnedPagesSection({
       threadId,
       workspaceRoot: trimmedRoot,
       latestCompactionId,
+      providerInstanceId,
       signal: controller.signal,
     })
       .then((res) => {
@@ -136,6 +139,7 @@ export function ThreadPinnedPagesSection({
     threadId,
     trimmedRoot,
     latestCompactionId,
+    providerInstanceId,
     requestKey,
     threadKey,
   ]);
@@ -190,6 +194,7 @@ export function ThreadPinnedPagesSection({
         bankId: activeBankId,
         workspaceRoot: trimmedRoot,
         latestCompactionId,
+        providerInstanceId,
         items: nextItems,
       });
       if (requestKey) {

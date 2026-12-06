@@ -345,6 +345,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                       threadId={props.threadId}
                       workspaceRoot={props.workspaceRoot ?? null}
                       latestCompactionId={props.latestCompactionId ?? null}
+                      providerInstanceId={props.usage.providerInstanceId ?? null}
                     />
                   ),
                 }}

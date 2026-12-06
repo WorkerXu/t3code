@@ -157,6 +157,15 @@ export interface HydratedThreadPinnedKnowledgeItemData {
   readonly exists: boolean;
 }
 
+export type ThreadPinnedPagesPrepareReason =
+  | "first_turn"
+  | "fresh_session"
+  | "compaction"
+  | "provider_changed"
+  | "changed"
+  | "cleared"
+  | "auto_search";
+
 export interface ThreadPinnedPagesResponseData {
   readonly bound: boolean;
   readonly bankId: string | null;
@@ -164,23 +173,23 @@ export interface ThreadPinnedPagesResponseData {
   readonly usingProjectDefaults: boolean;
   readonly pendingInjection: boolean;
   readonly lastInjectedAt: string | null;
+  readonly lastInjectedReason?: ThreadPinnedPagesPrepareReason | null;
 }
 
 export interface ThreadPinnedPagesCommitStateData {
   readonly bankId: string;
   readonly signature: string;
   readonly compactionId: string | null;
+  readonly providerInstanceId?: string | null;
+  readonly reason?: ThreadPinnedPagesPrepareReason;
 }
 
 export interface ThreadPinnedPagesPrepareResponseData {
   readonly shouldInject: boolean;
-  readonly reason?:
-    | "first_turn"
-    | "fresh_session"
-    | "compaction"
-    | "changed"
-    | "cleared"
-    | "auto_search";
+  readonly reason?: ThreadPinnedPagesPrepareReason;
+  readonly pinnedCount?: number;
+  readonly autoMatchedCount?: number;
+  readonly autoSearchSkippedReason?: "first_turn_hook_active";
   readonly block?: {
     readonly filename: string;
     readonly text: string;
@@ -620,6 +629,7 @@ export async function fetchThreadPinnedPages(input: {
   readonly bankId?: string | null;
   readonly workspaceRoot?: string | null;
   readonly latestCompactionId?: string | null;
+  readonly providerInstanceId?: string | null;
   readonly signal?: AbortSignal;
 }): Promise<ThreadPinnedPagesResponseData> {
   const params = new URLSearchParams({
@@ -630,6 +640,9 @@ export async function fetchThreadPinnedPages(input: {
   if (input.workspaceRoot?.trim()) params.set("workspaceRoot", input.workspaceRoot.trim());
   if (input.latestCompactionId?.trim()) {
     params.set("latestCompactionId", input.latestCompactionId.trim());
+  }
+  if (input.providerInstanceId?.trim()) {
+    params.set("providerInstanceId", input.providerInstanceId.trim());
   }
   return requestHindsightJson<ThreadPinnedPagesResponseData>(
     `/thread/pinned-pages?${params.toString()}`,
@@ -646,6 +659,7 @@ export async function updateThreadPinnedPages(input: {
   readonly bankId?: string | null;
   readonly workspaceRoot?: string | null;
   readonly latestCompactionId?: string | null;
+  readonly providerInstanceId?: string | null;
   readonly items: readonly ThreadPinnedKnowledgeItemRefData[];
 }): Promise<ThreadPinnedPagesResponseData> {
   return requestHindsightJson<ThreadPinnedPagesResponseData>("/thread/pinned-pages", {
@@ -656,6 +670,7 @@ export async function updateThreadPinnedPages(input: {
       ...(input.bankId ? { bankId: input.bankId } : {}),
       ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
       ...(input.latestCompactionId ? { latestCompactionId: input.latestCompactionId } : {}),
+      ...(input.providerInstanceId ? { providerInstanceId: input.providerInstanceId } : {}),
       items: input.items,
     }),
   });
@@ -687,7 +702,10 @@ export async function prepareThreadPinnedPagesForSend(input: {
   readonly bankId?: string | null;
   readonly workspaceRoot?: string | null;
   readonly latestCompactionId?: string | null;
+  readonly providerInstanceId?: string | null;
   readonly freshSession?: boolean;
+  readonly forceCompaction?: boolean;
+  readonly isFirstTurn?: boolean;
   readonly excludePageIds?: readonly string[];
   readonly autoSearchQuery?: string | null;
   readonly autoSearchLimit?: number;
@@ -706,7 +724,12 @@ export async function prepareThreadPinnedPagesForSend(input: {
         ...(input.latestCompactionId !== undefined
           ? { latestCompactionId: input.latestCompactionId }
           : {}),
+        ...(input.providerInstanceId !== undefined
+          ? { providerInstanceId: input.providerInstanceId }
+          : {}),
         ...(input.freshSession !== undefined ? { freshSession: input.freshSession } : {}),
+        ...(input.forceCompaction !== undefined ? { forceCompaction: input.forceCompaction } : {}),
+        ...(input.isFirstTurn !== undefined ? { isFirstTurn: input.isFirstTurn } : {}),
         ...(input.excludePageIds && input.excludePageIds.length > 0
           ? { excludePageIds: [...input.excludePageIds] }
           : {}),
@@ -723,6 +746,9 @@ export async function markThreadPinnedPagesInjected(input: {
   readonly bankId: string;
   readonly signature: string;
   readonly compactionId?: string | null;
+  readonly providerInstanceId?: string | null;
+  readonly messageId?: string | null;
+  readonly reason?: ThreadPinnedPagesPrepareReason | null;
 }): Promise<ThreadPinnedPagesMarkInjectedResponseData> {
   return requestHindsightJson<ThreadPinnedPagesMarkInjectedResponseData>(
     "/thread/pinned-pages/mark-injected",
@@ -734,6 +760,11 @@ export async function markThreadPinnedPagesInjected(input: {
         bankId: input.bankId,
         signature: input.signature,
         ...(input.compactionId !== undefined ? { compactionId: input.compactionId } : {}),
+        ...(input.providerInstanceId !== undefined
+          ? { providerInstanceId: input.providerInstanceId }
+          : {}),
+        ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
       }),
     },
   );

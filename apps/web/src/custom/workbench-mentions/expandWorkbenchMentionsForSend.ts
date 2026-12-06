@@ -1,5 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench mention expansion errors */
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { ComposerContextRecord, EnvironmentId } from "@t3tools/contracts";
 
 import type { ComposerFileAttachment } from "../../composerDraftStore";
 import {
@@ -8,25 +8,28 @@ import {
   releaseAttachmentUpload,
   startAttachmentUpload,
 } from "../../lib/attachmentUploadQueue";
+import { buildSelectedMemoryContextRecords } from "../hindsight-project/knowledgeContextRecords";
+import {
+  encodeHindsightMentionItemId,
+  type SelectedMemoryItem,
+} from "../memory-assist/memoryAssistStore";
 import {
   WorkbenchApiError,
   expandWorkbenchMentions,
   type WorkbenchMentionExpandItem,
 } from "../workbench/api";
-import {
-  encodeHindsightMentionItemId,
-  type SelectedMemoryItem,
-} from "../memory-assist/memoryAssistStore";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
 export type ExpandWorkbenchMentionsResult =
-  | { readonly ok: true; readonly attachments: readonly ComposerFileAttachment[] }
+  | {
+      readonly ok: true;
+      readonly attachments: readonly ComposerFileAttachment[];
+      readonly contextRecords: readonly ComposerContextRecord[];
+    }
   | { readonly ok: false; readonly message: string };
 
 /**
- * Scheme A: expand selected @DingTalk / @Jarvis / Hindsight Memory items via Sidecar, wrap each block
- * as a UTF-8 `text/plain` file attachment (without `pasted-text` source tag), and
- * upload it through T3's native attachment upload queue before sending the turn.
+ * Memory items become inline UnknownContextRecords; external @DingTalk/@Jarvis stay file attachments.
  * Any failure aborts the send and preserves the user's draft and chips.
  */
 let expandSeq = 0;
@@ -39,9 +42,9 @@ export async function expandWorkbenchMentionsForSend(input: {
 }): Promise<ExpandWorkbenchMentionsResult> {
   const memoryItems = input.memoryItems ?? [];
   if (input.mentions.length === 0 && memoryItems.length === 0) {
-    return { ok: true, attachments: [] };
+    return { ok: true, attachments: [], contextRecords: [] };
   }
-  if (!input.usesAttachmentUploads) {
+  if (input.mentions.length > 0 && !input.usesAttachmentUploads) {
     return {
       ok: false,
       message: "当前连接不支持文件附件上传，无法发送工作台引用上下文。",
@@ -77,39 +80,58 @@ export async function expandWorkbenchMentionsForSend(input: {
     };
   }
 
-  const attachments: ComposerFileAttachment[] = blocks.map((block, index) => {
+  const contextRecords: ComposerContextRecord[] = [];
+  const attachments: ComposerFileAttachment[] = [];
+
+  for (const [index, block] of blocks.entries()) {
+    if (block.sourceId === "memory") {
+      if (block.text.trim().length > 0) {
+        const singleTitle = memoryItems.length === 1 ? memoryItems[0]?.title : undefined;
+        contextRecords.push(
+          ...buildSelectedMemoryContextRecords({
+            requestId: `${requestId}-${String(index)}`,
+            text: block.text,
+            itemCount: memoryItems.length,
+            singleTitle,
+          }),
+        );
+      }
+      continue;
+    }
     const file = new File([block.text], block.filename, { type: "text/plain;charset=utf-8" });
-    return {
+    attachments.push({
       type: "file",
       id: `wb-mention-${requestId}-${index}`,
       name: block.filename,
       mimeType: "text/plain",
       sizeBytes: file.size,
       file,
-    };
-  });
-
-  for (const attachment of attachments) {
-    startAttachmentUpload({
-      environmentId: input.environmentId,
-      image: attachment,
     });
   }
 
-  await awaitAttachmentUploads(attachments.map((attachment) => attachment.id));
-  const uploaded = getUploadedAttachments({
-    environmentId: input.environmentId,
-    images: attachments,
-  });
-  if (uploaded === null || uploaded.length !== attachments.length) {
+  if (attachments.length > 0) {
     for (const attachment of attachments) {
-      releaseAttachmentUpload(attachment.id);
+      startAttachmentUpload({
+        environmentId: input.environmentId,
+        image: attachment,
+      });
     }
-    return {
-      ok: false,
-      message: "上传工作台引用上下文附件失败，消息未发送，请重试。",
-    };
+
+    await awaitAttachmentUploads(attachments.map((attachment) => attachment.id));
+    const uploaded = getUploadedAttachments({
+      environmentId: input.environmentId,
+      images: attachments,
+    });
+    if (uploaded === null || uploaded.length !== attachments.length) {
+      for (const attachment of attachments) {
+        releaseAttachmentUpload(attachment.id);
+      }
+      return {
+        ok: false,
+        message: "上传工作台引用上下文附件失败，消息未发送，请重试。",
+      };
+    }
   }
 
-  return { ok: true, attachments };
+  return { ok: true, attachments, contextRecords };
 }

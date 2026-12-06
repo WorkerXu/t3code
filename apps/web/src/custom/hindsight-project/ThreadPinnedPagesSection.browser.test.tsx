@@ -1,5 +1,6 @@
 import "~/index.css";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -10,6 +11,7 @@ import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import type { SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
 import { clearMemoryBankOptionsCache } from "../memory-assist/useMemoryBankOptions";
+import { expandWorkbenchMentionsForSend } from "../workbench-mentions/expandWorkbenchMentionsForSend";
 import type {
   HydratedThreadPinnedKnowledgeItemData,
   ProjectCustomFolderNodeData,
@@ -18,11 +20,17 @@ import type {
   ThreadPinnedKnowledgeItemRefData,
 } from "./api";
 import { ComposerAutoPageSearchToggleButton } from "./ComposerAutoPageSearchToggleButton";
+import { renderCustomUserMessageContextChip } from "./KnowledgeContextChip";
+import {
+  appendKnowledgeContextReferences,
+  buildKnowledgeGuideContextRecord,
+  buildSelectedMemoryContextRecords,
+} from "./knowledgeContextRecords";
 import { ProjectHindsightMemorySettings } from "./ProjectHindsightMemorySettings";
 import {
   clearThreadAutoPageSearch,
   commitThreadPinnedPagesInjection,
-  prepareThreadPinnedPagesAttachmentForSend,
+  prepareThreadPinnedPagesContextForSend,
 } from "./threadPinnedPagesSend";
 import { ThreadPinnedPagesSection } from "./ThreadPinnedPagesSection";
 import { useThreadPinnedPagesStore } from "./threadPinnedPagesStore";
@@ -565,19 +573,21 @@ function stubPinnedPagesBackend(
 
       const autoSearchQuery =
         typeof body.autoSearchQuery === "string" ? body.autoSearchQuery.trim() : "";
-      const autoBlock =
+      const autoHits =
         autoSearchQuery.length > 0
+          ? pages.filter(
+              (pg) =>
+                !excludeSet.has(pg.id) &&
+                !valid.some((item) => item.kind === "page" && item.id === pg.id),
+            )
+          : [];
+      const autoBlock =
+        autoHits.length > 0
           ? {
               filename: "auto-matched-pages.txt",
               text: [
                 "本轮按提问自动匹配的知识页（如与当前问题相关，请调 hindsight_read_page 按 page_id 读取全文）：",
-                ...pages
-                  .filter(
-                    (pg) =>
-                      !excludeSet.has(pg.id) &&
-                      !valid.some((item) => item.kind === "page" && item.id === pg.id),
-                  )
-                  .map((pg) => `- ${pg.name} (${pg.id}): ${pg.sourceQuery}`),
+                ...autoHits.map((pg) => `- ${pg.name} (${pg.id}): ${pg.sourceQuery}`),
               ].join("\n"),
             }
           : null;
@@ -587,6 +597,8 @@ function stubPinnedPagesBackend(
         reason = "first_turn";
       } else if (freshSession && currentSig !== "") {
         reason = "fresh_session";
+      } else if (body.forceCompaction === true && currentSig !== "") {
+        reason = "compaction";
       } else if (
         latestCompactionId &&
         latestCompactionId !== lastInjectedCompactionId &&
@@ -602,6 +614,7 @@ function stubPinnedPagesBackend(
           return jsonResponse({
             shouldInject: true,
             reason: "auto_search",
+            autoMatchedCount: autoHits.length,
             block: autoBlock,
           });
         }
@@ -612,11 +625,13 @@ function stubPinnedPagesBackend(
         return jsonResponse({
           shouldInject: true,
           reason: "cleared",
+          pinnedCount: 0,
+          ...(autoBlock ? { autoMatchedCount: autoHits.length } : {}),
           block: {
             filename: "thread-knowledge-guide.txt",
             text: autoBlock ? `${clearedText}\n\n${autoBlock.text}` : clearedText,
           },
-          commitState: { bankId, signature: "", compactionId: latestCompactionId },
+          commitState: { bankId, signature: "", compactionId: latestCompactionId, reason },
         });
       }
       const renderItems = valid.filter(
@@ -627,6 +642,7 @@ function stubPinnedPagesBackend(
           return jsonResponse({
             shouldInject: true,
             reason: "auto_search",
+            autoMatchedCount: autoHits.length,
             block: autoBlock,
           });
         }
@@ -647,11 +663,13 @@ function stubPinnedPagesBackend(
       return jsonResponse({
         shouldInject: true,
         reason,
+        pinnedCount: renderItems.length,
+        ...(autoBlock ? { autoMatchedCount: autoHits.length } : {}),
         block: {
           filename: "thread-knowledge-guide.txt",
           text: autoBlock ? `${lines.join("\n")}\n\n${autoBlock.text}` : lines.join("\n"),
         },
-        commitState: { bankId, signature: currentSig, compactionId: latestCompactionId },
+        commitState: { bankId, signature: currentSig, compactionId: latestCompactionId, reason },
       });
     }
 
@@ -1256,42 +1274,74 @@ describe("ThreadPinnedPagesSection & settings & send integration (mocked API)", 
       "下轮生效",
     );
 
-    // 1. First turn injects merged attachment and mark-injected immediately clears "下轮生效" badge
-    const firstTurn = await prepareThreadPinnedPagesAttachmentForSend({
+    // 0. Slash command (e.g. /compact) skips pinned-page injection completely without hitting Sidecar
+    const compactBeforeFirst = await prepareThreadPinnedPagesContextForSend({
       environmentId: LOCAL_ENV_ID,
       threadId: THREAD_ID,
+      promptText: "/compact",
       workspaceRoot: "/work/agent",
       latestCompactionId: null,
+      providerInstanceId: "codex",
       freshSession: false,
-      usesAttachmentUploads: true,
     });
-    expect(firstTurn.attachment?.name).toBe("thread-knowledge-guide.txt");
-    expect(firstTurn.attachment?.mimeType).toBe("text/plain");
-    expect(uploadMocks.started).toHaveLength(1);
+    expect(compactBeforeFirst.contextRecords).toHaveLength(0);
+    expect(compactBeforeFirst.commitState).toBeNull();
+    expect(env.preparePayloads).toHaveLength(0);
+
+    // 1. First turn produces inline UnknownContextRecord (zero attachment uploads) and mark-injected clears "下轮生效" badge
+    const firstTurn = await prepareThreadPinnedPagesContextForSend({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      promptText: "帮我检查架构设计",
+      workspaceRoot: "/work/agent",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: false,
+      isFirstTurn: true,
+    });
+    expect(firstTurn.contextRecords).toHaveLength(1);
+    expect(firstTurn.contextRecords[0]?.kind).toBe("hindsight-knowledge");
+    expect(firstTurn.contextRecords[0]?.label).toBe("常驻知识页 · 1");
+    expect(uploadMocks.started).toHaveLength(0);
     expect(firstTurn.commitState).not.toBeNull();
+
+    // Verify native T3 projection inlines <hindsight_knowledge> directly for all providers
+    const projectedFirst = projectComposerContextForProvider({
+      text: appendKnowledgeContextReferences("帮我检查架构设计", firstTurn.contextRecords),
+      records: firstTurn.contextRecords,
+    });
+    expect(projectedFirst).toContain('<t3_context version="1">');
+    expect(projectedFirst).toContain("<hindsight_knowledge>");
+    expect(projectedFirst).toContain("架构指南");
+    expect(projectedFirst).toContain("</hindsight_knowledge>");
 
     await commitThreadPinnedPagesInjection({
       environmentId: LOCAL_ENV_ID,
       threadId: THREAD_ID,
       commitState: firstTurn.commitState!,
+      messageId: "msg-1",
+      providerInstanceId: "codex",
     });
     expect(env.markPayloads).toHaveLength(1);
+    expect(env.markPayloads[0]?.messageId).toBe("msg-1");
+    expect(env.markPayloads[0]?.providerInstanceId).toBe("codex");
     await vi.waitFor(() => {
       expect(document.querySelector('[data-pinned-pages-pending="true"]')).toBeNull();
     });
 
     // 2. Unchanged follow-up turn does NOT inject
-    const followUp = await prepareThreadPinnedPagesAttachmentForSend({
+    const followUp = await prepareThreadPinnedPagesContextForSend({
       environmentId: LOCAL_ENV_ID,
       threadId: THREAD_ID,
+      promptText: "继续下一题",
       workspaceRoot: "/work/agent",
       latestCompactionId: null,
+      providerInstanceId: "codex",
       freshSession: false,
-      usesAttachmentUploads: true,
     });
-    expect(followUp.attachment).toBeNull();
+    expect(followUp.contextRecords).toHaveLength(0);
     expect(followUp.commitState).toBeNull();
-    expect(uploadMocks.started).toHaveLength(1);
+    expect(uploadMocks.started).toHaveLength(0);
 
     // 3. Modifying pinned items triggers re-injection and forwards excludePageIds
     env.setThreadItems([
@@ -1307,66 +1357,81 @@ describe("ThreadPinnedPagesSection & settings & send integration (mocked API)", 
       text: "",
       context: null,
     };
-    const afterModify = await prepareThreadPinnedPagesAttachmentForSend({
+    const afterModify = await prepareThreadPinnedPagesContextForSend({
       environmentId: LOCAL_ENV_ID,
       threadId: THREAD_ID,
+      promptText: "修改常驻页后发送",
       workspaceRoot: "/work/agent",
       latestCompactionId: null,
+      providerInstanceId: "codex",
       freshSession: false,
       memoryItems: [manualPage],
-      usesAttachmentUploads: true,
     });
-    expect(afterModify.attachment?.name).toBe("thread-knowledge-guide.txt");
+    expect(afterModify.contextRecords).toHaveLength(1);
     expect(env.preparePayloads.at(-1)?.excludePageIds).toEqual(["kp-2"]);
     await commitThreadPinnedPagesInjection({
       environmentId: LOCAL_ENV_ID,
       threadId: THREAD_ID,
       commitState: afterModify.commitState!,
+      messageId: "msg-2",
+      providerInstanceId: "codex",
     });
 
-    // 4. Compaction triggers re-injection with compactionId
-    const afterCompaction = await prepareThreadPinnedPagesAttachmentForSend({
+    // 4. Compaction (or forceCompaction) triggers re-injection with compactionId
+    const afterCompaction = await prepareThreadPinnedPagesContextForSend({
       environmentId: LOCAL_ENV_ID,
       threadId: THREAD_ID,
+      promptText: "压缩后的首条消息",
       workspaceRoot: "/work/agent",
       latestCompactionId: "comp-1",
+      providerInstanceId: "codex",
       freshSession: false,
-      usesAttachmentUploads: true,
+      forceCompaction: true,
     });
-    expect(afterCompaction.attachment?.name).toBe("thread-knowledge-guide.txt");
+    expect(afterCompaction.contextRecords).toHaveLength(1);
     expect(afterCompaction.commitState?.compactionId).toBe("comp-1");
+    expect(env.preparePayloads.at(-1)?.forceCompaction).toBe(true);
     await commitThreadPinnedPagesInjection({
       environmentId: LOCAL_ENV_ID,
       threadId: THREAD_ID,
       commitState: afterCompaction.commitState!,
+      messageId: "msg-3",
+      providerInstanceId: "codex",
     });
 
     // 5. /clear (freshSession: true) triggers re-injection
-    const afterClear = await prepareThreadPinnedPagesAttachmentForSend({
+    const afterClear = await prepareThreadPinnedPagesContextForSend({
       environmentId: LOCAL_ENV_ID,
       threadId: THREAD_ID,
+      promptText: "清空后的首条消息",
       workspaceRoot: "/work/agent",
       latestCompactionId: "comp-1",
+      providerInstanceId: "codex",
       freshSession: true,
-      usesAttachmentUploads: true,
     });
-    expect(afterClear.attachment?.name).toBe("thread-knowledge-guide.txt");
+    expect(afterClear.contextRecords).toHaveLength(1);
     expect(env.preparePayloads.at(-1)?.freshSession).toBe(true);
 
     // 6. Failure degrades gracefully without blocking message send
     env.setPrepareShouldFail(true);
-    const degraded = await prepareThreadPinnedPagesAttachmentForSend({
+    const degraded = await prepareThreadPinnedPagesContextForSend({
       environmentId: LOCAL_ENV_ID,
       threadId: THREAD_ID,
+      promptText: "异常兜底测试",
       workspaceRoot: "/work/agent",
       latestCompactionId: "comp-2",
+      providerInstanceId: "codex",
       freshSession: false,
-      usesAttachmentUploads: true,
     });
-    expect(degraded).toEqual({ attachment: null, commitState: null, autoSearchArmed: false });
+    expect(degraded).toEqual({
+      contextRecords: [],
+      commitState: null,
+      autoSearchConsumed: false,
+      autoSearchRevision: null,
+    });
   });
 
-  it("toggles one-shot auto page search button, sends autoSearchQuery only when armed, and resets after send", async () => {
+  it("toggles one-shot auto page search button, protects slash commands & in-flight re-arms, and sends inline context records", async () => {
     using env = stubPinnedPagesBackend({
       pages: [
         {
@@ -1396,7 +1461,7 @@ describe("ThreadPinnedPagesSection & settings & send integration (mocked API)", 
     expect(document.querySelector('[data-auto-page-search-dot="true"]')).toBeNull();
 
     // 1. When OFF, autoSearchQuery is omitted
-    const whenOff = await prepareThreadPinnedPagesAttachmentForSend({
+    const whenOff = await prepareThreadPinnedPagesContextForSend({
       environmentId: LOCAL_ENV_ID,
       threadId: THREAD_ID,
       draftKey,
@@ -1404,9 +1469,13 @@ describe("ThreadPinnedPagesSection & settings & send integration (mocked API)", 
       workspaceRoot: "/work/agent",
       latestCompactionId: null,
       freshSession: false,
-      usesAttachmentUploads: true,
     });
-    expect(whenOff).toEqual({ attachment: null, commitState: null, autoSearchArmed: false });
+    expect(whenOff).toEqual({
+      contextRecords: [],
+      commitState: null,
+      autoSearchConsumed: false,
+      autoSearchRevision: null,
+    });
     expect(env.preparePayloads.at(-1)?.autoSearchQuery).toBeUndefined();
 
     // 2. Click turns ON with pressed state and dot indicator
@@ -1414,8 +1483,9 @@ describe("ThreadPinnedPagesSection & settings & send integration (mocked API)", 
     await expect.element(toggleBtn).toHaveAttribute("aria-pressed", "true");
     expect(document.querySelector('[data-auto-page-search-dot="true"]')).not.toBeNull();
 
-    // 3. Slash command does not forward autoSearchQuery even when armed
-    const slashResult = await prepareThreadPinnedPagesAttachmentForSend({
+    // 3. Slash command skips completely without consuming auto-search toggle
+    const payloadsBeforeSlash = env.preparePayloads.length;
+    const slashResult = await prepareThreadPinnedPagesContextForSend({
       environmentId: LOCAL_ENV_ID,
       threadId: THREAD_ID,
       draftKey,
@@ -1423,13 +1493,17 @@ describe("ThreadPinnedPagesSection & settings & send integration (mocked API)", 
       workspaceRoot: "/work/agent",
       latestCompactionId: null,
       freshSession: false,
-      usesAttachmentUploads: true,
     });
-    expect(slashResult).toEqual({ attachment: null, commitState: null, autoSearchArmed: true });
-    expect(env.preparePayloads.at(-1)?.autoSearchQuery).toBeUndefined();
+    expect(slashResult).toEqual({
+      contextRecords: [],
+      commitState: null,
+      autoSearchConsumed: false,
+      autoSearchRevision: null,
+    });
+    expect(env.preparePayloads.length).toBe(payloadsBeforeSlash);
 
-    // 4. Normal prompt forwards autoSearchQuery and attaches auto-matched-pages.txt
-    const whenOn = await prepareThreadPinnedPagesAttachmentForSend({
+    // 4. Normal prompt forwards autoSearchQuery and builds inline UnknownContextRecord
+    const whenOn = await prepareThreadPinnedPagesContextForSend({
       environmentId: LOCAL_ENV_ID,
       threadId: THREAD_ID,
       draftKey,
@@ -1437,19 +1511,136 @@ describe("ThreadPinnedPagesSection & settings & send integration (mocked API)", 
       workspaceRoot: "/work/agent",
       latestCompactionId: null,
       freshSession: false,
-      usesAttachmentUploads: true,
     });
-    expect(whenOn.autoSearchArmed).toBe(true);
+    expect(whenOn.autoSearchConsumed).toBe(true);
+    expect(whenOn.autoSearchRevision).not.toBeNull();
     expect(whenOn.commitState).toBeNull();
-    expect(whenOn.attachment?.name).toBe("auto-matched-pages.txt");
+    expect(whenOn.contextRecords).toHaveLength(1);
+    expect(whenOn.contextRecords[0]?.label).toBe("自动匹配 · 1");
+    expect(uploadMocks.started).toHaveLength(0);
     expect(env.preparePayloads.at(-1)?.autoSearchQuery).toBe("帮我看下部署流程");
 
     // 5. Before clearing (e.g. failed send), toggle stays ON
     await expect.element(toggleBtn).toHaveAttribute("aria-pressed", "true");
 
-    // 6. Clearing after successful send resets button back to OFF
+    // 6. Re-toggling off & back on bumps revision, so stale clear does NOT extinguish the new arm
+    await userEvent.click(toggleBtn);
+    await userEvent.click(toggleBtn);
+    clearThreadAutoPageSearch(draftKey, whenOn.autoSearchRevision);
+    await expect.element(toggleBtn).toHaveAttribute("aria-pressed", "true");
+
+    // 7. Clearing with matching revision (or without revision) resets button back to OFF
     clearThreadAutoPageSearch(draftKey);
     await expect.element(toggleBtn).toHaveAttribute("aria-pressed", "false");
     expect(document.querySelector('[data-auto-page-search-dot="true"]')).toBeNull();
+  });
+
+  it("expands manual memory-assist cards into inline UnknownContextRecords without attachment uploads and renders knowledge chips with popover preview", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/mentions/expand")) {
+        return jsonResponse({
+          blocks: [
+            {
+              sourceId: "memory",
+              filename: "hindsight-memory-context.txt",
+              text: "<hindsight_memory>\n## 架构约定\n不要修改 apps/server 与 packages。\n</hindsight_memory>",
+            },
+          ],
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    try {
+      uploadMocks.started.length = 0;
+      const expanded = await expandWorkbenchMentionsForSend({
+        environmentId: LOCAL_ENV_ID,
+        mentions: [],
+        memoryItems: [
+          {
+            key: "page:主工作区:kp-arch",
+            ref: { kind: "page", bankId: "主工作区", id: "kp-arch" },
+            badge: "知识页",
+            bankId: "主工作区",
+            title: "架构约定",
+            text: "",
+            context: null,
+          },
+        ],
+        usesAttachmentUploads: false,
+      });
+      expect(expanded.ok).toBe(true);
+      if (!expanded.ok) return;
+      expect(expanded.attachments).toHaveLength(0);
+      expect(expanded.contextRecords).toHaveLength(1);
+      expect(uploadMocks.started).toHaveLength(0);
+
+      const projectedMemory = projectComposerContextForProvider({
+        text: appendKnowledgeContextReferences("按约定帮我改下页面", expanded.contextRecords),
+        records: expanded.contextRecords,
+      });
+      expect(projectedMemory).toContain("<hindsight_memory>");
+      expect(projectedMemory).toContain("不要修改 apps/server 与 packages");
+
+      // Render pinned + auto-search + manual memory chips in a realistic user bubble and verify popover
+      const pinnedRecord = buildKnowledgeGuideContextRecord({
+        producerId: "demo-pinned",
+        reason: "first_turn",
+        pinnedCount: 2,
+        text: "本对话常驻知识页（命中以下场景时调 hindsight_read_page / hindsight_search_pages 查阅）：\n- 涉及 t3code 二开 → 先读「T3 工作台开发与上线约定」(page_id: kp-1)\n- 涉及页面改动 → 先读「页面与交互实现规范」(page_id: kp-2)",
+      });
+      const autoRecord = buildKnowledgeGuideContextRecord({
+        producerId: "demo-auto",
+        reason: "auto_search",
+        autoMatchedCount: 3,
+        text: "本轮按提问自动匹配的知识页：\n- 部署与上线流程 (kp-deploy): 本地构建与同步",
+      });
+      const memRecords = buildSelectedMemoryContextRecords({
+        requestId: "demo-mem",
+        text: "<hindsight_memory>\n不要修改 apps/server 与 packages。\n</hindsight_memory>",
+        itemCount: 1,
+        singleTitle: "架构约定",
+      });
+
+      const chips = [pinnedRecord, autoRecord, ...memRecords];
+      await using _screen = await render(
+        <SharedTooltipProvider>
+          <div className="p-4">
+            <div className="inline-flex max-w-[80%] flex-col gap-2 rounded-2xl bg-message px-3.5 py-2.5 text-sm text-message-foreground">
+              <p>帮我检查常驻知识页和手选记忆的注入表现</p>
+              <div className="flex flex-wrap items-center gap-2">
+                {chips.map((record) => (
+                  <span key={record.contextId}>
+                    {renderCustomUserMessageContextChip({
+                      reference: {
+                        kind: record.kind,
+                        contextId: record.contextId,
+                        label: record.label,
+                      },
+                      record,
+                      copyMarkdown: `[${record.label}](t3-context://v1/${record.kind}/${record.contextId})`,
+                    })}
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+        </SharedTooltipProvider>,
+      );
+
+      const pinnedChipBtn = page.getByRole("button", { name: /常驻知识页 · 2/ });
+      await expect.element(pinnedChipBtn).toBeVisible();
+      await expect.element(page.getByRole("button", { name: /自动匹配 · 3/ })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: /记忆 · 架构约定/ })).toBeVisible();
+
+      await userEvent.click(pinnedChipBtn);
+      await expect.element(page.getByText("首轮注入")).toBeVisible();
+      await expect.element(page.getByText(/T3 工作台开发与上线约定/)).toBeVisible();
+      // Raw XML wrapper tag must be stripped in user-facing Popover preview
+      expect(document.body.textContent).not.toContain("<hindsight_knowledge>");
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

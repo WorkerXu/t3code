@@ -13,11 +13,12 @@ interface ThreadPinnedPagesStoreState {
   readonly revisionByThread: Readonly<Record<string, number>>;
   readonly bankRevision: number;
   readonly autoSearchEnabledByDraft: Readonly<Record<string, boolean>>;
+  readonly autoSearchRevisionByDraft: Readonly<Record<string, number>>;
   setEntry: (threadKey: string, entry: ThreadPinnedPagesEntry) => void;
   applyInjected: (threadKey: string, lastInjectedAt: string) => void;
   notifyBankChanged: () => void;
   toggleAutoSearch: (draftKey: string) => void;
-  clearAutoSearch: (draftKey: string) => void;
+  clearAutoSearch: (draftKey: string, expectedRevision?: number) => void;
 }
 
 export function threadPinnedPagesKey(environmentId: string, threadId: string): string {
@@ -29,6 +30,7 @@ export const useThreadPinnedPagesStore = create<ThreadPinnedPagesStoreState>((se
   revisionByThread: {},
   bankRevision: 0,
   autoSearchEnabledByDraft: {},
+  autoSearchRevisionByDraft: {},
 
   setEntry: (threadKey, entry) => {
     set((state) => ({
@@ -79,22 +81,39 @@ export const useThreadPinnedPagesStore = create<ThreadPinnedPagesStoreState>((se
   toggleAutoSearch: (draftKey) => {
     set((state) => {
       const next = !state.autoSearchEnabledByDraft[draftKey];
+      const nextRev = (state.autoSearchRevisionByDraft[draftKey] ?? 0) + 1;
       if (!next) {
         const { [draftKey]: _removed, ...rest } = state.autoSearchEnabledByDraft;
-        return { autoSearchEnabledByDraft: rest };
+        return {
+          autoSearchEnabledByDraft: rest,
+          autoSearchRevisionByDraft: {
+            ...state.autoSearchRevisionByDraft,
+            [draftKey]: nextRev,
+          },
+        };
       }
       return {
         autoSearchEnabledByDraft: {
           ...state.autoSearchEnabledByDraft,
           [draftKey]: true,
         },
+        autoSearchRevisionByDraft: {
+          ...state.autoSearchRevisionByDraft,
+          [draftKey]: nextRev,
+        },
       };
     });
   },
 
-  clearAutoSearch: (draftKey) => {
+  clearAutoSearch: (draftKey, expectedRevision) => {
     set((state) => {
       if (!state.autoSearchEnabledByDraft[draftKey]) {
+        return state;
+      }
+      if (
+        expectedRevision !== undefined &&
+        (state.autoSearchRevisionByDraft[draftKey] ?? 0) !== expectedRevision
+      ) {
         return state;
       }
       const { [draftKey]: _removed, ...rest } = state.autoSearchEnabledByDraft;
