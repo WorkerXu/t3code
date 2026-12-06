@@ -259,7 +259,7 @@ export function composerCommandKeyHandler(input: {
         dismissComposerTrigger(trigger);
         return true;
       }
-      if (promptAutocomplete?.isActive()) {
+      if (promptAutocomplete?.isActive() || promptAutocomplete?.hasInlinePrediction?.()) {
         promptAutocomplete.dismiss();
         return true;
       }
@@ -315,6 +315,20 @@ export function composerCommandKeyHandler(input: {
     ) {
       return true;
     }
+    if (
+      !menuIsActive &&
+      key === "ArrowRight" &&
+      (event.ctrlKey || event.altKey) &&
+      !event.shiftKey &&
+      !event.metaKey &&
+      !event.isComposing &&
+      event.keyCode !== 229 &&
+      !(composerEditorRef.current?.isInCodeBlock?.() ?? false) &&
+      promptAutocomplete?.hasInlinePrediction?.() &&
+      promptAutocomplete.acceptInlinePrediction?.("chunk")
+    ) {
+      return true;
+    }
     const historicalAutocompleteActive =
       !menuIsActive &&
       !event.shiftKey &&
@@ -339,6 +353,20 @@ export function composerCommandKeyHandler(input: {
         promptAutocomplete.cycle(key === "ArrowDown" ? "next" : "prev");
         return true;
       }
+    }
+    if (
+      !menuIsActive &&
+      key === "Tab" &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.isComposing &&
+      event.keyCode !== 229 &&
+      !(composerEditorRef.current?.isInCodeBlock?.() ?? false) &&
+      promptAutocomplete?.hasInlinePrediction?.()
+    ) {
+      return promptAutocomplete.acceptInlinePrediction?.("full") ?? false;
     }
     if ((key === "ArrowUp" || key === "ArrowDown") && submissionIntent === null) {
       return navigatePromptHistory(key === "ArrowUp" ? "backward" : "forward", event);

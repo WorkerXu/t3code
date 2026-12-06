@@ -1401,3 +1401,36 @@ export async function fetchPromptHistoryIndex(
   );
   return response.data;
 }
+
+export interface PredictPromptCompletionInput {
+  readonly environmentId: string;
+  readonly prefix: string;
+  readonly suffix?: string;
+  readonly threadId?: string | null;
+  readonly projectId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly manual?: boolean;
+}
+
+export interface PromptPredictData {
+  readonly completion: string;
+  readonly cached: boolean;
+  readonly model: string | null;
+  readonly degraded?: "missing_key" | "rate_limited" | "timeout" | "provider_failed";
+}
+
+export async function predictPromptCompletion(
+  input: PredictPromptCompletionInput,
+  signal?: AbortSignal,
+): Promise<PromptPredictData> {
+  const response = await requestJson<{ readonly ok: true; readonly data: PromptPredictData }>(
+    "/prompt-history/predict",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+      ...(signal ? { signal } : {}),
+    },
+  );
+  return response.data;
+}

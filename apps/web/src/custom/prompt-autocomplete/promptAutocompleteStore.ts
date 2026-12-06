@@ -13,6 +13,8 @@ import {
 
 export const PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY =
   "t3code:workbench:prompt-autocomplete-enabled-v1";
+export const PROMPT_AUTOCOMPLETE_AI_ENABLED_STORAGE_KEY =
+  "t3code:workbench:prompt-autocomplete-ai-enabled-v1";
 
 const STALE_AFTER_MS = 60_000;
 const MAX_FULL_ENTRIES = 2_000;
@@ -175,6 +177,7 @@ const inflightByEnv = new Map<string, Promise<void>>();
 
 interface PromptAutocompleteState {
   readonly enabled: boolean;
+  readonly aiEnabled: boolean;
   readonly entries: readonly PromptHistoryEntryData[];
   readonly localRecorded: readonly PromptHistoryEntryData[];
   readonly loadedEnvironmentId: string | null;
@@ -183,6 +186,7 @@ interface PromptAutocompleteState {
   readonly status: "idle" | "loading" | "ready" | "error";
 
   setEnabled: (enabled: boolean) => void;
+  setAiEnabled: (aiEnabled: boolean) => void;
   ensureLoaded: (
     environmentId: string,
     options?: { readonly force?: boolean; readonly nowMs?: number },
@@ -192,6 +196,7 @@ interface PromptAutocompleteState {
 
 export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, get) => ({
   enabled: readStoredBoolean(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY),
+  aiEnabled: readStoredBoolean(PROMPT_AUTOCOMPLETE_AI_ENABLED_STORAGE_KEY),
   entries: [],
   localRecorded: [],
   loadedEnvironmentId: null,
@@ -202,6 +207,11 @@ export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set, 
   setEnabled: (enabled) => {
     writeStoredBoolean(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY, enabled);
     set({ enabled });
+  },
+
+  setAiEnabled: (aiEnabled) => {
+    writeStoredBoolean(PROMPT_AUTOCOMPLETE_AI_ENABLED_STORAGE_KEY, aiEnabled);
+    set({ aiEnabled });
   },
 
   ensureLoaded: async (environmentId, options = {}) => {

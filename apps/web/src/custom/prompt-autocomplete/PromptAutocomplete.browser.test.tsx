@@ -25,6 +25,7 @@ import type { PromptHistoryEntryData } from "../workbench/api";
 import { PromptAutocompletePopup } from "./PromptAutocompletePopup";
 import { PromptAutocompleteSettingsRow } from "./PromptAutocompleteSettingsRow";
 import {
+  PROMPT_AUTOCOMPLETE_AI_ENABLED_STORAGE_KEY,
   PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY,
   usePromptAutocompleteStore,
 } from "./promptAutocompleteStore";
@@ -57,15 +58,20 @@ const SAMPLE_ENTRIES: readonly PromptHistoryEntryData[] = [
 function clearAutocompleteStorage() {
   try {
     window.localStorage.removeItem(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY);
+    window.localStorage.removeItem(PROMPT_AUTOCOMPLETE_AI_ENABLED_STORAGE_KEY);
   } catch {
     // Ignore storage unavailability
   }
 }
 
-function resetStores(entries: readonly PromptHistoryEntryData[] = SAMPLE_ENTRIES) {
+function resetStores(
+  entries: readonly PromptHistoryEntryData[] = SAMPLE_ENTRIES,
+  options: { readonly aiEnabled?: boolean } = {},
+) {
   clearAutocompleteStorage();
   usePromptAutocompleteStore.setState({
     enabled: true,
+    aiEnabled: options.aiEnabled ?? true,
     entries,
     localRecorded: [],
     loadedEnvironmentId: "env-local",
@@ -79,6 +85,7 @@ function resetStores(entries: readonly PromptHistoryEntryData[] = SAMPLE_ENTRIES
       clearAutocompleteStorage();
       usePromptAutocompleteStore.setState({
         enabled: true,
+        aiEnabled: true,
         entries: [],
         localRecorded: [],
         loadedEnvironmentId: null,
@@ -93,6 +100,8 @@ function resetStores(entries: readonly PromptHistoryEntryData[] = SAMPLE_ENTRIES
 function PromptAutocompleteHarness({
   onSubmit,
   onReady,
+  aiDebounceMs = 300,
+  threadId = null,
 }: {
   readonly onSubmit?: (prompt: string) => void;
   readonly onReady?: (api: {
@@ -100,6 +109,8 @@ function PromptAutocompleteHarness({
     readonly triggerCompositionEnd: () => void;
     readonly insertText: (text: string) => void;
   }) => void;
+  readonly aiDebounceMs?: number;
+  readonly threadId?: string | null;
 }) {
   const [prompt, setPrompt] = useState("");
   const [cursor, setCursor] = useState(0);
@@ -162,6 +173,8 @@ function PromptAutocompleteHarness({
   const autocomplete = usePromptAutocomplete({
     environmentId: "env-local",
     currentProjectId: "proj-1",
+    threadId,
+    aiDebounceMs,
     isLocalWorkbenchEnv: true,
     environmentUnavailable: false,
     prompt,
@@ -446,17 +459,125 @@ describe("PromptAutocomplete pure-history auto-trigger UI", () => {
     });
   });
 
-  it("renders single 提示词补全 switch with updated auto-trigger subtitle and no 知识页 sub-switch", async () => {
+  it("renders 提示词补全 and 上下文智能预测 switches without 知识页 sub-switch", async () => {
     using _stores = resetStores(SAMPLE_ENTRIES);
     await using _screen = await render(<PromptAutocompleteSettingsRow />);
 
     const mainSwitch = page.getByRole("switch", { name: "提示词补全" });
+    const aiSwitch = page.getByRole("switch", { name: "上下文智能预测" });
     await expect.element(mainSwitch).toBeChecked();
+    await expect.element(aiSwitch).toBeChecked();
     await expect.element(page.getByText("输入自动触发 · Ctrl+Space")).toBeVisible();
+    await expect.element(page.getByText("灰字续写 · Tab 采纳 · Ctrl+→ 逐段")).toBeVisible();
     await expect.element(page.getByRole("switch", { name: "知识页" })).not.toBeInTheDocument();
+
+    await userEvent.click(aiSwitch);
+    await expect.element(aiSwitch).not.toBeChecked();
+    expect(usePromptAutocompleteStore.getState().aiEnabled).toBe(false);
 
     await userEvent.click(mainSwitch);
     await expect.element(mainSwitch).not.toBeChecked();
     expect(usePromptAutocompleteStore.getState().enabled).toBe(false);
+    await expect
+      .element(page.getByRole("switch", { name: "上下文智能预测" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("predicts inline ghost text from context, consumes typed prefix in 0ms, supports Ctrl+ArrowRight chunk accept, Tab full accept, and does not hijack Enter", async () => {
+    using _stores = resetStores(SAMPLE_ENTRIES, { aiEnabled: true });
+    const predictRequests: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/prompt-history/predict")) {
+        const body =
+          typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        predictRequests.push(body);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              completion: "也不好看，可以也默认折叠吗",
+              cached: false,
+              model: "gemini-3.5-flash-lite",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, data: { entries: SAMPLE_ENTRIES, updatedAt: "", revision: 1 } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const submitted: string[] = [];
+      await using _screen = await render(
+        <PromptAutocompleteHarness
+          aiDebounceMs={40}
+          threadId="thread-42"
+          onSubmit={(value) => submitted.push(value)}
+        />,
+      );
+
+      const editor = page.getByRole("textbox", { name: "测试提示词输入" });
+      await userEvent.click(editor);
+      await userEvent.type(editor, "项目设置里的文件夹多了");
+
+      // Ghost text renders inline without opening the dropdown popup
+      await vi.waitFor(() => {
+        const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
+        expect(ghost?.textContent).toBe("也不好看，可以也默认折叠吗");
+      });
+      expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
+      expect(predictRequests).toHaveLength(1);
+      expect(predictRequests[0]).toMatchObject({
+        environmentId: "env-local",
+        prefix: "项目设置里的文件夹多了",
+        threadId: "thread-42",
+        projectId: "proj-1",
+      });
+
+      // Typing matching prefix consumes ghost text in 0ms without another API call
+      await userEvent.type(editor, "也不");
+      await vi.waitFor(() => {
+        const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
+        expect(ghost?.textContent).toBe("好看，可以也默认折叠吗");
+      });
+      expect(predictRequests).toHaveLength(1);
+
+      // Ctrl+ArrowRight accepts one clause chunk and preserves remaining ghost text
+      await userEvent.keyboard("{Control>}{ArrowRight}{/Control}");
+      await vi.waitFor(() => {
+        const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
+        expect(ghost?.textContent).toBe("可以也默认折叠吗");
+        expect(editor.element().textContent).toBe(
+          "项目设置里的文件夹多了也不好看，可以也默认折叠吗Tab",
+        );
+      });
+
+      // Tab accepts the remaining ghost text completely
+      await userEvent.keyboard("{Tab}");
+      await vi.waitFor(() => {
+        expect(editor.element().textContent).toBe(
+          "项目设置里的文件夹多了也不好看，可以也默认折叠吗",
+        );
+        expect(document.querySelector('[data-composer-inline-autocomplete="true"]')).toBeNull();
+      });
+      expect(submitted).toEqual([]);
+
+      // Enter submits directly when only AI ghost text is visible (does NOT accept ghost text)
+      await userEvent.keyboard("{Control>}a{/Control}{Backspace}");
+      await userEvent.type(editor, "项目设置里的文件夹多了");
+      await vi.waitFor(() => {
+        const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
+        expect(ghost?.textContent).toBe("也不好看，可以也默认折叠吗");
+      });
+      await userEvent.keyboard("{Enter}");
+      expect(submitted).toEqual(["项目设置里的文件夹多了"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

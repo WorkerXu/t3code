@@ -2805,6 +2805,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const promptAutocomplete = usePromptAutocomplete({
     environmentId,
     currentProjectId: activeProjectId,
+    threadId: activeThreadId,
+    workspaceRoot: gitCwd,
     isLocalWorkbenchEnv,
     environmentUnavailable: environmentUnavailable !== null,
     prompt,
