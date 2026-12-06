@@ -21,6 +21,7 @@ import { HindsightPageDraftStore } from "./memory/pageDrafts.ts";
 import { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { MemoryService } from "./memory/service.ts";
 import { ThreadPinnedPagesStore } from "./memory/threadPinnedPages.ts";
+import { PromptPredictService } from "./prompt-history/predict.ts";
 import { PromptHistoryService } from "./prompt-history/service.ts";
 import { GitHubRepositoryFetcher } from "./repos/github.ts";
 import { GitLabRepositoryProvider } from "./repos/gitlab.ts";
@@ -264,6 +265,13 @@ const hostDiskService = new HostDiskService({
 const promptHistoryService = new PromptHistoryService({
   databasePath: config.t3DatabasePath,
 });
+const promptPredictService = new PromptPredictService({
+  databasePath: config.t3DatabasePath,
+  promptHistory: promptHistoryService,
+  modelService,
+  threadPinnedPages: threadPinnedPagesStore,
+  logger,
+});
 
 const server = createServer({
   config,
@@ -299,6 +307,7 @@ const server = createServer({
   fsPicker: fsPickerService,
   hostDisk: hostDiskService,
   promptHistory: promptHistoryService,
+  promptPredict: promptPredictService,
 });
 
 server.listen(config.port, config.host, () => {
