@@ -12,7 +12,7 @@ import { restrictToFirstScrollableAncestor, restrictToVerticalAxis } from "@dnd-
 import { SortableContext, sortableKeyboardCoordinates, useSortable } from "@dnd-kit/sortable";
 import { useGT, useMessages } from "gt-react";
 import { GripVerticalIcon } from "lucide-react";
-import { memo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { updateClientSettings } from "../../hooks/useSettings";
@@ -39,11 +39,30 @@ function sameIdsAsBefore(ids: string[]) {
   return ids;
 }
 
+function resolveAfterRunIndex(
+  runs: readonly (readonly Block[])[],
+  afterBlockId: ThreadDetailsBlockId,
+): number {
+  const exact = runs.findIndex((run) => run.some((block) => block.id === afterBlockId));
+  if (exact !== -1) return exact;
+  for (let i = runs.length - 1; i >= 0; i -= 1) {
+    if (runs[i]![0]!.group === "versionControl") return i;
+  }
+  for (let i = runs.length - 1; i >= 0; i -= 1) {
+    if (runs[i]![0]!.group === "workspace") return i;
+  }
+  return runs.length - 1;
+}
+
 /** Renders the card's blocks in the saved order; each one drags by the grip in its left gutter. */
 export function ThreadDetailsBlocks(props: {
   readonly order: ReadonlyArray<ThreadDetailsBlockId>;
   readonly blocks: Readonly<Record<ThreadDetailsBlockId, ReactNode>>;
   readonly density: "full" | "compact" | "essential";
+  readonly afterBlock?: {
+    readonly afterBlockId: ThreadDetailsBlockId;
+    readonly content: ReactNode;
+  };
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -97,6 +116,9 @@ export function ThreadDetailsBlocks(props: {
     const block = THREAD_DETAILS_BLOCKS.find((candidate) => candidate.id === id);
     return block ? m(block.label) : String(id);
   };
+  const afterRunIndex = props.afterBlock
+    ? resolveAfterRunIndex(runs, props.afterBlock.afterBlockId)
+    : -1;
 
   return (
     <DndContext
@@ -150,8 +172,13 @@ export function ThreadDetailsBlocks(props: {
         strategy={() => null}
       >
         <div ref={listRef} className="contents">
+          {runs.length === 0 ? props.afterBlock?.content : null}
           {runs.map((run, index) => {
             const group = run[0]!.group;
+            const unitKey =
+              group === null
+                ? run[0]!.id
+                : `${group}-${runs.slice(0, index).filter((other) => other[0]!.group === group).length}`;
             const rows = run.map((block) => (
               // Plain DOM around the block: a wrapper component would re-render with every card render,
               // since the block's content is a new element each time. Only the grip uses the drag state.
@@ -169,34 +196,32 @@ export function ThreadDetailsBlocks(props: {
               </div>
             ));
             return (
-              <div
-                // Stable while blocks move within a run, so the section keeps its children's state.
-                key={
-                  group === null
-                    ? run[0]!.id
-                    : `${group}-${runs.slice(0, index).filter((other) => other[0]!.group === group).length}`
-                }
-                data-thread-details-unit
-                // A unit hides when its blocks render nothing; a divider follows only a unit that shows.
-                className={cn(
-                  "not-has-[[data-thread-details-block]:not(:empty)]:hidden",
-                  (group !== "versionControl" || props.density === "full") &&
-                    "border-border/65 [[data-thread-details-unit]:has([data-thread-details-block]:not(:empty))~&]:border-t",
-                )}
-              >
-                {group === null ? (
-                  rows
-                ) : (
-                  <ThreadDetailsSection
-                    headingId={`thread-details-${run[0]!.id}-group-heading`}
-                    title={groupTitles[group]}
-                    showHeading={false}
-                    separated={false}
-                  >
-                    <div className="flex flex-col">{rows}</div>
-                  </ThreadDetailsSection>
-                )}
-              </div>
+              // Stable while blocks move within a run, so the section keeps its children's state.
+              <Fragment key={unitKey}>
+                <div
+                  data-thread-details-unit
+                  // A unit hides when its blocks render nothing; a divider follows only a unit that shows.
+                  className={cn(
+                    "not-has-[[data-thread-details-block]:not(:empty)]:hidden",
+                    (group !== "versionControl" || props.density === "full") &&
+                      "border-border/65 [[data-thread-details-unit]:has([data-thread-details-block]:not(:empty))~&]:border-t [[data-thread-pinned-pages-section]~&]:border-t",
+                  )}
+                >
+                  {group === null ? (
+                    rows
+                  ) : (
+                    <ThreadDetailsSection
+                      headingId={`thread-details-${run[0]!.id}-group-heading`}
+                      title={groupTitles[group]}
+                      showHeading={false}
+                      separated={false}
+                    >
+                      <div className="flex flex-col">{rows}</div>
+                    </ThreadDetailsSection>
+                  )}
+                </div>
+                {index === afterRunIndex ? props.afterBlock?.content : null}
+              </Fragment>
             );
           })}
         </div>

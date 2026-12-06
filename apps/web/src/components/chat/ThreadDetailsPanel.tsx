@@ -333,12 +333,21 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         return (
           <>
             <div className="group/details-items">
-              <ThreadDetailsBlocks order={order} blocks={blocks} density={density} />
-              <ThreadPinnedPagesSection
-                environmentId={props.environmentId}
-                threadId={props.threadId}
-                workspaceRoot={props.workspaceRoot ?? null}
-                latestCompactionId={props.latestCompactionId ?? null}
+              <ThreadDetailsBlocks
+                order={order}
+                blocks={blocks}
+                density={density}
+                afterBlock={{
+                  afterBlockId: "repositories",
+                  content: (
+                    <ThreadPinnedPagesSection
+                      environmentId={props.environmentId}
+                      threadId={props.threadId}
+                      workspaceRoot={props.workspaceRoot ?? null}
+                      latestCompactionId={props.latestCompactionId ?? null}
+                    />
+                  ),
+                }}
               />
 
               {/* Shown only when no section above has content, so an emptied card can be refilled. */}
