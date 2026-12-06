@@ -181,6 +181,11 @@ export interface ComposerPromptEditorHandle {
   isInCodeBlock?: () => boolean;
 }
 
+export interface InlineAutocompletePreview {
+  readonly displayText: string;
+  readonly replaceChars: number;
+}
+
 export interface ComposerPromptEditorProps {
   draftKey?: string;
   value: string;
@@ -199,9 +204,9 @@ export interface ComposerPromptEditorProps {
   placeholder: string;
   /** Rendered after the placeholder text, such as a key hint. */
   placeholderSuffix?: ReactNode;
-  /** Ghost suffix rendered inline after the caret without mutating the ProseMirror document. */
-  inlineAutocompleteSuffix?: string | null;
-  /** Accepts the active inline ghost suffix when tapped or clicked (e.g. on touch devices without Tab). */
+  /** Ghost preview rendered inline after the caret without mutating the ProseMirror document. */
+  inlineAutocompletePreview?: InlineAutocompletePreview | null;
+  /** Accepts the active inline ghost preview when tapped or clicked. */
   onAcceptInlineAutocomplete?: () => void;
   ariaLabel?: string | undefined;
   suggestionListId?: string | undefined;
@@ -865,13 +870,13 @@ function chipSelectionDecorations({ doc, selection }: EditorState): DecorationSe
 }
 
 interface InlineAutocompletePluginState {
-  readonly suffix: string | null;
+  readonly preview: InlineAutocompletePreview | null;
   readonly focused: boolean;
   readonly composing: boolean;
 }
 
 interface InlineAutocompleteMetaPatch {
-  readonly suffix?: string | null;
+  readonly preview?: InlineAutocompletePreview | null;
   readonly focused?: boolean;
   readonly composing?: boolean;
 }
@@ -880,26 +885,55 @@ const InlineAutocompletePluginKey = new PluginKey<InlineAutocompletePluginState>
   "composer-inline-autocomplete",
 );
 const INLINE_AUTOCOMPLETE_META = "composerInlineAutocomplete";
+const INLINE_AUTOCOMPLETE_TAP_MAX_MOVE_PX = 12;
+const INLINE_AUTOCOMPLETE_TAP_MAX_MS = 450;
 
-function createInlineAutocompleteGhostDom(suffix: string): HTMLElement {
+function inlineAutocompletePreviewEqual(
+  left: InlineAutocompletePreview | null,
+  right: InlineAutocompletePreview | null,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.displayText === right.displayText && left.replaceChars === right.replaceChars;
+}
+
+function createInlineAutocompleteGhostDom(preview: InlineAutocompletePreview): HTMLElement {
   const wrapper = document.createElement("span");
   wrapper.contentEditable = "false";
   wrapper.setAttribute("aria-hidden", "true");
   wrapper.setAttribute("data-composer-inline-autocomplete", "true");
   wrapper.className =
-    "pointer-events-auto cursor-pointer select-none whitespace-pre-wrap break-words text-muted-foreground/55 transition-colors hover:text-muted-foreground/80";
+    "pointer-events-none select-none whitespace-pre-wrap break-words text-muted-foreground/55 transition-colors pointer-coarse:pointer-events-auto pointer-coarse:cursor-pointer";
+
+  if (preview.replaceChars > 0) {
+    const arrow = document.createElement("span");
+    arrow.setAttribute("data-composer-inline-autocomplete-arrow", "true");
+    arrow.className = "mx-1 text-muted-foreground/70";
+    arrow.textContent = "→";
+    wrapper.appendChild(arrow);
+  }
 
   const textSpan = document.createElement("span");
   textSpan.setAttribute("data-composer-inline-autocomplete-text", "true");
   textSpan.className = "whitespace-pre-wrap break-words";
-  textSpan.textContent = suffix;
+  textSpan.textContent = preview.displayText;
   wrapper.appendChild(textSpan);
 
   const hint = document.createElement("kbd");
   hint.setAttribute("data-composer-inline-autocomplete-kbd", "true");
   hint.className =
-    "ml-1.5 inline-flex items-center rounded border border-border/70 bg-muted/40 px-1 py-0.5 align-baseline font-sans text-xs leading-none text-muted-foreground/75 pointer-coarse:px-1.5 pointer-coarse:py-1";
-  hint.textContent = "Tab";
+    "pointer-events-auto ml-1.5 inline-flex cursor-pointer items-center rounded border border-border/70 bg-muted/40 px-1 py-0.5 align-baseline font-sans text-xs leading-none text-muted-foreground/75 transition-colors hover:border-border hover:bg-muted/70 hover:text-foreground pointer-coarse:px-2 pointer-coarse:py-1";
+
+  const fineLabel = document.createElement("span");
+  fineLabel.className = "pointer-coarse:hidden";
+  fineLabel.textContent = "Tab";
+  hint.appendChild(fineLabel);
+
+  const coarseLabel = document.createElement("span");
+  coarseLabel.className = "hidden pointer-coarse:inline";
+  coarseLabel.textContent = "采纳";
+  hint.appendChild(coarseLabel);
+
   wrapper.appendChild(hint);
 
   return wrapper;
@@ -913,23 +947,23 @@ const ComposerInlineAutocompleteExtension = Extension.create({
       new Plugin<InlineAutocompletePluginState>({
         key: InlineAutocompletePluginKey,
         state: {
-          init: () => ({ suffix: null, focused: false, composing: false }),
+          init: () => ({ preview: null, focused: false, composing: false }),
           apply: (tr, prev) => {
             const patch = tr.getMeta(INLINE_AUTOCOMPLETE_META) as
               | InlineAutocompleteMetaPatch
               | undefined;
             if (!patch) return prev;
-            const suffix = patch.suffix !== undefined ? patch.suffix : prev.suffix;
+            const preview = patch.preview !== undefined ? patch.preview : prev.preview;
             const focused = patch.focused !== undefined ? patch.focused : prev.focused;
             const composing = patch.composing !== undefined ? patch.composing : prev.composing;
             if (
-              suffix === prev.suffix &&
+              inlineAutocompletePreviewEqual(preview, prev.preview) &&
               focused === prev.focused &&
               composing === prev.composing
             ) {
               return prev;
             }
-            return { suffix, focused, composing };
+            return { preview, focused, composing };
           },
         },
         props: {
@@ -939,7 +973,8 @@ const ComposerInlineAutocompleteExtension = Extension.create({
               !pluginState ||
               !pluginState.focused ||
               pluginState.composing ||
-              !pluginState.suffix
+              !pluginState.preview ||
+              pluginState.preview.displayText.length === 0
             ) {
               return DecorationSet.empty;
             }
@@ -950,14 +985,28 @@ const ComposerInlineAutocompleteExtension = Extension.create({
             if (selection.$from.parent.type.spec.code === true) {
               return DecorationSet.empty;
             }
-            const suffix = pluginState.suffix;
-            return DecorationSet.create(state.doc, [
-              Decoration.widget(selection.head, () => createInlineAutocompleteGhostDom(suffix), {
+            const preview = pluginState.preview;
+            const decorations: Decoration[] = [];
+            if (preview.replaceChars > 0 && selection.$from.parentOffset >= preview.replaceChars) {
+              const replaceFrom = selection.head - preview.replaceChars;
+              const covered = state.doc.textBetween(replaceFrom, selection.head, "\0", "\0");
+              if (covered.length === preview.replaceChars && !covered.includes("\0")) {
+                decorations.push(
+                  Decoration.inline(replaceFrom, selection.head, {
+                    class: "line-through decoration-muted-foreground/60 opacity-55",
+                    "data-composer-inline-autocomplete-replace": "true",
+                  }),
+                );
+              }
+            }
+            decorations.push(
+              Decoration.widget(selection.head, () => createInlineAutocompleteGhostDom(preview), {
                 side: 1,
-                key: `inline-autocomplete:${suffix}`,
+                key: `inline-autocomplete:${String(preview.replaceChars)}:${preview.displayText}`,
                 ignoreSelection: true,
               }),
-            ]);
+            );
+            return DecorationSet.create(state.doc, decorations);
           },
         },
       }),
@@ -1167,7 +1216,7 @@ function ComposerPromptEditorTiptapInner(
     className,
     placeholderClassName,
     placeholderSuffix,
-    inlineAutocompleteSuffix,
+    inlineAutocompletePreview,
     onAcceptInlineAutocomplete,
     onChange,
     onVisibleSelectionChange,
@@ -1224,6 +1273,14 @@ function ComposerPromptEditorTiptapInner(
     contextIds: literalText ? [] : collectInlineContextIds(value),
   });
   const selectionRangeRef = useRef({ start: initialExpandedCursor, end: initialExpandedCursor });
+  const pendingInlineTapRef = useRef<{
+    readonly pointerId: number;
+    readonly pointerType: string;
+    readonly startX: number;
+    readonly startY: number;
+    readonly startedAt: number;
+  } | null>(null);
+  const lastTouchInlineAcceptAtRef = useRef(0);
   const isApplyingControlledUpdateRef = useRef(false);
   const hasAppliedControlledSelectionRef = useRef(false);
   const citationRequestRef = useRef<ComposerCitationCommentRequest | null>(null);
@@ -1492,27 +1549,117 @@ function ComposerPromptEditorTiptapInner(
             return hasCommandForKeyDown(event);
           },
           pointerdown: (_view, event) => {
-            if (event.button !== 0 && event.pointerType === "mouse") return false;
             const target = event.target;
+            if (!(target instanceof Element)) return false;
+            const accept = readCallbacks().onAcceptInlineAutocomplete;
+            if (!accept) return false;
+            const isPill =
+              target.closest('[data-composer-inline-autocomplete-kbd="true"]') !== null;
+            const isGhost = target.closest('[data-composer-inline-autocomplete="true"]') !== null;
+            if (event.pointerType === "mouse") {
+              if (event.button !== 0 || !isPill) return false;
+              pendingInlineTapRef.current = {
+                pointerId: event.pointerId,
+                pointerType: event.pointerType,
+                startX: event.clientX,
+                startY: event.clientY,
+                startedAt: Date.now(),
+              };
+              event.preventDefault();
+              event.stopPropagation();
+              return true;
+            }
+            if (!isGhost) return false;
+            pendingInlineTapRef.current = {
+              pointerId: event.pointerId,
+              pointerType: event.pointerType,
+              startX: event.clientX,
+              startY: event.clientY,
+              startedAt: Date.now(),
+            };
+            return false;
+          },
+          pointermove: (_view, event) => {
+            const pending = pendingInlineTapRef.current;
+            if (!pending || pending.pointerId !== event.pointerId) return false;
             if (
-              target instanceof Element &&
-              target.closest('[data-composer-inline-autocomplete="true"]')
+              Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) >
+              INLINE_AUTOCOMPLETE_TAP_MAX_MOVE_PX
             ) {
-              const accept = readCallbacks().onAcceptInlineAutocomplete;
-              if (accept) {
-                event.preventDefault();
-                event.stopPropagation();
-                accept();
-                return true;
-              }
+              pendingInlineTapRef.current = null;
             }
             return false;
+          },
+          pointercancel: (_view, event) => {
+            if (pendingInlineTapRef.current?.pointerId === event.pointerId) {
+              pendingInlineTapRef.current = null;
+            }
+            return false;
+          },
+          pointerup: (_view, event) => {
+            const pending = pendingInlineTapRef.current;
+            if (!pending || pending.pointerId !== event.pointerId) return false;
+            pendingInlineTapRef.current = null;
+            const elapsed = Date.now() - pending.startedAt;
+            const moved = Math.hypot(
+              event.clientX - pending.startX,
+              event.clientY - pending.startY,
+            );
+            if (
+              moved > INLINE_AUTOCOMPLETE_TAP_MAX_MOVE_PX ||
+              elapsed > INLINE_AUTOCOMPLETE_TAP_MAX_MS
+            ) {
+              return false;
+            }
+            const accept = readCallbacks().onAcceptInlineAutocomplete;
+            if (!accept) return false;
+            if (pending.pointerType !== "mouse") {
+              lastTouchInlineAcceptAtRef.current = Date.now();
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            accept();
+            return true;
+          },
+          touchend: (_view, event) => {
+            const target = event.target;
+            if (!(target instanceof Element)) return false;
+            if (target.closest('[data-composer-inline-autocomplete="true"]') === null) {
+              return false;
+            }
+            const recentlyAccepted = Date.now() - lastTouchInlineAcceptAtRef.current < 120;
+            const pending = pendingInlineTapRef.current;
+            if (recentlyAccepted) {
+              event.preventDefault();
+              event.stopPropagation();
+              return true;
+            }
+            if (!pending || pending.pointerType === "mouse") return false;
+            const touch = event.changedTouches[0];
+            const moved = touch
+              ? Math.hypot(touch.clientX - pending.startX, touch.clientY - pending.startY)
+              : 0;
+            const elapsed = Date.now() - pending.startedAt;
+            pendingInlineTapRef.current = null;
+            if (
+              moved > INLINE_AUTOCOMPLETE_TAP_MAX_MOVE_PX ||
+              elapsed > INLINE_AUTOCOMPLETE_TAP_MAX_MS
+            ) {
+              return false;
+            }
+            const accept = readCallbacks().onAcceptInlineAutocomplete;
+            if (!accept) return false;
+            lastTouchInlineAcceptAtRef.current = Date.now();
+            event.preventDefault();
+            event.stopPropagation();
+            accept();
+            return true;
           },
           mousedown: (_view, event) => {
             const target = event.target;
             if (
               target instanceof Element &&
-              target.closest('[data-composer-inline-autocomplete="true"]') &&
+              target.closest('[data-composer-inline-autocomplete-kbd="true"]') &&
               readCallbacks().onAcceptInlineAutocomplete
             ) {
               event.preventDefault();
@@ -1549,7 +1696,7 @@ function ComposerPromptEditorTiptapInner(
           },
           compositionstart: (view) => {
             const pluginState = InlineAutocompletePluginKey.getState(view.state);
-            if (pluginState && (pluginState.suffix !== null || !pluginState.composing)) {
+            if (pluginState && (pluginState.preview !== null || !pluginState.composing)) {
               view.dispatch(
                 view.state.tr
                   .setMeta(INLINE_AUTOCOMPLETE_META, { composing: true })
@@ -2136,12 +2283,14 @@ function ComposerPromptEditorTiptapInner(
     if (!editor?.isInitialized || editor.isDestroyed) return;
     const focused = editor.view.hasFocus();
     const composing = editor.view.composing;
-    const normalizedSuffix =
-      !composing && inlineAutocompleteSuffix ? inlineAutocompleteSuffix : null;
+    const normalizedPreview =
+      !composing && inlineAutocompletePreview && inlineAutocompletePreview.displayText.length > 0
+        ? inlineAutocompletePreview
+        : null;
     const current = InlineAutocompletePluginKey.getState(editor.state);
     if (
       current &&
-      current.suffix === normalizedSuffix &&
+      inlineAutocompletePreviewEqual(current.preview, normalizedPreview) &&
       current.focused === focused &&
       current.composing === composing
     ) {
@@ -2150,14 +2299,14 @@ function ComposerPromptEditorTiptapInner(
     editor.view.dispatch(
       editor.state.tr
         .setMeta(INLINE_AUTOCOMPLETE_META, {
-          suffix: normalizedSuffix,
+          preview: normalizedPreview,
           focused,
           composing,
         })
         .setMeta("addToHistory", false)
         .setMeta(SILENT_SELECTION_META, true),
     );
-  }, [editor, inlineAutocompleteSuffix]);
+  }, [editor, inlineAutocompletePreview]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- replaces skill and model chip nodes in the Tiptap document when the provider skill or model list loads or changes
   useEffect(() => {
@@ -2413,6 +2562,9 @@ function ComposerPromptEditorTiptapInner(
                 {placeholderSuffix}
               </div>
             ) : null}
+            <span className="sr-only" aria-live="polite" aria-atomic="true">
+              {inlineAutocompletePreview?.displayText ?? ""}
+            </span>
           </div>
         </ComposerCitationCommentContext>
       </ComposerContextRecordsContext>

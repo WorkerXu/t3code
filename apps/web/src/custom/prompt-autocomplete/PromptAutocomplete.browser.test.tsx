@@ -22,6 +22,8 @@ import { DraftId } from "../../composerDraftStore";
 import { serializeEditorDoc } from "../../composer-rich-text-doc";
 import { PromptAutocompleteSettingsRow } from "./PromptAutocompleteSettingsRow";
 import {
+  LEGACY_PROMPT_AUTOCOMPLETE_AI_ENABLED_KEY,
+  LEGACY_PROMPT_AUTOCOMPLETE_ENABLED_KEY,
   PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY,
   usePromptAutocompleteStore,
 } from "./promptAutocompleteStore";
@@ -30,6 +32,8 @@ import { usePromptAutocomplete } from "./usePromptAutocomplete";
 function clearAutocompleteStorage() {
   try {
     window.localStorage.removeItem(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY);
+    window.localStorage.removeItem(LEGACY_PROMPT_AUTOCOMPLETE_ENABLED_KEY);
+    window.localStorage.removeItem(LEGACY_PROMPT_AUTOCOMPLETE_AI_ENABLED_KEY);
   } catch {
     // Ignore storage unavailability
   }
@@ -51,15 +55,20 @@ function PromptAutocompleteHarness({
   onReady,
   aiDebounceMs = 30,
   threadId = "thread-42",
+  freshSessionArmed = false,
+  contextVersion = "v1",
 }: {
   readonly onSubmit?: (prompt: string) => void;
   readonly onReady?: (api: {
     readonly triggerCompositionStart: () => void;
     readonly triggerCompositionEnd: () => void;
     readonly insertText: (text: string) => void;
+    readonly readPrompt: () => string;
   }) => void;
   readonly aiDebounceMs?: number;
   readonly threadId?: string | null;
+  readonly freshSessionArmed?: boolean;
+  readonly contextVersion?: string;
 }) {
   const [prompt, setPrompt] = useState("");
   const [cursor, setCursor] = useState(0);
@@ -124,6 +133,8 @@ function PromptAutocompleteHarness({
     environmentId: "env-local",
     currentProjectId: "proj-1",
     threadId,
+    contextVersion,
+    freshSessionArmed,
     aiDebounceMs,
     isLocalWorkbenchEnv: true,
     environmentUnavailable: false,
@@ -134,6 +145,11 @@ function PromptAutocompleteHarness({
     isLiteralPendingAnswer: false,
     hasPendingQuestion: false,
     editorDisabled: false,
+    resolveModelLabel: (instanceId, model) => {
+      if (instanceId === "codex" && model === "eshetang/gpt-6.2-astra") return "GPT-6.2 Astra";
+      if (instanceId === "antigravity" && model === "claude-opus-5-5") return "Claude Opus 5.5";
+      return null;
+    },
     composerEditorRef: editorRef,
     readComposerSnapshot,
     applyPromptReplacement,
@@ -153,6 +169,7 @@ function PromptAutocompleteHarness({
         setCursor(nextPrompt.length);
         autocomplete.handlePromptChange(nextPrompt, nextPrompt.length, true, false);
       },
+      readPrompt: () => promptRef.current,
     });
   });
 
@@ -239,7 +256,7 @@ function PromptAutocompleteHarness({
               skills={[]}
               disabled={false}
               onPaste={() => {}}
-              inlineAutocompleteSuffix={autocomplete.inlineAutocompleteSuffix}
+              inlineAutocompletePreview={autocomplete.inlineAutocompletePreview}
               onAcceptInlineAutocomplete={autocomplete.acceptInlinePredictionFull}
               onChange={(
                 nextValue,
@@ -274,7 +291,14 @@ function PromptAutocompleteHarness({
 }
 
 function mockPredictFetch(
-  completion: string,
+  handler:
+    | string
+    | ((body: Record<string, unknown>) =>
+        | Promise<{ readonly completion: string; readonly replaceChars?: number }>
+        | {
+            readonly completion: string;
+            readonly replaceChars?: number;
+          }),
   requests?: Array<Record<string, unknown>>,
 ): typeof fetch {
   return vi.fn<typeof fetch>(async (input, init) => {
@@ -284,11 +308,16 @@ function mockPredictFetch(
       const body =
         typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
       requests?.push(body);
+      const resolved =
+        typeof handler === "string"
+          ? { completion: handler, replaceChars: 0 }
+          : await handler(body);
       return new Response(
         JSON.stringify({
           ok: true,
           data: {
-            completion,
+            completion: resolved.completion,
+            replaceChars: resolved.replaceChars ?? 0,
             cached: false,
             model: "gemini-3.5-flash-lite",
           },
@@ -301,7 +330,7 @@ function mockPredictFetch(
 }
 
 describe("PromptAutocomplete contextual inline ghost text", () => {
-  it("predicts inline ghost text without any history popup, consumes typed prefix in 0ms, supports Ctrl+ArrowRight chunk accept, Tab full accept, and does not hijack Enter", async () => {
+  it("predicts inline ghost text, consumes typed prefix locally, supports Ctrl+ArrowRight/Alt+ArrowRight chunk accept, Tab full accept, and does not hijack Enter", async () => {
     using _store = resetStore(true);
     const predictRequests: Array<Record<string, unknown>> = [];
     vi.stubGlobal("fetch", mockPredictFetch("也不好看，可以也默认折叠吗", predictRequests));
@@ -319,7 +348,6 @@ describe("PromptAutocomplete contextual inline ghost text", () => {
         const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
         expect(ghost?.textContent).toBe("也不好看，可以也默认折叠吗");
       });
-      expect(document.querySelector('[data-prompt-autocomplete-popup="true"]')).toBeNull();
       expect(predictRequests).toHaveLength(1);
       expect(predictRequests[0]).toMatchObject({
         environmentId: "env-local",
@@ -328,7 +356,7 @@ describe("PromptAutocomplete contextual inline ghost text", () => {
         projectId: "proj-1",
       });
 
-      // Typing matching prefix consumes ghost text in 0ms without another API call
+      // Local ghost consumption without another API call
       await userEvent.type(editor, "也不");
       await vi.waitFor(() => {
         const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
@@ -341,9 +369,13 @@ describe("PromptAutocomplete contextual inline ghost text", () => {
       await vi.waitFor(() => {
         const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
         expect(ghost?.textContent).toBe("可以也默认折叠吗");
-        expect(editor.element().textContent).toBe(
-          "项目设置里的文件夹多了也不好看，可以也默认折叠吗Tab",
-        );
+      });
+
+      // Alt+ArrowRight also accepts one 4-char chunk ("可以也默"), leaving "认折叠吗"
+      await userEvent.keyboard("{Alt>}{ArrowRight}{/Alt}");
+      await vi.waitFor(() => {
+        const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
+        expect(ghost?.textContent).toBe("认折叠吗");
       });
 
       // Tab accepts remaining ghost text without submitting
@@ -370,7 +402,51 @@ describe("PromptAutocomplete contextual inline ghost text", () => {
     }
   });
 
-  it("supports tap/click on ghost text or Tab badge (iPad/mobile), Esc dismissal, Ctrl+Space manual trigger, and Chinese IME composition safety", async () => {
+  it("renders typo-correction preview with strikethrough and readable model names, then replaces typo with full model tokens on Tab", async () => {
+    using _store = resetStore(true);
+    const predictRequests: Array<Record<string, unknown>> = [];
+    const fullReplacement =
+      "派发两个子任务审查你的方案，模型用 model:codex/eshetang/gpt-6.2-astra 和 model:antigravity/claude-opus-5-5";
+    vi.stubGlobal(
+      "fetch",
+      mockPredictFetch(() => ({ completion: fullReplacement, replaceChars: 3 }), predictRequests),
+    );
+    try {
+      let readPrompt = () => "";
+      await using _screen = await render(
+        <PromptAutocompleteHarness
+          onReady={(api) => {
+            readPrompt = api.readPrompt;
+          }}
+        />,
+      );
+
+      const editor = page.getByRole("textbox", { name: "测试提示词输入" });
+      await userEvent.click(editor);
+      await userEvent.type(editor, "排两个");
+
+      await vi.waitFor(() => {
+        const strike = document.querySelector('[data-composer-inline-autocomplete-replace="true"]');
+        const arrow = document.querySelector('[data-composer-inline-autocomplete-arrow="true"]');
+        const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
+        expect(strike?.textContent).toBe("排两个");
+        expect(arrow?.textContent).toBe("→");
+        expect(ghost?.textContent).toBe(
+          "派发两个子任务审查你的方案，模型用 @GPT-6.2 Astra 和 @Claude Opus 5.5",
+        );
+      });
+
+      await userEvent.keyboard("{Tab}");
+      await vi.waitFor(() => {
+        expect(readPrompt()).toBe(fullReplacement);
+        expect(document.querySelector('[data-composer-inline-autocomplete="true"]')).toBeNull();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("requires tap-up within threshold on touch (ignores scroll drag, pointercancel, and mouse click on ghost text), supports IME & Esc & Ctrl+Space & freshSession", async () => {
     using _store = resetStore(true);
     const predictRequests: Array<Record<string, unknown>> = [];
     vi.stubGlobal("fetch", mockPredictFetch("直接改成纯文本输出吧", predictRequests));
@@ -379,9 +455,11 @@ describe("PromptAutocomplete contextual inline ghost text", () => {
         readonly triggerCompositionStart: () => void;
         readonly triggerCompositionEnd: () => void;
         readonly insertText: (text: string) => void;
+        readonly readPrompt: () => string;
       } | null = null;
       await using _screen = await render(
         <PromptAutocompleteHarness
+          freshSessionArmed
           onReady={(api) => {
             harnessApi = api;
           }}
@@ -391,7 +469,7 @@ describe("PromptAutocomplete contextual inline ghost text", () => {
       const editor = page.getByRole("textbox", { name: "测试提示词输入" });
       await userEvent.click(editor);
 
-      // During IME composition, no prediction fires; after compositionend it fires cleanly
+      // During IME composition, no prediction fires; after compositionend it fires with freshSession=true
       harnessApi!.triggerCompositionStart();
       harnessApi!.insertText("为了降低延迟");
       expect(document.querySelector('[data-composer-inline-autocomplete="true"]')).toBeNull();
@@ -402,26 +480,130 @@ describe("PromptAutocomplete contextual inline ghost text", () => {
         const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
         expect(ghost?.textContent).toBe("直接改成纯文本输出吧");
       });
+      expect(predictRequests[0]).toMatchObject({ freshSession: true });
 
-      // Tapping / clicking the inline ghost pill accepts immediately and keeps focus
+      const ghostText = document.querySelector<HTMLElement>(
+        '[data-composer-inline-autocomplete-text="true"]',
+      )!;
       const kbdBadge = document.querySelector<HTMLElement>(
         '[data-composer-inline-autocomplete-kbd="true"]',
-      );
-      expect(kbdBadge).not.toBeNull();
-      kbdBadge!.dispatchEvent(
+      )!;
+
+      // Mouse click on ghost text body must NOT accept
+      ghostText.dispatchEvent(
         new PointerEvent("pointerdown", {
           bubbles: true,
           cancelable: true,
+          pointerId: 1,
           button: 0,
+          pointerType: "mouse",
+          clientX: 10,
+          clientY: 10,
+        }),
+      );
+      ghostText.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          button: 0,
+          pointerType: "mouse",
+          clientX: 10,
+          clientY: 10,
+        }),
+      );
+      expect(harnessApi!.readPrompt()).toBe("为了降低延迟");
+
+      // Touch drag (scroll > 12px) must NOT accept
+      ghostText.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 2,
+          pointerType: "touch",
+          clientX: 10,
+          clientY: 10,
+        }),
+      );
+      ghostText.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 2,
+          pointerType: "touch",
+          clientX: 10,
+          clientY: 40,
+        }),
+      );
+      ghostText.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 2,
+          pointerType: "touch",
+          clientX: 10,
+          clientY: 40,
+        }),
+      );
+      expect(harnessApi!.readPrompt()).toBe("为了降低延迟");
+
+      // Touch pointercancel must NOT accept
+      ghostText.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 3,
+          pointerType: "touch",
+          clientX: 10,
+          clientY: 10,
+        }),
+      );
+      ghostText.dispatchEvent(
+        new PointerEvent("pointercancel", {
+          bubbles: true,
+          pointerId: 3,
           pointerType: "touch",
         }),
       );
+      ghostText.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 3,
+          pointerType: "touch",
+          clientX: 10,
+          clientY: 10,
+        }),
+      );
+      expect(harnessApi!.readPrompt()).toBe("为了降低延迟");
+
+      // Clean touch tap (pointerdown + pointerup within 12px) on pill accepts and keeps focus
+      kbdBadge.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 4,
+          pointerType: "touch",
+          clientX: 20,
+          clientY: 20,
+        }),
+      );
+      kbdBadge.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 4,
+          pointerType: "touch",
+          clientX: 22,
+          clientY: 21,
+        }),
+      );
       await vi.waitFor(() => {
-        expect(editor.element().textContent).toBe("为了降低延迟直接改成纯文本输出吧");
+        expect(harnessApi!.readPrompt()).toBe("为了降低延迟直接改成纯文本输出吧");
         expect(document.querySelector('[data-composer-inline-autocomplete="true"]')).toBeNull();
       });
 
-      // Esc dismisses and Ctrl+Space manually forces a fresh prediction even on short text
+      // Esc dismisses and Ctrl+Space manually triggers even on 2 chars
       await userEvent.keyboard("{Control>}a{/Control}{Backspace}");
       await userEvent.type(editor, "改下");
       expect(document.querySelector('[data-composer-inline-autocomplete="true"]')).toBeNull();
@@ -439,13 +621,57 @@ describe("PromptAutocomplete contextual inline ghost text", () => {
     }
   });
 
+  it("reuses an in-flight prediction when user continues appending matching text before it returns", async () => {
+    using _store = resetStore(true);
+    const predictRequests: Array<Record<string, unknown>> = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      mockPredictFetch(async (body) => {
+        if (body.prefix === "项目设置里") {
+          await firstGate;
+          return { completion: "的文件夹多了也不好看", replaceChars: 0 };
+        }
+        return { completion: "兜底结果", replaceChars: 0 };
+      }, predictRequests),
+    );
+
+    try {
+      await using _screen = await render(<PromptAutocompleteHarness aiDebounceMs={40} />);
+      const editor = page.getByRole("textbox", { name: "测试提示词输入" });
+      await userEvent.click(editor);
+      await userEvent.type(editor, "项目设置里");
+
+      await vi.waitFor(() => {
+        expect(predictRequests).toHaveLength(1);
+      });
+
+      // User appends matching chars while request #1 is still in flight
+      await userEvent.type(editor, "的文件夹");
+      releaseFirst();
+
+      await vi.waitFor(() => {
+        const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
+        expect(ghost?.textContent).toBe("多了也不好看");
+      });
+      // Reused in-flight prediction without needing a second fetch
+      expect(predictRequests).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("renders single 提示词补全 switch in settings", async () => {
     using _store = resetStore(true);
     await using _screen = await render(<PromptAutocompleteSettingsRow />);
 
     const mainSwitch = page.getByRole("switch", { name: "提示词补全" });
     await expect.element(mainSwitch).toBeChecked();
-    await expect.element(page.getByText("灰字续写 · Tab / 点击采纳 · Ctrl+→ 逐段")).toBeVisible();
+    await expect.element(page.getByText(/灰字续写与纠偏 · Tab \/ 点按采纳/)).toBeVisible();
     expect(document.querySelectorAll('[role="switch"]')).toHaveLength(1);
 
     await userEvent.click(mainSwitch);

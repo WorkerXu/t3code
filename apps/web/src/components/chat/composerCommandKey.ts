@@ -259,7 +259,7 @@ export function composerCommandKeyHandler(input: {
         dismissComposerTrigger(trigger);
         return true;
       }
-      if (promptAutocomplete?.isActive() || promptAutocomplete?.hasInlinePrediction?.()) {
+      if (promptAutocomplete?.hasInlinePrediction()) {
         promptAutocomplete.dismiss();
         return true;
       }
@@ -324,35 +324,10 @@ export function composerCommandKeyHandler(input: {
       !event.isComposing &&
       event.keyCode !== 229 &&
       !(composerEditorRef.current?.isInCodeBlock?.() ?? false) &&
-      promptAutocomplete?.hasInlinePrediction?.() &&
-      promptAutocomplete.acceptInlinePrediction?.("chunk")
+      promptAutocomplete?.hasInlinePrediction() &&
+      promptAutocomplete.acceptInlinePrediction("chunk")
     ) {
       return true;
-    }
-    const historicalAutocompleteActive =
-      !menuIsActive &&
-      !event.shiftKey &&
-      !event.altKey &&
-      !event.metaKey &&
-      !event.ctrlKey &&
-      !event.isComposing &&
-      event.keyCode !== 229 &&
-      !(composerEditorRef.current?.isInCodeBlock?.() ?? false) &&
-      (promptAutocomplete?.isActive() ?? false);
-    if (historicalAutocompleteActive && promptAutocomplete) {
-      if (key === "Tab") {
-        if (promptAutocomplete.candidateCount() > 0) {
-          return promptAutocomplete.acceptActive();
-        }
-        return true;
-      }
-      if (key === "Enter" && promptAutocomplete.candidateCount() > 0) {
-        return promptAutocomplete.acceptActive();
-      }
-      if (key === "ArrowDown" || key === "ArrowUp") {
-        promptAutocomplete.cycle(key === "ArrowDown" ? "next" : "prev");
-        return true;
-      }
     }
     if (
       !menuIsActive &&
@@ -364,9 +339,9 @@ export function composerCommandKeyHandler(input: {
       !event.isComposing &&
       event.keyCode !== 229 &&
       !(composerEditorRef.current?.isInCodeBlock?.() ?? false) &&
-      promptAutocomplete?.hasInlinePrediction?.()
+      promptAutocomplete?.hasInlinePrediction()
     ) {
-      return promptAutocomplete.acceptInlinePrediction?.("full") ?? false;
+      return promptAutocomplete.acceptInlinePrediction("full");
     }
     if ((key === "ArrowUp" || key === "ArrowDown") && submissionIntent === null) {
       return navigatePromptHistory(key === "ArrowUp" ? "backward" : "forward", event);

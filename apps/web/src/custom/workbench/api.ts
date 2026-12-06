@@ -1377,12 +1377,13 @@ export interface PredictPromptCompletionInput {
   readonly suffix?: string;
   readonly threadId?: string | null;
   readonly projectId?: string | null;
-  readonly workspaceRoot?: string | null;
+  readonly freshSession?: boolean;
   readonly manual?: boolean;
 }
 
 export interface PromptPredictData {
   readonly completion: string;
+  readonly replaceChars?: number;
   readonly cached: boolean;
   readonly model: string | null;
   readonly degraded?: "missing_key" | "rate_limited" | "timeout" | "provider_failed";

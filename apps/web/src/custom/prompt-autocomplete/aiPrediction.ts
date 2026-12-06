@@ -1,26 +1,59 @@
+import { collectComposerModelMentions } from "@t3tools/client-runtime/composer-model-mentions";
+
 const CJK_CHAR_PATTERN =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+const LETTER_OR_DIGIT_PATTERN = /[\p{L}\p{N}]/gu;
 const CLAUSE_PUNCT_PATTERN = /[，。；！？、,.!?;:：]/u;
 const ASCII_WORD_CHUNK_PATTERN = /^[ \t]*[a-zA-Z0-9._/-]+(?:[ \t](?=[a-zA-Z0-9]))?/u;
-const MODEL_MENTION_PATTERN = /(?<![^\s,(["'])model:[a-zA-Z][a-zA-Z0-9_-]*\/[^\s,"']+/gu;
 const CONTEXT_LINK_PATTERN =
   /!?\[[^[\]\n]{0,200}\]\(t3-context:\/\/v1\/[a-z][a-z0-9-]{0,39}\/[a-z0-9_-]{1,128}\)/gi;
 
 export const AI_PREDICTION_DEFAULT_DEBOUNCE_MS = 160;
 const AI_PREDICTION_CACHE_TTL_MS = 60_000;
 const AI_PREDICTION_MAX_CACHE_ENTRIES = 24;
-const MIN_AUTO_CJK_CHARS = 4;
-const MIN_AUTO_NON_SPACE_CHARS = 8;
+const MIN_AUTO_CJK_CHARS = 3;
+const MIN_AUTO_NON_SPACE_CHARS = 6;
+const MIN_AUTO_MEANINGFUL_CHARS = 2;
+const MAX_WIRE_PREFIX_CHARS = 1_200;
+const MAX_WIRE_SUFFIX_CHARS = 240;
+
+const GRAPHEME_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
 
 export interface ClientPredictionCacheEntry {
   readonly scopeKey: string;
   readonly prefix: string;
   readonly completion: string;
+  readonly replaceChars: number;
   readonly expiresAt: number;
 }
 
+export interface ClientPredictionCacheHit {
+  readonly completion: string;
+  readonly replaceChars: number;
+}
+
+function splitGraphemes(text: string): string[] {
+  if (!text) return [];
+  if (GRAPHEME_SEGMENTER) {
+    return Array.from(GRAPHEME_SEGMENTER.segment(text), (item) => item.segment);
+  }
+  return [...text];
+}
+
 function stripInlineChipsForLengthCheck(prompt: string): string {
-  return prompt.replace(MODEL_MENTION_PATTERN, " ").replace(CONTEXT_LINK_PATTERN, " ").trim();
+  const mentions = collectComposerModelMentions(prompt);
+  let rebuilt = "";
+  let cursor = 0;
+  for (const mention of mentions) {
+    rebuilt += prompt.slice(cursor, mention.start);
+    rebuilt += " ";
+    cursor = mention.end;
+  }
+  rebuilt += prompt.slice(cursor);
+  return rebuilt.replace(CONTEXT_LINK_PATTERN, " ").trim();
 }
 
 export function shouldAutoTriggerAiPrediction(prompt: string, expandedCursor: number): boolean {
@@ -33,6 +66,11 @@ export function shouldAutoTriggerAiPrediction(prompt: string, expandedCursor: nu
   const prose = stripInlineChipsForLengthCheck(prompt);
   if (prose.length === 0) return false;
 
+  const meaningfulMatches = prose.match(LETTER_OR_DIGIT_PATTERN);
+  if (!meaningfulMatches || meaningfulMatches.length < MIN_AUTO_MEANINGFUL_CHARS) {
+    return false;
+  }
+
   const cjkMatches = prose.match(CJK_CHAR_PATTERN);
   if (cjkMatches && cjkMatches.length >= MIN_AUTO_CJK_CHARS) {
     return true;
@@ -41,9 +79,122 @@ export function shouldAutoTriggerAiPrediction(prompt: string, expandedCursor: nu
   return nonSpaceChars >= MIN_AUTO_NON_SPACE_CHARS;
 }
 
+export function sliceBoundedPredictWirePayload(
+  prompt: string,
+  expandedCursor: number,
+): { readonly prefix: string; readonly suffix: string } {
+  const safeCursor = Math.max(0, Math.min(prompt.length, expandedCursor));
+  const rawPrefix = prompt.slice(0, safeCursor);
+  const rawSuffix = prompt.slice(safeCursor);
+
+  let prefixStart = Math.max(0, rawPrefix.length - MAX_WIRE_PREFIX_CHARS);
+  if (prefixStart > 0) {
+    for (const mention of collectComposerModelMentions(rawPrefix)) {
+      if (mention.start < prefixStart && mention.end > prefixStart) {
+        prefixStart = mention.end;
+        break;
+      }
+    }
+    const linkRegex = new RegExp(CONTEXT_LINK_PATTERN.source, CONTEXT_LINK_PATTERN.flags);
+    for (const match of rawPrefix.matchAll(linkRegex)) {
+      const start = match.index;
+      const end = start + match[0].length;
+      if (start < prefixStart && end > prefixStart) {
+        prefixStart = end;
+        break;
+      }
+    }
+    const code = rawPrefix.charCodeAt(prefixStart);
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      prefixStart += 1;
+    }
+  }
+
+  let suffixEnd = Math.min(rawSuffix.length, MAX_WIRE_SUFFIX_CHARS);
+  if (suffixEnd < rawSuffix.length) {
+    for (const mention of collectComposerModelMentions(rawSuffix)) {
+      if (mention.start < suffixEnd && mention.end > suffixEnd) {
+        suffixEnd = mention.start;
+        break;
+      }
+    }
+    const linkRegex = new RegExp(CONTEXT_LINK_PATTERN.source, CONTEXT_LINK_PATTERN.flags);
+    for (const match of rawSuffix.matchAll(linkRegex)) {
+      const start = match.index;
+      const end = start + match[0].length;
+      if (start < suffixEnd && end > suffixEnd) {
+        suffixEnd = start;
+        break;
+      }
+    }
+    if (suffixEnd > 0) {
+      const prevCode = rawSuffix.charCodeAt(suffixEnd - 1);
+      if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+        suffixEnd -= 1;
+      }
+    }
+  }
+
+  return {
+    prefix: rawPrefix.slice(prefixStart),
+    suffix: rawSuffix.slice(0, suffixEnd),
+  };
+}
+
+function humanizeModelSlugFallback(model: string): string {
+  const leaf = model.split("/").pop()?.trim() || model.trim();
+  if (!leaf) return model;
+  return leaf
+    .replace(/^gpt-/i, "GPT-")
+    .replace(/^claude-/i, "Claude ")
+    .replace(/^gemini-/i, "Gemini ")
+    .replace(/-(\d+)-(\d+)$/u, " $1.$2")
+    .replace(/-/gu, " ")
+    .replace(/\b([a-z])/gu, (m) => m.toUpperCase())
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+/** Converts raw `model:instance/slug` tokens into readable short names for ghost preview only. */
+export function formatInlineAutocompleteDisplay(
+  rawCompletion: string,
+  resolveModelLabel?: (instanceId: string, model: string) => string | null,
+): string {
+  const mentions = collectComposerModelMentions(rawCompletion);
+  if (mentions.length === 0) return rawCompletion;
+
+  let out = "";
+  let cursor = 0;
+  for (const mention of mentions) {
+    out += rawCompletion.slice(cursor, mention.start);
+    const resolved = resolveModelLabel?.(mention.instanceId, mention.model);
+    const label =
+      resolved && resolved.trim().length > 0
+        ? resolved.trim()
+        : humanizeModelSlugFallback(mention.model);
+    out += `@${label}`;
+    cursor = mention.end;
+  }
+  out += rawCompletion.slice(cursor);
+  return out;
+}
+
 export function takeNextCompletionChunk(suffix: string): string {
   if (suffix.length === 0) return "";
-  if (suffix.length <= 6) return suffix;
+
+  // Accept a leading `model:instance/slug` mention atomically so partial accept never splits a chip.
+  const leadingSpaceMatch = /^[ \t]*/u.exec(suffix);
+  const leadingSpaces = leadingSpaceMatch?.[0] ?? "";
+  const afterSpaces = suffix.slice(leadingSpaces.length);
+  const firstMention = collectComposerModelMentions(afterSpaces)[0];
+  if (firstMention && firstMention.start === 0) {
+    const endAfterMention = leadingSpaces.length + firstMention.end;
+    const trailingSpace = suffix[endAfterMention] === " " ? 1 : 0;
+    return suffix.slice(0, endAfterMention + trailingSpace);
+  }
+
+  const graphemes = splitGraphemes(suffix);
+  if (graphemes.length <= 6) return suffix;
 
   // Prefer accepting a complete ASCII/code token when the continuation starts with one.
   const asciiMatch = suffix.match(ASCII_WORD_CHUNK_PATTERN);
@@ -51,20 +202,22 @@ export function takeNextCompletionChunk(suffix: string): string {
     return asciiMatch[0];
   }
 
-  // Prefer breaking right after the first clause punctuation within the next 14 chars.
-  const chars = [...suffix];
-  const punctLimit = Math.min(chars.length, 14);
+  // Prefer breaking right after the first clause punctuation within the next 14 graphemes.
+  const punctLimit = Math.min(graphemes.length, 14);
   for (let i = 1; i < punctLimit; i += 1) {
-    if (CLAUSE_PUNCT_PATTERN.test(chars[i]!)) {
-      const candidate = chars.slice(0, i + 1).join("");
-      const remainder = chars.slice(i + 1).join("");
-      return remainder.length <= 2 ? suffix : candidate;
+    if (CLAUSE_PUNCT_PATTERN.test(graphemes[i]!)) {
+      const candidate = graphemes.slice(0, i + 1).join("");
+      const remainderCount = graphemes.length - (i + 1);
+      return remainderCount <= 2 ? suffix : candidate;
     }
   }
 
-  // Otherwise take a comfortable 4-character chunk (avoiding a 1-2 char stub).
-  if (chars.length <= 6) return suffix;
-  return chars.slice(0, 4).join("");
+  // Otherwise take a comfortable 4-grapheme chunk (avoiding a 1-2 grapheme stub or splitting a model token).
+  const candidate = graphemes.slice(0, 4).join("");
+  if (firstMention && leadingSpaces.length + firstMention.start < candidate.length) {
+    return suffix.slice(0, leadingSpaces.length + firstMention.start);
+  }
+  return candidate;
 }
 
 export function lookupClientPredictionCache(
@@ -72,32 +225,40 @@ export function lookupClientPredictionCache(
   scopeKey: string,
   prefix: string,
   nowMs: number,
-): string | null {
+): ClientPredictionCacheHit | null {
   const exactKey = `${scopeKey}\0${prefix}`;
   const exact = cache.get(exactKey);
   if (exact) {
     if (exact.expiresAt > nowMs) {
       cache.delete(exactKey);
       cache.set(exactKey, exact);
-      return exact.completion;
+      return { completion: exact.completion, replaceChars: exact.replaceChars };
     }
     cache.delete(exactKey);
   }
 
+  let best: { readonly prefixLen: number; readonly completion: string } | null = null;
   for (const [key, entry] of cache.entries()) {
     if (entry.expiresAt <= nowMs) {
       cache.delete(key);
       continue;
     }
-    if (entry.scopeKey !== scopeKey || entry.completion.length === 0) continue;
+    if (entry.scopeKey !== scopeKey || entry.completion.length === 0 || entry.replaceChars > 0) {
+      continue;
+    }
     if (prefix.length <= entry.prefix.length || !prefix.startsWith(entry.prefix)) continue;
     const typedDelta = prefix.slice(entry.prefix.length);
     if (entry.completion.startsWith(typedDelta) && entry.completion.length > typedDelta.length) {
-      return entry.completion.slice(typedDelta.length);
+      if (!best || entry.prefix.length >= best.prefixLen) {
+        best = {
+          prefixLen: entry.prefix.length,
+          completion: entry.completion.slice(typedDelta.length),
+        };
+      }
     }
   }
 
-  return null;
+  return best ? { completion: best.completion, replaceChars: 0 } : null;
 }
 
 export function storeClientPredictionCache(
@@ -105,6 +266,7 @@ export function storeClientPredictionCache(
   scopeKey: string,
   prefix: string,
   completion: string,
+  replaceChars: number,
   nowMs: number,
 ): void {
   const key = `${scopeKey}\0${prefix}`;
@@ -113,6 +275,7 @@ export function storeClientPredictionCache(
     scopeKey,
     prefix,
     completion,
+    replaceChars,
     expiresAt: nowMs + AI_PREDICTION_CACHE_TTL_MS,
   });
   while (cache.size > AI_PREDICTION_MAX_CACHE_ENTRIES) {

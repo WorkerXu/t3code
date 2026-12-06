@@ -1,6 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 
-import type { ComposerPromptEditorHandle } from "../../components/ComposerPromptEditorTiptap";
+import type {
+  ComposerPromptEditorHandle,
+  InlineAutocompletePreview,
+} from "../../components/ComposerPromptEditorTiptap";
 import {
   collapseExpandedComposerCursor,
   detectComposerTrigger,
@@ -10,8 +13,10 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import { predictPromptCompletion } from "../workbench/api";
 import {
   AI_PREDICTION_DEFAULT_DEBOUNCE_MS,
+  formatInlineAutocompleteDisplay,
   lookupClientPredictionCache,
   shouldAutoTriggerAiPrediction,
+  sliceBoundedPredictWirePayload,
   storeClientPredictionCache,
   takeNextCompletionChunk,
   type ClientPredictionCacheEntry,
@@ -19,13 +24,9 @@ import {
 import { usePromptAutocompleteStore } from "./promptAutocompleteStore";
 
 export interface PromptAutocompleteKeyActions {
-  readonly isActive: () => boolean;
-  readonly candidateCount: () => number;
-  readonly hasInlinePrediction?: () => boolean;
-  readonly acceptInlinePrediction?: (mode: "full" | "chunk") => boolean;
+  readonly hasInlinePrediction: () => boolean;
+  readonly acceptInlinePrediction: (mode: "full" | "chunk") => boolean;
   readonly triggerManual: () => boolean;
-  readonly acceptActive: () => boolean;
-  readonly cycle: (direction: "next" | "prev") => void;
   readonly dismiss: () => void;
 }
 
@@ -33,7 +34,8 @@ export interface UsePromptAutocompleteInput {
   readonly environmentId: string;
   readonly currentProjectId: string | null;
   readonly threadId?: string | null;
-  readonly workspaceRoot?: string | null;
+  readonly contextVersion?: string;
+  readonly freshSessionArmed?: boolean;
   readonly aiDebounceMs?: number;
   readonly isLocalWorkbenchEnv: boolean;
   readonly environmentUnavailable: boolean;
@@ -44,6 +46,7 @@ export interface UsePromptAutocompleteInput {
   readonly isLiteralPendingAnswer: boolean;
   readonly hasPendingQuestion: boolean;
   readonly editorDisabled: boolean;
+  readonly resolveModelLabel?: (instanceId: string, model: string) => string | null;
   readonly composerEditorRef: RefObject<ComposerPromptEditorHandle | null>;
   readonly readComposerSnapshot: () => {
     readonly value: string;
@@ -63,18 +66,36 @@ interface AiGhostState {
   readonly scopeKey: string;
   readonly prompt: string;
   readonly cursor: number;
-  readonly suffix: string;
+  readonly completion: string;
+  readonly replaceChars: number;
+}
+
+interface InflightPredictionState {
+  readonly seq: number;
+  readonly scopeKey: string;
+  readonly prompt: string;
+  readonly cursor: number;
+  readonly wirePrefix: string;
+  readonly wireSuffix: string;
+  readonly controller: AbortController;
+  readonly timeoutId: ReturnType<typeof setTimeout>;
 }
 
 const MISSING_KEY_BACKOFF_MS = 5 * 60_000;
 const RATE_LIMIT_BACKOFF_MS = 30_000;
+const TRANSIENT_FAILURE_BACKOFF_MS = 8_000;
+const TRANSIENT_FAILURE_THRESHOLD = 2;
+const AUTO_CLIENT_TIMEOUT_MS = 2_500;
+const MANUAL_CLIENT_TIMEOUT_MS = 4_500;
+const MAX_INFLIGHT_APPEND_DELTA = 16;
 
 export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   const {
     environmentId,
     currentProjectId,
     threadId = null,
-    workspaceRoot = null,
+    contextVersion = "",
+    freshSessionArmed = false,
     aiDebounceMs = AI_PREDICTION_DEFAULT_DEBOUNCE_MS,
     isLocalWorkbenchEnv,
     environmentUnavailable,
@@ -85,6 +106,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     isLiteralPendingAnswer,
     hasPendingQuestion,
     editorDisabled,
+    resolveModelLabel,
     composerEditorRef,
     readComposerSnapshot,
     applyPromptReplacement,
@@ -104,27 +126,82 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   const preCompositionPromptRef = useRef<string | null>(null);
   const suppressedPromptRef = useRef<string | null>(null);
   const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const aiAbortRef = useRef<AbortController | null>(null);
+  const inflightRef = useRef<InflightPredictionState | null>(null);
   const aiRequestSeqRef = useRef(0);
   const aiBackoffUntilRef = useRef(0);
+  const consecutiveFailuresRef = useRef(0);
   const aiCacheRef = useRef<Map<string, ClientPredictionCacheEntry>>(new Map());
   const liveGhostRef = useRef<AiGhostState | null>(null);
 
   const expandedCursor = expandCollapsedComposerCursor(prompt, cursor, isLiteralPendingAnswer);
-  const scopeKey = `${environmentId}\u0000${threadId ?? ""}\u0000${currentProjectId ?? ""}\u0000${workspaceRoot ?? ""}`;
+  const scopeKey = [
+    environmentId,
+    threadId ?? "",
+    currentProjectId ?? "",
+    contextVersion,
+    freshSessionArmed ? "fresh" : "",
+  ].join("\u0000");
   const readLatestSnapshot = useStableCallback(() => readComposerSnapshot());
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears pending AI debounce timer and aborts in-flight prediction fetch on unmount
-  useEffect(() => {
-    return () => {
-      if (aiTimerRef.current !== null) {
-        clearTimeout(aiTimerRef.current);
-        aiTimerRef.current = null;
-      }
-      aiAbortRef.current?.abort();
-      aiAbortRef.current = null;
+  const liveEnvRef = useRef({
+    enabled,
+    isLocalWorkbenchEnv,
+    environmentUnavailable,
+    composerMenuOpen,
+    isStashMenuOpen,
+    isLiteralPendingAnswer,
+    hasPendingQuestion,
+    editorDisabled,
+    scopeKey,
+    freshSessionArmed,
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps latest eligibility flags readable inside async debounce and fetch callbacks
+  useLayoutEffect(() => {
+    liveEnvRef.current = {
+      enabled,
+      isLocalWorkbenchEnv,
+      environmentUnavailable,
+      composerMenuOpen,
+      isStashMenuOpen,
+      isLiteralPendingAnswer,
+      hasPendingQuestion,
+      editorDisabled,
+      scopeKey,
+      freshSessionArmed,
     };
-  }, []);
+  });
+
+  const clearTimerOnly = useStableCallback(() => {
+    if (aiTimerRef.current !== null) {
+      clearTimeout(aiTimerRef.current);
+      aiTimerRef.current = null;
+    }
+  });
+
+  const abortInflight = useStableCallback(() => {
+    const active = inflightRef.current;
+    if (active !== null) {
+      clearTimeout(active.timeoutId);
+      active.controller.abort();
+      inflightRef.current = null;
+    }
+  });
+
+  const cancelPendingAiPrediction = useStableCallback(() => {
+    clearTimerOnly();
+    abortInflight();
+    aiRequestSeqRef.current += 1;
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels debounce timer and aborts in-flight fetch when scope/enabled changes or on unmount
+  useEffect(() => {
+    if (!enabled || scopeKey.length === 0) {
+      cancelPendingAiPrediction();
+    }
+    return () => {
+      cancelPendingAiPrediction();
+    };
+  }, [cancelPendingAiPrediction, enabled, scopeKey]);
 
   const trimmedPrompt = prompt.trim();
   const eligible =
@@ -143,34 +220,27 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     trimmedPrompt.length > 0 &&
     !prompt.trimStart().startsWith("/");
 
-  const inlineAutocompleteSuffix =
+  const activeGhost =
     eligible &&
     aiGhost !== null &&
     aiGhost.scopeKey === scopeKey &&
     aiGhost.prompt === prompt &&
     aiGhost.cursor === expandedCursor &&
-    aiGhost.suffix.length > 0
-      ? aiGhost.suffix
+    aiGhost.completion.length > 0
+      ? aiGhost
+      : null;
+
+  const inlineAutocompletePreview: InlineAutocompletePreview | null =
+    activeGhost !== null
+      ? {
+          displayText: formatInlineAutocompleteDisplay(activeGhost.completion, resolveModelLabel),
+          replaceChars: activeGhost.replaceChars,
+        }
       : null;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors committed ghost state into a ref for synchronous keyboard and touch handlers
   useLayoutEffect(() => {
-    liveGhostRef.current =
-      inlineAutocompleteSuffix !== null
-        ? { scopeKey, prompt, cursor: expandedCursor, suffix: inlineAutocompleteSuffix }
-        : null;
-  });
-
-  const cancelPendingAiPrediction = useStableCallback(() => {
-    if (aiTimerRef.current !== null) {
-      clearTimeout(aiTimerRef.current);
-      aiTimerRef.current = null;
-    }
-    if (aiAbortRef.current !== null) {
-      aiAbortRef.current.abort();
-      aiAbortRef.current = null;
-    }
-    aiRequestSeqRef.current += 1;
+    liveGhostRef.current = activeGhost;
   });
 
   const clearAiGhost = useStableCallback(() => {
@@ -179,61 +249,114 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     setAiGhost(null);
   });
 
+  const isCurrentlyEligibleToPredict = useStableCallback(
+    (snapshotPrompt: string, snapshotCursor: number, manual: boolean): boolean => {
+      const env = liveEnvRef.current;
+      if (
+        !usePromptAutocompleteStore.getState().enabled ||
+        !env.enabled ||
+        !env.isLocalWorkbenchEnv ||
+        env.environmentUnavailable ||
+        !focusedRef.current ||
+        composingRef.current ||
+        env.composerMenuOpen ||
+        env.isStashMenuOpen ||
+        env.isLiteralPendingAnswer ||
+        env.hasPendingQuestion ||
+        env.editorDisabled
+      ) {
+        return false;
+      }
+      const trimmed = snapshotPrompt.trim();
+      if (trimmed.length === 0 || snapshotPrompt.trimStart().startsWith("/")) {
+        return false;
+      }
+      const editor = composerEditorRef.current;
+      if (editor?.isInCodeBlock?.()) return false;
+      const range = editor?.readSelectionRange();
+      if (range && range.start !== range.end) return false;
+      if (detectComposerTrigger(snapshotPrompt, snapshotCursor) !== null) return false;
+      if (!manual && !shouldAutoTriggerAiPrediction(snapshotPrompt, snapshotCursor)) return false;
+      return true;
+    },
+  );
+
   const scheduleAiPrediction = useStableCallback(
     (nextPrompt: string, nextCursor: number, options: { readonly manual: boolean }) => {
-      cancelPendingAiPrediction();
+      clearTimerOnly();
 
       const store = usePromptAutocompleteStore.getState();
       if (!store.enabled || !isLocalWorkbenchEnv || environmentUnavailable) {
+        abortInflight();
+        aiRequestSeqRef.current += 1;
         liveGhostRef.current = null;
         setAiGhost(null);
         return;
       }
 
       if (!options.manual && !shouldAutoTriggerAiPrediction(nextPrompt, nextCursor)) {
+        abortInflight();
+        aiRequestSeqRef.current += 1;
         liveGhostRef.current = null;
         setAiGhost(null);
         return;
       }
 
-      // 0ms client-side prefix consumption if user typed matching characters of current ghost text.
+      // Local ghost consumption: if user typed matching characters of current append ghost text,
+      // advance immediately without hitting the network.
       const prevGhost = liveGhostRef.current;
       if (
         !options.manual &&
         prevGhost !== null &&
+        prevGhost.replaceChars === 0 &&
         prevGhost.scopeKey === scopeKey &&
         nextCursor === nextPrompt.length &&
         nextPrompt.length > prevGhost.prompt.length &&
         nextPrompt.startsWith(prevGhost.prompt)
       ) {
         const typedDelta = nextPrompt.slice(prevGhost.prompt.length);
-        if (prevGhost.suffix.startsWith(typedDelta)) {
-          const remainder = prevGhost.suffix.slice(typedDelta.length);
-          const nextGhost =
+        if (prevGhost.completion.startsWith(typedDelta)) {
+          const remainder = prevGhost.completion.slice(typedDelta.length);
+          const nextGhost: AiGhostState | null =
             remainder.length > 0
-              ? { scopeKey, prompt: nextPrompt, cursor: nextCursor, suffix: remainder }
+              ? {
+                  scopeKey,
+                  prompt: nextPrompt,
+                  cursor: nextCursor,
+                  completion: remainder,
+                  replaceChars: 0,
+                }
               : null;
           liveGhostRef.current = nextGhost;
           setAiGhost(nextGhost);
-          return;
+          if (nextGhost !== null) {
+            return;
+          }
         }
       }
 
-      const prefix = nextPrompt.slice(0, nextCursor);
-      const suffix = nextPrompt.slice(nextCursor);
-      const cacheScope = `${scopeKey}\u0000${suffix.slice(0, 64)}`;
+      const wire = sliceBoundedPredictWirePayload(nextPrompt, nextCursor);
+      const cacheScope = `${scopeKey}\u0000${wire.suffix}`;
 
       if (!options.manual) {
         const cached = lookupClientPredictionCache(
           aiCacheRef.current,
           cacheScope,
-          prefix,
+          wire.prefix,
           Date.now(),
         );
         if (cached !== null) {
-          const nextGhost =
-            cached.length > 0
-              ? { scopeKey, prompt: nextPrompt, cursor: nextCursor, suffix: cached }
+          abortInflight();
+          aiRequestSeqRef.current += 1;
+          const nextGhost: AiGhostState | null =
+            cached.completion.length > 0
+              ? {
+                  scopeKey,
+                  prompt: nextPrompt,
+                  cursor: nextCursor,
+                  completion: cached.completion,
+                  replaceChars: cached.replaceChars,
+                }
               : null;
           liveGhostRef.current = nextGhost;
           setAiGhost(nextGhost);
@@ -244,41 +367,88 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       liveGhostRef.current = null;
       setAiGhost(null);
 
-      if (!options.manual && Date.now() < aiBackoffUntilRef.current) {
+      // Keep an existing in-flight prediction alive when the user is simply appending a few more
+      // characters at the end of the same prompt; if it lands first and matches, we reuse it.
+      const existingInflight = inflightRef.current;
+      const canReuseInflight =
+        !options.manual &&
+        existingInflight !== null &&
+        existingInflight.scopeKey === scopeKey &&
+        existingInflight.wireSuffix === wire.suffix &&
+        nextCursor === nextPrompt.length &&
+        existingInflight.cursor === existingInflight.prompt.length &&
+        nextPrompt.length > existingInflight.prompt.length &&
+        nextPrompt.length - existingInflight.prompt.length <= MAX_INFLIGHT_APPEND_DELTA &&
+        nextPrompt.startsWith(existingInflight.prompt);
+
+      if (!canReuseInflight) {
+        abortInflight();
+      }
+
+      if (options.manual) {
+        aiBackoffUntilRef.current = 0;
+        consecutiveFailuresRef.current = 0;
+      } else if (Date.now() < aiBackoffUntilRef.current) {
         return;
       }
 
       const seq = aiRequestSeqRef.current + 1;
       aiRequestSeqRef.current = seq;
       const delayMs = options.manual ? 0 : Math.max(0, aiDebounceMs);
+      const requestScopeKey = scopeKey;
 
       const runFetch = () => {
         aiTimerRef.current = null;
         if (seq !== aiRequestSeqRef.current) return;
-        if (!focusedRef.current || composingRef.current) return;
         const snapshot = readLatestSnapshot();
         if (snapshot.value !== nextPrompt || snapshot.expandedCursor !== nextCursor) return;
+        if (liveEnvRef.current.scopeKey !== requestScopeKey) return;
+        if (
+          !isCurrentlyEligibleToPredict(snapshot.value, snapshot.expandedCursor, options.manual)
+        ) {
+          return;
+        }
+
+        // Supersede any older kept-alive in-flight request once our own debounce fires.
+        abortInflight();
 
         const controller = new AbortController();
-        aiAbortRef.current = controller;
+        const timeoutMs = options.manual ? MANUAL_CLIENT_TIMEOUT_MS : AUTO_CLIENT_TIMEOUT_MS;
+        const timeoutId = setTimeout(() => {
+          controller.abort();
+        }, timeoutMs);
+
+        const inflight: InflightPredictionState = {
+          seq,
+          scopeKey: requestScopeKey,
+          prompt: nextPrompt,
+          cursor: nextCursor,
+          wirePrefix: wire.prefix,
+          wireSuffix: wire.suffix,
+          controller,
+          timeoutId,
+        };
+        inflightRef.current = inflight;
 
         void predictPromptCompletion(
           {
             environmentId,
-            prefix,
-            ...(suffix.length > 0 ? { suffix } : {}),
+            prefix: wire.prefix,
+            ...(wire.suffix.length > 0 ? { suffix: wire.suffix } : {}),
             threadId,
             projectId: currentProjectId,
-            workspaceRoot,
+            ...(liveEnvRef.current.freshSessionArmed ? { freshSession: true } : {}),
             ...(options.manual ? { manual: true } : {}),
           },
           controller.signal,
         )
           .then((result) => {
-            if (seq !== aiRequestSeqRef.current || controller.signal.aborted) return;
-            if (aiAbortRef.current === controller) {
-              aiAbortRef.current = null;
+            clearTimeout(timeoutId);
+            if (inflightRef.current === inflight) {
+              inflightRef.current = null;
             }
+            if (controller.signal.aborted) return;
+
             if (result.degraded === "missing_key") {
               aiBackoffUntilRef.current = Date.now() + MISSING_KEY_BACKOFF_MS;
               return;
@@ -287,33 +457,87 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
               aiBackoffUntilRef.current = Date.now() + RATE_LIMIT_BACKOFF_MS;
               return;
             }
-            if (!result.degraded) {
-              storeClientPredictionCache(
-                aiCacheRef.current,
-                cacheScope,
-                prefix,
-                result.completion,
-                Date.now(),
-              );
+            if (result.degraded === "timeout" || result.degraded === "provider_failed") {
+              consecutiveFailuresRef.current += 1;
+              if (consecutiveFailuresRef.current >= TRANSIENT_FAILURE_THRESHOLD) {
+                aiBackoffUntilRef.current = Date.now() + TRANSIENT_FAILURE_BACKOFF_MS;
+              }
+              return;
             }
-            if (!focusedRef.current || composingRef.current) return;
-            const latest = readLatestSnapshot();
-            if (latest.value !== nextPrompt || latest.expandedCursor !== nextCursor) return;
 
-            if (result.completion.length > 0) {
+            consecutiveFailuresRef.current = 0;
+            const replaceChars =
+              typeof result.replaceChars === "number" &&
+              Number.isInteger(result.replaceChars) &&
+              result.replaceChars > 0
+                ? result.replaceChars
+                : 0;
+
+            storeClientPredictionCache(
+              aiCacheRef.current,
+              cacheScope,
+              wire.prefix,
+              result.completion,
+              replaceChars,
+              Date.now(),
+            );
+
+            if (liveEnvRef.current.scopeKey !== requestScopeKey) return;
+            const latest = readLatestSnapshot();
+            if (
+              !isCurrentlyEligibleToPredict(latest.value, latest.expandedCursor, options.manual)
+            ) {
+              return;
+            }
+            if (result.completion.length === 0) return;
+
+            // Exact match against the prompt that originated this request.
+            if (latest.value === nextPrompt && latest.expandedCursor === nextCursor) {
+              if (replaceChars > nextCursor) return;
+              clearTimerOnly();
               const nextGhost: AiGhostState = {
-                scopeKey,
-                prompt: nextPrompt,
-                cursor: nextCursor,
-                suffix: result.completion,
+                scopeKey: requestScopeKey,
+                prompt: latest.value,
+                cursor: latest.expandedCursor,
+                completion: result.completion,
+                replaceChars,
               };
               liveGhostRef.current = nextGhost;
               setAiGhost(nextGhost);
+              return;
+            }
+
+            // Append-alignment reuse: user kept typing at the end while this request was in flight.
+            if (
+              replaceChars === 0 &&
+              nextCursor === nextPrompt.length &&
+              latest.expandedCursor === latest.value.length &&
+              latest.value.length > nextPrompt.length &&
+              latest.value.startsWith(nextPrompt)
+            ) {
+              const typedDelta = latest.value.slice(nextPrompt.length);
+              if (
+                result.completion.startsWith(typedDelta) &&
+                result.completion.length > typedDelta.length
+              ) {
+                clearTimerOnly();
+                const remainder = result.completion.slice(typedDelta.length);
+                const nextGhost: AiGhostState = {
+                  scopeKey: requestScopeKey,
+                  prompt: latest.value,
+                  cursor: latest.expandedCursor,
+                  completion: remainder,
+                  replaceChars: 0,
+                };
+                liveGhostRef.current = nextGhost;
+                setAiGhost(nextGhost);
+              }
             }
           })
           .catch(() => {
-            if (aiAbortRef.current === controller) {
-              aiAbortRef.current = null;
+            clearTimeout(timeoutId);
+            if (inflightRef.current === inflight) {
+              inflightRef.current = null;
             }
           });
       };
@@ -342,37 +566,13 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   });
 
   const canAutoPredictForSnapshot = useStableCallback(
-    (nextPrompt: string, nextExpandedCursor: number): boolean => {
-      if (
-        !enabled ||
-        !isLocalWorkbenchEnv ||
-        environmentUnavailable ||
-        !focusedRef.current ||
-        composingRef.current ||
-        composerMenuOpen ||
-        isStashMenuOpen ||
-        isLiteralPendingAnswer ||
-        hasPendingQuestion ||
-        editorDisabled
-      ) {
-        return false;
-      }
-      const trimmed = nextPrompt.trim();
-      if (trimmed.length === 0 || nextPrompt.trimStart().startsWith("/")) {
-        return false;
-      }
-      const editor = composerEditorRef.current;
-      if (editor?.isInCodeBlock?.()) return false;
-      const range = editor?.readSelectionRange();
-      if (range && range.start !== range.end) return false;
-      if (detectComposerTrigger(nextPrompt, nextExpandedCursor) !== null) return false;
-      return true;
-    },
+    (nextPrompt: string, nextExpandedCursor: number): boolean =>
+      isCurrentlyEligibleToPredict(nextPrompt, nextExpandedCursor, false),
   );
 
   const triggerManual = useStableCallback((): boolean => {
     if (
-      !enabled ||
+      !usePromptAutocompleteStore.getState().enabled ||
       !isLocalWorkbenchEnv ||
       environmentUnavailable ||
       composingRef.current ||
@@ -500,26 +700,28 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     if (
       !ghost ||
       ghost.scopeKey !== scopeKey ||
-      ghost.suffix.length === 0 ||
+      ghost.completion.length === 0 ||
       snapshot.value !== ghost.prompt ||
       snapshot.expandedCursor !== ghost.cursor
     ) {
       return false;
     }
 
-    const inserted = mode === "chunk" ? takeNextCompletionChunk(ghost.suffix) : ghost.suffix;
+    const inserted =
+      mode === "chunk" ? takeNextCompletionChunk(ghost.completion) : ghost.completion;
     if (inserted.length === 0) return false;
-    const remainder = ghost.suffix.slice(inserted.length);
+    const remainder = ghost.completion.slice(inserted.length);
 
     const safeCursor = Math.max(0, Math.min(ghost.prompt.length, ghost.cursor));
+    const replaceStart = Math.max(0, safeCursor - ghost.replaceChars);
     const expectedPrompt =
-      ghost.prompt.slice(0, safeCursor) + inserted + ghost.prompt.slice(safeCursor);
+      ghost.prompt.slice(0, replaceStart) + inserted + ghost.prompt.slice(safeCursor);
 
     suppressedPromptRef.current = expectedPrompt;
     pendingAutoAfterCompositionRef.current = false;
     cancelPendingAiPrediction();
 
-    const applied = applyPromptReplacement(safeCursor, safeCursor, inserted, {
+    const applied = applyPromptReplacement(replaceStart, safeCursor, inserted, {
       focusEditorAfterReplace: true,
     });
     if (applied) {
@@ -527,7 +729,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
         expectedPrompt,
         collapseExpandedComposerCursor(
           expectedPrompt,
-          safeCursor + inserted.length,
+          replaceStart + inserted.length,
           isLiteralPendingAnswer,
         ),
         isLiteralPendingAnswer,
@@ -540,17 +742,19 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
               scopeKey,
               prompt: expectedPrompt,
               cursor: expectedCursor,
-              suffix: remainder,
+              completion: remainder,
+              replaceChars: 0,
             }
           : null;
       if (nextGhost !== null) {
-        const suffixAfter = expectedPrompt.slice(expectedCursor);
-        const cacheScope = `${scopeKey}\u0000${suffixAfter.slice(0, 64)}`;
+        const wireAfter = sliceBoundedPredictWirePayload(expectedPrompt, expectedCursor);
+        const cacheScope = `${scopeKey}\u0000${wireAfter.suffix}`;
         storeClientPredictionCache(
           aiCacheRef.current,
           cacheScope,
-          expectedPrompt.slice(0, expectedCursor),
+          wireAfter.prefix,
           remainder,
+          0,
           Date.now(),
         );
       }
@@ -568,7 +772,7 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
 
   const hasValidLiveAiGhost = (): boolean => {
     const ghost = liveGhostRef.current;
-    if (!ghost || ghost.scopeKey !== scopeKey || ghost.suffix.length === 0) return false;
+    if (!ghost || ghost.scopeKey !== scopeKey || ghost.completion.length === 0) return false;
     const editor = composerEditorRef.current;
     if (editor?.isInCodeBlock?.()) return false;
     const range = editor?.readSelectionRange();
@@ -578,19 +782,15 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   };
 
   const keyActions: PromptAutocompleteKeyActions = {
-    isActive: () => false,
-    candidateCount: () => 0,
     hasInlinePrediction: hasValidLiveAiGhost,
     acceptInlinePrediction,
     triggerManual,
-    acceptActive: () => acceptInlinePrediction("full"),
-    cycle: () => {},
     dismiss,
   };
 
   return {
     enabled,
-    inlineAutocompleteSuffix,
+    inlineAutocompletePreview,
     acceptInlinePredictionFull,
     triggerManual,
     dismiss,

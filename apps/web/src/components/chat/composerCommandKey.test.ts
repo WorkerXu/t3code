@@ -130,13 +130,12 @@ describe("Shift+Tab plan mode toggle", () => {
   });
 });
 
-describe("historical prompt autocomplete key priority", () => {
+describe("inline prompt autocomplete key priority", () => {
   function setupWithAutocomplete(options: {
     prompt: string;
     menuActive?: boolean;
     promptSuggestion?: string | null;
     inCodeBlock?: boolean;
-    candidateCount?: number;
     autocompleteActive?: boolean;
     sendShortcut?: Parameters<typeof composerCommandKeyHandler>[0]["sendShortcut"];
   }) {
@@ -146,8 +145,7 @@ describe("historical prompt autocomplete key priority", () => {
     const dismissComposerTrigger = vi.fn();
     const dismissPromptSuggestion = vi.fn();
     const triggerManual = vi.fn(() => true);
-    const acceptActive = vi.fn(() => true);
-    const cycle = vi.fn();
+    const acceptInlinePrediction = vi.fn((_mode: "full" | "chunk") => true);
     const dismiss = vi.fn();
 
     const trigger = options.menuActive
@@ -236,11 +234,9 @@ describe("historical prompt autocomplete key priority", () => {
       promptSuggestion: options.promptSuggestion ?? null,
       dismissPromptSuggestion,
       promptAutocomplete: {
-        isActive: () => options.autocompleteActive ?? true,
-        candidateCount: () => options.candidateCount ?? 2,
+        hasInlinePrediction: () => options.autocompleteActive ?? true,
+        acceptInlinePrediction,
         triggerManual,
-        acceptActive,
-        cycle,
         dismiss,
       },
     };
@@ -253,81 +249,58 @@ describe("historical prompt autocomplete key priority", () => {
       dismissComposerTrigger,
       dismissPromptSuggestion,
       triggerManual,
-      acceptActive,
-      cycle,
+      acceptInlinePrediction,
       dismiss,
     };
   }
 
-  it("handles Tab, Enter (accepting active candidate without submitting), ArrowDown/Up, Escape, and Ctrl+Space while letting ArrowLeft/ArrowRight move caret", () => {
-    const ctx = setupWithAutocomplete({ prompt: "实现时", candidateCount: 3 });
+  it("handles Tab full accept, Ctrl/Alt+ArrowRight chunk accept, Escape dismiss, and Ctrl+Space manual trigger while leaving Enter and Arrow keys untouched", () => {
+    const ctx = setupWithAutocomplete({ prompt: "排两个" });
 
     expect(ctx.onKey("Tab", keyEvent("Tab", false))).toBe(true);
-    expect(ctx.acceptActive).toHaveBeenCalledTimes(1);
+    expect(ctx.acceptInlinePrediction).toHaveBeenLastCalledWith("full");
 
-    // Enter with active candidates accepts active candidate and does not submit
-    expect(ctx.onKey("Enter", keyEvent("Enter", false))).toBe(true);
-    expect(ctx.acceptActive).toHaveBeenCalledTimes(2);
-    expect(ctx.submitComposer).not.toHaveBeenCalled();
+    expect(ctx.onKey("ArrowRight", keyEvent("ArrowRight", false, { ctrlKey: true }))).toBe(true);
+    expect(ctx.acceptInlinePrediction).toHaveBeenLastCalledWith("chunk");
 
-    // ArrowLeft / ArrowRight are NOT intercepted (caret moves naturally)
+    expect(ctx.onKey("ArrowRight", keyEvent("ArrowRight", false, { altKey: true }))).toBe(true);
+    expect(ctx.acceptInlinePrediction).toHaveBeenLastCalledWith("chunk");
+
+    // Plain ArrowLeft / ArrowRight are NOT intercepted (caret moves naturally)
     expect(ctx.onKey("ArrowRight", keyEvent("ArrowRight", false))).toBe(false);
     expect(ctx.onKey("ArrowLeft", keyEvent("ArrowLeft", false))).toBe(false);
-    expect(ctx.acceptActive).toHaveBeenCalledTimes(2);
+    expect(ctx.acceptInlinePrediction).toHaveBeenCalledTimes(3);
 
-    expect(ctx.onKey("ArrowDown", keyEvent("ArrowDown", false))).toBe(true);
-    expect(ctx.cycle).toHaveBeenLastCalledWith("next");
-
-    expect(ctx.onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(true);
-    expect(ctx.cycle).toHaveBeenLastCalledWith("prev");
+    // ArrowUp / ArrowDown stay free for native prompt history
+    expect(ctx.onKey("ArrowDown", keyEvent("ArrowDown", false))).toBe(false);
+    expect(ctx.onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(false);
 
     expect(ctx.onKey("Escape", keyEvent("Escape", false))).toBe(true);
     expect(ctx.dismiss).toHaveBeenCalledTimes(1);
 
-    // Ctrl+Space opens autocomplete manually
+    // Ctrl+Space triggers prediction manually
     expect(ctx.onKey(" ", keyEvent(" ", false, { ctrlKey: true }))).toBe(true);
     expect(ctx.triggerManual).toHaveBeenCalledTimes(1);
   });
 
-  it("submits normally on Enter when autocomplete is empty, dismissed, or submitted with modifier keys", () => {
-    const emptyTab = setupWithAutocomplete({
-      prompt: "部署",
+  it("submits normally on Enter even when inline ghost prediction is visible", () => {
+    const visibleGhost = setupWithAutocomplete({
+      prompt: "部署前检查",
       autocompleteActive: true,
-      candidateCount: 0,
     });
+    expect(visibleGhost.onKey("Enter", keyEvent("Enter", false))).toBe(true);
+    expect(visibleGhost.acceptInlinePrediction).not.toHaveBeenCalled();
+    expect(visibleGhost.dismiss).toHaveBeenCalledTimes(1);
+    expect(visibleGhost.submitComposer).toHaveBeenCalledTimes(1);
 
-    expect(emptyTab.onKey("ArrowRight", keyEvent("ArrowRight", false))).toBe(false);
-    expect(emptyTab.onKey("ArrowLeft", keyEvent("ArrowLeft", false))).toBe(false);
-    expect(emptyTab.onKey("ArrowDown", keyEvent("ArrowDown", false))).toBe(true);
-    expect(emptyTab.onKey("ArrowUp", keyEvent("ArrowUp", false))).toBe(true);
-    expect(emptyTab.onKey("Tab", keyEvent("Tab", false))).toBe(true);
-    expect(emptyTab.acceptActive).not.toHaveBeenCalled();
-
-    // Empty popup state: Enter dismisses and submits normally
-    expect(emptyTab.onKey("Enter", keyEvent("Enter", false))).toBe(true);
-    expect(emptyTab.acceptActive).not.toHaveBeenCalled();
-    expect(emptyTab.dismiss).toHaveBeenCalledTimes(1);
-    expect(emptyTab.submitComposer).toHaveBeenCalledTimes(1);
-
-    // After Escape closes popup (inactive): Enter submits normally
-    const afterEscape = setupWithAutocomplete({
-      prompt: "实现时",
-      autocompleteActive: false,
-      candidateCount: 3,
-    });
-    expect(afterEscape.onKey("Enter", keyEvent("Enter", false))).toBe(true);
-    expect(afterEscape.acceptActive).not.toHaveBeenCalled();
-    expect(afterEscape.submitComposer).toHaveBeenCalledTimes(1);
-
-    // Modifier-key send (e.g. Ctrl+Enter with mod-enter shortcut) still submits instead of accepting
+    // Modifier-key send (e.g. Ctrl+Enter with mod-enter shortcut) also submits cleanly
     const modifierSend = setupWithAutocomplete({
       prompt: "实现时",
       autocompleteActive: true,
-      candidateCount: 3,
       sendShortcut: "mod-enter",
     });
     expect(modifierSend.onKey("Enter", keyEvent("Enter", false, { ctrlKey: true }))).toBe(true);
-    expect(modifierSend.acceptActive).not.toHaveBeenCalled();
+    expect(modifierSend.acceptInlinePrediction).not.toHaveBeenCalled();
     expect(modifierSend.dismiss).toHaveBeenCalledTimes(1);
     expect(modifierSend.submitComposer).toHaveBeenCalledTimes(1);
   });
@@ -373,7 +346,7 @@ describe("historical prompt autocomplete key priority", () => {
     const withMenu = setupWithAutocomplete({ prompt: "/mo", menuActive: true });
     expect(withMenu.onKey("Tab", keyEvent("Tab", false))).toBe(true);
     expect(withMenu.onSelectComposerItem).toHaveBeenCalledTimes(1);
-    expect(withMenu.acceptActive).not.toHaveBeenCalled();
+    expect(withMenu.acceptInlinePrediction).not.toHaveBeenCalled();
 
     const withSuggestion = setupWithAutocomplete({
       prompt: "",
@@ -385,15 +358,15 @@ describe("historical prompt autocomplete key priority", () => {
       0,
       "Next suggested prompt",
     );
-    expect(withSuggestion.acceptActive).not.toHaveBeenCalled();
+    expect(withSuggestion.acceptInlinePrediction).not.toHaveBeenCalled();
 
     const inCode = setupWithAutocomplete({ prompt: "const a = 1", inCodeBlock: true });
     expect(inCode.onKey("Tab", keyEvent("Tab", false))).toBe(false);
-    expect(inCode.acceptActive).not.toHaveBeenCalled();
+    expect(inCode.acceptInlinePrediction).not.toHaveBeenCalled();
 
     const composing = setupWithAutocomplete({ prompt: "实现时" });
     const imeTab = keyEvent("Tab", false, { isComposing: true });
     expect(composing.onKey("Tab", imeTab)).toBe(false);
-    expect(composing.acceptActive).not.toHaveBeenCalled();
+    expect(composing.acceptInlinePrediction).not.toHaveBeenCalled();
   });
 });

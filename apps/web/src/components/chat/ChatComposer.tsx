@@ -2800,11 +2800,27 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isChoiceOnlyPendingQuestion ||
     activePendingIsResponding ||
     speechInput.freezesEditor;
+  const promptAutocompleteContextVersion = [
+    activeThread?.latestRun?.runId ?? "",
+    activeThread?.latestRun?.status ?? "",
+    activeThreadRuns.length,
+    activeThreadRuns.at(-1)?.id ?? "",
+    activeThreadRuns.at(-1)?.status ?? "",
+    activeThread?.updatedAt ?? "",
+  ].join(":");
+  const resolveAutocompleteModelLabel = useStableCallback(
+    (instanceId: string, model: string): string | null => {
+      const options = modelOptionsByInstance.get(instanceId as ProviderInstanceId);
+      const matched = options?.find((option) => option.slug === model);
+      return matched ? matched.name : null;
+    },
+  );
   const promptAutocomplete = usePromptAutocomplete({
     environmentId,
     currentProjectId: activeProjectId,
     threadId: activeThreadId,
-    workspaceRoot: gitCwd,
+    contextVersion: promptAutocompleteContextVersion,
+    freshSessionArmed,
     isLocalWorkbenchEnv,
     environmentUnavailable: environmentUnavailable !== null,
     prompt,
@@ -2814,6 +2830,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isLiteralPendingAnswer,
     hasPendingQuestion: activePendingProgress !== null,
     editorDisabled: composerEditorDisabled,
+    resolveModelLabel: resolveAutocompleteModelLabel,
     composerEditorRef,
     readComposerSnapshot,
     applyPromptReplacement,
@@ -4347,7 +4364,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     importContextFragment={importContextFragmentStable}
                     skills={selectedProviderSkills}
                     className={cn(showMobilePendingAnswerActions && "max-sm:pb-12")}
-                    inlineAutocompleteSuffix={promptAutocomplete.inlineAutocompleteSuffix}
+                    inlineAutocompletePreview={promptAutocomplete.inlineAutocompletePreview}
                     onAcceptInlineAutocomplete={promptAutocomplete.acceptInlinePredictionFull}
                     onChange={onEditorPromptChangeStable}
                     onVisibleSelectionChange={promptAutocomplete.syncEditorCursorState}
