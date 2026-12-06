@@ -279,8 +279,8 @@ import { ComposerPageSearchTriggerButton } from "../../custom/memory-assist/Comp
 import { KnowledgePageSearchDialog } from "../../custom/memory-assist/KnowledgePageSearchDialog";
 import { MemoryPickerDialog } from "../../custom/memory-assist/MemoryPickerDialog";
 import { MacFilePickerDialog } from "../../custom/mac-picker/MacFilePickerDialog";
+import { ComposerAutoPageSearchToggleButton } from "../../custom/hindsight-project/ComposerAutoPageSearchToggleButton";
 import { PromptAutocompletePopup } from "../../custom/prompt-autocomplete/PromptAutocompletePopup";
-import { PromptAutocompleteTriggerButton } from "../../custom/prompt-autocomplete/PromptAutocompleteTriggerButton";
 import { usePromptAutocomplete } from "../../custom/prompt-autocomplete/usePromptAutocomplete";
 import { SkillSearchDialog } from "../../custom/skill-search/SkillSearchDialog";
 import { WorkbenchMentionChips } from "../../custom/workbench-mentions/WorkbenchMentionChips";
@@ -4495,21 +4495,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       }
                       onOpenSearch={() => setPageSearchOpen(true)}
                     />
-                    <PromptAutocompleteTriggerButton
-                      visible={
-                        promptAutocomplete.enabled &&
+                    <ComposerAutoPageSearchToggleButton
+                      draftKey={composerDraftTargetKey}
+                      enabled={
                         isLocalWorkbenchEnv &&
                         !isLiteralPendingAnswer &&
                         environmentUnavailable === null
                       }
-                      disabled={
-                        composerEditorDisabled ||
-                        composerMenuOpen ||
-                        prompt.trimStart().startsWith("/") ||
-                        prompt.trim().length === 0
-                      }
-                      active={promptAutocomplete.popupOpen}
-                      onTrigger={promptAutocomplete.triggerManual}
+                      disabled={composerEditorDisabled || prompt.trimStart().startsWith("/")}
                     />
                   </div>
                 ) : null}

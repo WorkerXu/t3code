@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
+import { SharedTooltipProvider } from "../../components/ui/shared-tooltip";
 import type { ComposerFileAttachment } from "../../composerDraftStore";
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
@@ -16,8 +17,10 @@ import type {
   ProjectMemoryStatusData,
   ThreadPinnedKnowledgeItemRefData,
 } from "./api";
+import { ComposerAutoPageSearchToggleButton } from "./ComposerAutoPageSearchToggleButton";
 import { ProjectHindsightMemorySettings } from "./ProjectHindsightMemorySettings";
 import {
+  clearThreadAutoPageSearch,
   commitThreadPinnedPagesInjection,
   prepareThreadPinnedPagesAttachmentForSend,
 } from "./threadPinnedPagesSend";
@@ -542,6 +545,25 @@ function stubPinnedPagesBackend(
         Array.isArray(body.excludePageIds) ? (body.excludePageIds as string[]) : [],
       );
 
+      const autoSearchQuery =
+        typeof body.autoSearchQuery === "string" ? body.autoSearchQuery.trim() : "";
+      const autoBlock =
+        autoSearchQuery.length > 0
+          ? {
+              filename: "auto-matched-pages.txt",
+              text: [
+                "本轮按提问自动匹配的知识页（如与当前问题相关，请调 hindsight_read_page 按 page_id 读取全文）：",
+                ...pages
+                  .filter(
+                    (pg) =>
+                      !excludeSet.has(pg.id) &&
+                      !valid.some((item) => item.kind === "page" && item.id === pg.id),
+                  )
+                  .map((pg) => `- ${pg.name} (${pg.id}): ${pg.sourceQuery}`),
+              ].join("\n"),
+            }
+          : null;
+
       let reason: string | null = null;
       if (lastInjectedSignature === null && currentSig !== "") {
         reason = "first_turn";
@@ -557,14 +579,24 @@ function stubPinnedPagesBackend(
         if (currentSig !== "") reason = "changed";
         else if (lastInjectedSignature && lastInjectedSignature !== "") reason = "cleared";
       }
-      if (!reason) return jsonResponse({ shouldInject: false });
+      if (!reason) {
+        if (autoBlock) {
+          return jsonResponse({
+            shouldInject: true,
+            reason: "auto_search",
+            block: autoBlock,
+          });
+        }
+        return jsonResponse({ shouldInject: false });
+      }
       if (reason === "cleared") {
+        const clearedText = "本对话常驻知识页已清空，后续按常规检索处理即可。";
         return jsonResponse({
           shouldInject: true,
           reason: "cleared",
           block: {
             filename: "thread-knowledge-guide.txt",
-            text: "本对话常驻知识页已清空，后续按常规检索处理即可。",
+            text: autoBlock ? `${clearedText}\n\n${autoBlock.text}` : clearedText,
           },
           commitState: { bankId, signature: "", compactionId: latestCompactionId },
         });
@@ -572,7 +604,16 @@ function stubPinnedPagesBackend(
       const renderItems = valid.filter(
         (item) => !(item.kind === "page" && excludeSet.has(item.id)),
       );
-      if (renderItems.length === 0) return jsonResponse({ shouldInject: false });
+      if (renderItems.length === 0) {
+        if (autoBlock) {
+          return jsonResponse({
+            shouldInject: true,
+            reason: "auto_search",
+            block: autoBlock,
+          });
+        }
+        return jsonResponse({ shouldInject: false });
+      }
       const lines = [
         "本对话常驻知识页（命中以下场景时调 hindsight_read_page / hindsight_search_pages 查阅）：",
         ...renderItems.map((item) =>
@@ -588,7 +629,10 @@ function stubPinnedPagesBackend(
       return jsonResponse({
         shouldInject: true,
         reason,
-        block: { filename: "thread-knowledge-guide.txt", text: lines.join("\n") },
+        block: {
+          filename: "thread-knowledge-guide.txt",
+          text: autoBlock ? `${lines.join("\n")}\n\n${autoBlock.text}` : lines.join("\n"),
+        },
         commitState: { bankId, signature: currentSig, compactionId: latestCompactionId },
       });
     }
@@ -639,6 +683,7 @@ function stubPinnedPagesBackend(
         entries: {},
         revisionByThread: {},
         bankRevision: 0,
+        autoSearchEnabledByDraft: {},
       });
       vi.unstubAllGlobals();
     },
@@ -992,6 +1037,93 @@ describe("ThreadPinnedPagesSection & settings & send integration (mocked API)", 
       freshSession: false,
       usesAttachmentUploads: true,
     });
-    expect(degraded).toEqual({ attachment: null, commitState: null });
+    expect(degraded).toEqual({ attachment: null, commitState: null, autoSearchArmed: false });
+  });
+
+  it("toggles one-shot auto page search button, sends autoSearchQuery only when armed, and resets after send", async () => {
+    using env = stubPinnedPagesBackend({
+      pages: [
+        {
+          id: "kp-deploy",
+          mentalModelId: "mm-deploy",
+          name: "部署与上线流程",
+          parentId: null,
+          sourceQuery: "部署流程",
+          consultScenario: "",
+          globalConsult: false,
+          body: "# 部署与上线流程",
+        },
+      ],
+      initialThreadItems: [],
+    });
+
+    const draftKey = "thread:env-local:thread-pinned-1";
+    await using _screen = await render(
+      <SharedTooltipProvider>
+        <ComposerAutoPageSearchToggleButton draftKey={draftKey} enabled={true} />
+      </SharedTooltipProvider>,
+    );
+
+    const toggleBtn = page.getByRole("button", { name: "本轮自动匹配知识页" });
+    await expect.element(toggleBtn).toBeVisible();
+    await expect.element(toggleBtn).toHaveAttribute("aria-pressed", "false");
+    expect(document.querySelector('[data-auto-page-search-dot="true"]')).toBeNull();
+
+    // 1. When OFF, autoSearchQuery is omitted
+    const whenOff = await prepareThreadPinnedPagesAttachmentForSend({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      draftKey,
+      promptText: "帮我看下部署流程",
+      workspaceRoot: "/work/agent",
+      latestCompactionId: null,
+      freshSession: false,
+      usesAttachmentUploads: true,
+    });
+    expect(whenOff).toEqual({ attachment: null, commitState: null, autoSearchArmed: false });
+    expect(env.preparePayloads.at(-1)?.autoSearchQuery).toBeUndefined();
+
+    // 2. Click turns ON with pressed state and dot indicator
+    await userEvent.click(toggleBtn);
+    await expect.element(toggleBtn).toHaveAttribute("aria-pressed", "true");
+    expect(document.querySelector('[data-auto-page-search-dot="true"]')).not.toBeNull();
+
+    // 3. Slash command does not forward autoSearchQuery even when armed
+    const slashResult = await prepareThreadPinnedPagesAttachmentForSend({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      draftKey,
+      promptText: "/compact",
+      workspaceRoot: "/work/agent",
+      latestCompactionId: null,
+      freshSession: false,
+      usesAttachmentUploads: true,
+    });
+    expect(slashResult).toEqual({ attachment: null, commitState: null, autoSearchArmed: true });
+    expect(env.preparePayloads.at(-1)?.autoSearchQuery).toBeUndefined();
+
+    // 4. Normal prompt forwards autoSearchQuery and attaches auto-matched-pages.txt
+    const whenOn = await prepareThreadPinnedPagesAttachmentForSend({
+      environmentId: LOCAL_ENV_ID,
+      threadId: THREAD_ID,
+      draftKey,
+      promptText: "帮我看下部署流程",
+      workspaceRoot: "/work/agent",
+      latestCompactionId: null,
+      freshSession: false,
+      usesAttachmentUploads: true,
+    });
+    expect(whenOn.autoSearchArmed).toBe(true);
+    expect(whenOn.commitState).toBeNull();
+    expect(whenOn.attachment?.name).toBe("auto-matched-pages.txt");
+    expect(env.preparePayloads.at(-1)?.autoSearchQuery).toBe("帮我看下部署流程");
+
+    // 5. Before clearing (e.g. failed send), toggle stays ON
+    await expect.element(toggleBtn).toHaveAttribute("aria-pressed", "true");
+
+    // 6. Clearing after successful send resets button back to OFF
+    clearThreadAutoPageSearch(draftKey);
+    await expect.element(toggleBtn).toHaveAttribute("aria-pressed", "false");
+    expect(document.querySelector('[data-auto-page-search-dot="true"]')).toBeNull();
   });
 });

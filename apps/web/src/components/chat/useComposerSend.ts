@@ -1,5 +1,6 @@
 import { useMemoryAssistStore } from "../../custom/memory-assist/memoryAssistStore";
 import {
+  clearThreadAutoPageSearch,
   commitThreadPinnedPagesInjection,
   prepareThreadPinnedPagesAttachmentForSend,
 } from "../../custom/hindsight-project/threadPinnedPagesSend";
@@ -1639,6 +1640,8 @@ export function useComposerSend(input: ComposerSendInput) {
     const pinnedPrepared = await prepareThreadPinnedPagesAttachmentForSend({
       environmentId,
       threadId: threadIdForSend,
+      draftKey: workbenchDraftKey,
+      promptText: promptAtSend,
       workspaceRoot: workspaceRoot ?? activeProject.workspaceRoot,
       latestCompactionId: latestCompactionId ?? null,
       freshSession: freshArm !== undefined,
@@ -1914,6 +1917,9 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
+        if (pinnedPrepared.autoSearchArmed) {
+          clearThreadAutoPageSearch(workbenchDraftKey);
+        }
         if (pinnedPrepared.commitState) {
           void commitThreadPinnedPagesInjection({
             environmentId,

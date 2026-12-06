@@ -24,7 +24,6 @@ import { serializeEditorDoc } from "../../composer-rich-text-doc";
 import type { PromptHistoryEntryData } from "../workbench/api";
 import { PromptAutocompletePopup } from "./PromptAutocompletePopup";
 import { PromptAutocompleteSettingsRow } from "./PromptAutocompleteSettingsRow";
-import { PromptAutocompleteTriggerButton } from "./PromptAutocompleteTriggerButton";
 import {
   PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY,
   usePromptAutocompleteStore,
@@ -311,14 +310,6 @@ function PromptAutocompleteHarness({
               onCompositionChange={autocomplete.onCompositionChange}
               onFocusChange={autocomplete.onFocusChange}
               onCommandKeyDown={onCommandKeyDown}
-            />
-          </div>
-          <div className="flex items-center gap-2 px-3 pb-2">
-            <PromptAutocompleteTriggerButton
-              visible={autocomplete.enabled}
-              disabled={prompt.trimStart().startsWith("/") || prompt.trim().length === 0}
-              active={autocomplete.popupOpen}
-              onTrigger={autocomplete.triggerManual}
             />
           </div>
         </div>

@@ -25,29 +25,42 @@ let pinnedUploadSeq = 0;
 export interface PreparedThreadPinnedPagesSend {
   readonly attachment: ComposerFileAttachment | null;
   readonly commitState: ThreadPinnedPagesCommitStateData | null;
+  readonly autoSearchArmed: boolean;
+}
+
+export function clearThreadAutoPageSearch(draftKey: string): void {
+  useThreadPinnedPagesStore.getState().clearAutoSearch(draftKey);
 }
 
 export async function prepareThreadPinnedPagesAttachmentForSend(input: {
   readonly environmentId: EnvironmentId;
   readonly threadId: string;
+  readonly draftKey?: string;
+  readonly promptText?: string;
   readonly workspaceRoot: string | null | undefined;
   readonly latestCompactionId: string | null;
   readonly freshSession: boolean;
   readonly memoryItems?: readonly SelectedMemoryItem[];
   readonly usesAttachmentUploads: boolean;
 }): Promise<PreparedThreadPinnedPagesSend> {
+  const autoSearchArmed = Boolean(
+    input.draftKey && useThreadPinnedPagesStore.getState().autoSearchEnabledByDraft[input.draftKey],
+  );
   const localEnvironmentId = appAtomRegistry.get(localEnvironmentIdAtom);
   if (localEnvironmentId === null || localEnvironmentId !== input.environmentId) {
-    return { attachment: null, commitState: null };
+    return { attachment: null, commitState: null, autoSearchArmed };
   }
   const workspaceRoot = input.workspaceRoot?.trim();
   if (!workspaceRoot || !input.usesAttachmentUploads) {
-    return { attachment: null, commitState: null };
+    return { attachment: null, commitState: null, autoSearchArmed };
   }
 
   const excludePageIds = (input.memoryItems ?? [])
     .filter((item) => item.ref.kind === "page")
     .map((item) => item.ref.id);
+  const rawPrompt = autoSearchArmed ? (input.promptText?.trim() ?? "") : "";
+  const autoSearchQuery =
+    rawPrompt.length > 0 && !rawPrompt.startsWith("/") ? rawPrompt : undefined;
 
   let prepared;
   try {
@@ -58,6 +71,7 @@ export async function prepareThreadPinnedPagesAttachmentForSend(input: {
       latestCompactionId: input.latestCompactionId,
       freshSession: input.freshSession,
       ...(excludePageIds.length > 0 ? { excludePageIds } : {}),
+      ...(autoSearchQuery ? { autoSearchQuery } : {}),
     });
   } catch (error) {
     if (
@@ -68,16 +82,16 @@ export async function prepareThreadPinnedPagesAttachmentForSend(input: {
       toastManager.add(
         stackedThreadToast({
           type: "warning",
-          title: "常驻知识页准备失败，已继续发送",
+          title: "知识页引导准备失败，已继续发送",
           description: error.message,
         }),
       );
     }
-    return { attachment: null, commitState: null };
+    return { attachment: null, commitState: null, autoSearchArmed };
   }
 
   if (!prepared.shouldInject || !prepared.block) {
-    return { attachment: null, commitState: null };
+    return { attachment: null, commitState: null, autoSearchArmed };
   }
 
   pinnedUploadSeq += 1;
@@ -107,15 +121,16 @@ export async function prepareThreadPinnedPagesAttachmentForSend(input: {
     toastManager.add(
       stackedThreadToast({
         type: "warning",
-        title: "常驻知识页附件上传失败，已继续发送",
+        title: "知识页引导附件上传失败，已继续发送",
       }),
     );
-    return { attachment: null, commitState: null };
+    return { attachment: null, commitState: null, autoSearchArmed };
   }
 
   return {
     attachment,
     commitState: prepared.commitState ?? null,
+    autoSearchArmed,
   };
 }
 

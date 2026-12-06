@@ -174,7 +174,13 @@ export interface ThreadPinnedPagesCommitStateData {
 
 export interface ThreadPinnedPagesPrepareResponseData {
   readonly shouldInject: boolean;
-  readonly reason?: "first_turn" | "fresh_session" | "compaction" | "changed" | "cleared";
+  readonly reason?:
+    | "first_turn"
+    | "fresh_session"
+    | "compaction"
+    | "changed"
+    | "cleared"
+    | "auto_search";
   readonly block?: {
     readonly filename: string;
     readonly text: string;
@@ -683,6 +689,8 @@ export async function prepareThreadPinnedPagesForSend(input: {
   readonly latestCompactionId?: string | null;
   readonly freshSession?: boolean;
   readonly excludePageIds?: readonly string[];
+  readonly autoSearchQuery?: string | null;
+  readonly autoSearchLimit?: number;
   readonly signal?: AbortSignal;
 }): Promise<ThreadPinnedPagesPrepareResponseData> {
   return requestHindsightJson<ThreadPinnedPagesPrepareResponseData>(
@@ -702,6 +710,8 @@ export async function prepareThreadPinnedPagesForSend(input: {
         ...(input.excludePageIds && input.excludePageIds.length > 0
           ? { excludePageIds: [...input.excludePageIds] }
           : {}),
+        ...(input.autoSearchQuery?.trim() ? { autoSearchQuery: input.autoSearchQuery.trim() } : {}),
+        ...(input.autoSearchLimit !== undefined ? { autoSearchLimit: input.autoSearchLimit } : {}),
       }),
     },
   );
