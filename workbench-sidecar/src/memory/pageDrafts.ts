@@ -98,6 +98,7 @@ export interface HindsightPageDraftCurrentPage {
   readonly folderPath: string;
   readonly sourceQuery: string;
   readonly consultScenario: string;
+  readonly globalConsult?: boolean;
   readonly tags: readonly string[];
   readonly maxTokens: number | null;
   readonly trigger: HindsightPageTrigger | null;
@@ -831,6 +832,7 @@ export async function resolveProjectPageDraftPayload(input: {
               folderPath: detail.folderPath,
               sourceQuery: detail.sourceQuery,
               consultScenario: detail.consultScenario,
+              globalConsult: detail.globalConsult,
               tags: detail.tags,
               maxTokens: detail.maxTokens,
               trigger: detail.trigger,

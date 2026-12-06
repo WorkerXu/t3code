@@ -20,6 +20,7 @@ import { HindsightClient } from "./memory/hindsightClient.ts";
 import { HindsightPageDraftStore } from "./memory/pageDrafts.ts";
 import { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { MemoryService } from "./memory/service.ts";
+import { ThreadPinnedPagesStore } from "./memory/threadPinnedPages.ts";
 import { PromptHistoryService } from "./prompt-history/service.ts";
 import { GitHubRepositoryFetcher } from "./repos/github.ts";
 import { GitLabRepositoryProvider } from "./repos/gitlab.ts";
@@ -148,11 +149,15 @@ const memoryService = new MemoryService({
   hindsight: hindsightClient,
   logger,
 });
+const threadPinnedPagesStore = new ThreadPinnedPagesStore({
+  dataDir: config.workbenchDataDir,
+});
 const projectMemoryService = new ProjectMemoryService({
   configPath: config.hindsightConfigPath,
   homeDir: config.homeDir,
   t3StateDir: config.t3StateDir,
   hindsight: hindsightClient,
+  threadPinnedPagesStore,
 });
 const pageDraftsStore = new HindsightPageDraftStore({
   dataDir: config.workbenchDataDir,
@@ -287,6 +292,7 @@ const server = createServer({
   memory: memoryService,
   projectMemory: projectMemoryService,
   pageDrafts: pageDraftsStore,
+  threadPinnedPages: threadPinnedPagesStore,
   repos: repositoryService,
   worktree: worktreeRemovalService,
   worktreeAddBranch: worktreeAddBranchService,

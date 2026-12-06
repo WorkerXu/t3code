@@ -859,6 +859,7 @@ describe("ProjectMemoryService", () => {
           name: "部署手册",
           sourceQuery: "总结本机服务部署与重启约定。",
           consultScenario: "涉及服务重启或发布",
+          globalConsult: true,
           tags: ["ops"],
           maxTokens: 2048,
         }),
@@ -925,6 +926,7 @@ describe("ProjectMemoryService", () => {
           parentId: subFolderId,
           sourceQuery: "总结弹窗焦点与 Esc 行为。",
           consultScenario: "涉及弹窗叠层交互",
+          globalConsult: true,
         }),
       });
       assert.equal(nestedPageRes.status, 200);
@@ -1988,6 +1990,7 @@ describe("ProjectMemoryService", () => {
         name: "运维指南",
         sourceQuery: "总结运维约定",
         consultScenario: "涉及运维变更",
+        globalConsult: true,
         tags: ["ops"],
       });
       const pageId = created.page.id;
@@ -2427,6 +2430,7 @@ describe("ProjectMemoryService", () => {
           bankId: "主工作区",
           name: "工具",
           consultScenario: "涉及本机 CLI 或 MCP 工具",
+          globalConsult: true,
         }),
       });
       assert.equal(toolsRes.status, 200);
@@ -2447,6 +2451,7 @@ describe("ProjectMemoryService", () => {
           name: "视频",
           parentId: toolsJson.folder.id,
           consultScenario: "涉及视频下载与转写",
+          globalConsult: true,
         }),
       });
       assert.equal(videoRes.status, 200);
@@ -2542,6 +2547,7 @@ describe("ProjectMemoryService", () => {
           bankId: "主工作区",
           folderId: toolsJson.folder.id,
           consultScenario: "涉及效率工具链",
+          globalConsult: true,
         }),
       });
       assert.equal(restoreScenarioRes.status, 200);

@@ -24,6 +24,7 @@ import { HindsightPageDraftStore } from "./memory/pageDrafts.ts";
 import type { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { handleProjectMemoryRoute } from "./memory/projectMemoryRoutes.ts";
 import type { MemoryService } from "./memory/service.ts";
+import { ThreadPinnedPagesStore } from "./memory/threadPinnedPages.ts";
 import type { PromptHistoryServiceLike } from "./prompt-history/types.ts";
 import { handleReposRoute } from "./repos/routes.ts";
 import type { RepositoryService } from "./repos/service.ts";
@@ -51,6 +52,7 @@ export interface ServerDependencies {
   readonly memory?: MemoryService;
   readonly projectMemory?: ProjectMemoryService;
   readonly pageDrafts?: HindsightPageDraftStore;
+  readonly threadPinnedPages?: ThreadPinnedPagesStore;
   readonly repos?: RepositoryService;
   readonly worktree?: WorktreeRemovalService;
   readonly worktreeAddBranch?: WorktreeAddBranchService;
@@ -365,6 +367,18 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       dataDir: config.workbenchDataDir,
       now,
     });
+  if (dependencies.projectMemory) {
+    const pinnedPagesStore =
+      dependencies.threadPinnedPages ??
+      dependencies.projectMemory.threadPinnedPagesStore ??
+      new ThreadPinnedPagesStore({
+        dataDir: config.workbenchDataDir,
+        now,
+      });
+    if (dependencies.projectMemory.threadPinnedPagesStore !== pinnedPagesStore) {
+      dependencies.projectMemory.setThreadPinnedPagesStore(pinnedPagesStore);
+    }
+  }
   const mentionController = new MentionExpandController();
   const skillTranslations = new Map<string, string>();
   const MAX_TRANSLATION_CACHE = 64;

@@ -15,6 +15,20 @@ import { SidecarError } from "../errors.ts";
 import { isRecord } from "../util.ts";
 import type { HindsightClient } from "./hindsightClient.ts";
 import {
+  buildClearedPinnedPagesGuideBlock,
+  computePinnedPagesSignature,
+  formatPinnedPagesGuideBlock,
+  normalizePinnedItemRefs,
+  validateThreadId,
+  type BankPinnedKnowledgeData,
+  type HydratedThreadPinnedKnowledgeItem,
+  type ThreadPinnedKnowledgeItemRef,
+  type ThreadPinnedPagesPrepareReason,
+  type ThreadPinnedPagesPrepareResponse,
+  type ThreadPinnedPagesResponse,
+  type ThreadPinnedPagesStore,
+} from "./threadPinnedPages.ts";
+import {
   HINDSIGHT_BUDGETS,
   HINDSIGHT_FACT_TYPES,
   HINDSIGHT_PAGE_TRIGGER_MODES,
@@ -93,6 +107,8 @@ export interface ProjectCustomPageSummary {
   readonly folderPath: string;
   readonly sourceQuery: string;
   readonly consultScenario: string;
+  readonly globalConsult: boolean;
+  readonly defaultPinned: boolean;
   readonly tags: readonly string[];
   readonly isStale: boolean;
   readonly lastRefreshedAt: string | null;
@@ -113,6 +129,8 @@ export interface ProjectCustomFolderNode {
   readonly parentId: string | null;
   readonly folderPath: string;
   readonly consultScenario: string;
+  readonly globalConsult: boolean;
+  readonly defaultPinned: boolean;
   readonly timestamp: string | null;
   readonly children: readonly ProjectCustomTreeNode[];
 }
@@ -146,6 +164,7 @@ export interface ProjectCustomPageCreateInput {
   readonly sourceQuery: string;
   readonly parentId?: string | null;
   readonly consultScenario?: string;
+  readonly globalConsult?: boolean;
   readonly tags?: readonly string[];
   readonly maxTokens?: number;
   readonly trigger?: ProjectCustomPageTriggerInput | null;
@@ -160,6 +179,7 @@ export interface ProjectCustomPageUpdateInput {
   readonly parentId?: string | null;
   readonly sourceQuery?: string;
   readonly consultScenario?: string;
+  readonly globalConsult?: boolean;
   readonly tags?: readonly string[];
   readonly maxTokens?: number;
   readonly trigger?: ProjectCustomPageTriggerInput | null;
@@ -186,6 +206,7 @@ export interface ProjectCustomFolderCreateInput {
   readonly name: string;
   readonly parentId?: string | null;
   readonly consultScenario?: string;
+  readonly globalConsult?: boolean;
 }
 
 export interface ProjectCustomFolderUpdateInput {
@@ -195,6 +216,7 @@ export interface ProjectCustomFolderUpdateInput {
   readonly name?: string;
   readonly parentId?: string | null;
   readonly consultScenario?: string;
+  readonly globalConsult?: boolean;
 }
 
 export interface ProjectCustomFolderDeleteInput {
@@ -271,6 +293,7 @@ export interface ProjectMemoryServiceOptions {
   readonly homeDir?: string;
   readonly t3StateDir?: string;
   readonly hindsight?: HindsightClient;
+  readonly threadPinnedPagesStore?: ThreadPinnedPagesStore;
 }
 
 function expandHomeDir(inputPath: string, homeDir: string): string {
@@ -869,6 +892,21 @@ function findCustomNodeById(
     }
   }
   return null;
+}
+
+function collectSubtreeNodeIds(
+  node: HindsightPageNode,
+  pageIds: Set<string>,
+  folderIds: Set<string>,
+): void {
+  if (node.kind === "page") {
+    pageIds.add(node.id);
+    return;
+  }
+  folderIds.add(node.id);
+  for (const child of node.children) {
+    collectSubtreeNodeIds(child, pageIds, folderIds);
+  }
 }
 
 function collectSubtreePageNames(node: HindsightPageNode, out: Set<string>): void {
@@ -1634,6 +1672,167 @@ async function fetchMentalModelsMap(
   return map;
 }
 
+function resolvePageConsultScenario(
+  toolGuideExtra: string | null | undefined,
+  pageName: string,
+  pageId: string,
+  bankPinnedData: BankPinnedKnowledgeData | null,
+): { readonly consultScenario: string; readonly globalConsult: boolean } {
+  const globalScenario = extractConsultScenarioFromToolGuide(toolGuideExtra, pageName);
+  if (globalScenario.length > 0) {
+    return { consultScenario: globalScenario, globalConsult: true };
+  }
+  const localScenario = bankPinnedData?.pageScenarios?.[pageId] ?? "";
+  return { consultScenario: localScenario, globalConsult: false };
+}
+
+function resolveFolderConsultScenario(
+  toolGuideExtra: string | null | undefined,
+  folderPath: string,
+  folderId: string,
+  bankPinnedData: BankPinnedKnowledgeData | null,
+): { readonly consultScenario: string; readonly globalConsult: boolean } {
+  const globalScenario = extractFolderConsultScenarioFromToolGuide(toolGuideExtra, folderPath);
+  if (globalScenario.length > 0) {
+    return { consultScenario: globalScenario, globalConsult: true };
+  }
+  const localScenario = bankPinnedData?.folderScenarios?.[folderId] ?? "";
+  return { consultScenario: localScenario, globalConsult: false };
+}
+
+function buildDefaultPinnedSets(bankPinnedData: BankPinnedKnowledgeData | null): {
+  readonly pageIds: ReadonlySet<string>;
+  readonly folderIds: ReadonlySet<string>;
+} {
+  const pageIds = new Set<string>();
+  const folderIds = new Set<string>();
+  for (const item of bankPinnedData?.defaultPinnedItems ?? []) {
+    if (item.kind === "page") pageIds.add(item.id);
+    else folderIds.add(item.id);
+  }
+  return { pageIds, folderIds };
+}
+
+interface IndexedPinnedPage {
+  readonly id: string;
+  readonly mentalModelId: string | null;
+  readonly name: string;
+  readonly folderPath: string;
+  readonly consultScenario: string;
+  readonly globalConsult: boolean;
+}
+
+interface IndexedPinnedFolder {
+  readonly id: string;
+  readonly name: string;
+  readonly folderPath: string;
+  readonly consultScenario: string;
+  readonly globalConsult: boolean;
+}
+
+function indexFilteredTreeForPinned(
+  filteredNodes: readonly HindsightPageNode[],
+  toolGuideExtra: string | null | undefined,
+  bankPinnedData: BankPinnedKnowledgeData | null,
+  parentFolderPath = "",
+  out: {
+    readonly pagesById: Map<string, IndexedPinnedPage>;
+    readonly foldersById: Map<string, IndexedPinnedFolder>;
+  } = {
+    pagesById: new Map<string, IndexedPinnedPage>(),
+    foldersById: new Map<string, IndexedPinnedFolder>(),
+  },
+): {
+  readonly pagesById: ReadonlyMap<string, IndexedPinnedPage>;
+  readonly foldersById: ReadonlyMap<string, IndexedPinnedFolder>;
+} {
+  for (const node of filteredNodes) {
+    if (node.kind === "folder") {
+      const folderPath = parentFolderPath ? `${parentFolderPath}/${node.name}` : node.name;
+      const scenario = resolveFolderConsultScenario(
+        toolGuideExtra,
+        folderPath,
+        node.id,
+        bankPinnedData,
+      );
+      out.foldersById.set(node.id, {
+        id: node.id,
+        name: node.name,
+        folderPath,
+        consultScenario: scenario.consultScenario,
+        globalConsult: scenario.globalConsult,
+      });
+      indexFilteredTreeForPinned(node.children, toolGuideExtra, bankPinnedData, folderPath, out);
+      continue;
+    }
+    const scenario = resolvePageConsultScenario(toolGuideExtra, node.name, node.id, bankPinnedData);
+    out.pagesById.set(node.id, {
+      id: node.id,
+      mentalModelId: node.mentalModelId,
+      name: node.name,
+      folderPath: parentFolderPath,
+      consultScenario: scenario.consultScenario,
+      globalConsult: scenario.globalConsult,
+    });
+  }
+  return out;
+}
+
+function hydratePinnedItems(
+  refs: readonly ThreadPinnedKnowledgeItemRef[],
+  indexed: {
+    readonly pagesById: ReadonlyMap<string, IndexedPinnedPage>;
+    readonly foldersById: ReadonlyMap<string, IndexedPinnedFolder>;
+  },
+): HydratedThreadPinnedKnowledgeItem[] {
+  return refs.map((ref) => {
+    if (ref.kind === "page") {
+      const live = indexed.pagesById.get(ref.id);
+      if (live) {
+        return {
+          kind: "page",
+          id: live.id,
+          name: live.name,
+          folderPath: live.folderPath,
+          consultScenario: live.consultScenario,
+          globalConsult: live.globalConsult,
+          exists: true,
+        };
+      }
+      return {
+        kind: "page",
+        id: ref.id,
+        name: ref.lastKnownName || ref.id,
+        folderPath: ref.lastKnownFolderPath || "",
+        consultScenario: "",
+        globalConsult: false,
+        exists: false,
+      };
+    }
+    const live = indexed.foldersById.get(ref.id);
+    if (live) {
+      return {
+        kind: "folder",
+        id: live.id,
+        name: live.name,
+        folderPath: live.folderPath,
+        consultScenario: live.consultScenario,
+        globalConsult: live.globalConsult,
+        exists: true,
+      };
+    }
+    return {
+      kind: "folder",
+      id: ref.id,
+      name: ref.lastKnownName || ref.id,
+      folderPath: ref.lastKnownFolderPath || "",
+      consultScenario: "",
+      globalConsult: false,
+      exists: false,
+    };
+  });
+}
+
 function summarizeCustomPageNode(
   node: HindsightPageNode,
   rawConfig: Record<string, unknown>,
@@ -1641,6 +1840,7 @@ function summarizeCustomPageNode(
   folderPath: string,
   mentalModel?: HindsightMentalModelDetail | null,
   fallbackMaxTokens?: number | null,
+  bankPinnedData: BankPinnedKnowledgeData | null = null,
 ): ProjectCustomPageSummary {
   const bankEntry = readBankEntry(rawConfig, bankId);
   // Only root-level pages are stored in coding-agent.json customPages.
@@ -1653,7 +1853,13 @@ function summarizeCustomPageNode(
   const sourceQuery = configuredSourceQuery || stripPageScopeSuffix(node.description, scopeSuffix);
   const toolGuideExtra =
     bankEntry && typeof bankEntry.toolGuideExtra === "string" ? bankEntry.toolGuideExtra : null;
-  const consultScenario = extractConsultScenarioFromToolGuide(toolGuideExtra, node.name);
+  const { consultScenario, globalConsult } = resolvePageConsultScenario(
+    toolGuideExtra,
+    node.name,
+    node.id,
+    bankPinnedData,
+  );
+  const { pageIds: defaultPinnedPageIds } = buildDefaultPinnedSets(bankPinnedData);
   const capacity = computePageCapacity({
     mentalModel: mentalModel ?? null,
     fallbackMaxTokens: fallbackMaxTokens ?? null,
@@ -1669,6 +1875,8 @@ function summarizeCustomPageNode(
     folderPath,
     sourceQuery,
     consultScenario,
+    globalConsult,
+    defaultPinned: defaultPinnedPageIds.has(node.id),
     tags: node.tags,
     isStale: node.isStale,
     lastRefreshedAt: node.timestamp,
@@ -1684,6 +1892,7 @@ function buildCustomTreeAndFlatPages(
   rawConfig: Record<string, unknown>,
   bankId: string,
   mentalModelsById: ReadonlyMap<string, HindsightMentalModelDetail>,
+  bankPinnedData: BankPinnedKnowledgeData | null = null,
   parentFolderPath = "",
   flatOut: ProjectCustomPageSummary[] = [],
 ): {
@@ -1693,6 +1902,7 @@ function buildCustomTreeAndFlatPages(
   const bankEntry = readBankEntry(rawConfig, bankId);
   const toolGuideExtra =
     bankEntry && typeof bankEntry.toolGuideExtra === "string" ? bankEntry.toolGuideExtra : null;
+  const { folderIds: defaultPinnedFolderIds } = buildDefaultPinnedSets(bankPinnedData);
   const tree: ProjectCustomTreeNode[] = [];
   for (const node of filteredNodes) {
     if (node.kind === "folder") {
@@ -1702,8 +1912,15 @@ function buildCustomTreeAndFlatPages(
         rawConfig,
         bankId,
         mentalModelsById,
+        bankPinnedData,
         folderPath,
         flatOut,
+      );
+      const { consultScenario, globalConsult } = resolveFolderConsultScenario(
+        toolGuideExtra,
+        folderPath,
+        node.id,
+        bankPinnedData,
       );
       tree.push({
         kind: "folder",
@@ -1711,7 +1928,9 @@ function buildCustomTreeAndFlatPages(
         name: node.name,
         parentId: node.parentId,
         folderPath,
-        consultScenario: extractFolderConsultScenarioFromToolGuide(toolGuideExtra, folderPath),
+        consultScenario,
+        globalConsult,
+        defaultPinned: defaultPinnedFolderIds.has(node.id),
         timestamp: node.timestamp,
         children: nested.tree,
       });
@@ -1720,7 +1939,15 @@ function buildCustomTreeAndFlatPages(
     const mentalModel = node.mentalModelId
       ? (mentalModelsById.get(node.mentalModelId) ?? null)
       : null;
-    const summary = summarizeCustomPageNode(node, rawConfig, bankId, parentFolderPath, mentalModel);
+    const summary = summarizeCustomPageNode(
+      node,
+      rawConfig,
+      bankId,
+      parentFolderPath,
+      mentalModel,
+      null,
+      bankPinnedData,
+    );
     flatOut.push(summary);
     tree.push({
       kind: "page",
@@ -1735,6 +1962,7 @@ export class ProjectMemoryService {
   readonly #homeDir: string;
   readonly #t3StateDir: string;
   readonly #hindsight: HindsightClient | null;
+  #threadPinnedPagesStore: ThreadPinnedPagesStore | null;
   #configLock: Promise<unknown> = Promise.resolve();
 
   constructor(options: ProjectMemoryServiceOptions = {}) {
@@ -1743,6 +1971,22 @@ export class ProjectMemoryService {
       options.configPath ?? path.join(this.#homeDir, ".hindsight", "coding-agent.json");
     this.#t3StateDir = options.t3StateDir ?? path.join(this.#homeDir, ".t3", "userdata");
     this.#hindsight = options.hindsight ?? null;
+    this.#threadPinnedPagesStore = options.threadPinnedPagesStore ?? null;
+  }
+
+  get threadPinnedPagesStore(): ThreadPinnedPagesStore | null {
+    return this.#threadPinnedPagesStore;
+  }
+
+  setThreadPinnedPagesStore(store: ThreadPinnedPagesStore): void {
+    this.#threadPinnedPagesStore = store;
+  }
+
+  #requirePinnedPagesStore(): ThreadPinnedPagesStore {
+    if (!this.#threadPinnedPagesStore) {
+      throw new SidecarError("service_unavailable", "常驻知识页存储未配置。", 503);
+    }
+    return this.#threadPinnedPagesStore;
   }
 
   #requireHindsight(): HindsightClient {
@@ -1761,18 +2005,31 @@ export class ProjectMemoryService {
   #resolveBankId(
     input: { readonly bankId?: string | null; readonly workspaceRoot?: string | null },
     rawConfig: Record<string, unknown>,
-    options: { readonly allowUnbound?: boolean } = {},
+    options: { readonly allowUnbound?: boolean; readonly strictMapOnly?: boolean } = {},
   ): string | null {
     if (input.bankId && input.bankId.trim().length > 0) {
       return validateBankId(input.bankId);
     }
     if (input.workspaceRoot && input.workspaceRoot.trim().length > 0) {
       const normalizedRoot = normalizeAbsoluteWorkspaceRoot(input.workspaceRoot, this.#homeDir);
+      if (
+        options.strictMapOnly &&
+        isScratchWorkspace(normalizedRoot, this.#homeDir, this.#t3StateDir)
+      ) {
+        if (options.allowUnbound) return null;
+        throw new SidecarError(
+          "invalid_request",
+          "该项目尚未绑定记忆库，请先启用统一项目记忆库。",
+          400,
+        );
+      }
       const mapPathToBank = readStringMap(rawConfig.mapPathToBank);
       const mapped = findLongestPrefixMappedBank(mapPathToBank, normalizedRoot, this.#homeDir);
       if (mapped) return mapped;
-      const resolved = this.#hindsight?.resolveBankForCwd(normalizedRoot) ?? null;
-      if (resolved) return resolved;
+      if (!options.strictMapOnly) {
+        const resolved = this.#hindsight?.resolveBankForCwd(normalizedRoot) ?? null;
+        if (resolved) return resolved;
+      }
       if (options.allowUnbound) return null;
       throw new SidecarError(
         "invalid_request",
@@ -1950,11 +2207,13 @@ export class ProjectMemoryService {
     const roots = await hindsight.getPageTree(bankId, input.signal);
     const filtered = filterCustomRawTree(roots);
     const mentalModelsById = await fetchMentalModelsMap(hindsight, bankId, filtered, input.signal);
+    const bankPinnedData = this.#threadPinnedPagesStore?.getBankData(bankId) ?? null;
     const { tree, pages } = buildCustomTreeAndFlatPages(
       filtered,
       rawConfig,
       bankId,
       mentalModelsById,
+      bankPinnedData,
     );
     return { bankId, tree, pages };
   }
@@ -2004,7 +2263,14 @@ export class ProjectMemoryService {
       stripPageScopeSuffix(mentalModel?.sourceQuery ?? page.description, scopeSuffix);
     const toolGuideExtra =
       bankEntry && typeof bankEntry.toolGuideExtra === "string" ? bankEntry.toolGuideExtra : null;
-    const consultScenario = extractConsultScenarioFromToolGuide(toolGuideExtra, page.name);
+    const bankPinnedData = this.#threadPinnedPagesStore?.getBankData(bankId) ?? null;
+    const { consultScenario, globalConsult } = resolvePageConsultScenario(
+      toolGuideExtra,
+      page.name,
+      page.id,
+      bankPinnedData,
+    );
+    const { pageIds: defaultPinnedPageIds } = buildDefaultPinnedSets(bankPinnedData);
 
     const capacity = computePageCapacity({
       mentalModel,
@@ -2021,6 +2287,8 @@ export class ProjectMemoryService {
       folderPath,
       sourceQuery,
       consultScenario,
+      globalConsult,
+      defaultPinned: defaultPinnedPageIds.has(page.id),
       tags: mentalModel?.tags ?? treeNode?.tags ?? page.tags,
       isStale: mentalModel?.isStale ?? treeNode?.isStale ?? false,
       lastRefreshedAt: mentalModel?.lastRefreshedAt ?? treeNode?.timestamp ?? page.timestamp,
@@ -2095,7 +2363,9 @@ export class ProjectMemoryService {
     const writeCustomPages =
       parentId === null && isPluginDefaultTrigger(builtTrigger.normalized, bankId, name);
     const shouldCheckConfigCleanup = parentId === null && !writeCustomPages;
-    if (writeCustomPages || shouldCheckConfigCleanup || consultScenario.length > 0) {
+    const wantGlobalConsult = input.globalConsult === true;
+    const writeGlobalScenario = wantGlobalConsult && consultScenario.length > 0;
+    if (writeCustomPages || shouldCheckConfigCleanup || writeGlobalScenario) {
       await this.#withConfigLock(() => {
         const rawConfig = readConfigObject(this.#configPath);
         const banks: Record<string, unknown> = isRecord(rawConfig.banks)
@@ -2137,7 +2407,7 @@ export class ProjectMemoryService {
           }
         }
 
-        if (consultScenario.length > 0) {
+        if (writeGlobalScenario) {
           const existingGuide =
             typeof bankEntry.toolGuideExtra === "string" ? bankEntry.toolGuideExtra : null;
           const nextGuide = updateToolGuideExtraRouting(existingGuide, {
@@ -2158,6 +2428,14 @@ export class ProjectMemoryService {
       });
     }
 
+    if (this.#threadPinnedPagesStore) {
+      if (writeGlobalScenario || consultScenario.length === 0) {
+        await this.#threadPinnedPagesStore.setPageScenario(bankId, created.pageId, "");
+      } else {
+        await this.#threadPinnedPagesStore.setPageScenario(bankId, created.pageId, consultScenario);
+      }
+    }
+
     return {
       page: {
         id: created.pageId,
@@ -2167,6 +2445,8 @@ export class ProjectMemoryService {
         folderPath,
         sourceQuery,
         consultScenario,
+        globalConsult: writeGlobalScenario,
+        defaultPinned: false,
         tags,
         isStale: false,
         lastRefreshedAt: null,
@@ -2242,7 +2522,14 @@ export class ProjectMemoryService {
       bankEntryPreview && typeof bankEntryPreview.toolGuideExtra === "string"
         ? bankEntryPreview.toolGuideExtra
         : null;
-    const existingScenario = extractConsultScenarioFromToolGuide(existingGuidePreview, oldName);
+    const existingGlobalScenario = extractConsultScenarioFromToolGuide(
+      existingGuidePreview,
+      oldName,
+    );
+    const wasGlobal = existingGlobalScenario.length > 0;
+    const existingLocalScenario =
+      this.#threadPinnedPagesStore?.getPageScenario(bankId, pageId) ?? "";
+    const existingScenario = wasGlobal ? existingGlobalScenario : existingLocalScenario;
 
     const nextName = input.name !== undefined ? validateCustomPageName(input.name) : oldName;
     const nextSourceQuery =
@@ -2253,6 +2540,8 @@ export class ProjectMemoryService {
       input.consultScenario !== undefined
         ? validateConsultScenario(input.consultScenario)
         : existingScenario;
+    const targetGlobal = input.globalConsult !== undefined ? input.globalConsult : wasGlobal;
+    const shouldWriteGlobal = targetGlobal && nextScenario.length > 0;
     const nextTags =
       input.tags !== undefined ? normalizePageTags(input.tags) : [...currentNode.tags];
     const nextMaxTokens =
@@ -2331,6 +2620,8 @@ export class ProjectMemoryService {
         ? { ...banks[bankId] }
         : {};
 
+      let configDirty = false;
+
       // Maintain coding-agent.json customPages strictly for root-level pages whose trigger matches plugin defaults.
       // Custom trigger schedules/match modes are removed from customPages so deepen.js won't reset them on session start.
       if (keepInCustomPages) {
@@ -2359,16 +2650,26 @@ export class ProjectMemoryService {
         }
         customPages[nextName] = baseEntry;
         bankEntry.customPages = customPages;
+        configDirty = true;
       } else if (isRecord(bankEntry.customPages)) {
         const customPages: Record<string, unknown> = { ...bankEntry.customPages };
         const existingOldCfg = findCustomPageConfigEntry(bankEntry, oldName);
-        if (existingOldCfg) delete customPages[existingOldCfg.key];
+        if (existingOldCfg) {
+          delete customPages[existingOldCfg.key];
+          configDirty = true;
+        }
         if (input.previousName) {
           const existingPrevCfg = findCustomPageConfigEntry(bankEntry, input.previousName);
-          if (existingPrevCfg) delete customPages[existingPrevCfg.key];
+          if (existingPrevCfg) {
+            delete customPages[existingPrevCfg.key];
+            configDirty = true;
+          }
         }
         const existingNewCfg = findCustomPageConfigEntry(bankEntry, nextName);
-        if (existingNewCfg) delete customPages[existingNewCfg.key];
+        if (existingNewCfg) {
+          delete customPages[existingNewCfg.key];
+          configDirty = true;
+        }
         if (Object.keys(customPages).length === 0) {
           delete bankEntry.customPages;
         } else {
@@ -2378,26 +2679,53 @@ export class ProjectMemoryService {
 
       const existingGuide =
         typeof bankEntry.toolGuideExtra === "string" ? bankEntry.toolGuideExtra : null;
-      const nextGuide = updateToolGuideExtraRouting(existingGuide, {
-        oldName,
-        newName: nextName,
-        scenario: nextScenario,
-      });
-      if (nextGuide !== undefined) {
-        bankEntry.toolGuideExtra = nextGuide;
-      } else {
-        delete bankEntry.toolGuideExtra;
+      let nextGuide: string | undefined = existingGuide ?? undefined;
+      if (shouldWriteGlobal) {
+        nextGuide = updateToolGuideExtraRouting(existingGuide, {
+          oldName,
+          newName: nextName,
+          scenario: nextScenario,
+        });
+      } else if (
+        wasGlobal ||
+        input.globalConsult === false ||
+        (input.consultScenario !== undefined && nextScenario.length === 0)
+      ) {
+        nextGuide = updateToolGuideExtraRouting(existingGuide, {
+          oldName,
+          newName: nextName,
+          scenario: "",
+        });
+      }
+      if (nextGuide !== (existingGuide ?? undefined)) {
+        if (nextGuide !== undefined) {
+          bankEntry.toolGuideExtra = nextGuide;
+        } else {
+          delete bankEntry.toolGuideExtra;
+        }
+        configDirty = true;
       }
 
-      banks[bankId] = bankEntry;
-      rawConfig.banks = banks;
-      writeConfigObjectAtomic(this.#configPath, rawConfig);
+      if (configDirty) {
+        banks[bankId] = bankEntry;
+        rawConfig.banks = banks;
+        writeConfigObjectAtomic(this.#configPath, rawConfig);
+      }
       return rawConfig;
     });
+
+    if (this.#threadPinnedPagesStore) {
+      if (shouldWriteGlobal || nextScenario.length === 0) {
+        await this.#threadPinnedPagesStore.setPageScenario(bankId, pageId, "");
+      } else {
+        await this.#threadPinnedPagesStore.setPageScenario(bankId, pageId, nextScenario);
+      }
+    }
 
     const mergedUpdatedModel = updatedMentalModel
       ? { ...updatedMentalModel, trigger: effectiveTrigger }
       : null;
+    const bankPinnedData = this.#threadPinnedPagesStore?.getBankData(bankId) ?? null;
 
     return {
       page: summarizeCustomPageNode(
@@ -2411,6 +2739,7 @@ export class ProjectMemoryService {
         nextFolderPath,
         mergedUpdatedModel,
         nextMaxTokens ?? null,
+        bankPinnedData,
       ),
     };
   }
@@ -2494,6 +2823,8 @@ export class ProjectMemoryService {
       rawConfig.banks = banks;
       writeConfigObjectAtomic(this.#configPath, rawConfig);
     });
+
+    await this.#threadPinnedPagesStore?.removeDeletedNodes(bankId, { pageIds: [pageId] });
 
     return { deleted: true, pageId, name: targetName };
   }
@@ -2579,7 +2910,9 @@ export class ProjectMemoryService {
     );
 
     const folderPath = parentPath ? `${parentPath}/${created.name}` : created.name;
-    if (consultScenario.length > 0) {
+    const wantGlobalConsult = input.globalConsult === true;
+    const writeGlobalScenario = wantGlobalConsult && consultScenario.length > 0;
+    if (writeGlobalScenario) {
       await this.#withConfigLock(() => {
         const rawConfig = readConfigObject(this.#configPath);
         const banks: Record<string, unknown> = isRecord(rawConfig.banks)
@@ -2603,6 +2936,14 @@ export class ProjectMemoryService {
       });
     }
 
+    if (this.#threadPinnedPagesStore) {
+      if (writeGlobalScenario || consultScenario.length === 0) {
+        await this.#threadPinnedPagesStore.setFolderScenario(bankId, created.id, "");
+      } else {
+        await this.#threadPinnedPagesStore.setFolderScenario(bankId, created.id, consultScenario);
+      }
+    }
+
     return {
       folder: {
         kind: "folder",
@@ -2611,6 +2952,8 @@ export class ProjectMemoryService {
         parentId: created.parentId ?? parentId,
         folderPath,
         consultScenario,
+        globalConsult: writeGlobalScenario,
+        defaultPinned: false,
         timestamp: created.timestamp,
         children: [],
       },
@@ -2682,7 +3025,10 @@ export class ProjectMemoryService {
       ? collectDescendantFolderPathMappings(found.node, oldFolderPath, folderPath)
       : [];
 
-    const finalScenario = await this.#withConfigLock(() => {
+    const existingLocalScenario =
+      this.#threadPinnedPagesStore?.getFolderScenario(bankId, folderId) ?? "";
+
+    const scenarioOutcome = await this.#withConfigLock(() => {
       const rawConfig = readConfigObject(this.#configPath);
       const banks: Record<string, unknown> = isRecord(rawConfig.banks)
         ? { ...rawConfig.banks }
@@ -2692,23 +3038,37 @@ export class ProjectMemoryService {
         : {};
       const existingGuide =
         typeof bankEntry.toolGuideExtra === "string" ? bankEntry.toolGuideExtra : null;
-      const existingSelfScenario = extractFolderConsultScenarioFromToolGuide(
+      const existingGlobalScenario = extractFolderConsultScenarioFromToolGuide(
         existingGuide,
         oldFolderPath,
       );
+      const wasGlobal = existingGlobalScenario.length > 0;
+      const existingSelfScenario = wasGlobal ? existingGlobalScenario : existingLocalScenario;
       const nextSelfScenario =
         requestedScenario !== undefined ? requestedScenario : existingSelfScenario;
+      const targetGlobal = input.globalConsult !== undefined ? input.globalConsult : wasGlobal;
+      const shouldWriteGlobal = targetGlobal && nextSelfScenario.length > 0;
       const descendantUpdates = descendantMappings.map((mapping) => ({
         ...mapping,
         scenario: extractFolderConsultScenarioFromToolGuide(existingGuide, mapping.oldPath),
       }));
 
       let nextGuide: string | undefined = existingGuide ?? undefined;
-      if (requestedScenario !== undefined || (pathChanged && existingSelfScenario.length > 0)) {
+      if (shouldWriteGlobal) {
         nextGuide = updateFolderToolGuideExtraRouting(nextGuide, {
           oldPath: oldFolderPath,
           newPath: folderPath,
           scenario: nextSelfScenario,
+        });
+      } else if (
+        wasGlobal ||
+        input.globalConsult === false ||
+        (requestedScenario !== undefined && nextSelfScenario.length === 0)
+      ) {
+        nextGuide = updateFolderToolGuideExtraRouting(nextGuide, {
+          oldPath: oldFolderPath,
+          newPath: folderPath,
+          scenario: "",
         });
       }
       for (const descendant of descendantUpdates) {
@@ -2731,8 +3091,26 @@ export class ProjectMemoryService {
         writeConfigObjectAtomic(this.#configPath, rawConfig);
       }
 
-      return nextSelfScenario;
+      return {
+        scenario: nextSelfScenario,
+        globalConsult: shouldWriteGlobal,
+      };
     });
+
+    if (this.#threadPinnedPagesStore) {
+      if (scenarioOutcome.globalConsult || scenarioOutcome.scenario.length === 0) {
+        await this.#threadPinnedPagesStore.setFolderScenario(bankId, folderId, "");
+      } else {
+        await this.#threadPinnedPagesStore.setFolderScenario(
+          bankId,
+          folderId,
+          scenarioOutcome.scenario,
+        );
+      }
+    }
+
+    const bankPinnedData = this.#threadPinnedPagesStore?.getBankData(bankId) ?? null;
+    const { folderIds: defaultPinnedFolderIds } = buildDefaultPinnedSets(bankPinnedData);
 
     return {
       folder: {
@@ -2741,7 +3119,9 @@ export class ProjectMemoryService {
         name: updated.name,
         parentId: requestedParentId,
         folderPath,
-        consultScenario: finalScenario,
+        consultScenario: scenarioOutcome.scenario,
+        globalConsult: scenarioOutcome.globalConsult,
+        defaultPinned: defaultPinnedFolderIds.has(updated.id),
         timestamp: updated.timestamp,
         children: [],
       },
@@ -2775,6 +3155,10 @@ export class ProjectMemoryService {
     if (!found) {
       throw new SidecarError("hindsight_not_found", "文件夹不存在或不可删除。", 404);
     }
+
+    const deletedPageIds = new Set<string>();
+    const deletedFolderIds = new Set<string>();
+    collectSubtreeNodeIds(found.node, deletedPageIds, deletedFolderIds);
 
     const deletedPageNames = new Set<string>();
     collectSubtreePageNames(found.node, deletedPageNames);
@@ -2828,6 +3212,11 @@ export class ProjectMemoryService {
         rawConfig.banks = banks;
         writeConfigObjectAtomic(this.#configPath, rawConfig);
       }
+    });
+
+    await this.#threadPinnedPagesStore?.removeDeletedNodes(bankId, {
+      pageIds: [...deletedPageIds],
+      folderIds: [...deletedFolderIds],
     });
 
     return {
@@ -3228,6 +3617,302 @@ export class ProjectMemoryService {
       capacityLevel,
       overlappingPages,
       warnings,
+    };
+  }
+
+  async #loadIndexedPinnedTree(
+    bankId: string,
+    rawConfig: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) {
+    const hindsight = this.#requireHindsight();
+    const roots = await hindsight.getPageTree(bankId, signal);
+    const filtered = filterCustomRawTree(roots);
+    const bankEntry = readBankEntry(rawConfig, bankId);
+    const toolGuideExtra =
+      bankEntry && typeof bankEntry.toolGuideExtra === "string" ? bankEntry.toolGuideExtra : null;
+    const bankPinnedData = this.#threadPinnedPagesStore?.getBankData(bankId) ?? null;
+    return indexFilteredTreeForPinned(filtered, toolGuideExtra, bankPinnedData);
+  }
+
+  #buildThreadPinnedPagesResponse(input: {
+    readonly bankId: string;
+    readonly threadId: string;
+    readonly indexed: {
+      readonly pagesById: ReadonlyMap<string, IndexedPinnedPage>;
+      readonly foldersById: ReadonlyMap<string, IndexedPinnedFolder>;
+    };
+    readonly latestCompactionId?: string | null;
+  }): ThreadPinnedPagesResponse {
+    const store = this.#requirePinnedPagesStore();
+    const threadState = store.getThreadState(input.threadId);
+    const hasThreadRecord = threadState !== null && threadState.bankId === input.bankId;
+    const effectiveRefs = hasThreadRecord
+      ? threadState.items
+      : store.getDefaultPinnedItems(input.bankId);
+    const items = hydratePinnedItems(effectiveRefs, input.indexed);
+    const currentSignature = computePinnedPagesSignature(items);
+    const lastInjectedSignature = hasThreadRecord ? threadState.lastInjectedSignature : null;
+    const lastInjectedCompactionId = hasThreadRecord ? threadState.lastInjectedCompactionId : null;
+    const lastInjectedAt = hasThreadRecord ? threadState.lastInjectedAt : null;
+    const trimmedCompactionId = input.latestCompactionId?.trim() || null;
+    const compactionChanged =
+      trimmedCompactionId !== null &&
+      trimmedCompactionId !== lastInjectedCompactionId &&
+      currentSignature !== "";
+    const pendingInjection =
+      lastInjectedSignature === null
+        ? currentSignature !== ""
+        : currentSignature !== lastInjectedSignature || compactionChanged;
+
+    return {
+      bound: true,
+      bankId: input.bankId,
+      items,
+      usingProjectDefaults: !hasThreadRecord,
+      pendingInjection,
+      lastInjectedAt,
+    };
+  }
+
+  async getThreadPinnedPages(input: {
+    readonly threadId: string;
+    readonly bankId?: string | null;
+    readonly workspaceRoot?: string | null;
+    readonly latestCompactionId?: string | null;
+    readonly signal?: AbortSignal;
+  }): Promise<ThreadPinnedPagesResponse> {
+    const threadId = validateThreadId(input.threadId);
+    this.#requirePinnedPagesStore();
+    const rawConfig = readConfigObject(this.#configPath);
+    const bankId = this.#resolveBankId(input, rawConfig, {
+      allowUnbound: true,
+      strictMapOnly: true,
+    });
+    if (!bankId) {
+      return {
+        bound: false,
+        bankId: null,
+        items: [],
+        usingProjectDefaults: false,
+        pendingInjection: false,
+        lastInjectedAt: null,
+      };
+    }
+    const indexed = await this.#loadIndexedPinnedTree(bankId, rawConfig, input.signal);
+    return this.#buildThreadPinnedPagesResponse({
+      bankId,
+      threadId,
+      indexed,
+      ...(input.latestCompactionId !== undefined
+        ? { latestCompactionId: input.latestCompactionId }
+        : {}),
+    });
+  }
+
+  async setThreadPinnedPages(input: {
+    readonly threadId: string;
+    readonly bankId?: string | null;
+    readonly workspaceRoot?: string | null;
+    readonly items: unknown;
+    readonly latestCompactionId?: string | null;
+    readonly signal?: AbortSignal;
+  }): Promise<ThreadPinnedPagesResponse> {
+    const threadId = validateThreadId(input.threadId);
+    const normalizedItems = normalizePinnedItemRefs(input.items, { strict: true });
+    const store = this.#requirePinnedPagesStore();
+    const rawConfig = readConfigObject(this.#configPath);
+    const bankId = this.#resolveBankId(input, rawConfig, { strictMapOnly: true });
+    if (!bankId) {
+      throw new SidecarError("invalid_request", '"bankId" is required.', 400);
+    }
+    const indexed = await this.#loadIndexedPinnedTree(bankId, rawConfig, input.signal);
+    const enrichedItems: ThreadPinnedKnowledgeItemRef[] = normalizedItems.map((ref) => {
+      if (ref.kind === "page") {
+        const live = indexed.pagesById.get(ref.id);
+        if (!live) return ref;
+        return {
+          kind: "page",
+          id: live.id,
+          lastKnownName: live.name,
+          ...(live.folderPath ? { lastKnownFolderPath: live.folderPath } : {}),
+        };
+      }
+      const live = indexed.foldersById.get(ref.id);
+      if (!live) return ref;
+      return {
+        kind: "folder",
+        id: live.id,
+        lastKnownName: live.name,
+        ...(live.folderPath ? { lastKnownFolderPath: live.folderPath } : {}),
+      };
+    });
+    await store.setThreadPinnedItems({
+      threadId,
+      bankId,
+      items: enrichedItems,
+    });
+    return this.#buildThreadPinnedPagesResponse({
+      bankId,
+      threadId,
+      indexed,
+      ...(input.latestCompactionId !== undefined
+        ? { latestCompactionId: input.latestCompactionId }
+        : {}),
+    });
+  }
+
+  async setProjectDefaultPinnedPages(input: {
+    readonly bankId?: string | null;
+    readonly workspaceRoot?: string | null;
+    readonly items: unknown;
+  }): Promise<{
+    readonly bankId: string;
+    readonly items: readonly ThreadPinnedKnowledgeItemRef[];
+  }> {
+    const store = this.#requirePinnedPagesStore();
+    const normalizedItems = normalizePinnedItemRefs(input.items, { strict: true });
+    const rawConfig = readConfigObject(this.#configPath);
+    const bankId = this.#resolveBankId(input, rawConfig, { strictMapOnly: true });
+    if (!bankId) {
+      throw new SidecarError("invalid_request", '"bankId" is required.', 400);
+    }
+    const saved = await store.setDefaultPinnedItems(bankId, normalizedItems);
+    return { bankId, items: saved };
+  }
+
+  async prepareThreadPinnedPagesSend(input: {
+    readonly threadId: string;
+    readonly bankId?: string | null;
+    readonly workspaceRoot?: string | null;
+    readonly latestCompactionId?: string | null;
+    readonly freshSession?: boolean;
+    readonly excludePageIds?: readonly string[];
+    readonly signal?: AbortSignal;
+  }): Promise<ThreadPinnedPagesPrepareResponse> {
+    const threadId = validateThreadId(input.threadId);
+    const store = this.#requirePinnedPagesStore();
+    const rawConfig = readConfigObject(this.#configPath);
+    const bankId = this.#resolveBankId(input, rawConfig, {
+      allowUnbound: true,
+      strictMapOnly: true,
+    });
+    if (!bankId) {
+      return { shouldInject: false };
+    }
+    const indexed = await this.#loadIndexedPinnedTree(bankId, rawConfig, input.signal);
+    const threadState = store.getThreadState(threadId);
+    const hasThreadRecord = threadState !== null && threadState.bankId === bankId;
+    const effectiveRefs = hasThreadRecord ? threadState.items : store.getDefaultPinnedItems(bankId);
+    const hydrated = hydratePinnedItems(effectiveRefs, indexed);
+    const validItems = hydrated.filter((item) => item.exists);
+    const currentSignature = computePinnedPagesSignature(validItems);
+
+    const lastInjectedSignature = hasThreadRecord ? threadState.lastInjectedSignature : null;
+    const lastInjectedCompactionId = hasThreadRecord ? threadState.lastInjectedCompactionId : null;
+    const latestCompactionId = input.latestCompactionId?.trim() || null;
+
+    if (lastInjectedSignature === null && currentSignature === "") {
+      return { shouldInject: false };
+    }
+
+    let reason: ThreadPinnedPagesPrepareReason | null = null;
+    if (lastInjectedSignature === null && currentSignature !== "") {
+      reason = "first_turn";
+    } else if (input.freshSession === true && currentSignature !== "") {
+      reason = "fresh_session";
+    } else if (
+      latestCompactionId !== null &&
+      latestCompactionId !== lastInjectedCompactionId &&
+      currentSignature !== ""
+    ) {
+      reason = "compaction";
+    } else if (currentSignature !== lastInjectedSignature) {
+      if (currentSignature !== "") {
+        reason = "changed";
+      } else if (lastInjectedSignature !== "") {
+        reason = "cleared";
+      }
+    }
+
+    if (reason === null) {
+      return { shouldInject: false };
+    }
+
+    if (reason === "cleared") {
+      return {
+        shouldInject: true,
+        reason: "cleared",
+        block: buildClearedPinnedPagesGuideBlock(),
+        commitState: {
+          bankId,
+          signature: "",
+          compactionId: latestCompactionId,
+        },
+      };
+    }
+
+    const excludeSet = new Set(
+      (input.excludePageIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
+    );
+    const renderItems =
+      excludeSet.size > 0
+        ? validItems.filter((item) => {
+            if (item.kind !== "page") return true;
+            if (excludeSet.has(item.id)) return false;
+            const livePage = indexed.pagesById.get(item.id);
+            if (livePage?.mentalModelId && excludeSet.has(livePage.mentalModelId)) {
+              return false;
+            }
+            return true;
+          })
+        : validItems;
+
+    if (renderItems.length === 0) {
+      return { shouldInject: false };
+    }
+
+    return {
+      shouldInject: true,
+      reason,
+      block: formatPinnedPagesGuideBlock(renderItems),
+      commitState: {
+        bankId,
+        signature: currentSignature,
+        compactionId: latestCompactionId,
+      },
+    };
+  }
+
+  async markThreadPinnedPagesInjected(input: {
+    readonly threadId: string;
+    readonly bankId: string;
+    readonly signature: string;
+    readonly compactionId?: string | null;
+  }): Promise<{
+    readonly ok: true;
+    readonly threadId: string;
+    readonly bankId: string;
+    readonly lastInjectedSignature: string;
+    readonly lastInjectedCompactionId: string | null;
+    readonly lastInjectedAt: string;
+  }> {
+    const threadId = validateThreadId(input.threadId);
+    const bankId = validateBankId(input.bankId);
+    const store = this.#requirePinnedPagesStore();
+    const state = await store.markThreadInjected({
+      threadId,
+      bankId,
+      signature: input.signature,
+      compactionId: input.compactionId ?? null,
+    });
+    return {
+      ok: true,
+      threadId,
+      bankId,
+      lastInjectedSignature: state.lastInjectedSignature ?? "",
+      lastInjectedCompactionId: state.lastInjectedCompactionId,
+      lastInjectedAt: state.lastInjectedAt ?? state.updatedAt,
     };
   }
 }

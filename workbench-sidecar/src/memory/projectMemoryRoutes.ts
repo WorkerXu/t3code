@@ -31,6 +31,14 @@ function readOptionalStringArray(body: Record<string, unknown>, key: string): st
     .filter((entry) => entry.length > 0);
 }
 
+function readOptionalBoolean(body: Record<string, unknown>, key: string): boolean | undefined {
+  if (!(key in body) || body[key] === undefined) return undefined;
+  if (typeof body[key] !== "boolean") {
+    throw new SidecarError("invalid_request", `"${key}" must be a boolean.`, 400);
+  }
+  return body[key];
+}
+
 function readOptionalInt(body: Record<string, unknown>, key: string): number | undefined {
   const value = body[key];
   if (value === undefined || value === null) return undefined;
@@ -395,6 +403,7 @@ export async function handleProjectMemoryRoute(
       const parentId = readOptionalNullableId(body, "parentId");
       const consultScenario =
         typeof body.consultScenario === "string" ? body.consultScenario : undefined;
+      const globalConsult = readOptionalBoolean(body, "globalConsult");
       const tags = readOptionalStringArray(body, "tags");
       const maxTokens = readOptionalInt(body, "maxTokens");
       const trigger = readOptionalTrigger(body);
@@ -408,6 +417,7 @@ export async function handleProjectMemoryRoute(
             sourceQuery,
             ...(parentId !== undefined ? { parentId } : {}),
             ...(consultScenario !== undefined ? { consultScenario } : {}),
+            ...(globalConsult !== undefined ? { globalConsult } : {}),
             ...(tags !== undefined ? { tags } : {}),
             ...(maxTokens !== undefined ? { maxTokens } : {}),
             ...(trigger !== undefined ? { trigger } : {}),
@@ -439,6 +449,7 @@ export async function handleProjectMemoryRoute(
       const sourceQuery = typeof body.sourceQuery === "string" ? body.sourceQuery : undefined;
       const consultScenario =
         typeof body.consultScenario === "string" ? body.consultScenario : undefined;
+      const globalConsult = readOptionalBoolean(body, "globalConsult");
       const tags = readOptionalStringArray(body, "tags");
       const maxTokens = readOptionalInt(body, "maxTokens");
       const trigger = readOptionalTrigger(body);
@@ -454,6 +465,7 @@ export async function handleProjectMemoryRoute(
             ...(parentId !== undefined ? { parentId } : {}),
             ...(sourceQuery !== undefined ? { sourceQuery } : {}),
             ...(consultScenario !== undefined ? { consultScenario } : {}),
+            ...(globalConsult !== undefined ? { globalConsult } : {}),
             ...(tags !== undefined ? { tags } : {}),
             ...(maxTokens !== undefined ? { maxTokens } : {}),
             ...(trigger !== undefined ? { trigger } : {}),
@@ -534,6 +546,7 @@ export async function handleProjectMemoryRoute(
       const parentId = readOptionalNullableId(body, "parentId");
       const consultScenario =
         typeof body.consultScenario === "string" ? body.consultScenario : undefined;
+      const globalConsult = readOptionalBoolean(body, "globalConsult");
       const disconnect = watchDisconnect(response);
       try {
         const result = await projectMemory.createCustomFolder(
@@ -543,6 +556,7 @@ export async function handleProjectMemoryRoute(
             name,
             ...(parentId !== undefined ? { parentId } : {}),
             ...(consultScenario !== undefined ? { consultScenario } : {}),
+            ...(globalConsult !== undefined ? { globalConsult } : {}),
           },
           disconnect.signal,
         );
@@ -569,6 +583,7 @@ export async function handleProjectMemoryRoute(
       const parentId = readOptionalNullableId(body, "parentId");
       const consultScenario =
         typeof body.consultScenario === "string" ? body.consultScenario : undefined;
+      const globalConsult = readOptionalBoolean(body, "globalConsult");
       const disconnect = watchDisconnect(response);
       try {
         const result = await projectMemory.updateCustomFolder(
@@ -579,6 +594,7 @@ export async function handleProjectMemoryRoute(
             ...(name !== undefined ? { name } : {}),
             ...(parentId !== undefined ? { parentId } : {}),
             ...(consultScenario !== undefined ? { consultScenario } : {}),
+            ...(globalConsult !== undefined ? { globalConsult } : {}),
           },
           disconnect.signal,
         );
@@ -760,6 +776,170 @@ export async function handleProjectMemoryRoute(
     } finally {
       disconnect.cleanup();
     }
+    return;
+  }
+
+  if (action === "project/default-pinned-pages") {
+    if (request.method !== "PUT") {
+      throw new SidecarError(
+        "method_not_allowed",
+        "Use PUT for hindsight project/default-pinned-pages.",
+        405,
+      );
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId");
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+    const bankId = readString(body, "bankId");
+    const workspaceRoot = readString(body, "workspaceRoot");
+    const result = await projectMemory.setProjectDefaultPinnedPages({
+      ...(bankId !== null ? { bankId } : {}),
+      ...(workspaceRoot !== null ? { workspaceRoot } : {}),
+      items: body.items,
+    });
+    sendJson(response, 200, result);
+    return;
+  }
+
+  if (action === "thread/pinned-pages") {
+    if (request.method === "GET") {
+      await helpers.requireSessionScope("orchestration:read");
+      const environmentId = url.searchParams.get("environmentId")?.trim();
+      if (!environmentId) {
+        throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+      }
+      await helpers.requireLocalEnv(environmentId);
+      const threadId = url.searchParams.get("threadId")?.trim() ?? "";
+      const bankId = url.searchParams.get("bankId")?.trim() || null;
+      const workspaceRoot = url.searchParams.get("workspaceRoot")?.trim() || null;
+      const latestCompactionId = url.searchParams.get("latestCompactionId")?.trim() || null;
+      const disconnect = watchDisconnect(response);
+      try {
+        const result = await projectMemory.getThreadPinnedPages({
+          threadId,
+          bankId,
+          workspaceRoot,
+          ...(latestCompactionId ? { latestCompactionId } : {}),
+          signal: disconnect.signal,
+        });
+        sendJson(response, 200, result);
+      } finally {
+        disconnect.cleanup();
+      }
+      return;
+    }
+
+    if (request.method === "PUT") {
+      await helpers.requireSessionScope("orchestration:operate");
+      helpers.requireJsonContentType(request);
+      const body = await readJsonBody(request);
+      const environmentId = readString(body, "environmentId");
+      if (!environmentId) {
+        throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+      }
+      await helpers.requireLocalEnv(environmentId);
+      const threadId = readString(body, "threadId") ?? "";
+      const bankId = readString(body, "bankId");
+      const workspaceRoot = readString(body, "workspaceRoot");
+      const latestCompactionId = readOptionalNullableId(body, "latestCompactionId");
+      const disconnect = watchDisconnect(response);
+      try {
+        const result = await projectMemory.setThreadPinnedPages({
+          threadId,
+          ...(bankId !== null ? { bankId } : {}),
+          ...(workspaceRoot !== null ? { workspaceRoot } : {}),
+          items: body.items,
+          ...(latestCompactionId !== undefined ? { latestCompactionId } : {}),
+          signal: disconnect.signal,
+        });
+        sendJson(response, 200, result);
+      } finally {
+        disconnect.cleanup();
+      }
+      return;
+    }
+
+    throw new SidecarError(
+      "method_not_allowed",
+      "Use GET or PUT for hindsight thread/pinned-pages.",
+      405,
+    );
+  }
+
+  if (action === "thread/pinned-pages/prepare-send") {
+    if (request.method !== "POST") {
+      throw new SidecarError(
+        "method_not_allowed",
+        "Use POST for hindsight thread/pinned-pages/prepare-send.",
+        405,
+      );
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId");
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+    const threadId = readString(body, "threadId") ?? "";
+    const bankId = readString(body, "bankId");
+    const workspaceRoot = readString(body, "workspaceRoot");
+    const latestCompactionId = readOptionalNullableId(body, "latestCompactionId");
+    const freshSession = readOptionalBoolean(body, "freshSession") ?? false;
+    const excludePageIds = readOptionalStringArray(body, "excludePageIds");
+    const disconnect = watchDisconnect(response);
+    try {
+      const result = await projectMemory.prepareThreadPinnedPagesSend({
+        threadId,
+        ...(bankId !== null ? { bankId } : {}),
+        ...(workspaceRoot !== null ? { workspaceRoot } : {}),
+        ...(latestCompactionId !== undefined ? { latestCompactionId } : {}),
+        freshSession,
+        ...(excludePageIds !== undefined ? { excludePageIds } : {}),
+        signal: disconnect.signal,
+      });
+      sendJson(response, 200, result);
+    } finally {
+      disconnect.cleanup();
+    }
+    return;
+  }
+
+  if (action === "thread/pinned-pages/mark-injected") {
+    if (request.method !== "POST") {
+      throw new SidecarError(
+        "method_not_allowed",
+        "Use POST for hindsight thread/pinned-pages/mark-injected.",
+        405,
+      );
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId");
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+    const threadId = readString(body, "threadId") ?? "";
+    const bankId = readString(body, "bankId") ?? "";
+    if (typeof body.signature !== "string") {
+      throw new SidecarError("invalid_request", '"signature" must be a string.', 400);
+    }
+    const compactionId = readOptionalNullableId(body, "compactionId");
+    const result = await projectMemory.markThreadPinnedPagesInjected({
+      threadId,
+      bankId,
+      signature: body.signature,
+      ...(compactionId !== undefined ? { compactionId } : {}),
+    });
+    sendJson(response, 200, result);
     return;
   }
 
