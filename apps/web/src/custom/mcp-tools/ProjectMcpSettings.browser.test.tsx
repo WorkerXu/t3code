@@ -40,6 +40,7 @@ type UpdateSettingsReq = {
 const mocks = vi.hoisted(() => ({
   settingsAtoms: new Map<EnvironmentId, Atom.Writable<ServerSettings | null>>(),
   providersAtoms: new Map<EnvironmentId, Atom.Writable<ReadonlyArray<ServerProvider> | null>>(),
+  localEnvAtom: null as Atom.Writable<EnvironmentId | null> | null,
   scopesByEnv: new Map<EnvironmentId, ReadonlySet<AuthEnvironmentScope>>(),
   policyByEnv: new Map<EnvironmentId, ManagedPolicySummary | undefined>(),
   environments: [] as Array<{
@@ -70,6 +71,16 @@ vi.mock(import("../../state/environments"), async (original) => ({
   ...(await original()),
   useEnvironments: (() => ({ environments: mocks.environments })) as never,
 }));
+
+vi.mock(import("../../state/primaryEnvironment"), async (original) => {
+  const { Atom: EffectAtom } = await import("effect/reactivity");
+  const atom = EffectAtom.make<EnvironmentId | null>(null);
+  mocks.localEnvAtom = atom;
+  return {
+    ...(await original()),
+    localEnvironmentIdAtom: atom as never,
+  };
+});
 
 vi.mock(import("../../state/managedPolicy"), async (original) => ({
   ...(await original()),
@@ -164,6 +175,9 @@ function setup(
   }>,
 ) {
   const registry = AtomRegistry.make();
+  if (mocks.localEnvAtom !== null) {
+    registry.set(mocks.localEnvAtom, envLocal);
+  }
   mocks.settingsAtoms.clear();
   mocks.providersAtoms.clear();
   mocks.scopesByEnv.clear();
@@ -299,6 +313,11 @@ describe("ProjectMcpSettings", () => {
       </RegistryContext.Provider>,
     );
 
+    // Inline list stays collapsed to one compact summary row until "管理" is clicked.
+    expect(document.querySelector('[data-project-mcp-row="github"]')).toBeNull();
+    await page.getByRole("button", { name: "管理默认工具" }).click();
+    await expect.element(page.getByRole("dialog", { name: "默认工具" })).toBeVisible();
+
     await expect.element(page.getByText("项目自定义")).toBeVisible();
     expect(document.querySelector('[data-project-mcp-reset="github"]')).toBeNull();
 
@@ -348,7 +367,31 @@ describe("ProjectMcpSettings", () => {
     });
   });
 
-  it("renders project-level Skills (filtering built-ins), writes inverted disabledSkills boolean, and preserves sibling settings", async () => {
+  it("renders project-level Skills in modal (filtering built-ins), translates descriptions, writes inverted disabledSkills boolean, and preserves sibling settings", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/translate-descriptions")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              translations: {
+                "skill:agent-browser": "面向 AI 智能体的浏览器自动化命令行工具",
+              },
+              degraded: false,
+              cachedCount: 0,
+              translatedCount: 1,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
     const initial: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
       mcpGatewayEnabled: false,
@@ -360,9 +403,9 @@ describe("ProjectMcpSettings", () => {
     };
     const codexProvider = makeProvider("codex", [
       {
-        name: "quarkclouddrive",
-        path: "/home/u/.codex/skills/quarkclouddrive/SKILL.md",
-        description: "夸克网盘操作",
+        name: "agent-browser",
+        path: "/home/u/.codex/skills/agent-browser/SKILL.md",
+        description: "Browser automation CLI for AI agents",
         scope: "user",
       },
       {
@@ -403,32 +446,37 @@ describe("ProjectMcpSettings", () => {
       </RegistryContext.Provider>,
     );
 
-    // Built-in .system skill is filtered out; user skill is shown.
+    await page.getByRole("button", { name: "管理默认工具" }).click();
+
+    // Built-in .system skill is filtered out; user skill is shown with translated Chinese description.
     expect(document.querySelector('[data-project-skill-row="openai-docs"]')).toBeNull();
-    const skillSwitch = page.getByRole("switch", { name: "切换 Skill quarkclouddrive" });
+    await expect.element(page.getByText("面向 AI 智能体的浏览器自动化命令行工具")).toBeVisible();
+
+    const skillSwitch = page.getByRole("switch", { name: "切换 Skill agent-browser" });
     await expect.element(skillSwitch).toHaveAttribute("aria-checked", "true");
 
-    // Toggling off writes disabledSkills: { quarkclouddrive: true } while preserving defaultAutoPull.
+    // Toggling off writes disabledSkills: { agent-browser: true } while preserving defaultAutoPull.
     await skillSwitch.click();
     await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(1));
     expect(
       mocks.updateSettings.mock.calls[0]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
     ).toEqual({
       defaultAutoPull: true,
-      disabledSkills: { quarkclouddrive: true },
+      disabledSkills: { "agent-browser": true },
     });
 
     // Resetting removes disabledSkills while keeping defaultAutoPull.
-    await page.getByRole("button", { name: "恢复 Skill quarkclouddrive 为默认" }).click();
+    await page.getByRole("button", { name: "恢复 Skill agent-browser 为默认" }).click();
     await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(2));
     expect(
       mocks.updateSettings.mock.calls[1]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
     ).toEqual({
       defaultAutoPull: true,
     });
+    vi.restoreAllMocks();
   });
 
-  it("enforces managed policy lock and checks required scopes accurately", async () => {
+  it("enforces managed policy lock and checks required scopes accurately inside modal", async () => {
     const withTransport = makeSettingsWithMcps({
       projectSettingsOverrides: {
         [projLocal]: {
@@ -462,6 +510,8 @@ describe("ProjectMcpSettings", () => {
       </RegistryContext.Provider>,
     );
 
+    await page.getByRole("button", { name: "管理默认工具" }).click();
+
     await expect.element(page.getByText("由 Acme Corp 管理")).toBeVisible();
     await expect.element(page.getByRole("switch", { name: "切换 exa" })).toBeDisabled();
     await expect
@@ -491,6 +541,8 @@ describe("ProjectMcpSettings", () => {
       </RegistryContext.Provider>,
     );
 
+    await page.getByRole("button", { name: "管理默认工具" }).click();
+
     const exaSwitch = page.getByRole("switch", { name: "切换 exa" });
     await expect.element(exaSwitch).toHaveAttribute("aria-checked", "true");
     await exaSwitch.click();
@@ -499,7 +551,7 @@ describe("ProjectMcpSettings", () => {
     await expect.element(exaSwitch).toHaveAttribute("aria-checked", "true");
   });
 
-  it("shows only 3 MCP rows by default per member and expands/collapses the rest on demand", async () => {
+  it("shows compact summary row in settings and filters all tools inside modal", async () => {
     const fourServers = makeSettingsWithMcps({
       mcpServers: {
         [McpServerName.make("alpha")]: {
@@ -537,28 +589,22 @@ describe("ProjectMcpSettings", () => {
       </RegistryContext.Provider>,
     );
 
-    expect(
-      [...document.querySelectorAll<HTMLElement>("[data-project-mcp-row]")].map(
-        (el) => el.dataset.projectMcpRow,
-      ),
-    ).toEqual(["alpha", "beta", "gamma"]);
-    const toggleBtn = page.getByRole("button", { name: "展开其余 1 项 MCP" });
-    await expect.element(toggleBtn).toHaveAttribute("aria-expanded", "false");
+    // Inline list is not rendered directly on the Project Settings page.
+    expect(document.querySelectorAll("[data-project-mcp-row]").length).toBe(0);
+    await expect.element(page.getByText("4 个 MCP（已开 3）")).toBeVisible();
 
-    await toggleBtn.click();
+    await page.getByRole("button", { name: "管理默认工具" }).click();
     expect(
       [...document.querySelectorAll<HTMLElement>("[data-project-mcp-row]")].map(
         (el) => el.dataset.projectMcpRow,
       ),
     ).toEqual(["alpha", "beta", "gamma", "zeta"]);
-    const collapseBtn = page.getByRole("button", { name: "收起" });
-    await expect.element(collapseBtn).toHaveAttribute("aria-expanded", "true");
 
-    await collapseBtn.click();
+    await page.getByLabelText("筛选默认 MCP 或 Skill").fill("zeta");
     expect(
       [...document.querySelectorAll<HTMLElement>("[data-project-mcp-row]")].map(
         (el) => el.dataset.projectMcpRow,
       ),
-    ).toEqual(["alpha", "beta", "gamma"]);
+    ).toEqual(["zeta"]);
   });
 });

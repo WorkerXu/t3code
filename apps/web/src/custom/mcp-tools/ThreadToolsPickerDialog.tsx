@@ -2,6 +2,8 @@
 import {
   AlertCircleIcon,
   CheckIcon,
+  FileTextIcon,
+  LanguagesIcon,
   PencilIcon,
   PlugIcon,
   RefreshCwIcon,
@@ -18,6 +20,7 @@ import { CheckboxMark } from "../../components/ui/checkbox";
 import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../components/ui/tooltip";
+import { LocalSkillDetailDialog, type LocalSkillDetailTarget } from "./LocalSkillDetailDialog";
 import {
   searchToolsLocalLexical,
   type EffectiveSkillRow,
@@ -32,6 +35,10 @@ import {
   type ToolSearchCandidatePayload,
   type ToolSearchResultItemData,
 } from "./toolsApi";
+import {
+  useToolDescriptionTranslations,
+  type TranslatableDescriptionItem,
+} from "./useToolDescriptionTranslations";
 
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -132,6 +139,7 @@ export function ThreadToolsPickerDialog({
   const [editingNoteServer, setEditingNoteServer] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [savingNote, setSavingNote] = useState(false);
+  const [detailSkill, setDetailSkill] = useState<LocalSkillDetailTarget | null>(null);
 
   const [selectedMcpNames, setSelectedMcpNames] = useState<ReadonlySet<string>>(
     () => new Set(initialSelectedMcpNames),
@@ -406,10 +414,34 @@ export function ThreadToolsPickerDialog({
   const totalSelected = selectedMcpNames.size + selectedSkillNames.size;
   const anyProbing = Object.values(mcpMetadata).some((meta) => meta.probing);
 
+  const translatableItems: TranslatableDescriptionItem[] = [];
+  for (const row of skillRows) {
+    if (row.description) {
+      translatableItems.push({ id: `skill:${row.name}`, text: row.description });
+    }
+  }
+  for (const row of mcpRows) {
+    const meta = mcpMetadata[row.name];
+    const summary = mcpRowSummary(row, meta);
+    if (summary && !meta?.note) {
+      translatableItems.push({ id: `mcp:${row.name}`, text: summary });
+    }
+  }
+  const descTranslations = useToolDescriptionTranslations({
+    environmentId,
+    enabled: isLocalWorkbench,
+    items: translatableItems,
+  });
+
   const renderMcpRow = (row: GlobalMcpRow, searchHit?: ToolSearchResultItemData) => {
     const checked = selectedMcpNames.has(row.name);
     const meta = mcpMetadata[row.name];
-    const summaryText = searchHit?.snippet || mcpRowSummary(row, meta);
+    const rawSummary = mcpRowSummary(row, meta);
+    const translatedSummary = descTranslations.resolveText(`mcp:${row.name}`, rawSummary);
+    const summaryText =
+      searchHit?.snippet && searchHit.snippet !== rawSummary
+        ? searchHit.snippet
+        : translatedSummary;
     const isEditingNote = editingNoteServer === row.name;
 
     return (
@@ -528,50 +560,86 @@ export function ThreadToolsPickerDialog({
 
   const renderSkillRow = (row: EffectiveSkillRow, searchHit?: ToolSearchResultItemData) => {
     const checked = row.pluginManaged ? true : isSkillChecked(row.name);
-    const descText = searchHit?.snippet || row.description;
+    const translatedDesc = descTranslations.resolveText(`skill:${row.name}`, row.description);
+    const descText =
+      searchHit?.snippet && searchHit.snippet !== row.description
+        ? searchHit.snippet
+        : translatedDesc;
 
     return (
       <div key={`skill:${row.name}`} data-tools-picker-item={`skill:${row.name}`}>
-        <button
-          type="button"
-          role="checkbox"
-          aria-checked={checked}
-          data-tools-picker-checkbox={`skill:${row.name}`}
-          disabled={saving || row.pluginManaged}
-          onClick={() => toggleSkill(row)}
-          className="flex w-full items-center gap-2 rounded-md py-1.5 pl-2.5 pr-2.5 text-left transition-colors hover:bg-accent/50 disabled:opacity-60"
-        >
-          <CheckboxMark checked={checked} />
-          <ZapIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-          <span className="min-w-0 flex-1 truncate text-sm text-foreground">{row.displayName}</span>
-          {row.pluginManaged ? (
-            <Badge variant="outline" size="sm" className="shrink-0">
-              由插件管理
-            </Badge>
-          ) : null}
-          {searchHit ? (
-            <Badge variant="outline" size="sm" className="shrink-0">
-              <span className="tabular-nums">{matchKindBadge(searchHit)}</span>
-            </Badge>
-          ) : null}
-          {descText ? (
+        <div className="group/picker-row flex items-center gap-1 rounded-md pr-1.5 transition-colors hover:bg-accent/50">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={checked}
+            data-tools-picker-checkbox={`skill:${row.name}`}
+            disabled={saving || row.pluginManaged}
+            onClick={() => toggleSkill(row)}
+            className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2.5 pr-1 text-left disabled:opacity-60"
+          >
+            <CheckboxMark checked={checked} />
+            <ZapIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+            <span className="min-w-0 flex-1 truncate text-sm text-foreground">
+              {row.displayName}
+            </span>
+            {row.pluginManaged ? (
+              <Badge variant="outline" size="sm" className="shrink-0">
+                由插件管理
+              </Badge>
+            ) : null}
+            {searchHit ? (
+              <Badge variant="outline" size="sm" className="shrink-0">
+                <span className="tabular-nums">{matchKindBadge(searchHit)}</span>
+              </Badge>
+            ) : null}
+            {descText ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span className="max-w-44 shrink-0 truncate rounded bg-secondary/80 px-1.5 py-0.5 text-xs text-muted-foreground">
+                      {descText}
+                    </span>
+                  }
+                />
+                <TooltipPopup side="top">
+                  <span className="block font-medium">{row.name}</span>
+                  <span className="block whitespace-pre-wrap text-muted-foreground">
+                    {translatedDesc || descText}
+                  </span>
+                </TooltipPopup>
+              </Tooltip>
+            ) : null}
+          </button>
+          <span className="inline-flex shrink-0 opacity-40 transition-opacity group-hover/picker-row:opacity-100 group-focus-within/picker-row:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100">
             <Tooltip>
               <TooltipTrigger
                 render={
-                  <span className="max-w-44 shrink-0 truncate rounded bg-secondary/80 px-1.5 py-0.5 text-xs text-muted-foreground">
-                    {descText}
-                  </span>
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={`查看 ${row.displayName} 详情`}
+                    data-tools-picker-skill-detail={row.name}
+                    disabled={saving}
+                    onClick={() =>
+                      setDetailSkill({
+                        name: row.name,
+                        displayName: row.displayName,
+                        path: row.path,
+                        description: row.description,
+                        sourceLabel: row.sourceLabel,
+                      })
+                    }
+                  >
+                    <FileTextIcon className="size-3 text-muted-foreground" aria-hidden />
+                  </Button>
                 }
               />
-              <TooltipPopup side="top">
-                <span className="block font-medium">{row.name}</span>
-                <span className="block whitespace-pre-wrap text-muted-foreground">
-                  {row.description || descText}
-                </span>
-              </TooltipPopup>
+              <TooltipPopup side="top">查看详情与翻译</TooltipPopup>
             </Tooltip>
-          ) : null}
-        </button>
+          </span>
+        </div>
       </div>
     );
   };
@@ -581,12 +649,17 @@ export function ThreadToolsPickerDialog({
       data-thread-tools-picker-dialog="true"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !saving) {
+        if (event.target === event.currentTarget && !saving && detailSkill === null) {
           onClose();
         }
       }}
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !saving && editingNoteServer === null) {
+        if (
+          event.key === "Escape" &&
+          !saving &&
+          editingNoteServer === null &&
+          detailSkill === null
+        ) {
           event.preventDefault();
           onClose();
         }
@@ -601,6 +674,24 @@ export function ThreadToolsPickerDialog({
         <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
           <h2 className="text-sm font-semibold">添加工具</h2>
           <div className="flex items-center gap-1">
+            {isLocalWorkbench && descTranslations.hasTranslatableItems ? (
+              <Button
+                type="button"
+                size="xs"
+                variant={descTranslations.showTranslated ? "secondary" : "ghost"}
+                disabled={saving}
+                data-tools-picker-translate-toggle="true"
+                aria-label={descTranslations.showTranslated ? "切换英文原描述" : "译为中文描述"}
+                onClick={() => descTranslations.setShowTranslated((current) => !current)}
+              >
+                {descTranslations.translating ? (
+                  <Spinner className="size-3" />
+                ) : (
+                  <LanguagesIcon className="size-3.5" aria-hidden />
+                )}
+                <span>{descTranslations.showTranslated ? "中文" : "原文"}</span>
+              </Button>
+            ) : null}
             {isLocalWorkbench && mcpRows.length > 0 ? (
               <Tooltip>
                 <TooltipTrigger
@@ -860,6 +951,14 @@ export function ThreadToolsPickerDialog({
           </div>
         </div>
       </div>
+      {detailSkill ? (
+        <LocalSkillDetailDialog
+          environmentId={environmentId}
+          isLocalWorkbench={isLocalWorkbench}
+          skill={detailSkill}
+          onClose={() => setDetailSkill(null)}
+        />
+      ) : null}
     </div>,
     document.body,
   );

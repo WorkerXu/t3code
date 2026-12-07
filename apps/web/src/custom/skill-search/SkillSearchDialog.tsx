@@ -125,7 +125,17 @@ export function SkillSearchDialog(props: {
   const [fileContent, setFileContent] = useState<string | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
-  const [translatedByKey, setTranslatedByKey] = useState<Readonly<Record<string, string>>>({});
+  const [translatedByKey, setTranslatedByKey] = useState<
+    Readonly<
+      Record<
+        string,
+        {
+          readonly markdown: string;
+          readonly frontmatter: Readonly<Record<string, string>>;
+        }
+      >
+    >
+  >({});
   const [showTranslated, setShowTranslated] = useState(false);
   const [translating, setTranslating] = useState(false);
   const [translateError, setTranslateError] = useState<string | null>(null);
@@ -428,23 +438,40 @@ export function SkillSearchDialog(props: {
     preview === null
       ? null
       : `${preview.source}@${preview.commitSha}:${preview.skillPath ?? ""}/${activeFile}`;
+  const activeFrontmatterEntries =
+    activeFile === "SKILL.md" && preview !== null
+      ? preview.frontmatter && preview.frontmatter.length > 0
+        ? preview.frontmatter
+        : [
+            { key: "name", value: preview.name },
+            ...(preview.description.length > 0
+              ? [{ key: "description", value: preview.description }]
+              : []),
+          ]
+      : [];
   const activeMarkdownContent =
     activeFile === "SKILL.md"
-      ? (preview?.markdown ?? preview?.contentPreview ?? null)
+      ? (preview?.markdown ?? preview?.contentPreview ?? "")
       : activeFile.toLowerCase().endsWith(".md")
         ? fileContent
         : null;
-  const translatedMarkdown =
+  const canTranslate =
+    activeMarkdownContent !== null &&
+    (activeMarkdownContent.trim().length > 0 ||
+      activeFrontmatterEntries.some((entry) => entry.key.toLowerCase() === "description"));
+  const translatedEntry =
     translationKey !== null ? (translatedByKey[translationKey] ?? null) : null;
+  const translatedMarkdown = translatedEntry?.markdown ?? null;
+  const translatedFrontmatter = translatedEntry?.frontmatter ?? null;
 
   const toggleTranslate = async () => {
-    if (preview === null || translationKey === null || activeMarkdownContent === null) return;
+    if (preview === null || translationKey === null || !canTranslate) return;
     if (showTranslated) {
       setShowTranslated(false);
       setTranslateError(null);
       return;
     }
-    if (translatedMarkdown !== null) {
+    if (translatedEntry !== null) {
       setShowTranslated(true);
       setTranslateError(null);
       return;
@@ -460,11 +487,23 @@ export function SkillSearchDialog(props: {
         commitSha: preview.commitSha,
         skillPath: preview.skillPath ?? "",
         filePath: activeFile,
-        content: activeMarkdownContent,
+        content: activeMarkdownContent ?? "",
+        ...(activeFile === "SKILL.md"
+          ? {
+              frontmatter: activeFrontmatterEntries,
+              description: preview.description,
+            }
+          : {}),
         signal: controller.signal,
       });
       if (!controller.signal.aborted) {
-        setTranslatedByKey((prev) => ({ ...prev, [translationKey]: result.translated }));
+        setTranslatedByKey((prev) => ({
+          ...prev,
+          [translationKey]: {
+            markdown: result.translated,
+            frontmatter: result.translatedFrontmatter ?? {},
+          },
+        }));
         setShowTranslated(true);
       }
     } catch (error) {
@@ -802,7 +841,7 @@ export function SkillSearchDialog(props: {
                         )}
                       </div>
                       <div className="flex shrink-0 items-center gap-2">
-                        {activeMarkdownContent !== null ? (
+                        {canTranslate ? (
                           <Button
                             type="button"
                             size="xs"
@@ -837,22 +876,15 @@ export function SkillSearchDialog(props: {
                     <div className="max-h-[42vh] overflow-y-auto p-4">
                       {activeFile === "SKILL.md" ? (
                         <div className="space-y-4">
-                          {(preview.frontmatter && preview.frontmatter.length > 0) ||
-                          preview.description.length > 0 ? (
+                          {activeFrontmatterEntries.length > 0 ? (
                             <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 border-b border-border pb-3 text-xs leading-relaxed">
-                              {(preview.frontmatter && preview.frontmatter.length > 0
-                                ? preview.frontmatter
-                                : [
-                                    { key: "name", value: preview.name },
-                                    ...(preview.description.length > 0
-                                      ? [{ key: "description", value: preview.description }]
-                                      : []),
-                                  ]
-                              ).map((entry) => (
+                              {activeFrontmatterEntries.map((entry) => (
                                 <div key={entry.key} className="contents">
                                   <dt className="font-mono text-muted-foreground">{entry.key}</dt>
                                   <dd className="min-w-0 break-words text-foreground">
-                                    {entry.value}
+                                    {showTranslated && translatedFrontmatter?.[entry.key]
+                                      ? translatedFrontmatter[entry.key]
+                                      : entry.value}
                                   </dd>
                                 </div>
                               ))}

@@ -41,6 +41,7 @@ import {
   ThreadToolsPickerDialog,
   type ThreadToolsPickerSavePayload,
 } from "./ThreadToolsPickerDialog";
+import { LocalSkillDetailDialog, type LocalSkillDetailTarget } from "./LocalSkillDetailDialog";
 import {
   fetchThreadPinnedSkills,
   fetchToolsMetadata,
@@ -173,6 +174,7 @@ export function ThreadMcpSection({
 
   const [expandedThreadKey, setExpandedThreadKey] = useState<string | null>(null);
   const [pickerContextKey, setPickerContextKey] = useState<string | null>(null);
+  const [detailSkill, setDetailSkill] = useState<LocalSkillDetailTarget | null>(null);
   const [savingPicker, setSavingPicker] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [metadataState, setMetadataState] = useState<{
@@ -702,27 +704,50 @@ export function ThreadMcpSection({
                     <TooltipTrigger
                       delay={250}
                       render={
-                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                          {row.kind === "mcp" ? (
-                            <PlugIcon
-                              className="size-3.5 shrink-0 text-muted-foreground"
-                              aria-hidden
-                            />
-                          ) : (
+                        row.kind === "skill" ? (
+                          <button
+                            type="button"
+                            data-thread-tool-detail={row.key}
+                            onClick={() =>
+                              setDetailSkill({
+                                name: row.name,
+                                displayName: row.displayName,
+                                path: row.skillRow?.path,
+                                description: row.skillRow?.description || row.tooltip,
+                                sourceLabel: row.skillRow?.sourceLabel,
+                              })
+                            }
+                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left outline-none focus-visible:underline"
+                          >
                             <ZapIcon
                               className="size-3.5 shrink-0 text-muted-foreground"
                               aria-hidden
                             />
-                          )}
-                          <span className="min-w-0 truncate text-xs font-medium text-foreground/85">
-                            {row.displayName}
-                          </span>
-                          {row.badge ? (
-                            <Badge variant="outline" size="sm" className="shrink-0">
-                              {row.badge}
-                            </Badge>
-                          ) : null}
-                        </div>
+                            <span className="min-w-0 truncate text-xs font-medium text-foreground/85">
+                              {row.displayName}
+                            </span>
+                            {row.badge ? (
+                              <Badge variant="outline" size="sm" className="shrink-0">
+                                {row.badge}
+                              </Badge>
+                            ) : null}
+                          </button>
+                        ) : (
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                            <PlugIcon
+                              className="size-3.5 shrink-0 text-muted-foreground"
+                              aria-hidden
+                            />
+                            <span className="min-w-0 truncate text-xs font-medium text-foreground/85">
+                              {row.displayName}
+                            </span>
+                            {row.badge ? (
+                              <Badge variant="outline" size="sm" className="shrink-0">
+                                {row.badge}
+                              </Badge>
+                            ) : null}
+                          </div>
+                        )
                       }
                     />
                     <TooltipPopup side="left">
@@ -818,6 +843,15 @@ export function ThreadMcpSection({
             }, 0);
           }}
           onSave={handleSaveFromPicker}
+        />
+      ) : null}
+
+      {detailSkill ? (
+        <LocalSkillDetailDialog
+          environmentId={environmentId}
+          isLocalWorkbench={isLocalWorkbench}
+          skill={detailSkill}
+          onClose={() => setDetailSkill(null)}
         />
       ) : null}
     </div>

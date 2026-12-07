@@ -615,6 +615,120 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
     await expect.element(page.getByRole("checkbox", { name: /brainstorming/ })).toBeDisabled();
   });
 
+  it("opens local Skill detail dialog and translates both description and markdown body, plus auto-translates English picker descriptions", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/metadata")) {
+        return new Response(
+          JSON.stringify({ ok: true, data: { servers: {}, probingMcpNames: [] } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/translate-descriptions")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              translations: {
+                "skill:agent-browser": "面向 AI 智能体的浏览器自动化命令行工具",
+              },
+              degraded: false,
+              cachedCount: 0,
+              translatedCount: 1,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/skill-detail")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              name: "agent-browser",
+              description: "Browser automation CLI for AI agents",
+              frontmatter: [
+                { key: "name", value: "agent-browser" },
+                { key: "description", value: "Browser automation CLI for AI agents" },
+              ],
+              markdown: "# Agent Browser\n\nAutomate web interactions safely.",
+              contentHash: "hash1234567890abcdef",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/skill-translate")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              translatedMarkdown: "# 浏览器代理\n\n安全自动化网页交互。",
+              translatedFrontmatter: {
+                description: "面向 AI 智能体的浏览器自动化 CLI",
+              },
+              cached: false,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const codexProvider = makeProvider("codex", [
+      {
+        name: "agent-browser",
+        path: "/home/u/.codex/skills/agent-browser/SKILL.md",
+        description: "Browser automation CLI for AI agents",
+        scope: "user",
+      },
+    ]);
+
+    using ctx = setup(makeSettings([]), [codexProvider]);
+    mocks.projectionByThread.set(threadA, makeProjection(threadA));
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <ThreadMcpSection
+            environmentId={envId}
+            threadId={threadA}
+            projectId={projectId}
+            providerInstanceId={ProviderInstanceId.make("codex")}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // 1. Click skill row in sidebar -> opens LocalSkillDetailDialog -> translates both description & markdown.
+    await userEvent.click(page.getByRole("button", { name: "agent-browser" }));
+    await expect
+      .element(page.getByRole("dialog", { name: "Skill 详情：agent-browser" }))
+      .toBeVisible();
+    await expect.element(page.getByText("Browser automation CLI for AI agents")).toBeVisible();
+    await expect.element(page.getByText("Automate web interactions safely.")).toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "译为中文" }));
+    await expect.element(page.getByText("面向 AI 智能体的浏览器自动化 CLI")).toBeVisible();
+    await expect.element(page.getByText("安全自动化网页交互。")).toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "查看原文" }));
+    await expect.element(page.getByText("Browser automation CLI for AI agents")).toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "关闭 Skill 详情" }));
+
+    // 2. Open picker dialog -> English description auto-translates to Chinese and toggles cleanly.
+    await userEvent.click(page.getByRole("button", { name: "添加工具" }));
+    await expect.element(page.getByText("面向 AI 智能体的浏览器自动化命令行工具")).toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "切换英文原描述" }));
+    await expect.element(page.getByText("Browser automation CLI for AI agents")).toBeVisible();
+  });
+
   it("locks editing with badge and hint for draft, busy, archived, and native-subagent states", async () => {
     using ctx = setup(makeSettings([{ name: "alpha", enabled: true }]), []);
 

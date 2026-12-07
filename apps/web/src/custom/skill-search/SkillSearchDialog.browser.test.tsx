@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
   targets: vi.fn(),
   search: vi.fn(),
   preview: vi.fn(),
+  translate: vi.fn(),
   conflict: vi.fn(),
   install: vi.fn(),
 }));
@@ -18,6 +19,7 @@ vi.mock(import("./api"), async (original) => ({
   fetchWorkbenchTargets: api.targets,
   searchWorkbenchSkills: api.search,
   previewWorkbenchSkill: api.preview,
+  translateWorkbenchSkillFile: api.translate,
   checkWorkbenchConflict: api.conflict,
   installWorkbenchSkill: api.install,
 }));
@@ -682,4 +684,69 @@ it("keeps paginating when filtered items are fewer than requested limit but upst
   await vi.waitFor(() => expect(buttonsWithText("Rea 19")).toHaveLength(1));
   expect(api.search).toHaveBeenCalledWith(expect.objectContaining({ query: "rea", limit: 50 }));
   expect(document.body.textContent).toContain("已加载全部 19 条结果");
+});
+
+it("translates both frontmatter description and markdown body when toggling Chinese translation", async () => {
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/home/tester/.codex/skills",
+    magpie: { available: false },
+  });
+  api.search.mockReset().mockResolvedValue({
+    query: "alpha",
+    items: [items[0]!],
+  });
+  api.preview.mockReset().mockResolvedValue({
+    ...previewFor("Alpha", "1".repeat(40)),
+    description: "Automate release notes from git commits",
+    frontmatter: [
+      { key: "name", value: "alpha" },
+      { key: "description", value: "Automate release notes from git commits" },
+    ],
+    markdown: "# Alpha\n\nGenerate changelogs automatically.",
+  });
+  api.translate.mockReset().mockResolvedValue({
+    translated: "# Alpha 中文\n\n自动生成更新日志。",
+    translatedFrontmatter: {
+      description: "根据 Git 提交自动生成发布说明",
+    },
+    cached: false,
+  });
+
+  await using _screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="alpha"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+
+  await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+  buttonsWithText("Alpha")[0]!.click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("Automate release notes from git commits"),
+  );
+
+  buttonsWithText("译为中文")[0]!.click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("根据 Git 提交自动生成发布说明"),
+  );
+  expect(document.body.textContent).toContain("自动生成更新日志。");
+  expect(api.translate).toHaveBeenCalledWith(
+    expect.objectContaining({
+      description: "Automate release notes from git commits",
+      frontmatter: [
+        { key: "name", value: "alpha" },
+        { key: "description", value: "Automate release notes from git commits" },
+      ],
+    }),
+  );
+
+  buttonsWithText("查看原文")[0]!.click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("Automate release notes from git commits"),
+  );
 });

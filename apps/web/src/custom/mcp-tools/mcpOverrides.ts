@@ -671,6 +671,7 @@ export interface ProjectSkillRow {
   readonly name: string;
   readonly displayName: string;
   readonly description: string;
+  readonly path?: string | undefined;
   readonly providerLabels: ReadonlyArray<string>;
   readonly globalDisabled: boolean;
   readonly projectHasOverride: boolean;
@@ -697,6 +698,7 @@ export function deriveProjectSkillRows(input: {
       name: string;
       displayName: string;
       description: string;
+      path: string | undefined;
       providerLabels: string[];
     }
   >();
@@ -718,11 +720,15 @@ export function deriveProjectSkillRows(input: {
           name: skill.name,
           displayName: skill.displayName?.trim() || skill.name,
           description,
+          path: skill.path || undefined,
           providerLabels: [providerLabel],
         });
       } else {
         if (!existing.description && description) {
           existing.description = description;
+        }
+        if (!existing.path && skill.path) {
+          existing.path = skill.path;
         }
         if (!existing.providerLabels.includes(providerLabel)) {
           existing.providerLabels.push(providerLabel);
@@ -736,6 +742,7 @@ export function deriveProjectSkillRows(input: {
       name: entry.name,
       displayName: entry.displayName,
       description: entry.description,
+      ...(entry.path ? { path: entry.path } : {}),
       providerLabels: entry.providerLabels,
       globalDisabled: isSkillDisabled(input.settings.disabledSkills, entry.name),
       projectHasOverride: findCaseInsensitiveKey(rawProjectDisabled, entry.name) !== undefined,

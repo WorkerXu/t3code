@@ -305,9 +305,19 @@ export async function translateWorkbenchSkillFile(input: {
   readonly skillPath: string;
   readonly filePath: string;
   readonly content: string;
+  readonly frontmatter?: ReadonlyArray<WorkbenchFrontmatterEntry> | undefined;
+  readonly description?: string | undefined;
   readonly signal?: AbortSignal | undefined;
-}): Promise<{ readonly translated: string; readonly cached: boolean }> {
-  return requestJson<{ readonly translated: string; readonly cached: boolean }>(
+}): Promise<{
+  readonly translated: string;
+  readonly translatedFrontmatter?: Readonly<Record<string, string>>;
+  readonly cached: boolean;
+}> {
+  return requestJson<{
+    readonly translated: string;
+    readonly translatedFrontmatter?: Readonly<Record<string, string>>;
+    readonly cached: boolean;
+  }>(
     "/skills/translate",
     {
       method: "POST",
@@ -317,6 +327,10 @@ export async function translateWorkbenchSkillFile(input: {
         skillPath: input.skillPath,
         filePath: input.filePath,
         content: input.content,
+        ...(input.frontmatter && input.frontmatter.length > 0
+          ? { frontmatter: input.frontmatter }
+          : {}),
+        ...(input.description ? { description: input.description } : {}),
       }),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     },

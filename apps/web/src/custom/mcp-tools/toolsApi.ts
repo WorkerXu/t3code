@@ -303,3 +303,86 @@ export async function markThreadPinnedSkillsInjected(input: {
     }),
   });
 }
+
+export interface LocalSkillFrontmatterEntryData {
+  readonly key: string;
+  readonly value: string;
+}
+
+export interface LocalSkillDetailData {
+  readonly name: string;
+  readonly description: string;
+  readonly frontmatter: readonly LocalSkillFrontmatterEntryData[];
+  readonly markdown: string;
+  readonly contentHash: string;
+}
+
+export interface LocalSkillTranslateData {
+  readonly translatedMarkdown: string;
+  readonly translatedFrontmatter: Readonly<Record<string, string>>;
+  readonly cached: boolean;
+}
+
+export interface ToolDescriptionTranslateData {
+  readonly translations: Readonly<Record<string, string>>;
+  readonly degraded: boolean;
+  readonly cachedCount: number;
+  readonly translatedCount: number;
+}
+
+export async function fetchLocalSkillDetail(input: {
+  readonly environmentId: string;
+  readonly skillPath: string;
+  readonly fallbackName?: string;
+  readonly fallbackDescription?: string;
+  readonly signal?: AbortSignal;
+}): Promise<LocalSkillDetailData> {
+  return requestToolsJson<LocalSkillDetailData>("/skill-detail", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      skillPath: input.skillPath,
+      ...(input.fallbackName ? { fallbackName: input.fallbackName } : {}),
+      ...(input.fallbackDescription ? { fallbackDescription: input.fallbackDescription } : {}),
+    }),
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+}
+
+export async function translateLocalSkillDetail(input: {
+  readonly environmentId: string;
+  readonly contentHash?: string;
+  readonly markdown: string;
+  readonly frontmatter?: readonly LocalSkillFrontmatterEntryData[];
+  readonly description?: string;
+  readonly signal?: AbortSignal;
+}): Promise<LocalSkillTranslateData> {
+  return requestToolsJson<LocalSkillTranslateData>("/skill-translate", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      ...(input.contentHash ? { contentHash: input.contentHash } : {}),
+      markdown: input.markdown,
+      ...(input.frontmatter && input.frontmatter.length > 0
+        ? { frontmatter: input.frontmatter }
+        : {}),
+      ...(input.description ? { description: input.description } : {}),
+    }),
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+}
+
+export async function translateToolDescriptions(input: {
+  readonly environmentId: string;
+  readonly items: readonly { readonly id: string; readonly text: string }[];
+  readonly signal?: AbortSignal;
+}): Promise<ToolDescriptionTranslateData> {
+  return requestToolsJson<ToolDescriptionTranslateData>("/translate-descriptions", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      items: input.items,
+    }),
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+}
