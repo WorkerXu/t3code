@@ -834,6 +834,50 @@ describe("skill filtering, overrides, and local lexical search", () => {
     expect(
       isBuiltInToggleableSkill(
         {
+          name: "visualize:visualize",
+          path: "/u/.codex/plugins/cache/openai-curated/visualize/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+        ProviderDriverKind.make("codex"),
+      ),
+    ).toBe(true);
+    expect(
+      isBuiltInToggleableSkill(
+        {
+          name: "openai-curated-remote:helper",
+          path: "/u/.agents/plugins/openai-curated-remote/helper/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+        ProviderDriverKind.make("codex"),
+      ),
+    ).toBe(true);
+    expect(
+      isHiddenOrBuiltInSkill(
+        {
+          name: "visualize:visualize",
+          path: "/u/.codex/plugins/cache/openai-curated/visualize/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+        ProviderDriverKind.make("codex"),
+      ),
+    ).toBe(true);
+    expect(
+      isHiddenOrBuiltInSkill(
+        {
+          name: "openai-curated-remote:helper",
+          path: "/u/.agents/plugins/openai-curated-remote/helper/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+        ProviderDriverKind.make("codex"),
+      ),
+    ).toBe(true);
+    expect(
+      isBuiltInToggleableSkill(
+        {
           name: "anthropic-skills:pdf",
           path: "/u/.claude/skills/synced/bucket/pdf/SKILL.md",
           scope: "user",
@@ -886,10 +930,31 @@ describe("skill filtering, overrides, and local lexical search", () => {
       enabled: true,
       skills: [
         {
+          name: "agent-browser",
+          path: "/u/.codex/skills/agent-browser/SKILL.md",
+          description: "Browser CLI",
+          scope: "user",
+          enabled: true,
+        },
+        {
           name: "openai-docs",
           path: "/u/.codex/skills/.system/openai-docs/SKILL.md",
           description: "OpenAI docs",
           scope: "system",
+          enabled: true,
+        },
+        {
+          name: "visualize:visualize",
+          path: "/u/.codex/plugins/cache/openai-curated/visualize/SKILL.md",
+          description: "Codex bundled plugin skill",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "openai-curated-remote:helper",
+          path: "/u/.agents/plugins/openai-curated-remote/helper/SKILL.md",
+          description: "Codex remote plugin skill",
+          scope: "user",
           enabled: true,
         },
       ],
@@ -924,17 +989,19 @@ describe("skill filtering, overrides, and local lexical search", () => {
       },
     });
 
-    // Right sidebar keeps built-in skills hidden so it stays uncluttered.
-    expect(deriveProviderSkillRows({ provider: codex, cwd: null, settings, projectId })).toEqual(
-      [],
-    );
+    // Right sidebar keeps built-in and Codex plugin skills hidden so only personal skills appear.
+    expect(
+      deriveProviderSkillRows({ provider: codex, cwd: null, settings, projectId }).map(
+        (r) => r.name,
+      ),
+    ).toEqual(["agent-browser"]);
     expect(
       deriveProviderSkillRows({ provider: claude, cwd: null, settings, projectId }).map(
         (r) => r.name,
       ),
     ).toEqual(["plug:tool"]);
 
-    // Project default tools includes Codex .system and Claude synced built-ins, excluding Antigravity & Claude plugins.
+    // Project default tools includes Codex .system, Codex plugin skills, and Claude synced built-ins, excluding Antigravity & Claude plugins.
     const projectSkills = deriveProjectSkillRows({
       providers: [claude, codex, antigravity],
       cwd: null,
@@ -948,8 +1015,11 @@ describe("skill filtering, overrides, and local lexical search", () => {
         providers: row.providerLabels,
       })),
     ).toEqual([
+      { name: "agent-browser", builtIn: false, providers: ["Codex"] },
       { name: "anthropic-skills:pdf", builtIn: true, providers: ["Claude"] },
+      { name: "openai-curated-remote:helper", builtIn: true, providers: ["Codex"] },
       { name: "openai-docs", builtIn: true, providers: ["Codex"] },
+      { name: "visualize:visualize", builtIn: true, providers: ["Codex"] },
     ]);
 
     // Batch disable writes both in a single atomic patch without clobbering existing overrides or sibling settings.

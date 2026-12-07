@@ -19,7 +19,7 @@ import {
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import { ToastProvider } from "../../components/ui/toast";
@@ -37,6 +37,12 @@ type UpdateSettingsReq = {
   readonly input: { readonly patch: ServerSettingsPatch };
 };
 
+type WorkspaceSnapshotRefreshInput = {
+  readonly environmentId: EnvironmentId | null;
+  readonly gitCwd: string | null;
+  readonly instanceId: ProviderInstanceId | undefined;
+};
+
 const mocks = vi.hoisted(() => ({
   settingsAtoms: new Map<EnvironmentId, Atom.Writable<ServerSettings | null>>(),
   providersAtoms: new Map<EnvironmentId, Atom.Writable<ReadonlyArray<ServerProvider> | null>>(),
@@ -51,6 +57,12 @@ const mocks = vi.hoisted(() => ({
   }>,
   updateSettings:
     vi.fn<(req: UpdateSettingsReq) => Promise<AsyncResult.AsyncResult<ServerSettings, Error>>>(),
+  snapshotRefresh: vi.fn<
+    (input: WorkspaceSnapshotRefreshInput) => {
+      readonly refresh: () => void;
+      readonly scanning: boolean;
+    }
+  >(() => ({ refresh: () => {}, scanning: false })),
 }));
 
 vi.mock(import("../../state/server"), async (original) => {
@@ -97,6 +109,11 @@ vi.mock(import("../../state/session"), async (original) => ({
 vi.mock(import("../../state/use-atom-command"), async (original) => ({
   ...(await original()),
   useAtomCommand: (() => mocks.updateSettings) as never,
+}));
+
+vi.mock(import("../../components/chat/useProviderWorkspaceSnapshotRefresh"), () => ({
+  useProviderWorkspaceSnapshotRefresh: (input: WorkspaceSnapshotRefreshInput) =>
+    mocks.snapshotRefresh(input),
 }));
 
 import { ProjectMcpSettings } from "./ProjectMcpSettings";
@@ -184,6 +201,8 @@ function setup(
   mocks.policyByEnv.clear();
   mocks.environments = [];
   mocks.updateSettings.mockReset();
+  mocks.snapshotRefresh.mockReset();
+  mocks.snapshotRefresh.mockReturnValue({ refresh: () => {}, scanning: false });
 
   for (const entry of entries) {
     mocks.settingsAtoms.set(entry.environmentId, Atom.make<ServerSettings | null>(entry.settings));
@@ -367,8 +386,20 @@ describe("ProjectMcpSettings", () => {
     });
   });
 
-  it("renders project-level user and built-in Skills in modal, translates descriptions, supports single and batch disabling, and preserves sibling settings", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+  it("renders project-level user, built-in, and Codex plugin Skills, auto-refreshes snapshots, supports Sidecar hybrid search and batch disabling, and preserves sibling settings", async () => {
+    const searchBodies: Array<{
+      readonly query: string;
+      readonly kindFilter?: string;
+      readonly candidates: ReadonlyArray<{
+        readonly id: string;
+        readonly kind: string;
+        readonly name: string;
+        readonly description?: string;
+        readonly sourceLabel?: string;
+      }>;
+    }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.includes("/api/workbench/tools/translate-descriptions")) {
         return new Response(
@@ -378,11 +409,77 @@ describe("ProjectMcpSettings", () => {
               translations: {
                 "skill:agent-browser": "面向 AI 智能体的浏览器自动化命令行工具",
                 "skill:openai-docs": "查询 OpenAI 与 Codex 官方文档",
+                "skill:visualize:visualize": "将复杂概念转化为直观图表",
                 "skill:anthropic-skills:pdf": "处理与生成 PDF 文档",
               },
               degraded: false,
               cachedCount: 0,
-              translatedCount: 3,
+              translatedCount: 4,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/search")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as (typeof searchBodies)[number];
+        searchBodies.push(parsed);
+        if (parsed.query === "文档处理") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: {
+                query: parsed.query,
+                mode: "hybrid",
+                degraded: false,
+                items: [
+                  {
+                    id: "skill:anthropic-skills:pdf",
+                    kind: "skill",
+                    name: "anthropic-skills:pdf",
+                    matchKind: "semantic",
+                    similarity: 0.85,
+                    snippet: "Create and edit PDF files",
+                  },
+                ],
+                probingMcpNames: [],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (parsed.query === "Claude") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: {
+                query: parsed.query,
+                mode: "hybrid",
+                degraded: false,
+                items: [
+                  {
+                    id: "skill:anthropic-skills:pdf",
+                    kind: "skill",
+                    name: "anthropic-skills:pdf",
+                    matchKind: "lexical",
+                    similarity: null,
+                    snippet: "Create and edit PDF files",
+                  },
+                ],
+                probingMcpNames: [],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              query: parsed.query,
+              mode: "hybrid",
+              degraded: false,
+              items: [],
+              probingMcpNames: [],
             },
           }),
           { status: 200, headers: { "content-type": "application/json" } },
@@ -415,6 +512,12 @@ describe("ProjectMcpSettings", () => {
         path: "/home/u/.codex/skills/.system/openai-docs/SKILL.md",
         description: "Consult official OpenAI docs",
         scope: "system",
+      },
+      {
+        name: "visualize:visualize",
+        path: "/home/u/.codex/plugins/cache/openai-curated/visualize/SKILL.md",
+        description: "Visualize ideas as structured diagrams",
+        scope: "user",
       },
     ]);
     const claudeProvider = makeProvider("claudeAgent", [
@@ -449,6 +552,10 @@ describe("ProjectMcpSettings", () => {
         scopes: [AuthSettingsWriteScope],
       },
     ]);
+    mocks.snapshotRefresh.mockImplementation((input) => ({
+      refresh: () => {},
+      scanning: input.instanceId === claudeProvider.instanceId,
+    }));
     let saved = initial;
     mocks.updateSettings.mockImplementation(async (req) => {
       saved = {
@@ -470,15 +577,45 @@ describe("ProjectMcpSettings", () => {
       </RegistryContext.Provider>,
     );
 
-    // Compact summary row distinguishes regular and built-in skill counts.
-    await expect.element(page.getByText("1 个 Skill（已开 1） · 2 个内置（已开 2）")).toBeVisible();
+    // Auto-refreshes workspace snapshots for enabled Claude & Codex providers with member.workspaceRoot (never Antigravity).
+    expect(mocks.snapshotRefresh).toHaveBeenCalledWith({
+      environmentId: envLocal,
+      gitCwd: "/local/repo",
+      instanceId: codexProvider.instanceId,
+    });
+    expect(mocks.snapshotRefresh).toHaveBeenCalledWith({
+      environmentId: envLocal,
+      gitCwd: "/local/repo",
+      instanceId: claudeProvider.instanceId,
+    });
+    expect(
+      mocks.snapshotRefresh.mock.calls.some(
+        ([call]) => call.instanceId === antigravityProvider.instanceId,
+      ),
+    ).toBe(false);
+
+    // Compact summary row distinguishes regular and built-in (including Codex plugin) skill counts.
+    await expect.element(page.getByText("1 个 Skill（已开 1） · 3 个内置（已开 3）")).toBeVisible();
 
     await page.getByRole("button", { name: "管理默认工具" }).click();
 
-    // User skill + Codex .system + Claude synced built-ins are visible with Chinese descriptions;
-    // Claude plugin and Antigravity built-in stay excluded.
+    // Subtle scanning indicator appears inside dialog while Claude snapshot is scanning.
+    await expect.element(page.getByText("正在扫描项目 Skill…")).toBeVisible();
+
+    // User skill + Codex .system + Codex plugin + Claude synced built-ins are visible with Chinese descriptions;
+    // Codex plugin skill stays in 内置 group, not user Skill group; Claude plugin & Antigravity built-in stay excluded.
     expect(document.querySelector('[data-project-skill-row="plug:tool"]')).toBeNull();
     expect(document.querySelector('[data-project-skill-row="antigravity-guide"]')).toBeNull();
+    expect(
+      document.querySelector(
+        '[data-project-tools-group="skill"] [data-project-skill-row="visualize:visualize"]',
+      ),
+    ).toBeNull();
+    expect(
+      document.querySelector(
+        '[data-project-tools-group="builtin"] [data-project-skill-row="visualize:visualize"]',
+      ),
+    ).not.toBeNull();
     expect(
       document.querySelector(
         '[data-project-tools-group="builtin"] [data-project-skill-row="openai-docs"]',
@@ -491,6 +628,7 @@ describe("ProjectMcpSettings", () => {
     ).not.toBeNull();
     await expect.element(page.getByText("面向 AI 智能体的浏览器自动化命令行工具")).toBeVisible();
     await expect.element(page.getByText("查询 OpenAI 与 Codex 官方文档")).toBeVisible();
+    await expect.element(page.getByText("将复杂概念转化为直观图表")).toBeVisible();
     await expect.element(page.getByText("处理与生成 PDF 文档")).toBeVisible();
 
     // Toggling user skill off writes disabledSkills: { agent-browser: true } while preserving defaultAutoPull.
@@ -514,7 +652,27 @@ describe("ProjectMcpSettings", () => {
       defaultAutoPull: true,
     });
 
-    // Switch to 内置 tab and disable all built-in skills in one atomic RPC call.
+    // Natural-language Chinese semantic query matches anthropic-skills:pdf via Sidecar with 语义 85% badge
+    // while sending original English descriptions to Sidecar for stable embedding cache hashes.
+    const searchInput = page.getByLabelText("筛选默认 MCP 或 Skill");
+    await searchInput.fill("文档处理");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(searchBodies.length).toBe(1));
+    expect(searchBodies[0]?.kindFilter).toBe("all");
+    expect(
+      searchBodies[0]?.candidates.find((c) => c.id === "skill:anthropic-skills:pdf"),
+    ).toMatchObject({
+      description: "Create and edit PDF files",
+      sourceLabel: "Claude 内置",
+    });
+    await expect.element(page.getByText("语义 85%")).toBeVisible();
+    expect(document.querySelector('[data-project-skill-row="openai-docs"]')).toBeNull();
+    expect(
+      document.querySelector('[data-project-skill-row="anthropic-skills:pdf"]'),
+    ).not.toBeNull();
+
+    // Clear search and switch to 内置 tab, then disable all built-in skills in one atomic RPC call.
+    await page.getByRole("button", { name: "清空筛选" }).click();
     await page.getByRole("button", { name: "内置", exact: true }).click();
     expect(document.querySelector('[data-project-tools-group="skill"]')).toBeNull();
     await page.getByRole("button", { name: "全部关闭内置 Skill" }).click();
@@ -526,6 +684,7 @@ describe("ProjectMcpSettings", () => {
       disabledSkills: {
         "anthropic-skills:pdf": true,
         "openai-docs": true,
+        "visualize:visualize": true,
       },
     });
 
@@ -538,12 +697,24 @@ describe("ProjectMcpSettings", () => {
       defaultAutoPull: true,
     });
 
-    // Searching by provider name ("Claude") scopes batch disable to only Claude's built-in skills.
-    await page.getByLabelText("筛选默认 MCP 或 Skill").fill("Claude");
-    expect(document.querySelector('[data-project-skill-row="openai-docs"]')).toBeNull();
-    expect(
-      document.querySelector('[data-project-skill-row="anthropic-skills:pdf"]'),
-    ).not.toBeNull();
+    // Searching by provider name ("Claude") on 内置 tab sends kindFilter: "skill" with only built-in candidates
+    // and scopes batch disable to only Claude's built-in skills.
+    await searchInput.fill("Claude");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(searchBodies.length).toBe(2));
+    expect(searchBodies[1]?.kindFilter).toBe("skill");
+    expect(searchBodies[1]?.candidates.map((c) => c.name)).toEqual([
+      "anthropic-skills:pdf",
+      "openai-docs",
+      "visualize:visualize",
+    ]);
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-project-skill-row="openai-docs"]')).toBeNull();
+      expect(
+        document.querySelector('[data-project-skill-row="anthropic-skills:pdf"]'),
+      ).not.toBeNull();
+    });
+    await expect.element(page.getByText("匹配")).toBeVisible();
     await page.getByRole("button", { name: "关闭当前筛选的内置 Skill" }).click();
     await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(5));
     expect(
@@ -554,6 +725,68 @@ describe("ProjectMcpSettings", () => {
         "anthropic-skills:pdf": true,
       },
     });
+    vi.restoreAllMocks();
+  });
+
+  it("uses local lexical fallback on remote environments without calling Sidecar search endpoint", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const claudeProvider = makeProvider("claudeAgent", [
+      {
+        name: "anthropic-skills:pdf",
+        path: "/home/u/.claude/skills/synced/org_acc/pdf/SKILL.md",
+        description: "Create and edit PDF files",
+        scope: "user",
+      },
+    ]);
+    const codexProvider = makeProvider("codex", [
+      {
+        name: "openai-docs",
+        path: "/home/u/.codex/skills/.system/openai-docs/SKILL.md",
+        description: "Consult official OpenAI docs",
+        scope: "system",
+      },
+    ]);
+
+    using remoteCtx = setup([
+      {
+        environmentId: envRemote,
+        label: "开发机",
+        settings: makeSettingsWithMcps(),
+        providers: [claudeProvider, codexProvider],
+        scopes: [AuthSettingsWriteScope],
+      },
+    ]);
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={remoteCtx.registry}>
+        <ToastProvider timeout={0}>
+          <ProjectMcpSettings
+            members={[makeMember(envRemote, projRemote, "开发机", "/remote/repo")]}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await page.getByRole("button", { name: "管理默认工具" }).click();
+    const searchInput = page.getByLabelText("筛选默认 MCP 或 Skill");
+    await searchInput.fill("Claude");
+    await userEvent.keyboard("{Enter}");
+
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-project-skill-row="openai-docs"]')).toBeNull();
+      expect(
+        document.querySelector('[data-project-skill-row="anthropic-skills:pdf"]'),
+      ).not.toBeNull();
+    });
+    await expect.element(page.getByText("匹配")).toBeVisible();
+    expect(document.querySelector('[data-project-mcp-row="exa"]')).toBeNull();
+    expect(
+      fetchSpy.mock.calls.some(([input]) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        return url.includes("/api/workbench/tools/search");
+      }),
+    ).toBe(false);
     vi.restoreAllMocks();
   });
 
@@ -632,7 +865,8 @@ describe("ProjectMcpSettings", () => {
     await expect.element(exaSwitch).toHaveAttribute("aria-checked", "true");
   });
 
-  it("shows compact summary row in settings and filters all tools inside modal", async () => {
+  it("shows compact summary row in settings, degrades cleanly on Sidecar search error, and filters all tools inside modal", async () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Sidecar unavailable"));
     const fourServers = makeSettingsWithMcps({
       mcpServers: {
         [McpServerName.make("alpha")]: {
@@ -682,10 +916,15 @@ describe("ProjectMcpSettings", () => {
     ).toEqual(["alpha", "beta", "gamma", "zeta"]);
 
     await page.getByLabelText("筛选默认 MCP 或 Skill").fill("zeta");
-    expect(
-      [...document.querySelectorAll<HTMLElement>("[data-project-mcp-row]")].map(
-        (el) => el.dataset.projectMcpRow,
-      ),
-    ).toEqual(["zeta"]);
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() =>
+      expect(
+        [...document.querySelectorAll<HTMLElement>("[data-project-mcp-row]")].map(
+          (el) => el.dataset.projectMcpRow,
+        ),
+      ).toEqual(["zeta"]),
+    );
+    await expect.element(page.getByText("精确")).toBeVisible();
+    vi.restoreAllMocks();
   });
 });

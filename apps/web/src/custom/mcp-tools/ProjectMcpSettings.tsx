@@ -8,13 +8,16 @@ import {
   isManagedSettingPath,
   type AuthEnvironmentScope,
   type EnvironmentId,
+  type ProviderInstanceId,
+  type ServerProvider,
   type ServerSettings,
 } from "@t3tools/contracts";
 import { useMessages } from "gt-react";
 import { FileTextIcon, LanguagesIcon, SearchIcon, XIcon, ZapIcon } from "lucide-react";
-import { useContext, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { useProviderWorkspaceSnapshotRefresh } from "../../components/chat/useProviderWorkspaceSnapshotRefresh";
 import { ManagedControl, ManagedNotice } from "../../components/ManagedPolicy";
 import { McpServerIcon } from "../../components/McpServerIcon";
 import { SettingsRow, SettingsSection } from "../../components/settings/settingsLayout";
@@ -43,15 +46,24 @@ import {
   buildProjectSkillOverridePatch,
   deriveGlobalMcpRows,
   deriveProjectSkillRows,
+  searchToolsLocalLexical,
   type GlobalMcpRow,
+  type LocalToolSearchCandidate,
   type ProjectMcpOverrideAction,
   type ProjectSkillOverrideAction,
   type ProjectSkillRow,
 } from "./mcpOverrides";
 import {
+  searchWorkbenchTools,
+  type ToolSearchCandidatePayload,
+  type ToolSearchResultItemData,
+} from "./toolsApi";
+import {
   useToolDescriptionTranslations,
   type TranslatableDescriptionItem,
 } from "./useToolDescriptionTranslations";
+
+const SEARCH_DEBOUNCE_MS = 250;
 
 const memberSettingsListAtom = environmentAtomList(
   "custom-project-mcp-settings",
@@ -83,6 +95,80 @@ interface AcknowledgedSettings {
 }
 
 type ModalKindFilter = "all" | "mcp" | "skill" | "builtin";
+
+function matchKindBadge(hit: ToolSearchResultItemData): string {
+  switch (hit.matchKind) {
+    case "exact":
+      return "精确";
+    case "hybrid":
+      return hit.similarity !== null ? `相关 ${String(Math.round(hit.similarity * 100))}%` : "混合";
+    case "semantic":
+      return hit.similarity !== null ? `语义 ${String(Math.round(hit.similarity * 100))}%` : "语义";
+    default:
+      return "匹配";
+  }
+}
+
+function isScannableProjectSkillProvider(provider: ServerProvider): boolean {
+  return provider.enabled && (provider.driver === "claudeAgent" || provider.driver === "codex");
+}
+
+function ProjectProviderWorkspaceScanner({
+  environmentId,
+  gitCwd,
+  instanceId,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly gitCwd: string | null;
+  readonly instanceId: ProviderInstanceId;
+}) {
+  useProviderWorkspaceSnapshotRefresh({
+    environmentId,
+    gitCwd,
+    instanceId,
+  });
+  return null;
+}
+
+function ProjectProvidersScanningHint({
+  environmentId,
+  gitCwd,
+  instanceIds,
+  anyScanning = false,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly gitCwd: string | null;
+  readonly instanceIds: ReadonlyArray<ProviderInstanceId>;
+  readonly anyScanning?: boolean;
+}) {
+  const head = instanceIds[0];
+  const { scanning } = useProviderWorkspaceSnapshotRefresh({
+    environmentId,
+    gitCwd,
+    instanceId: head,
+  });
+  const nextAnyScanning = anyScanning || scanning;
+  if (instanceIds.length > 1) {
+    return (
+      <ProjectProvidersScanningHint
+        environmentId={environmentId}
+        gitCwd={gitCwd}
+        instanceIds={instanceIds.slice(1)}
+        anyScanning={nextAnyScanning}
+      />
+    );
+  }
+  if (!nextAnyScanning) return null;
+  return (
+    <span
+      data-project-tools-scanning="true"
+      className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground"
+    >
+      <Spinner className="size-3" />
+      <span>正在扫描项目 Skill…</span>
+    </span>
+  );
+}
 
 function formatProjectToolActionLabel(
   payload:
@@ -138,6 +224,7 @@ export function ProjectMcpSettings({
 }: {
   readonly members: ReadonlyArray<SidebarProjectGroupMember>;
 }) {
+  const { environments } = useEnvironments();
   const seenKeys = new Set<string>();
   const uniqueMembers: SidebarProjectGroupMember[] = [];
   for (const member of members) {
@@ -151,21 +238,56 @@ export function ProjectMcpSettings({
   const settingsList = useAtomValue(memberSettingsListAtom(envKey));
   const providersList = useAtomValue(memberProvidersListAtom(envKey));
 
-  const membersWithTools = uniqueMembers.filter((member, index) => {
+  const membersWithTools: SidebarProjectGroupMember[] = [];
+  const pendingScanMembers: Array<{
+    readonly member: SidebarProjectGroupMember;
+    readonly providerIds: ReadonlyArray<ProviderInstanceId>;
+    readonly isDisconnected: boolean;
+  }> = [];
+
+  for (let index = 0; index < uniqueMembers.length; index += 1) {
+    const member = uniqueMembers[index]!;
     const settings = settingsList[index];
-    if (!settings) return false;
-    const mcpRows = deriveGlobalMcpRows({ settings, projectId: member.id });
-    if (mcpRows.length > 0) return true;
+    if (!settings) continue;
     const providers = providersList[index] ?? [];
-    const skillRows = deriveProjectSkillRows({
-      providers,
-      cwd: member.workspaceRoot,
-      settings,
-      projectId: member.id,
-    });
-    return skillRows.length > 0;
-  });
-  if (membersWithTools.length === 0) return null;
+    const mcpRows = deriveGlobalMcpRows({ settings, projectId: member.id });
+    const skillRows =
+      mcpRows.length > 0
+        ? []
+        : deriveProjectSkillRows({
+            providers,
+            cwd: member.workspaceRoot,
+            settings,
+            projectId: member.id,
+          });
+    if (mcpRows.length > 0 || skillRows.length > 0) {
+      membersWithTools.push(member);
+    } else {
+      const providerIds = providers
+        .filter(isScannableProjectSkillProvider)
+        .map((provider) => provider.instanceId);
+      if (providerIds.length > 0) {
+        const env = environments.find((entry) => entry.environmentId === member.environmentId);
+        const isDisconnected = env !== undefined && env.connection.phase !== "connected";
+        pendingScanMembers.push({ member, providerIds, isDisconnected });
+      }
+    }
+  }
+
+  const hiddenScanners = pendingScanMembers.flatMap(({ member, providerIds, isDisconnected }) =>
+    providerIds.map((instanceId) => (
+      <ProjectProviderWorkspaceScanner
+        key={`pending:${member.environmentId}:${member.id}:${instanceId}`}
+        environmentId={member.environmentId}
+        gitCwd={isDisconnected ? null : member.workspaceRoot}
+        instanceId={instanceId}
+      />
+    )),
+  );
+
+  if (membersWithTools.length === 0) {
+    return hiddenScanners.length > 0 ? <>{hiddenScanners}</> : null;
+  }
 
   const envCounts = new Map<EnvironmentId, number>();
   for (const member of membersWithTools) {
@@ -173,20 +295,23 @@ export function ProjectMcpSettings({
   }
 
   return (
-    <SettingsSection
-      id="project-mcp-tools"
-      title="默认工具"
-      description="按项目覆盖默认 MCP 与 Skill，下次建立会话生效"
-    >
-      {membersWithTools.map((member) => (
-        <MemberProjectToolSummaryRow
-          key={`${member.environmentId}:${member.id}`}
-          member={member}
-          showMemberHeading={membersWithTools.length > 1}
-          showWorkspaceRoot={(envCounts.get(member.environmentId) ?? 0) > 1}
-        />
-      ))}
-    </SettingsSection>
+    <>
+      {hiddenScanners}
+      <SettingsSection
+        id="project-mcp-tools"
+        title="默认工具"
+        description="按项目覆盖默认 MCP 与 Skill，下次建立会话生效"
+      >
+        {membersWithTools.map((member) => (
+          <MemberProjectToolSummaryRow
+            key={`${member.environmentId}:${member.id}`}
+            member={member}
+            showMemberHeading={membersWithTools.length > 1}
+            showWorkspaceRoot={(envCounts.get(member.environmentId) ?? 0) > 1}
+          />
+        ))}
+      </SettingsSection>
+    </>
   );
 }
 
@@ -345,6 +470,10 @@ function MemberProjectToolSummaryRow({
     });
   };
 
+  const scannableProviderIds = providers
+    .filter(isScannableProjectSkillProvider)
+    .map((provider) => provider.instanceId);
+
   const overrideCount =
     mcpRows.filter((row) => row.projectHasOverride).length +
     skillRows.filter((row) => row.projectHasOverride).length;
@@ -353,6 +482,15 @@ function MemberProjectToolSummaryRow({
 
   return (
     <>
+      {scannableProviderIds.map((instanceId) => (
+        <ProjectProviderWorkspaceScanner
+          key={instanceId}
+          environmentId={environmentId}
+          gitCwd={isDisconnected ? null : member.workspaceRoot}
+          instanceId={instanceId}
+        />
+      ))}
+
       <SettingsRow
         data-project-mcp-member={`${environmentId}:${projectId}`}
         data-project-tools-summary-row={`${environmentId}:${projectId}`}
@@ -395,10 +533,12 @@ function MemberProjectToolSummaryRow({
           environmentId={environmentId}
           projectId={projectId}
           environmentLabel={environmentLabel}
-          workspaceRoot={showWorkspaceRoot ? member.workspaceRoot : null}
+          workspaceRoot={member.workspaceRoot}
+          showWorkspaceRoot={showWorkspaceRoot}
           showMemberHeading={showMemberHeading}
           isLocalWorkbench={isLocalWorkbench}
           isDisconnected={isDisconnected}
+          scannableProviderIds={scannableProviderIds}
           effectiveSettings={effectiveSettings}
           mcpRows={mcpRows}
           skillRows={skillRows}
@@ -421,10 +561,12 @@ interface ProjectToolsManagerDialogProps {
   readonly environmentId: EnvironmentId;
   readonly projectId: SidebarProjectGroupMember["id"];
   readonly environmentLabel: string;
-  readonly workspaceRoot: string | null;
+  readonly workspaceRoot: string;
+  readonly showWorkspaceRoot: boolean;
   readonly showMemberHeading: boolean;
   readonly isLocalWorkbench: boolean;
   readonly isDisconnected: boolean;
+  readonly scannableProviderIds: ReadonlyArray<ProviderInstanceId>;
   readonly effectiveSettings: ServerSettings;
   readonly mcpRows: ReadonlyArray<GlobalMcpRow>;
   readonly skillRows: ReadonlyArray<ProjectSkillRow>;
@@ -443,9 +585,11 @@ function ProjectToolsManagerDialog({
   projectId,
   environmentLabel,
   workspaceRoot,
+  showWorkspaceRoot,
   showMemberHeading,
   isLocalWorkbench,
   isDisconnected,
+  scannableProviderIds,
   effectiveSettings,
   mcpRows,
   skillRows,
@@ -455,8 +599,17 @@ function ProjectToolsManagerDialog({
   onClose,
 }: ProjectToolsManagerDialogProps) {
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<ModalKindFilter>("all");
+  const [searchNonce, setSearchNonce] = useState(0);
   const [detailSkill, setDetailSkill] = useState<LocalSkillDetailTarget | null>(null);
+  const [searchState, setSearchState] = useState<{
+    readonly key: string;
+    readonly items: readonly ToolSearchResultItemData[] | null;
+    readonly mode: "hybrid" | "lexical";
+    readonly degraded: boolean;
+  } | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
 
   const translatableItems: TranslatableDescriptionItem[] = [];
   for (const row of skillRows) {
@@ -483,39 +636,245 @@ function ProjectToolsManagerDialog({
     ? kindFilter
     : "all";
 
-  const normalizedQuery = query.trim().toLowerCase();
-  const filteredMcpRows =
-    effectiveFilter === "skill" || effectiveFilter === "builtin"
-      ? []
-      : normalizedQuery
-        ? mcpRows.filter(
-            (row) =>
-              row.name.toLowerCase().includes(normalizedQuery) ||
-              row.summary.toLowerCase().includes(normalizedQuery),
-          )
-        : mcpRows;
+  const apiKindFilter: "all" | "mcp" | "skill" =
+    effectiveFilter === "all" ? "all" : effectiveFilter === "mcp" ? "mcp" : "skill";
+  const scopedMcpRows = effectiveFilter === "all" || effectiveFilter === "mcp" ? mcpRows : [];
+  const scopedUserSkillRows =
+    effectiveFilter === "all" || effectiveFilter === "skill" ? userSkillRows : [];
+  const scopedBuiltInSkillRows =
+    effectiveFilter === "all" || effectiveFilter === "builtin" ? builtInSkillRows : [];
+  const scopedSkillRows =
+    effectiveFilter === "all"
+      ? skillRows
+      : effectiveFilter === "skill"
+        ? userSkillRows
+        : effectiveFilter === "builtin"
+          ? builtInSkillRows
+          : [];
 
-  const matchesSkillQuery = (row: ProjectSkillRow): boolean => {
-    if (!normalizedQuery) return true;
-    const translated = descTranslations.resolveText(`skill:${row.name}`, row.description);
-    return (
-      row.name.toLowerCase().includes(normalizedQuery) ||
-      row.displayName.toLowerCase().includes(normalizedQuery) ||
-      row.description.toLowerCase().includes(normalizedQuery) ||
-      translated.toLowerCase().includes(normalizedQuery) ||
-      row.providerLabels.some((label) => label.toLowerCase().includes(normalizedQuery))
-    );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounces non-empty tool search queries by 250ms to match ThreadToolsPickerDialog without pre-filter list jumping
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (trimmed.length === 0) {
+      return;
+    }
+    if (trimmed === debouncedQuery) return;
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      setDebouncedQuery(trimmed);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, [query, debouncedQuery]);
+
+  const activeQuery = debouncedQuery.trim();
+  const isSearchActive = activeQuery.length > 0;
+  const remoteCandidatesPayload =
+    isLocalWorkbench && isSearchActive
+      ? JSON.stringify([
+          ...scopedMcpRows.map((row): ToolSearchCandidatePayload => ({
+            id: `mcp:${row.name}`,
+            kind: "mcp",
+            name: row.name,
+            transportType: row.transportType,
+            description: row.summary,
+          })),
+          ...scopedSkillRows.map((row): ToolSearchCandidatePayload => ({
+            id: `skill:${row.name}`,
+            kind: "skill",
+            name: row.name,
+            ...(row.displayName !== row.name ? { displayName: row.displayName } : {}),
+            ...(row.description ? { description: row.description } : {}),
+            sourceLabel: row.builtIn
+              ? `${row.providerLabels.join(" / ")} 内置`
+              : row.providerLabels.join(" / "),
+          })),
+        ])
+      : "";
+
+  const searchRequestKey = isSearchActive
+    ? `${environmentId}\0${projectId}\0${workspaceRoot}\0${effectiveFilter}\0${activeQuery}\0${remoteCandidatesPayload}\0${String(searchNonce)}`
+    : "";
+
+  const currentRemoteState =
+    isLocalWorkbench && Boolean(searchRequestKey) && searchState?.key === searchRequestKey
+      ? searchState
+      : null;
+  const searchLoading =
+    isLocalWorkbench && Boolean(searchRequestKey) && currentRemoteState === null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- executes a single debounced backend vector+BM25 search on local workbench and degrades cleanly to local lexical search on failure
+  useEffect(() => {
+    if (!isLocalWorkbench || !searchRequestKey || !activeQuery || !remoteCandidatesPayload) return;
+
+    let candidates: ToolSearchCandidatePayload[];
+    try {
+      candidates = JSON.parse(remoteCandidatesPayload) as ToolSearchCandidatePayload[];
+    } catch {
+      return;
+    }
+
+    const controller = new AbortController();
+    void searchWorkbenchTools({
+      environmentId,
+      projectId,
+      query: activeQuery,
+      kindFilter: apiKindFilter,
+      candidates,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setSearchState({
+          key: searchRequestKey,
+          items: Array.isArray(res?.items) ? res.items : null,
+          mode: res?.mode === "hybrid" ? "hybrid" : "lexical",
+          degraded: res?.degraded ?? !Array.isArray(res?.items),
+        });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        setSearchState({
+          key: searchRequestKey,
+          items: null,
+          mode: "lexical",
+          degraded: true,
+        });
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    isLocalWorkbench,
+    searchRequestKey,
+    activeQuery,
+    remoteCandidatesPayload,
+    environmentId,
+    projectId,
+    apiKindFilter,
+  ]);
+
+  const triggerImmediateSearch = () => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const trimmed = query.trim();
+    if (trimmed === debouncedQuery) {
+      if (trimmed.length > 0) setSearchNonce((n) => n + 1);
+    } else {
+      setDebouncedQuery(trimmed);
+    }
   };
 
-  const filteredUserSkillRows =
-    effectiveFilter === "mcp" || effectiveFilter === "builtin"
-      ? []
-      : userSkillRows.filter(matchesSkillQuery);
+  const useLocalFallback =
+    isSearchActive &&
+    (!isLocalWorkbench || (currentRemoteState !== null && currentRemoteState.items === null));
 
-  const filteredBuiltInSkillRows =
-    effectiveFilter === "mcp" || effectiveFilter === "skill"
-      ? []
-      : builtInSkillRows.filter(matchesSkillQuery);
+  const buildLocalSearchResults = (): readonly ToolSearchResultItemData[] => {
+    const localCandidates: LocalToolSearchCandidate[] = [];
+    for (const row of scopedMcpRows) {
+      localCandidates.push({
+        id: `mcp:${row.name}`,
+        kind: "mcp",
+        name: row.name,
+        description: row.summary,
+        extraText: row.transportType,
+      });
+    }
+    for (const row of scopedSkillRows) {
+      const translated = descTranslations.resolveText(`skill:${row.name}`, row.description);
+      const extraParts = [
+        ...row.providerLabels,
+        ...(row.builtIn ? ["内置"] : []),
+        ...(translated && translated !== row.description ? [translated] : []),
+      ];
+      localCandidates.push({
+        id: `skill:${row.name}`,
+        kind: "skill",
+        name: row.name,
+        displayName: row.displayName,
+        description: row.description,
+        extraText: extraParts.join(" "),
+      });
+    }
+    return searchToolsLocalLexical(localCandidates, activeQuery);
+  };
+
+  const searchResults: readonly ToolSearchResultItemData[] = useLocalFallback
+    ? buildLocalSearchResults()
+    : (currentRemoteState?.items ?? []);
+
+  const matchedMcpEntries: Array<{
+    readonly row: GlobalMcpRow;
+    readonly hit?: ToolSearchResultItemData;
+  }> = [];
+  const matchedUserSkillEntries: Array<{
+    readonly row: ProjectSkillRow;
+    readonly hit?: ToolSearchResultItemData;
+  }> = [];
+  const matchedBuiltInSkillEntries: Array<{
+    readonly row: ProjectSkillRow;
+    readonly hit?: ToolSearchResultItemData;
+  }> = [];
+
+  if (isSearchActive) {
+    if (!searchLoading) {
+      const mcpByName = new Map(scopedMcpRows.map((row) => [row.name, row]));
+      const userSkillByLowerName = new Map(
+        scopedUserSkillRows.map((row) => [row.name.toLowerCase(), row]),
+      );
+      const builtInSkillByLowerName = new Map(
+        scopedBuiltInSkillRows.map((row) => [row.name.toLowerCase(), row]),
+      );
+      const seenMcp = new Set<string>();
+      const seenUserSkill = new Set<string>();
+      const seenBuiltInSkill = new Set<string>();
+
+      for (const hit of searchResults) {
+        if (hit.kind === "mcp") {
+          const row = mcpByName.get(hit.name);
+          if (row && !seenMcp.has(row.name)) {
+            seenMcp.add(row.name);
+            matchedMcpEntries.push({ row, hit });
+          }
+        } else {
+          const lowerName = hit.name.toLowerCase();
+          const userRow = userSkillByLowerName.get(lowerName);
+          if (userRow && !seenUserSkill.has(lowerName)) {
+            seenUserSkill.add(lowerName);
+            matchedUserSkillEntries.push({ row: userRow, hit });
+            continue;
+          }
+          const builtInRow = builtInSkillByLowerName.get(lowerName);
+          if (builtInRow && !seenBuiltInSkill.has(lowerName)) {
+            seenBuiltInSkill.add(lowerName);
+            matchedBuiltInSkillEntries.push({ row: builtInRow, hit });
+          }
+        }
+      }
+    }
+  } else {
+    for (const row of scopedMcpRows) {
+      matchedMcpEntries.push({ row });
+    }
+    for (const row of scopedUserSkillRows) {
+      matchedUserSkillEntries.push({ row });
+    }
+    for (const row of scopedBuiltInSkillRows) {
+      matchedBuiltInSkillEntries.push({ row });
+    }
+  }
 
   const labelSuffix = showMemberHeading ? ` (${environmentLabel})` : "";
   const totalTools = mcpRows.length + skillRows.length;
@@ -524,15 +883,19 @@ function ProjectToolsManagerDialog({
     skillRows.filter((row) => row.projectHasOverride).length;
 
   const builtInManaged = isManagedSettingPath(policy, "disabledSkills");
-  const visibleBuiltInNames = filteredBuiltInSkillRows.map((row) => row.name);
-  const hasAnyEnabledBuiltIn = filteredBuiltInSkillRows.some((row) => row.projectEffectiveEnabled);
-  const hasAnyOverriddenBuiltIn = filteredBuiltInSkillRows.some((row) => row.projectHasOverride);
+  const visibleBuiltInNames = matchedBuiltInSkillEntries.map((entry) => entry.row.name);
+  const hasAnyEnabledBuiltIn = matchedBuiltInSkillEntries.some(
+    (entry) => entry.row.projectEffectiveEnabled,
+  );
+  const hasAnyOverriddenBuiltIn = matchedBuiltInSkillEntries.some(
+    (entry) => entry.row.projectHasOverride,
+  );
   const batchToggleTargetEnabled = !hasAnyEnabledBuiltIn;
   const batchToggleAction: ProjectSkillOverrideAction = {
     kind: "batchToggle",
     names: visibleBuiltInNames,
     enabled: batchToggleTargetEnabled,
-    label: normalizedQuery ? "匹配的内置 Skill" : "内置 Skill",
+    label: isSearchActive ? "匹配的内置 Skill" : "内置 Skill",
   };
   const batchTogglePlan =
     visibleBuiltInNames.length > 0
@@ -548,7 +911,7 @@ function ProjectToolsManagerDialog({
   const batchResetAction: ProjectSkillOverrideAction = {
     kind: "batchReset",
     names: visibleBuiltInNames,
-    label: normalizedQuery ? "匹配的内置 Skill" : "内置 Skill",
+    label: isSearchActive ? "匹配的内置 Skill" : "内置 Skill",
   };
   const batchResetPlan =
     hasAnyOverriddenBuiltIn && visibleBuiltInNames.length > 0
@@ -593,7 +956,7 @@ function ProjectToolsManagerDialog({
                 {environmentLabel}
               </Badge>
             ) : null}
-            {workspaceRoot ? (
+            {showWorkspaceRoot && workspaceRoot ? (
               <span className="min-w-0 truncate text-xs text-muted-foreground">
                 {workspaceRoot}
               </span>
@@ -631,15 +994,41 @@ function ProjectToolsManagerDialog({
 
         <div className="space-y-2 border-b border-border/70 px-4 py-2.5">
           <div className="flex items-center gap-2">
-            <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+            {searchLoading ? (
+              <Spinner className="size-3.5 shrink-0" />
+            ) : (
+              <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+            )}
             <div className="min-w-0 flex-1">
               <Input
                 size="sm"
                 autoFocus
                 aria-label="筛选默认 MCP 或 Skill"
                 value={query}
-                onChange={(event) => setQuery(event.currentTarget.value)}
-                placeholder="筛选 MCP 或 Skill…"
+                onChange={(event) => {
+                  const next = event.currentTarget.value;
+                  setQuery(next);
+                  if (next.trim().length === 0) {
+                    if (debounceTimerRef.current !== null) {
+                      window.clearTimeout(debounceTimerRef.current);
+                      debounceTimerRef.current = null;
+                    }
+                    setDebouncedQuery("");
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "Enter" &&
+                    !event.metaKey &&
+                    !event.ctrlKey &&
+                    !event.nativeEvent.isComposing
+                  ) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    triggerImmediateSearch();
+                  }
+                }}
+                placeholder="用自然语言或名称搜索 MCP 与 Skill…"
               />
             </div>
             {query.length > 0 ? (
@@ -648,7 +1037,14 @@ function ProjectToolsManagerDialog({
                 size="icon-xs"
                 variant="ghost"
                 aria-label="清空筛选"
-                onClick={() => setQuery("")}
+                onClick={() => {
+                  if (debounceTimerRef.current !== null) {
+                    window.clearTimeout(debounceTimerRef.current);
+                    debounceTimerRef.current = null;
+                  }
+                  setQuery("");
+                  setDebouncedQuery("");
+                }}
               >
                 <XIcon className="size-3.5" />
               </Button>
@@ -677,20 +1073,32 @@ function ProjectToolsManagerDialog({
         </div>
 
         <div className="min-h-48 flex-1 overflow-y-auto px-3 py-2">
-          {filteredMcpRows.length === 0 &&
-          filteredUserSkillRows.length === 0 &&
-          filteredBuiltInSkillRows.length === 0 ? (
-            <div className="py-10 text-center text-xs text-muted-foreground">无匹配工具</div>
+          {isSearchActive && searchLoading ? (
+            <div
+              data-project-tools-searching="true"
+              className="flex items-center justify-center py-10"
+            >
+              <Spinner className="size-4" />
+            </div>
+          ) : matchedMcpEntries.length === 0 &&
+            matchedUserSkillEntries.length === 0 &&
+            matchedBuiltInSkillEntries.length === 0 ? (
+            <div
+              data-project-tools-empty="true"
+              className="py-10 text-center text-xs text-muted-foreground"
+            >
+              无匹配工具
+            </div>
           ) : (
             <div className="space-y-3">
-              {filteredMcpRows.length > 0 ? (
+              {matchedMcpEntries.length > 0 ? (
                 <div data-project-tools-group="mcp" className="space-y-1">
                   <div className="flex items-center justify-between px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
                     <span>MCP</span>
-                    <span className="tabular-nums">{filteredMcpRows.length}</span>
+                    <span className="tabular-nums">{matchedMcpEntries.length}</span>
                   </div>
                   <div className="divide-y divide-border/60 rounded-lg border border-border/70 bg-background/40">
-                    {filteredMcpRows.map((row) => {
+                    {matchedMcpEntries.map(({ row, hit }) => {
                       const managed = isManagedSettingPath(policy, `mcpServers.${row.name}`);
                       const managedReason =
                         managed && policy !== undefined
@@ -739,6 +1147,8 @@ function ProjectToolsManagerDialog({
                         ) : scopeDenial !== null ? (
                           scopeDenial
                         ) : undefined;
+                      const mcpSummary =
+                        hit?.snippet && hit.snippet !== row.summary ? hit.snippet : row.summary;
 
                       return (
                         <div
@@ -753,6 +1163,16 @@ function ProjectToolsManagerDialog({
                                 command={row.transportType === "stdio"}
                               />
                               <span className="min-w-0 truncate">{row.name}</span>
+                              {hit ? (
+                                <Badge
+                                  size="sm"
+                                  variant="outline"
+                                  className="shrink-0"
+                                  data-project-tool-match-badge="true"
+                                >
+                                  <span className="tabular-nums">{matchKindBadge(hit)}</span>
+                                </Badge>
+                              ) : null}
                               {!row.globalEnabled && row.definedBy === "settings" ? (
                                 <Badge
                                   size="sm"
@@ -776,7 +1196,7 @@ function ProjectToolsManagerDialog({
                                 </Badge>
                               ) : null}
                             </div>
-                            <p className="truncate text-xs text-muted-foreground">{row.summary}</p>
+                            <p className="truncate text-xs text-muted-foreground">{mcpSummary}</p>
                             {status ? (
                               <div className="text-xs text-muted-foreground">{status}</div>
                             ) : null}
@@ -823,17 +1243,18 @@ function ProjectToolsManagerDialog({
                 </div>
               ) : null}
 
-              {filteredUserSkillRows.length > 0 ? (
+              {matchedUserSkillEntries.length > 0 ? (
                 <div data-project-tools-group="skill" className="space-y-1">
                   <div className="flex items-center justify-between px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
                     <span>Skill（Claude / Codex）</span>
-                    <span className="tabular-nums">{filteredUserSkillRows.length}</span>
+                    <span className="tabular-nums">{matchedUserSkillEntries.length}</span>
                   </div>
                   <div className="divide-y divide-border/60 rounded-lg border border-border/70 bg-background/40">
-                    {filteredUserSkillRows.map((row) => (
+                    {matchedUserSkillEntries.map(({ row, hit }) => (
                       <ProjectSkillListItem
                         key={`skill:${row.name}`}
                         row={row}
+                        searchHit={hit}
                         projectId={projectId}
                         labelSuffix={labelSuffix}
                         effectiveSettings={effectiveSettings}
@@ -852,7 +1273,7 @@ function ProjectToolsManagerDialog({
                 </div>
               ) : null}
 
-              {filteredBuiltInSkillRows.length > 0 ? (
+              {matchedBuiltInSkillEntries.length > 0 ? (
                 <div data-project-tools-group="builtin" className="space-y-1">
                   <div className="flex items-center justify-between gap-2 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
                     <span>内置 Skill（Claude / Codex）</span>
@@ -865,7 +1286,7 @@ function ProjectToolsManagerDialog({
                           disabled={batchResetDisabled}
                           data-project-builtin-reset-all="true"
                           aria-label={
-                            normalizedQuery
+                            isSearchActive
                               ? `恢复当前筛选的内置 Skill${labelSuffix} 为默认`
                               : `恢复全部内置 Skill${labelSuffix} 为默认`
                           }
@@ -887,10 +1308,10 @@ function ProjectToolsManagerDialog({
                         data-project-builtin-toggle-all={batchToggleTargetEnabled ? "on" : "off"}
                         aria-label={
                           batchToggleTargetEnabled
-                            ? normalizedQuery
+                            ? isSearchActive
                               ? `开启当前筛选的内置 Skill${labelSuffix}`
                               : `全部开启内置 Skill${labelSuffix}`
-                            : normalizedQuery
+                            : isSearchActive
                               ? `关闭当前筛选的内置 Skill${labelSuffix}`
                               : `全部关闭内置 Skill${labelSuffix}`
                         }
@@ -902,21 +1323,22 @@ function ProjectToolsManagerDialog({
                         }
                       >
                         {batchToggleTargetEnabled
-                          ? normalizedQuery
+                          ? isSearchActive
                             ? "开启匹配项"
                             : "全部开启"
-                          : normalizedQuery
+                          : isSearchActive
                             ? "关闭匹配项"
                             : "全部关闭"}
                       </Button>
-                      <span className="tabular-nums">{filteredBuiltInSkillRows.length}</span>
+                      <span className="tabular-nums">{matchedBuiltInSkillEntries.length}</span>
                     </div>
                   </div>
                   <div className="divide-y divide-border/60 rounded-lg border border-border/70 bg-background/40">
-                    {filteredBuiltInSkillRows.map((row) => (
+                    {matchedBuiltInSkillEntries.map(({ row, hit }) => (
                       <ProjectSkillListItem
                         key={`builtin:${row.name}`}
                         row={row}
+                        searchHit={hit}
                         projectId={projectId}
                         labelSuffix={labelSuffix}
                         effectiveSettings={effectiveSettings}
@@ -939,9 +1361,18 @@ function ProjectToolsManagerDialog({
         </div>
 
         <div className="flex items-center justify-between gap-2 border-t border-border px-4 py-2.5">
-          <span className="text-xs tabular-nums text-muted-foreground">
-            共 {totalTools} 项{overrideCount > 0 ? ` · 已覆盖 ${overrideCount} 项` : ""}
-          </span>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+            <span className="text-xs tabular-nums text-muted-foreground">
+              共 {totalTools} 项{overrideCount > 0 ? ` · 已覆盖 ${overrideCount} 项` : ""}
+            </span>
+            {scannableProviderIds.length > 0 && !isDisconnected ? (
+              <ProjectProvidersScanningHint
+                environmentId={environmentId}
+                gitCwd={workspaceRoot}
+                instanceIds={scannableProviderIds}
+              />
+            ) : null}
+          </div>
           <Button type="button" size="xs" onClick={onClose}>
             完成
           </Button>
@@ -963,6 +1394,7 @@ function ProjectToolsManagerDialog({
 
 function ProjectSkillListItem({
   row,
+  searchHit,
   projectId,
   labelSuffix,
   effectiveSettings,
@@ -974,6 +1406,7 @@ function ProjectSkillListItem({
   onOpenDetail,
 }: {
   readonly row: ProjectSkillRow;
+  readonly searchHit?: ToolSearchResultItemData | undefined;
   readonly projectId: SidebarProjectGroupMember["id"];
   readonly labelSuffix: string;
   readonly effectiveSettings: ServerSettings;
@@ -1028,6 +1461,16 @@ function ProjectSkillListItem({
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm font-medium">
           <ZapIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
           <span className="min-w-0 truncate">{row.displayName}</span>
+          {searchHit ? (
+            <Badge
+              size="sm"
+              variant="outline"
+              className="shrink-0"
+              data-project-tool-match-badge="true"
+            >
+              <span className="tabular-nums">{matchKindBadge(searchHit)}</span>
+            </Badge>
+          ) : null}
           {row.builtIn
             ? row.providerLabels.map((providerLabel) => (
                 <Badge

@@ -563,7 +563,7 @@ function normalizePath(value: string): string {
 }
 
 /**
- * Detects Codex `.system` skills and Claude `synced` (`anthropic-skills:*`) built-in skills
+ * Detects Codex `.system` / plugin skills and Claude `synced` (`anthropic-skills:*`) built-in skills
  * that natively support project-level `disabledSkills` overrides.
  */
 export function isBuiltInToggleableSkill(
@@ -579,7 +579,12 @@ export function isBuiltInToggleableSkill(
   const normPath = normalizePath(skill.path).toLowerCase();
 
   if (driver === "codex") {
-    return lowerScope === "system" || normPath.includes("/.codex/skills/.system/");
+    return (
+      lowerScope === "system" ||
+      normPath.includes("/.codex/skills/.system/") ||
+      normPath.includes("/.codex/plugins/") ||
+      normPath.includes("/.agents/plugins/")
+    );
   }
   if (driver === "claudeAgent") {
     return (
@@ -591,7 +596,7 @@ export function isBuiltInToggleableSkill(
 
 /**
  * Excludes provider-disabled, hidden (`userInvocable === false`), built-in/system skills,
- * Claude synced packs, and the Magpie router wrapper shell.
+ * Codex bundled/remote plugin skills, Claude synced packs, and the Magpie router wrapper shell.
  * Keeps `userInvocationOnly: true` (user-invocable skills) and personal/project skills.
  */
 export function isHiddenOrBuiltInSkill(
@@ -608,6 +613,12 @@ export function isHiddenOrBuiltInSkill(
 
   const normPath = normalizePath(skill.path).toLowerCase();
   if (normPath.includes("/.codex/skills/.system/")) return true;
+  if (
+    driver === "codex" &&
+    (normPath.includes("/.codex/plugins/") || normPath.includes("/.agents/plugins/"))
+  ) {
+    return true;
+  }
   if (normPath.includes("/antigravity-acp/builtin/skills/")) return true;
   if (normPath.includes("/.claude/skills/synced/") || lowerName.startsWith("anthropic-skills:")) {
     return true;
