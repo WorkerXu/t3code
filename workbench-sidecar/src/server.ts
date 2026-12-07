@@ -42,6 +42,13 @@ import { McpSchemaService } from "./tools/mcpSchemas.ts";
 import { ThreadPinnedSkillsStore } from "./tools/pinnedSkills.ts";
 import { handleToolsRoute, type ToolsRouteDeps } from "./tools/routes.ts";
 import { ToolSearchService } from "./tools/search.ts";
+import {
+  LocalSkillDetailService,
+  isPredominantlyChinese,
+  sanitizeFrontmatterEntries,
+  selectTranslatableFrontmatter,
+  translateFrontmatterEntries,
+} from "./tools/skillDetails.ts";
 import type { WorktreeAddBranchService } from "./worktree/addBranch.ts";
 import { handleWorktreeRoute } from "./worktree/routes.ts";
 import type { WorktreeRemovalService } from "./worktree/service.ts";
@@ -420,9 +427,22 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         dataDir: config.workbenchDataDir,
         now,
       });
-      return { mcpSchemas, search, pinnedSkills };
+      const skillDetails = new LocalSkillDetailService({
+        homeDir: config.homeDir,
+        t3StateDir: config.t3StateDir,
+        workbenchDataDir: config.workbenchDataDir,
+        ...(modelService ? { modelService } : {}),
+        now,
+      });
+      return { mcpSchemas, search, pinnedSkills, skillDetails };
     })();
-  const skillTranslations = new Map<string, string>();
+  const skillTranslations = new Map<
+    string,
+    {
+      readonly translated: string;
+      readonly translatedFrontmatter?: Readonly<Record<string, string>>;
+    }
+  >();
   const MAX_TRANSLATION_CACHE = 64;
   const MAX_TRANSLATE_CHARS = 64 * 1024;
 
@@ -1082,7 +1102,19 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         const skillPath = typeof body.skillPath === "string" ? body.skillPath : "";
         const filePath = requireString(body, "filePath");
         const rawContent = typeof body.content === "string" ? body.content.trim() : "";
-        if (rawContent.length === 0 || rawContent.length > MAX_TRANSLATE_CHARS) {
+        const rawFrontmatter = sanitizeFrontmatterEntries(body.frontmatter);
+        const rawDescription = readString(body, "description") ?? "";
+        const effectiveFrontmatter =
+          rawFrontmatter.length > 0
+            ? rawFrontmatter
+            : rawDescription
+              ? [{ key: "description", value: rawDescription }]
+              : [];
+        const translatableFm = selectTranslatableFrontmatter(effectiveFrontmatter);
+        if (
+          (rawContent.length === 0 && translatableFm.length === 0) ||
+          rawContent.length > MAX_TRANSLATE_CHARS
+        ) {
           throw new SidecarError(
             "invalid_request",
             "content must be between 1 and 65536 characters.",
@@ -1091,30 +1123,77 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         }
         const cacheKey = `${source}@${commitSha}:${skillPath}/${filePath}`;
         const cached = skillTranslations.get(cacheKey);
-        if (cached !== undefined) {
+        const cachedHasRequiredFrontmatter =
+          translatableFm.length === 0 ||
+          (cached?.translatedFrontmatter !== undefined &&
+            translatableFm.every((entry) => entry.key in cached.translatedFrontmatter!));
+        if (cached !== undefined && cachedHasRequiredFrontmatter) {
           skillTranslations.delete(cacheKey);
           skillTranslations.set(cacheKey, cached);
-          sendJson(response, 200, { translated: cached, cached: true });
+          sendJson(response, 200, {
+            translated: cached.translated,
+            ...(cached.translatedFrontmatter && Object.keys(cached.translatedFrontmatter).length > 0
+              ? { translatedFrontmatter: cached.translatedFrontmatter }
+              : {}),
+            cached: true,
+          });
           return;
         }
-        const rawResponse = await modelService.generateContent({
-          systemInstruction:
-            "你是一位专业的技术文档翻译助手。请将用户提供的 Markdown / SKILL.md 文档完整翻译为自然流畅的简体中文。严格保留所有 Markdown 结构（标题、列表、表格、链接、引用）、代码块（围栏代码块内的代码不要翻译）、行内代码、CLI 命令、文件路径、环境变量和 YAML 键名。只输出翻译后的 Markdown 内容，不要添加额外说明或外层代码围栏。",
-          prompt: rawContent,
-          temperature: 0.1,
-          maxOutputTokens: 8192,
-          timeoutMs: 45_000,
+        const needsBody =
+          rawContent.length > 0 && cached === undefined && !isPredominantlyChinese(rawContent);
+        const [translated, translatedFrontmatter] = await Promise.all([
+          cached !== undefined
+            ? Promise.resolve(cached.translated)
+            : needsBody
+              ? modelService
+                  .generateContent({
+                    systemInstruction:
+                      "你是一位专业的技术文档翻译助手。请将用户提供的 Markdown / SKILL.md 文档完整翻译为自然流畅的简体中文。严格保留所有 Markdown 结构（标题、列表、表格、链接、引用）、代码块（围栏代码块内的代码不要翻译）、行内代码、CLI 命令、文件路径、环境变量和 YAML 键名。只输出翻译后的 Markdown 内容，不要添加额外说明或外层代码围栏。",
+                    prompt: rawContent,
+                    temperature: 0.1,
+                    maxOutputTokens: 8192,
+                    timeoutMs: 45_000,
+                  })
+                  .then((rawResponse) => {
+                    const text = extractGeminiText(rawResponse);
+                    if (!text) {
+                      throw new SidecarError(
+                        "provider_failed",
+                        "Gemini returned an empty translation.",
+                        502,
+                      );
+                    }
+                    return text;
+                  })
+              : Promise.resolve(rawContent),
+          translatableFm.length > 0
+            ? translateFrontmatterEntries(modelService, translatableFm).catch((error) => {
+                if (!needsBody && cached === undefined && rawContent.length === 0) throw error;
+                return cached?.translatedFrontmatter ?? {};
+              })
+            : Promise.resolve(cached?.translatedFrontmatter ?? {}),
+        ]);
+        const mergedFrontmatter = {
+          ...cached?.translatedFrontmatter,
+          ...translatedFrontmatter,
+        };
+        skillTranslations.set(cacheKey, {
+          translated,
+          ...(Object.keys(mergedFrontmatter).length > 0
+            ? { translatedFrontmatter: mergedFrontmatter }
+            : {}),
         });
-        const translated = extractGeminiText(rawResponse);
-        if (!translated) {
-          throw new SidecarError("provider_failed", "Gemini returned an empty translation.", 502);
-        }
-        skillTranslations.set(cacheKey, translated);
         if (skillTranslations.size > MAX_TRANSLATION_CACHE) {
           const oldest = skillTranslations.keys().next().value;
           if (oldest !== undefined) skillTranslations.delete(oldest);
         }
-        sendJson(response, 200, { translated, cached: false });
+        sendJson(response, 200, {
+          translated,
+          ...(Object.keys(mergedFrontmatter).length > 0
+            ? { translatedFrontmatter: mergedFrontmatter }
+            : {}),
+          cached: false,
+        });
         return;
       }
       case "check-conflict": {

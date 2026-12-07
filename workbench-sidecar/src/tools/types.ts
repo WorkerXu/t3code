@@ -92,3 +92,34 @@ export interface ThreadPinnedSkillsPrepareResponse {
     readonly cleared: boolean;
   };
 }
+
+export interface LocalSkillFrontmatterEntry {
+  readonly key: string;
+  readonly value: string;
+}
+
+export interface LocalSkillDetailResponse {
+  readonly name: string;
+  readonly description: string;
+  readonly frontmatter: readonly LocalSkillFrontmatterEntry[];
+  readonly markdown: string;
+  readonly contentHash: string;
+}
+
+export interface LocalSkillTranslateResponse {
+  readonly translatedMarkdown: string;
+  readonly translatedFrontmatter: Readonly<Record<string, string>>;
+  readonly cached: boolean;
+}
+
+export interface ToolDescriptionTranslateItem {
+  readonly id: string;
+  readonly text: string;
+}
+
+export interface ToolDescriptionTranslateResponse {
+  readonly translations: Readonly<Record<string, string>>;
+  readonly degraded: boolean;
+  readonly cachedCount: number;
+  readonly translatedCount: number;
+}

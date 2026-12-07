@@ -15,6 +15,11 @@ import {
 } from "../src/tools/mcpSchemas.ts";
 import { ThreadPinnedSkillsStore } from "../src/tools/pinnedSkills.ts";
 import { scoreToolsLexical, ToolSearchService, type ToolEmbedClient } from "../src/tools/search.ts";
+import {
+  isPredominantlyChinese,
+  LocalSkillDetailService,
+  selectTranslatableFrontmatter,
+} from "../src/tools/skillDetails.ts";
 import type { ToolSearchCandidate } from "../src/tools/types.ts";
 
 function makeTempDir(prefix: string): string {
@@ -431,6 +436,214 @@ describe("ThreadPinnedSkillsStore", () => {
         providerInstanceId: "antigravity",
       });
       assert.equal(preparedAfterClear.shouldInject, false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("LocalSkillDetailService (safe SKILL.md read + detail & batch description translation)", () => {
+  it("reads local & symlinked SKILL.md safely and blocks arbitrary paths", () => {
+    const root = makeTempDir("workbench-skill-detail-");
+    const outside = makeTempDir("workbench-skill-outside-");
+    try {
+      const homeDir = path.join(root, "home");
+      const t3StateDir = path.join(homeDir, ".t3", "userdata");
+      const dataDir = path.join(root, "data");
+      const magpieSkillDir = path.join(homeDir, ".config", "magpie", "library", "skills", "demo");
+      const claudeSkillsDir = path.join(homeDir, ".claude", "skills");
+      mkdirSync(magpieSkillDir, { recursive: true });
+      mkdirSync(claudeSkillsDir, { recursive: true });
+
+      const realSkillFile = path.join(magpieSkillDir, "SKILL.md");
+      writeFileSync(
+        realSkillFile,
+        `---\nname: demo-skill\ndescription: Automate browser workflows with headless Chromium\nlicense: MIT\n---\n\n# Demo Skill\n\nRun \`agent-browser open https://example.com\`.\n`,
+      );
+      const linkedDir = path.join(claudeSkillsDir, "demo");
+      symlinkSync(magpieSkillDir, linkedDir);
+
+      // Secret file and outside symlink targets must be blocked.
+      writeFileSync(path.join(homeDir, ".claude", "skills", "secret.txt"), "top-secret");
+      writeFileSync(path.join(outside, "SKILL.md"), "---\nname: evil\n---\nOutside home!");
+      const evilLink = path.join(claudeSkillsDir, "evil");
+      symlinkSync(outside, evilLink);
+
+      const service = new LocalSkillDetailService({
+        homeDir,
+        t3StateDir,
+        workbenchDataDir: dataDir,
+      });
+
+      const detail = service.readDetail({
+        skillPath: path.join(linkedDir, "SKILL.md"),
+      });
+      assert.equal(detail.name, "demo-skill");
+      assert.equal(detail.description, "Automate browser workflows with headless Chromium");
+      assert.ok(detail.markdown.includes("# Demo Skill"));
+      assert.ok(detail.contentHash.length >= 16);
+
+      assert.throws(
+        () =>
+          service.readDetail({ skillPath: path.join(homeDir, ".claude", "skills", "secret.txt") }),
+        /forbidden_path|recognized skill directories/u,
+      );
+      assert.throws(
+        () => service.readDetail({ skillPath: "/etc/passwd" }),
+        /forbidden_path|recognized skill directories/u,
+      );
+      assert.throws(
+        () => service.readDetail({ skillPath: path.join(evilLink, "SKILL.md") }),
+        /outside allowed skill directories/u,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("translates detail frontmatter + markdown and batch descriptions with disk cache & CJK skip", async () => {
+    const root = makeTempDir("workbench-skill-translate-");
+    try {
+      assert.equal(isPredominantlyChinese("夸克网盘文件上传、下载与分享转存"), true);
+      assert.equal(isPredominantlyChinese("Browser automation CLI for AI agents"), false);
+      assert.deepEqual(
+        selectTranslatableFrontmatter([
+          { key: "name", value: "agent-browser" },
+          { key: "description", value: "Browser automation CLI for AI agents" },
+          { key: "license", value: "MIT" },
+        ]),
+        [{ key: "description", value: "Browser automation CLI for AI agents" }],
+      );
+
+      let generateCalls = 0;
+      const fakeModelService = {
+        generateContent: async (req: {
+          readonly prompt: string;
+          readonly responseSchema?: Readonly<Record<string, unknown>>;
+        }) => {
+          generateCalls += 1;
+          if (req.responseSchema) {
+            const input = JSON.parse(req.prompt) as {
+              items: Array<{ key?: string; value?: string; hash?: string; text?: string }>;
+            };
+            if (input.items[0]?.key) {
+              return {
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            items: input.items.map((item) => ({
+                              key: item.key,
+                              value: `译:${item.value ?? ""}`,
+                            })),
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              };
+            }
+            return {
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          items: input.items.map((item) => ({
+                            hash: item.hash,
+                            translated: `中文简介:${item.text ?? ""}`,
+                          })),
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            };
+          }
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: `# 演示技能\n\n已翻译正文。` }],
+                },
+              },
+            ],
+          };
+        },
+      } as unknown as import("../src/shared/modelService.ts").ModelService;
+
+      const service = new LocalSkillDetailService({
+        homeDir: root,
+        t3StateDir: path.join(root, "state"),
+        workbenchDataDir: path.join(root, "data"),
+        modelService: fakeModelService,
+      });
+
+      const detailRes1 = await service.translateDetail({
+        contentHash: "abc1234567890def",
+        markdown: "# Demo Skill\n\nUse this tool to automate browsers.",
+        frontmatter: [
+          { key: "name", value: "agent-browser" },
+          { key: "description", value: "Browser automation CLI for AI agents" },
+        ],
+      });
+      assert.equal(detailRes1.cached, false);
+      assert.equal(detailRes1.translatedMarkdown, "# 演示技能\n\n已翻译正文。");
+      assert.equal(
+        detailRes1.translatedFrontmatter.description,
+        "译:Browser automation CLI for AI agents",
+      );
+      assert.equal(generateCalls, 2);
+
+      // Re-instantiating loads from disk cache with 0 Gemini calls.
+      const reloaded = new LocalSkillDetailService({
+        homeDir: root,
+        t3StateDir: path.join(root, "state"),
+        workbenchDataDir: path.join(root, "data"),
+        modelService: fakeModelService,
+      });
+      const detailRes2 = await reloaded.translateDetail({
+        contentHash: "abc1234567890def",
+        markdown: "# Demo Skill\n\nUse this tool to automate browsers.",
+        frontmatter: [
+          { key: "name", value: "agent-browser" },
+          { key: "description", value: "Browser automation CLI for AI agents" },
+        ],
+      });
+      assert.equal(detailRes2.cached, true);
+      assert.equal(
+        detailRes2.translatedFrontmatter.description,
+        detailRes1.translatedFrontmatter.description,
+      );
+      assert.equal(generateCalls, 2);
+
+      // Batch descriptions: Chinese skipped, English translated once & cached on disk.
+      const batch1 = await reloaded.translateDescriptions({
+        items: [
+          { id: "skill:quark", text: "夸克网盘文件上传、下载与分享转存" },
+          { id: "skill:browser", text: "Browser automation CLI for AI agents" },
+        ],
+      });
+      assert.equal(batch1.degraded, false);
+      assert.equal(batch1.translations["skill:quark"], "夸克网盘文件上传、下载与分享转存");
+      assert.equal(
+        batch1.translations["skill:browser"],
+        "中文简介:Browser automation CLI for AI agents",
+      );
+      assert.equal(generateCalls, 3);
+
+      const batch2 = await reloaded.translateDescriptions({
+        items: [{ id: "skill:browser", text: "Browser automation CLI for AI agents" }],
+      });
+      assert.equal(batch2.cachedCount, 1);
+      assert.equal(batch2.translatedCount, 0);
+      assert.equal(generateCalls, 3);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

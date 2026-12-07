@@ -43,6 +43,7 @@ import { isRecord } from "./util.ts";
 import { McpSchemaService } from "./tools/mcpSchemas.ts";
 import { ThreadPinnedSkillsStore } from "./tools/pinnedSkills.ts";
 import { ToolSearchService } from "./tools/search.ts";
+import { LocalSkillDetailService } from "./tools/skillDetails.ts";
 import { WorktreeAddBranchService } from "./worktree/addBranch.ts";
 import { WorktreeRemovalService } from "./worktree/service.ts";
 
@@ -291,6 +292,13 @@ const toolSearchService = new ToolSearchService({
 const threadPinnedSkillsStore = new ThreadPinnedSkillsStore({
   dataDir: config.workbenchDataDir,
 });
+const localSkillDetailService = new LocalSkillDetailService({
+  homeDir: config.homeDir,
+  t3StateDir: config.t3StateDir,
+  workbenchDataDir: config.workbenchDataDir,
+  modelService,
+  logger,
+});
 
 const server = createServer({
   config,
@@ -330,6 +338,7 @@ const server = createServer({
     mcpSchemas: mcpSchemaService,
     search: toolSearchService,
     pinnedSkills: threadPinnedSkillsStore,
+    skillDetails: localSkillDetailService,
   },
 });
 

@@ -5,12 +5,19 @@ import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
 import type { McpSchemaService } from "./mcpSchemas.ts";
 import type { ThreadPinnedSkillsStore } from "./pinnedSkills.ts";
 import type { ToolSearchService } from "./search.ts";
-import type { ThreadPinnedSkillsPrepareReason, ToolKind, ToolSearchCandidate } from "./types.ts";
+import { sanitizeFrontmatterEntries, type LocalSkillDetailService } from "./skillDetails.ts";
+import type {
+  ThreadPinnedSkillsPrepareReason,
+  ToolDescriptionTranslateItem,
+  ToolKind,
+  ToolSearchCandidate,
+} from "./types.ts";
 
 export interface ToolsRouteDeps {
   readonly mcpSchemas: McpSchemaService;
   readonly search: ToolSearchService;
   readonly pinnedSkills: ThreadPinnedSkillsStore;
+  readonly skillDetails?: LocalSkillDetailService;
 }
 
 export interface ToolsRouteHelpers {
@@ -332,6 +339,115 @@ export async function handleToolsRoute(
       cleared: body.cleared === true,
     });
     sendJson(response, 200, { ok: true, data });
+    return;
+  }
+
+  if (action === "skill-detail") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for skill detail.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    helpers.requireJsonContentType(request);
+    if (!deps.skillDetails) {
+      throw new SidecarError("unavailable", "Skill detail service is not configured.", 503);
+    }
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId") ?? "";
+    const skillPath = readString(body, "skillPath") ?? "";
+    if (!environmentId || !skillPath) {
+      throw new SidecarError(
+        "invalid_request",
+        '"environmentId" and "skillPath" are required.',
+        400,
+      );
+    }
+    await helpers.requireLocalEnv(environmentId);
+    const fallbackName = readString(body, "fallbackName") ?? undefined;
+    const fallbackDescription = readString(body, "fallbackDescription") ?? undefined;
+    const data = deps.skillDetails.readDetail({
+      skillPath,
+      ...(fallbackName ? { fallbackName } : {}),
+      ...(fallbackDescription ? { fallbackDescription } : {}),
+    });
+    sendJson(response, 200, { ok: true, data });
+    return;
+  }
+
+  if (action === "skill-translate") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for skill translate.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    helpers.requireJsonContentType(request);
+    if (!deps.skillDetails) {
+      throw new SidecarError("unavailable", "Skill translation service is not configured.", 503);
+    }
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId") ?? "";
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+    const contentHash = readString(body, "contentHash") ?? undefined;
+    const markdown = typeof body.markdown === "string" ? body.markdown : "";
+    const description = readString(body, "description") ?? undefined;
+    const frontmatter = sanitizeFrontmatterEntries(body.frontmatter);
+    const disconnect = watchDisconnect(response);
+    try {
+      const data = await deps.skillDetails.translateDetail({
+        ...(contentHash ? { contentHash } : {}),
+        markdown,
+        frontmatter,
+        ...(description ? { description } : {}),
+        signal: disconnect.signal,
+      });
+      if (!response.writableEnded && !response.destroyed) {
+        sendJson(response, 200, { ok: true, data });
+      }
+    } finally {
+      disconnect.cleanup();
+    }
+    return;
+  }
+
+  if (action === "translate-descriptions") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for translate descriptions.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    helpers.requireJsonContentType(request);
+    if (!deps.skillDetails) {
+      throw new SidecarError("unavailable", "Skill translation service is not configured.", 503);
+    }
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId") ?? "";
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+    if (!Array.isArray(body.items)) {
+      throw new SidecarError("invalid_request", '"items" must be an array.', 400);
+    }
+    const items: ToolDescriptionTranslateItem[] = [];
+    for (const rawItem of body.items) {
+      if (!isRecord(rawItem)) continue;
+      const id = typeof rawItem.id === "string" ? rawItem.id.trim() : "";
+      const text = typeof rawItem.text === "string" ? rawItem.text : "";
+      if (!id || !text.trim()) continue;
+      items.push({ id: id.slice(0, 256), text });
+    }
+    const disconnect = watchDisconnect(response);
+    try {
+      const data = await deps.skillDetails.translateDescriptions({
+        items,
+        signal: disconnect.signal,
+      });
+      if (!response.writableEnded && !response.destroyed) {
+        sendJson(response, 200, { ok: true, data });
+      }
+    } finally {
+      disconnect.cleanup();
+    }
     return;
   }
 
