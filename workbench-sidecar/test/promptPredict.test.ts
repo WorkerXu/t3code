@@ -202,6 +202,27 @@ describe("parseAndSanitizePrediction & sanitizePredictedCompletion", () => {
     assert.equal(sanitizePredictedCompletion("Sure, I can help with that", "Please update"), "");
   });
 
+  it("allows natural single-character Chinese endings, strips leaked model placeholders, and truncates on Chinese word boundaries", () => {
+    assert.equal(sanitizePredictedCompletion("下", "请先测试一"), "下");
+    assert.equal(sanitizePredictedCompletion("吗", "可以默认折叠"), "吗");
+    assert.equal(sanitizePredictedCompletion("a", "check the "), "");
+
+    // Strips leaked [模型:...] placeholder echoes when rawPrefix uses model:instance/slug
+    const deduped = parseAndSanitizePrediction(
+      "[模型:gpt-6.2-astra] 对比一下这两个方案",
+      "model:codex/eshetang/gpt-6.2-astra 对比一下",
+      "",
+      "[模型:gpt-6.2-astra] 对比一下",
+    );
+    assert.equal(deduped.completion, "这两个方案");
+
+    // Word-boundary truncation avoids chopping a Chinese word like "数据库" down to "数"
+    const longWithoutPunct = `${"请帮我全面检查线上接口和任务调度逻辑以及".repeat(4)}查一下数据库里的记录状态`;
+    const capped = sanitizePredictedCompletion(longWithoutPunct, "帮我");
+    assert.ok(capped.length > 0 && capped.length <= 84);
+    assert.ok(!capped.endsWith("数"), `expected word-safe cut without dangling 数, got: ${capped}`);
+  });
+
   it("detects sensitive credentials before sending to model", () => {
     assert.equal(containsSensitiveCredential("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9"), true);
     assert.equal(containsSensitiveCredential("api_key=sk-1234567890abcdefghij"), true);
@@ -209,8 +230,8 @@ describe("parseAndSanitizePrediction & sanitizePredictedCompletion", () => {
   });
 });
 
-describe("selectRelevantHistoryExamples (cross-project + homophone fuzzy recall)", () => {
-  it("recalls dual-model dispatch habits via Chinese homophone matching across projects while excluding credentials", () => {
+describe("selectRelevantHistoryExamples (strict contextual + homophone recall)", () => {
+  it("recalls matching dual-model dispatch via homophone only on dispatch intent, blocks off-topic hijacks, and excludes recent thread messages", () => {
     const entries: PromptHistoryEntry[] = [
       {
         text: "派发两个子任务审查你的方案， 模型用model:codex/eshetang/gpt-6.2-astra 和 model:antigravity/claude-opus-5-5",
@@ -227,6 +248,20 @@ describe("selectRelevantHistoryExamples (cross-project + homophone fuzzy recall)
         projectIds: ["p-main"],
       },
       {
+        text: "skill upper有825个字？完整说一下我看看",
+        kind: "full",
+        count: 2,
+        lastUsedAt: "2026-12-06T11:30:00.000Z",
+        projectIds: ["p-main"],
+      },
+      {
+        text: "帮我看一下线上日志里的报错原因",
+        kind: "full",
+        count: 2,
+        lastUsedAt: "2026-12-06T11:45:00.000Z",
+        projectIds: ["p-main"],
+      },
+      {
         text: "请用 Authorization: Bearer sk-secret-token-1234567890 登录",
         kind: "full",
         count: 9,
@@ -235,13 +270,28 @@ describe("selectRelevantHistoryExamples (cross-project + homophone fuzzy recall)
       },
     ];
 
-    const selected = selectRelevantHistoryExamples(entries, "排两个", "p-other", 5);
+    // Homophone dispatch prefix recalls matching dual-model workflow without unrelated noise
+    const dispatchMatch = selectRelevantHistoryExamples(entries, "排两个", "p-other", 5);
     assert.ok(
-      selected.some((item) => item.includes("派发两个子任务审查你的方案")),
-      `expected homophone recall for 排两个, got: ${JSON.stringify(selected)}`,
+      dispatchMatch.some((item) => item.includes("派发两个子任务审查你的方案")),
+      `expected homophone recall for 排两个, got: ${JSON.stringify(dispatchMatch)}`,
     );
-    assert.ok(selected.some((item) => item.includes("派发子任务 xhigh 去干")));
-    assert.ok(!selected.some((item) => item.includes("Bearer")));
+    assert.ok(!dispatchMatch.some((item) => item.includes("派发子任务 xhigh")));
+    assert.ok(!dispatchMatch.some((item) => item.includes("Bearer")));
+
+    // Ordinary non-dispatch inputs MUST NOT pull model:xxx/yyy templates or unrelated habits
+    assert.deepEqual(selectRelevantHistoryExamples(entries, "这个方案我认可，", "p-main", 5), []);
+    assert.deepEqual(selectRelevantHistoryExamples(entries, "fix the", "p-main", 5), []);
+
+    // "帮我看一下" recalls only the genuinely matching prompt, not loose 2-char coincidence
+    const lookMatch = selectRelevantHistoryExamples(entries, "帮我看一下", "p-main", 5);
+    assert.deepEqual(lookMatch, ["帮我看一下线上日志里的报错原因"]);
+
+    // Excludes messages just sent in the current thread so the predictor never parrots them
+    const excluded = selectRelevantHistoryExamples(entries, "帮我看一下", "p-main", 5, [
+      "帮我看一下线上日志里的报错原因",
+    ]);
+    assert.deepEqual(excluded, []);
   });
 });
 
@@ -400,6 +450,8 @@ describe("extractConversationContext & PromptPredictService", () => {
       assert.ok(calls[0]?.prompt.includes("当前对话:项目设置优化"));
       assert.ok(calls[0]?.prompt.includes("本条已选模型:gpt-6.2-astra"));
       assert.ok(calls[0]?.prompt.includes("[模型:gpt-6.2-astra] 项目设置里的文件夹多了"));
+      assert.ok(!calls[0]?.prompt.includes("仓库:"));
+      assert.ok(!calls[0]?.prompt.includes("【高频常用指令】"));
 
       // Prefix-continuation cache hit
       const continued = await service.predict({
@@ -410,6 +462,34 @@ describe("extractConversationContext & PromptPredictService", () => {
       assert.equal(continued.completion, "可以也默认只显示几个再展开吗");
       assert.equal(continued.cached, true);
       assert.equal(calls.length, 1);
+
+      // Empty <NONE> responses are NOT cached so subsequent retries can succeed
+      let retryCount = 0;
+      nextResponse = async () => {
+        retryCount += 1;
+        return retryCount === 1 ? geminiTextResponse("<NONE>") : geminiTextResponse("并补上单测");
+      };
+      const emptyFirst = await service.predict({ prefix: "把接口超时改短", threadId: "t-1" });
+      assert.equal(emptyFirst.completion, "");
+      const retrySecond = await service.predict({ prefix: "把接口超时改短", threadId: "t-1" });
+      assert.equal(retrySecond.completion, "并补上单测");
+      assert.equal(retrySecond.cached, false);
+
+      // Long drafts > 700 chars preserve opening goal via 【草稿开头】 alongside cursor tail
+      nextResponse = async () => geminiTextResponse("顺便把日志也补齐");
+      const longDraft = `目标是把登录鉴权流程重构得更简洁。${"补充细节说明内容。".repeat(90)}最后一步把`;
+      await service.predict({ prefix: longDraft, threadId: "t-1" });
+      assert.ok(calls.at(-1)?.prompt.includes("【草稿开头】目标是把登录鉴权流程重构得更简洁。"));
+
+      // Stats reflect requests, cache hits, abstains, and recorded feedback
+      service.recordFeedback({ event: "shown", latencyMs: 420 });
+      service.recordFeedback({ event: "accepted_full" });
+      const stats = service.getStats();
+      assert.ok(stats.requests >= 4);
+      assert.ok(stats.emptyAbstain >= 1);
+      assert.equal(stats.shown, 1);
+      assert.equal(stats.acceptedFull, 1);
+      assert.equal(stats.e2eShownP50Ms, 420);
 
       // End-to-end English leading space preservation from raw Gemini parts
       nextResponse = async () => geminiTextResponse(" api boundary cases");
@@ -675,6 +755,7 @@ describe("POST /api/workbench/prompt-history/predict", () => {
         predictStartedResolve = resolve;
       });
 
+      const feedbackReceived: Array<{ readonly event: string; readonly latencyMs?: number }> = [];
       server = createServer({
         config,
         skills: {} as SkillsShService,
@@ -694,6 +775,28 @@ describe("POST /api/workbench/prompt-history/predict", () => {
           close: async () => undefined,
         } as never,
         promptPredict: {
+          recordFeedback: (input) => {
+            feedbackReceived.push(input);
+          },
+          getStats: () => ({
+            requests: 10,
+            cacheHits: 2,
+            modelCalls: 8,
+            nonEmpty: 7,
+            emptyAbstain: 1,
+            filteredEmpty: 0,
+            degraded: 0,
+            aborted: 0,
+            shown: feedbackReceived.filter((x) => x.event === "shown").length,
+            acceptedFull: feedbackReceived.filter((x) => x.event === "accepted_full").length,
+            acceptedChunk: 0,
+            dismissed: 0,
+            clientTimeout: 0,
+            modelLatencyP50Ms: 520,
+            modelLatencyP95Ms: 810,
+            e2eShownP50Ms: 610,
+            e2eShownP95Ms: 900,
+          }),
           predict: async (req) => {
             received.push({
               prefix: req.prefix,
@@ -815,6 +918,50 @@ describe("POST /api/workbench/prompt-history/predict", () => {
       abortController.abort();
       await signalAbortedPromise;
       await hangingFetch;
+
+      // Anonymous feedback + stats routes
+      const fbRes = await fetch(`${baseUrl}/api/workbench/prompt-history/feedback`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: "t3_session=valid",
+          origin: config.t3ServerOrigin,
+        },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          event: "shown",
+          latencyMs: 540,
+        }),
+      });
+      assert.equal(fbRes.status, 200);
+      const badFbRes = await fetch(`${baseUrl}/api/workbench/prompt-history/feedback`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: "t3_session=valid",
+          origin: config.t3ServerOrigin,
+        },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          event: "unknown_event",
+        }),
+      });
+      assert.equal(badFbRes.status, 400);
+
+      const statsRes = await fetch(
+        `${baseUrl}/api/workbench/prompt-history/stats?environmentId=env-local`,
+        {
+          headers: { cookie: "t3_session=readonly" },
+        },
+      );
+      assert.equal(statsRes.status, 200);
+      const statsBody = (await statsRes.json()) as {
+        ok: boolean;
+        data: { shown: number; modelLatencyP50Ms: number };
+      };
+      assert.equal(statsBody.ok, true);
+      assert.equal(statsBody.data.shown, 1);
+      assert.equal(statsBody.data.modelLatencyP50Ms, 520);
     } finally {
       if (server) {
         await new Promise<void>((resolve) => server!.close(() => resolve()));

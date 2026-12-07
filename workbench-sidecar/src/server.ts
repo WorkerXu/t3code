@@ -25,7 +25,10 @@ import type { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { handleProjectMemoryRoute } from "./memory/projectMemoryRoutes.ts";
 import type { MemoryService } from "./memory/service.ts";
 import { ThreadPinnedPagesStore } from "./memory/threadPinnedPages.ts";
-import type { PromptPredictServiceLike } from "./prompt-history/types.ts";
+import type {
+  PromptPredictFeedbackEvent,
+  PromptPredictServiceLike,
+} from "./prompt-history/types.ts";
 import { ProjectFolderDeleteService } from "./repos/folderDelete.ts";
 import { handleReposRoute } from "./repos/routes.ts";
 import type { RepositoryService } from "./repos/service.ts";
@@ -75,6 +78,15 @@ const HEALTH_PATH = "/api/workbench/health";
 const HOST_DISK_PATH = "/api/workbench/host-disk";
 const THREAD_LAUNCHES_PATH = "/api/workbench/thread-launches";
 const PROMPT_HISTORY_PREDICT_PATH = "/api/workbench/prompt-history/predict";
+const PROMPT_HISTORY_FEEDBACK_PATH = "/api/workbench/prompt-history/feedback";
+const PROMPT_HISTORY_STATS_PATH = "/api/workbench/prompt-history/stats";
+const VALID_PROMPT_FEEDBACK_EVENTS: ReadonlySet<PromptPredictFeedbackEvent> = new Set([
+  "shown",
+  "accepted_full",
+  "accepted_chunk",
+  "dismissed",
+  "client_timeout",
+]);
 const SETTINGS_PATH = "/api/workbench/settings";
 const MODEL_SERVICE_PREFIX = "/api/workbench/model-service/";
 const JARVIS_PREFIX = "/api/workbench/jarvis/";
@@ -545,6 +557,65 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       } finally {
         response.off("close", onClose);
       }
+      return;
+    }
+
+    if (pathname === PROMPT_HISTORY_FEEDBACK_PATH) {
+      if (!dependencies.promptPredict) {
+        throw new SidecarError(
+          "service_unavailable",
+          "Prompt prediction module is not configured.",
+          503,
+        );
+      }
+      if (request.method !== "POST") {
+        throw new SidecarError("method_not_allowed", "Use POST for prompt feedback.", 405);
+      }
+      await requireSessionScope("orchestration:operate");
+      requireJsonContentType(request);
+      const body = await readJsonBody(request);
+      const environmentId = requireString(body, "environmentId");
+      requireLocalEnvironment(environmentId, await localEnvironment.get());
+      const rawEvent = readString(body, "event");
+      if (
+        rawEvent === null ||
+        !VALID_PROMPT_FEEDBACK_EVENTS.has(rawEvent as PromptPredictFeedbackEvent)
+      ) {
+        throw new SidecarError("invalid_request", '"event" is invalid.', 400);
+      }
+      const latencyMs =
+        typeof body.latencyMs === "number" &&
+        Number.isFinite(body.latencyMs) &&
+        body.latencyMs >= 0 &&
+        body.latencyMs <= 60_000
+          ? body.latencyMs
+          : undefined;
+      dependencies.promptPredict.recordFeedback?.({
+        event: rawEvent as PromptPredictFeedbackEvent,
+        ...(latencyMs !== undefined ? { latencyMs } : {}),
+      });
+      sendJson(response, 200, { ok: true });
+      return;
+    }
+
+    if (pathname === PROMPT_HISTORY_STATS_PATH) {
+      if (!dependencies.promptPredict) {
+        throw new SidecarError(
+          "service_unavailable",
+          "Prompt prediction module is not configured.",
+          503,
+        );
+      }
+      if (request.method !== "GET") {
+        throw new SidecarError("method_not_allowed", "Use GET for prompt stats.", 405);
+      }
+      await requireSessionScope("orchestration:read");
+      const environmentId = requireQueryString(url, "environmentId");
+      requireLocalEnvironment(environmentId, await localEnvironment.get());
+      sendJson(response, 200, {
+        ok: true,
+        data: dependencies.promptPredict.getStats?.() ?? null,
+      });
       return;
     }
 

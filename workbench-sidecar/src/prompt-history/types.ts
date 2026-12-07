@@ -44,6 +44,40 @@ export interface PromptPredictResult {
   readonly degraded?: PromptPredictDegradedCode;
 }
 
+export type PromptPredictFeedbackEvent =
+  | "shown"
+  | "accepted_full"
+  | "accepted_chunk"
+  | "dismissed"
+  | "client_timeout";
+
+export interface PromptPredictFeedbackInput {
+  readonly event: PromptPredictFeedbackEvent;
+  readonly latencyMs?: number;
+}
+
+export interface PromptPredictStats {
+  readonly requests: number;
+  readonly cacheHits: number;
+  readonly modelCalls: number;
+  readonly nonEmpty: number;
+  readonly emptyAbstain: number;
+  readonly filteredEmpty: number;
+  readonly degraded: number;
+  readonly aborted: number;
+  readonly shown: number;
+  readonly acceptedFull: number;
+  readonly acceptedChunk: number;
+  readonly dismissed: number;
+  readonly clientTimeout: number;
+  readonly modelLatencyP50Ms: number | null;
+  readonly modelLatencyP95Ms: number | null;
+  readonly e2eShownP50Ms: number | null;
+  readonly e2eShownP95Ms: number | null;
+}
+
 export interface PromptPredictServiceLike {
   predict(request: PromptPredictRequest): Promise<PromptPredictResult>;
+  recordFeedback?: (input: PromptPredictFeedbackInput) => void;
+  getStats?: () => PromptPredictStats;
 }

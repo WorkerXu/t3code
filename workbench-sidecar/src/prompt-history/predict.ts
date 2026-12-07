@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
@@ -15,41 +14,122 @@ import type {
   PromptHistoryEntry,
   PromptHistoryServiceLike,
   PromptPredictDegradedCode,
+  PromptPredictFeedbackInput,
   PromptPredictRequest,
   PromptPredictResult,
   PromptPredictServiceLike,
+  PromptPredictStats,
 } from "./types.ts";
 
 const DEFAULT_TIMEOUT_MS = 4_500;
 const DEFAULT_CACHE_TTL_MS = 60_000;
 const MAX_CACHE_ENTRIES = 128;
 const MAX_CONTEXT_CACHE_ENTRIES = 32;
-const MAX_PREFIX_CHARS = 500;
+const MAX_PREFIX_CHARS = 700;
+const LONG_DRAFT_HEAD_CHARS = 160;
+const LONG_DRAFT_TAIL_CHARS = 540;
 const MAX_SUFFIX_CHARS = 240;
-const MAX_USER_QUERY_ROWS = 6;
+const MAX_USER_QUERY_ROWS = 8;
 const MAX_ASSISTANT_QUERY_ROWS = 40;
-const MAX_CONVERSATION_TURNS = 4;
-const MAX_CONVERSATION_TOTAL_CHARS = 1_200;
-const MAX_USER_TURN_CHARS = 220;
-const MAX_ASSISTANT_TURN_CHARS = 300;
-const MAX_VISIBLE_COMPLETION_CHARS = 72;
-const MAX_RAW_COMPLETION_CHARS = 180;
+const MAX_CONVERSATION_TURNS = 6;
+const MAX_CONVERSATION_TOTAL_CHARS = 1_800;
+const MAX_USER_TURN_CHARS = 240;
+const MAX_ASSISTANT_TURN_CHARS = 320;
+const MAX_LATEST_ASSISTANT_TURN_CHARS = 680;
+const MAX_VISIBLE_COMPLETION_CHARS = 84;
+const MAX_RAW_COMPLETION_CHARS = 220;
 const MAX_REPLACE_TAIL_CHARS = 24;
-const MAX_FOLDER_NAMES = 10;
-const MAX_PINNED_NAMES = 6;
-const MAX_TOP_HABITS = 6;
-const MAX_RELEVANT_HISTORY_EXAMPLES = 5;
+const MAX_PINNED_NAMES = 4;
+const MAX_RELEVANT_HISTORY_EXAMPLES = 2;
 const MAX_HISTORY_VISIBLE_CHARS = 140;
 const MAX_HISTORY_RAW_CHARS = 300;
 const MODEL_CHIP_VISIBLE_WEIGHT = 14;
 const MIN_REMAINING_RETRY_MS = 300;
+const MAX_LATENCY_SAMPLES = 100;
 
 const CJK_RUN_PATTERN =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
+const HAN_CHAR_PATTERN = /\p{Script=Han}/u;
+const PREFIX_ENDING_HAN_PATTERN = /\p{Script=Han}[ \t]*$/u;
 const ASCII_WORD_PATTERN = /[a-z0-9][a-z0-9._/-]{1,31}/gi;
 const ASCII_WORD_CHAR = /[a-zA-Z0-9_]/u;
 const MEANINGFUL_CHAR_PATTERN = /[\p{L}\p{N}]/u;
 const MODEL_MENTION_PATTERN = /(?<![^\s,(["'])model:([a-zA-Z][a-zA-Z0-9_-]*)\/([^\s,"']+)/gu;
+const LEAKED_MODEL_PLACEHOLDER_PATTERN = /^(?:\[模型:[^\]\r\n]{1,64}\][ \t]*)+/u;
+const MODEL_INTENT_PATTERN =
+  /(?:派发?|排两|子任务|模型|model:|审查|独立|双模型|x?high|claude|gpt|codex|gemini|opus|astra|工作树)/iu;
+const CHINESE_FILLER_BIGRAMS: ReadonlySet<string> = new Set([
+  "帮我",
+  "给我",
+  "让我",
+  "我看",
+  "看看",
+  "一下",
+  "一个",
+  "这个",
+  "那个",
+  "可以",
+  "什么",
+  "怎么",
+  "现在",
+  "已经",
+  "还是",
+  "应该",
+  "没有",
+  "不是",
+  "就是",
+  "然后",
+  "如果",
+  "因为",
+  "所以",
+  "但是",
+  "或者",
+  "以及",
+  "需要",
+  "直接",
+  "先看",
+  "上面",
+  "下面",
+]);
+
+const ENGLISH_STOP_WORDS: ReadonlySet<string> = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "that",
+  "this",
+  "from",
+  "into",
+  "have",
+  "will",
+  "your",
+  "can",
+  "are",
+  "was",
+  "not",
+  "but",
+  "all",
+  "one",
+  "two",
+  "fix",
+  "add",
+  "use",
+  "get",
+  "set",
+  "run",
+  "try",
+  "see",
+  "let",
+  "how",
+  "why",
+  "what",
+  "when",
+  "check",
+  "update",
+  "make",
+  "please",
+]);
 const CONTEXT_LINK_PATTERN =
   /!?\[([^[\]\n]{1,200})\]\(t3-context:\/\/v1\/[a-z][a-z0-9-]{0,39}\/[a-z0-9_-]{1,128}\)/gi;
 const ABSTAIN_PREFIX_PATTERN = /^<?(?:NONE|EMPTY|NULL|无)>?(?:[\s，,。：:！!（(]|$)/iu;
@@ -199,22 +279,53 @@ const GRAPHEME_SEGMENTER =
     ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
     : null;
 
-const PREDICT_SYSTEM_INSTRUCTION = [
-  "你是输入框实时提示词补全器（类似 Cursor Tab）。站在「用户本人」角度，结合最近对话与用户历史高频习惯，单行输出紧接在 <prefix> 后的续写。",
-  "规则：",
-  "1. 常规续写：只输出紧接在 <prefix> 末尾的文本，不重复 <prefix> 末尾字词，不加引号、标签或解释。",
-  "2. 纠偏/简写替换：若 <prefix> 末尾短语明显是中文同音错字或口语简写（如把「派发两个」打成「排两个」），且高频习惯或上下文能明确对应完整指令，用 <REPLACE:原末尾片段>完整替换文本 输出；原末尾片段必须与 <prefix> 末尾逐字一致。无错字时禁止使用 <REPLACE:>。",
-  "3. 若用户高频习惯在某类指令里带有 model:xxx/yyy 模型标签且本条尚未选定模型，保留历史里的完整 model:xxx/yyy 原文；若【工作区】已列明「本条已选模型」，则不要重复输出模型标签。",
-  "4. 优先顺延【最近对话】语境；若输入呼应【高频常用指令】或【相关历史表达】，沿用用户常用措辞和模型组合，并按当前对话微调动作。",
-  "5. 绝不以 AI 助手口吻回复（禁止「好的，我来…」「已帮你…」）。",
-  "6. 英文续写若在完整单词后接新词，开头保留 1 个空格；若补全半个单词，紧接字母不加空格。",
-  "7. 单行输出不换行；若 <suffix> 非空需自然衔接到 <suffix> 之前；完全无线索时只输出 <NONE>。",
-  "示例：",
-  "- <prefix>项目设置里的文件夹多了</prefix> -> 也不好看，可以也只显示几个再展开吗",
-  "- <prefix>排两个</prefix>（高频指令含「派发两个子任务审查方案，模型用 model:p/a 和 model:p/b」） -> <REPLACE:排两个>派发两个子任务审查方案，模型用 model:p/a 和 model:p/b",
-  "- <prefix>check the</prefix> ->  api boundary cases",
-  "- <prefix>impl</prefix> -> ement the retry logic",
-].join("\n");
+const CJK_WORD_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter("zh-CN", { granularity: "word" })
+    : null;
+
+function buildPredictionSystemInstruction(options: {
+  readonly allowReplace: boolean;
+  readonly allowModelMention: boolean;
+}): string {
+  const lines: string[] = [
+    "你是输入框实时提示词补全器。站在「用户本人」角度，紧接在 <prefix> 后输出最自然、简短的一行续写。",
+    "规则：",
+    "1. 只输出紧接在 <prefix> 末尾的文本，不重复 <prefix> 末尾字词，不加引号、标签或解释；通常续写 4～24 字或一个自然短句，宁短勿凑长。",
+    "2. 优先顺延【最近对话】语境（尤其是助手最后提出的问题、选项或待确认动作）；绝不复读用户在【最近对话】里已经发过的上一条消息。",
+    "3. 绝不以 AI 助手口吻回复（禁止「好的，我来…」「已帮你…」）。",
+    "4. 英文续写若在完整单词后接新词，开头保留 1 个空格；若补全半个单词，紧接字母不加空格。",
+    "5. 单行输出不换行；若 <suffix> 非空需自然衔接到 <suffix> 之前；没有把握时只输出 <NONE>。",
+  ];
+
+  let nextRule = 6;
+  if (options.allowReplace) {
+    lines.push(
+      `${String(nextRule)}. 仅当 <prefix> 末尾明显是中文同音错字或口语简写且【相关历史表达】能明确对应完整指令时，才用 <REPLACE:原末尾片段>完整替换文本 输出（原末尾片段必须与 <prefix> 末尾逐字一致）；无错字时禁止使用 <REPLACE:>。`,
+    );
+    nextRule += 1;
+  }
+  if (options.allowModelMention) {
+    lines.push(
+      `${String(nextRule)}. 仅当用户输入明确呼应带 model:xxx/yyy 的【相关历史表达】时，原样保留其中的完整 model:xxx/yyy，切勿编造简写或在普通句子里强行插入模型标签。`,
+    );
+  }
+
+  lines.push(
+    "示例：",
+    "- <prefix>项目设置里的文件夹多了</prefix> -> 也不好看，默认折叠吧",
+    "- <prefix>把上面的改动</prefix> -> 跑一下测试确认没问题",
+    "- <prefix>check the</prefix> ->  api boundary cases",
+    "- <prefix>impl</prefix> -> ement the retry logic",
+  );
+  if (options.allowReplace && options.allowModelMention) {
+    lines.push(
+      "- <prefix>排两个</prefix>（相关历史含「派发两个子任务审查方案，模型用 model:p/a 和 model:p/b」） -> <REPLACE:排两个>派发两个子任务审查方案，模型用 model:p/a 和 model:p/b",
+    );
+  }
+
+  return lines.join("\n");
+}
 
 export interface ConversationTurn {
   readonly role: "user" | "assistant";
@@ -229,6 +340,7 @@ export interface ThreadContextSnapshot {
   readonly folderNames: readonly string[];
   readonly pinnedNames: readonly string[];
   readonly turns: readonly ConversationTurn[];
+  readonly recentUserTexts: readonly string[];
   readonly contextVersion: string;
 }
 
@@ -274,12 +386,15 @@ interface IndexedHistoryEntry {
   readonly entry: PromptHistoryEntry;
   readonly text: string;
   readonly lower: string;
+  readonly exactCjk: string;
+  readonly canonicalLower: string;
+  readonly canonicalCjk: string;
   readonly visibleLen: number;
   readonly hasModelMention: boolean;
   readonly lastUsedMs: number;
-  readonly exactTokens: ReadonlySet<string>;
-  readonly fuzzyTokens: ReadonlySet<string>;
-  readonly fuzzyChars: ReadonlySet<string>;
+  readonly exactCjkBigrams: ReadonlySet<string>;
+  readonly fuzzyCjkBigrams: ReadonlySet<string>;
+  readonly asciiTokens: ReadonlySet<string>;
 }
 
 interface InflightPredictionEntry {
@@ -378,6 +493,33 @@ export function cleanPrefixForPrediction(rawPrefix: string): CleanedPrefixForPre
   };
 }
 
+function sliceHeadPreservingTokens(rawPrefix: string, maxChars: number): string {
+  if (rawPrefix.length <= maxChars) return rawPrefix;
+  let end = maxChars;
+  for (const span of collectModelMentions(rawPrefix)) {
+    if (span.start < end && span.end > end) {
+      end = span.start;
+      break;
+    }
+  }
+  const linkRegex = new RegExp(CONTEXT_LINK_PATTERN.source, CONTEXT_LINK_PATTERN.flags);
+  for (const match of rawPrefix.matchAll(linkRegex)) {
+    const matchStart = match.index;
+    const matchEnd = matchStart + match[0].length;
+    if (matchStart < end && matchEnd > end) {
+      end = matchStart;
+      break;
+    }
+  }
+  if (end > 0) {
+    const prevCode = rawPrefix.charCodeAt(end - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return rawPrefix.slice(0, end).trimEnd();
+}
+
 function slicePrefixPreservingTokens(rawPrefix: string, maxChars: number): string {
   if (rawPrefix.length <= maxChars) return rawPrefix;
   let start = rawPrefix.length - maxChars;
@@ -434,7 +576,7 @@ function truncateMiddle(
   return `${text.slice(0, headChars).trimEnd()} … ${text.slice(-tailChars).trimStart()}`;
 }
 
-function cleanAssistantMessage(raw: string): string {
+function cleanAssistantMessage(raw: string, isLatest: boolean): string {
   const stripped = redactSensitiveText(
     raw
       .replace(ENVELOPE_TAG_PATTERN, " ")
@@ -444,42 +586,10 @@ function cleanAssistantMessage(raw: string): string {
       .replace(/\s+/g, " ")
       .trim(),
   );
-  return truncateMiddle(stripped, MAX_ASSISTANT_TURN_CHARS, 110, 180);
-}
-
-function parseTrackedFolderNames(rawJson: unknown): string[] {
-  if (typeof rawJson !== "string" || rawJson.trim().length === 0) return [];
-  try {
-    const parsed: unknown = JSON.parse(rawJson);
-    if (!Array.isArray(parsed)) return [];
-    const names: string[] = [];
-    for (const item of parsed) {
-      if (isRecord(item) && typeof item.name === "string" && item.name.trim().length > 0) {
-        names.push(item.name.trim());
-      } else if (isRecord(item) && typeof item.path === "string" && item.path.trim().length > 0) {
-        names.push(path.basename(item.path.trim()));
-      }
-    }
-    return names;
-  } catch {
-    return [];
+  if (isLatest) {
+    return truncateMiddle(stripped, MAX_LATEST_ASSISTANT_TURN_CHARS, 220, 440);
   }
-}
-
-function listImmediateSubdirNames(workspaceRoot: string, limit: number): string[] {
-  try {
-    const entries = fs.readdirSync(workspaceRoot, { withFileTypes: true });
-    const names: string[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-      names.push(entry.name);
-      if (names.length >= limit) break;
-    }
-    return names;
-  } catch {
-    return [];
-  }
+  return truncateMiddle(stripped, MAX_ASSISTANT_TURN_CHARS, 120, 185);
 }
 
 function canonicalizeChineseHomophones(text: string): string {
@@ -490,18 +600,24 @@ function canonicalizeChineseHomophones(text: string): string {
   return out;
 }
 
-function tokenizeForOverlap(text: string): Set<string> {
+const CANONICAL_CHINESE_FILLER_BIGRAMS: ReadonlySet<string> = new Set(
+  [...CHINESE_FILLER_BIGRAMS].map((bg) => canonicalizeChineseHomophones(bg)),
+);
+
+function extractCjkOnly(text: string): string {
+  let out = "";
+  for (const match of text.matchAll(CJK_RUN_PATTERN)) {
+    out += match[0];
+  }
+  return out;
+}
+
+function extractCjkBigrams(text: string): Set<string> {
   const tokens = new Set<string>();
   const lower = text.toLowerCase();
-  for (const match of lower.matchAll(ASCII_WORD_PATTERN)) {
-    tokens.add(match[0]);
-  }
   for (const match of lower.matchAll(CJK_RUN_PATTERN)) {
     const run = match[0];
-    if (run.length === 1) {
-      tokens.add(run);
-      continue;
-    }
+    if (run.length < 2) continue;
     for (let i = 0; i < run.length - 1; i += 1) {
       tokens.add(run.slice(i, i + 2));
     }
@@ -509,15 +625,38 @@ function tokenizeForOverlap(text: string): Set<string> {
   return tokens;
 }
 
-function extractFuzzyCjkChars(text: string): Set<string> {
-  const chars = new Set<string>();
-  const canonical = canonicalizeChineseHomophones(text);
-  for (const match of canonical.matchAll(CJK_RUN_PATTERN)) {
-    for (const ch of match[0]) {
-      chars.add(ch);
+function extractMeaningfulAsciiTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const lower = text.toLowerCase();
+  for (const match of lower.matchAll(ASCII_WORD_PATTERN)) {
+    const token = match[0];
+    if (token.length < 3 || ENGLISH_STOP_WORDS.has(token)) continue;
+    tokens.add(token);
+  }
+  return tokens;
+}
+
+function hasContiguousCjkMatch(prefixCjk: string, candidateCjk: string, minLen = 3): boolean {
+  if (prefixCjk.length < minLen || candidateCjk.length < minLen) return false;
+  for (let i = 0; i <= prefixCjk.length - minLen; i += 1) {
+    if (candidateCjk.includes(prefixCjk.slice(i, i + minLen))) {
+      return true;
     }
   }
-  return chars;
+  return false;
+}
+
+function isShortHeadSubsequence(needle: string, haystack: string): boolean {
+  if (needle.length < 2 || needle.length > 6 || haystack.length < needle.length) return false;
+  if (needle[0] !== haystack[0]) return false;
+  const maxWindow = Math.min(haystack.length, needle.length + 3);
+  let pos = 1;
+  for (let i = 1; i < needle.length; i += 1) {
+    const found = haystack.indexOf(needle[i]!, pos);
+    if (found < 0 || found >= maxWindow) return false;
+    pos = found + 1;
+  }
+  return true;
 }
 
 function buildIndexedHistory(
@@ -532,20 +671,47 @@ function buildIndexedHistory(
     if (containsSensitiveCredential(text)) continue;
 
     const lower = text.toLowerCase();
-    const canonical = canonicalizeChineseHomophones(text);
+    const canonicalLower = canonicalizeChineseHomophones(lower);
     indexed.push({
       entry,
       text,
       lower,
+      exactCjk: extractCjkOnly(lower),
+      canonicalLower,
+      canonicalCjk: extractCjkOnly(canonicalLower),
       visibleLen,
       hasModelMention: text.includes("model:"),
       lastUsedMs: Date.parse(entry.lastUsedAt) || 0,
-      exactTokens: tokenizeForOverlap(text),
-      fuzzyTokens: tokenizeForOverlap(canonical),
-      fuzzyChars: extractFuzzyCjkChars(text),
+      exactCjkBigrams: extractCjkBigrams(lower),
+      fuzzyCjkBigrams: extractCjkBigrams(canonicalLower),
+      asciiTokens: extractMeaningfulAsciiTokens(lower),
     });
   }
   return indexed;
+}
+
+function isNearDuplicateHistory(
+  candidate: IndexedHistoryEntry,
+  chosen: readonly IndexedHistoryEntry[],
+): boolean {
+  for (const existing of chosen) {
+    if (existing.lower.includes(candidate.lower) || candidate.lower.includes(existing.lower)) {
+      return true;
+    }
+    const candSize = candidate.exactCjkBigrams.size + candidate.asciiTokens.size;
+    if (candSize < 3) continue;
+    let shared = 0;
+    for (const token of candidate.exactCjkBigrams) {
+      if (existing.exactCjkBigrams.has(token)) shared += 1;
+    }
+    for (const token of candidate.asciiTokens) {
+      if (existing.asciiTokens.has(token)) shared += 1;
+    }
+    if (shared / candSize >= 0.65) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function selectHistoryFromIndexed(
@@ -553,139 +719,140 @@ function selectHistoryFromIndexed(
   prefix: string,
   projectId: string | null,
   nowMs: number,
+  excludeTexts: readonly string[] = [],
 ): SelectedHistoryForPrompt {
   if (indexed.length === 0) {
     return { topHabits: [], relevantExamples: [] };
   }
 
   const trimmedPrefixLower = prefix.trim().toLowerCase();
-  const exactPrefixTokens = tokenizeForOverlap(prefix);
-  const canonicalPrefix = canonicalizeChineseHomophones(prefix);
-  const fuzzyPrefixTokens = tokenizeForOverlap(canonicalPrefix);
-  const fuzzyPrefixChars = extractFuzzyCjkChars(prefix);
-
-  // 1) Cross-project high-frequency personal habits (same project gently boosted).
-  interface HabitCandidate {
-    readonly item: IndexedHistoryEntry;
-    readonly score: number;
+  if (trimmedPrefixLower.length < 2) {
+    return { topHabits: [], relevantExamples: [] };
   }
-  const habitCandidates: HabitCandidate[] = [];
-  for (const item of indexed) {
-    if (trimmedPrefixLower.length > 0 && item.lower === trimmedPrefixLower) continue;
-    const isFull = item.entry.kind === "full";
-    const isRepeated = item.entry.count >= 2;
-    const isModelWorkflow = item.hasModelMention && item.visibleLen >= 8;
-    if (!isRepeated && !isModelWorkflow) continue;
-    // Skip very short generic clauses from top habits unless repeated often.
-    if (!isFull && item.entry.count < 3 && !isModelWorkflow) continue;
 
-    const sameProject = projectId !== null && item.entry.projectIds.includes(projectId);
-    const ageDays = Math.max(0, (nowMs - item.lastUsedMs) / (24 * 60 * 60 * 1000));
-    const recencyBoost = 0.4 + 0.6 * Math.pow(0.5, ageDays / 14);
-    const freqWeight = Math.log2(Math.max(1, item.entry.count) + 1) * 2.2;
-    const modelBoost = isModelWorkflow ? 2.4 : 0;
-    const fullBoost = isFull ? 0.8 : 0;
-    const projectBoost = sameProject ? 0.5 : 0;
-    const score = (freqWeight + modelBoost + fullBoost + projectBoost) * recencyBoost;
-    habitCandidates.push({ item, score });
-  }
-  habitCandidates.sort(
-    (a, b) =>
-      b.score - a.score ||
-      b.item.entry.count - a.item.entry.count ||
-      b.item.lastUsedMs - a.item.lastUsedMs,
-  );
+  const exactPrefixCjk = extractCjkOnly(trimmedPrefixLower);
+  const canonicalPrefixLower = canonicalizeChineseHomophones(trimmedPrefixLower);
+  const canonicalPrefixCjk = extractCjkOnly(canonicalPrefixLower);
+  const exactPrefixCjkBigrams = extractCjkBigrams(trimmedPrefixLower);
+  const fuzzyPrefixCjkBigrams = extractCjkBigrams(canonicalPrefixLower);
+  const prefixAsciiTokens = extractMeaningfulAsciiTokens(trimmedPrefixLower);
+  const prefixHasModelIntent = MODEL_INTENT_PATTERN.test(prefix);
 
-  const topHabits: string[] = [];
-  const chosenTextsLower: string[] = [];
-  const chosenExactKeys = new Set<string>();
+  const normalizedExcludes = excludeTexts
+    .map((item) => item.trim().toLowerCase())
+    .filter((item) => item.length > 0);
 
-  for (const { item } of habitCandidates) {
-    if (topHabits.length >= MAX_TOP_HABITS) break;
-    if (chosenExactKeys.has(item.lower)) continue;
-    // Skip clauses already contained in a richer chosen habit (e.g. keep full dual-model prompt over its short clause).
-    if (
-      chosenTextsLower.some(
-        (existing) => existing.includes(item.lower) && existing.length > item.lower.length + 4,
-      )
-    ) {
-      continue;
+  const isExcludedRecentTurn = (itemLower: string): boolean => {
+    for (const recent of normalizedExcludes) {
+      if (recent === itemLower) return true;
+      const minLen = Math.min(recent.length, itemLower.length);
+      if (minLen >= 10 && (recent.includes(itemLower) || itemLower.includes(recent))) {
+        return true;
+      }
     }
-    chosenExactKeys.add(item.lower);
-    chosenTextsLower.push(item.lower);
-    const label = item.entry.count >= 2 ? `(${String(item.entry.count)}次) ` : "";
-    topHabits.push(`${label}${item.text}`);
-  }
+    return false;
+  };
 
-  // 2) Relevant history examples matching current prefix (exact + Chinese homophone fuzzy recall).
   interface RelevantCandidate {
     readonly item: IndexedHistoryEntry;
     readonly score: number;
   }
   const relevantCandidates: RelevantCandidate[] = [];
-  const hasQuerySignals =
-    exactPrefixTokens.size > 0 || fuzzyPrefixTokens.size > 0 || fuzzyPrefixChars.size > 0;
 
-  if (hasQuerySignals) {
-    for (const item of indexed) {
-      if (trimmedPrefixLower.length > 0 && item.lower === trimmedPrefixLower) continue;
-      if (chosenExactKeys.has(item.lower)) continue;
+  for (const item of indexed) {
+    if (item.lower === trimmedPrefixLower) continue;
+    if (isExcludedRecentTurn(item.lower)) continue;
+    // Never inject model:xxx/yyy dispatch templates unless current input signals model/dispatch intent.
+    if (item.hasModelMention && !prefixHasModelIntent) continue;
 
-      let exactHits = 0;
-      for (const token of exactPrefixTokens) {
-        if (item.exactTokens.has(token)) exactHits += 1;
-      }
+    const exactPrefixStart =
+      (canonicalPrefixCjk.length >= 2 || trimmedPrefixLower.length >= 4) &&
+      item.lower.startsWith(trimmedPrefixLower);
+    const homophonePrefixStart =
+      canonicalPrefixCjk.length >= 2 &&
+      (item.canonicalLower.startsWith(canonicalPrefixLower) ||
+        isShortHeadSubsequence(canonicalPrefixCjk, item.canonicalCjk));
 
-      let fuzzyTokenHits = 0;
-      for (const token of fuzzyPrefixTokens) {
-        if (item.fuzzyTokens.has(token)) fuzzyTokenHits += 1;
-      }
-
-      let fuzzyCharHits = 0;
-      for (const ch of fuzzyPrefixChars) {
-        if (item.fuzzyChars.has(ch)) fuzzyCharHits += 1;
-      }
-
-      const exactRatio = exactPrefixTokens.size > 0 ? exactHits / exactPrefixTokens.size : 0;
-      const fuzzyTokenRatio =
-        fuzzyPrefixTokens.size > 0 ? fuzzyTokenHits / fuzzyPrefixTokens.size : 0;
-      const fuzzyCharRatio = fuzzyPrefixChars.size >= 2 ? fuzzyCharHits / fuzzyPrefixChars.size : 0;
-
-      // Require a real overlap signal (avoid padding with unrelated recent prompts).
-      const matchedEnough =
-        exactHits > 0 ||
-        fuzzyTokenHits > 0 ||
-        (fuzzyPrefixChars.size >= 2 && fuzzyCharHits >= Math.min(2, fuzzyPrefixChars.size));
-      if (!matchedEnough) continue;
-
-      const sameProject = projectId !== null && item.entry.projectIds.includes(projectId);
-      const freqBoost = Math.log2(Math.max(1, item.entry.count) + 1) * 0.45;
-      const modelBoost = item.hasModelMention ? 0.55 : 0;
-      const fullBoost = item.entry.kind === "full" ? 0.35 : 0;
-      const score =
-        exactRatio * 4.5 +
-        fuzzyTokenRatio * 3.5 +
-        fuzzyCharRatio * 2.4 +
-        (sameProject ? 0.6 : 0) +
-        freqBoost +
-        modelBoost +
-        fullBoost;
-
-      relevantCandidates.push({ item, score });
+    // Skip one-off long messages/complaints unless directly matched as a short prefix start.
+    if (
+      item.entry.count < 2 &&
+      !(item.visibleLen <= 40 && (exactPrefixStart || homophonePrefixStart))
+    ) {
+      continue;
     }
+
+    let exactCjkHits = 0;
+    let substantiveCjkHits = 0;
+    for (const token of exactPrefixCjkBigrams) {
+      if (item.exactCjkBigrams.has(token)) {
+        exactCjkHits += 1;
+        if (!CHINESE_FILLER_BIGRAMS.has(token)) substantiveCjkHits += 1;
+      }
+    }
+
+    let fuzzyCjkHits = 0;
+    let substantiveFuzzyHits = 0;
+    for (const token of fuzzyPrefixCjkBigrams) {
+      if (item.fuzzyCjkBigrams.has(token)) {
+        fuzzyCjkHits += 1;
+        if (!CANONICAL_CHINESE_FILLER_BIGRAMS.has(token)) substantiveFuzzyHits += 1;
+      }
+    }
+
+    let asciiHits = 0;
+    for (const token of prefixAsciiTokens) {
+      if (item.asciiTokens.has(token)) asciiHits += 1;
+    }
+
+    const exactCjkRatio =
+      exactPrefixCjkBigrams.size > 0 ? exactCjkHits / exactPrefixCjkBigrams.size : 0;
+    const fuzzyCjkRatio =
+      fuzzyPrefixCjkBigrams.size > 0 ? fuzzyCjkHits / fuzzyPrefixCjkBigrams.size : 0;
+    const asciiRatio = prefixAsciiTokens.size > 0 ? asciiHits / prefixAsciiTokens.size : 0;
+    const contiguousPhraseHit = hasContiguousCjkMatch(exactPrefixCjk, item.exactCjk, 4);
+
+    const matchedEnough =
+      exactPrefixStart ||
+      homophonePrefixStart ||
+      (contiguousPhraseHit && substantiveCjkHits >= 2) ||
+      (substantiveCjkHits >= 2 && exactCjkRatio >= 0.45) ||
+      (substantiveCjkHits >= 1 && exactCjkRatio >= 0.5 && item.entry.count >= 2) ||
+      (substantiveFuzzyHits >= 2 && fuzzyCjkRatio >= 0.5) ||
+      (asciiHits >= 1 && asciiRatio >= 0.4);
+    if (!matchedEnough) continue;
+
+    const sameProject = projectId !== null && item.entry.projectIds.includes(projectId);
+    const ageDays = Math.max(0, (nowMs - item.lastUsedMs) / (24 * 60 * 60 * 1000));
+    const recencyBoost = 0.5 + 0.5 * Math.pow(0.5, ageDays / 14);
+    const freqBoost = Math.log2(Math.max(1, item.entry.count) + 1) * 0.35;
+    const fullBoost =
+      item.entry.kind === "full" ? (exactPrefixStart || homophonePrefixStart ? 0.65 : 0.3) : 0;
+    const score =
+      ((exactPrefixStart ? 4.2 : 0) +
+        (homophonePrefixStart ? 3.2 : 0) +
+        exactCjkRatio * 3.8 +
+        fuzzyCjkRatio * 2.4 +
+        asciiRatio * 3.4 +
+        (sameProject ? 0.8 : 0) +
+        freqBoost +
+        fullBoost) *
+      recencyBoost;
+
+    relevantCandidates.push({ item, score });
   }
 
   relevantCandidates.sort((a, b) => b.score - a.score || b.item.lastUsedMs - a.item.lastUsedMs);
 
+  const chosenItems: IndexedHistoryEntry[] = [];
   const relevantExamples: string[] = [];
   for (const { item } of relevantCandidates) {
     if (relevantExamples.length >= MAX_RELEVANT_HISTORY_EXAMPLES) break;
-    if (chosenExactKeys.has(item.lower)) continue;
-    chosenExactKeys.add(item.lower);
+    if (isNearDuplicateHistory(item, chosenItems)) continue;
+    chosenItems.push(item);
     relevantExamples.push(item.text);
   }
 
-  return { topHabits, relevantExamples };
+  return { topHabits: [], relevantExamples };
 }
 
 export function selectRelevantHistoryExamples(
@@ -693,23 +860,11 @@ export function selectRelevantHistoryExamples(
   prefix: string,
   projectId: string | null,
   limit: number = MAX_RELEVANT_HISTORY_EXAMPLES,
+  excludeTexts: readonly string[] = [],
 ): readonly string[] {
   const indexed = buildIndexedHistory(entries);
-  const selected = selectHistoryFromIndexed(indexed, prefix, projectId, Date.now());
-  const merged = [
-    ...selected.relevantExamples,
-    ...selected.topHabits.map((h) => h.replace(/^\(\d+次\) /, "")),
-  ];
-  const unique: string[] = [];
-  const seen = new Set<string>();
-  for (const text of merged) {
-    const key = text.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(text);
-    if (unique.length >= limit) break;
-  }
-  return unique;
+  const selected = selectHistoryFromIndexed(indexed, prefix, projectId, Date.now(), excludeTexts);
+  return selected.relevantExamples.slice(0, limit);
 }
 
 export function extractConversationContext(options: {
@@ -725,8 +880,8 @@ export function extractConversationContext(options: {
   let resolvedProjectId = options.projectId;
   let projectTitle: string | null = null;
   let resolvedWorkspaceRoot: string | null = null;
-  const folderNameSet = new Set<string>();
   const turns: ConversationTurn[] = [];
+  const recentUserTexts: string[] = [];
   let messageVersion = options.freshSession ? "fresh" : "none";
 
   let db: DatabaseSync | null = null;
@@ -847,14 +1002,15 @@ export function extractConversationContext(options: {
             if (!rawText) continue;
             const cleaned = redactSensitiveText(cleanPromptText(rawText));
             if (!cleaned || cleaned.startsWith("/")) continue;
-            const bounded = truncateMiddle(cleaned, MAX_USER_TURN_CHARS, 125, 85);
+            recentUserTexts.push(cleaned);
+            const bounded = truncateMiddle(cleaned, MAX_USER_TURN_CHARS, 140, 85);
             parsedUsers.push({
               role: "user",
               text: bounded,
               createdAt: typeof row.created_at === "string" ? row.created_at : "",
               rowid: typeof row.rowid === "number" ? row.rowid : 0,
             });
-            if (parsedUsers.length >= 3) break;
+            if (parsedUsers.length >= 4) break;
           }
 
           const parsedAssistants: TimedTurn[] = [];
@@ -878,7 +1034,7 @@ export function extractConversationContext(options: {
                   ? row.message_id
                   : String(rowid);
             if (seenRuns.has(runKey)) continue;
-            const cleaned = cleanAssistantMessage(payload.text);
+            const cleaned = cleanAssistantMessage(payload.text, parsedAssistants.length === 0);
             if (cleaned.length < 4) continue;
             seenRuns.add(runKey);
             parsedAssistants.push({
@@ -887,7 +1043,7 @@ export function extractConversationContext(options: {
               createdAt: typeof row.created_at === "string" ? row.created_at : "",
               rowid,
             });
-            if (parsedAssistants.length >= 3) break;
+            if (parsedAssistants.length >= 4) break;
           }
 
           const combinedNewestFirst = [...parsedUsers, ...parsedAssistants].toSorted(
@@ -930,9 +1086,7 @@ export function extractConversationContext(options: {
       if (resolvedProjectId && tables.has("projection_projects")) {
         try {
           const projectRow = db
-            .prepare(
-              "SELECT title, workspace_root, tracked_folders_json FROM projection_projects WHERE project_id = ?",
-            )
+            .prepare("SELECT title, workspace_root FROM projection_projects WHERE project_id = ?")
             .get(resolvedProjectId);
           if (isRecord(projectRow)) {
             if (typeof projectRow.title === "string" && projectRow.title.trim().length > 0) {
@@ -943,10 +1097,6 @@ export function extractConversationContext(options: {
               projectRow.workspace_root.trim().length > 0
             ) {
               resolvedWorkspaceRoot = projectRow.workspace_root.trim();
-            }
-            for (const name of parseTrackedFolderNames(projectRow.tracked_folders_json)) {
-              folderNameSet.add(name);
-              if (folderNameSet.size >= MAX_FOLDER_NAMES) break;
             }
           }
         } catch {
@@ -959,14 +1109,6 @@ export function extractConversationContext(options: {
       } catch {
         // Best-effort close on read-only handle.
       }
-    }
-  }
-
-  // Only inspect subdirectories of a server-verified registered project workspaceRoot.
-  if (resolvedWorkspaceRoot && folderNameSet.size < MAX_FOLDER_NAMES) {
-    for (const name of listImmediateSubdirNames(resolvedWorkspaceRoot, MAX_FOLDER_NAMES)) {
-      folderNameSet.add(name);
-      if (folderNameSet.size >= MAX_FOLDER_NAMES) break;
     }
   }
 
@@ -1007,9 +1149,10 @@ export function extractConversationContext(options: {
     projectId: resolvedProjectId,
     projectTitle,
     workspaceRoot: resolvedWorkspaceRoot,
-    folderNames: [...folderNameSet],
+    folderNames: [],
     pinnedNames,
     turns,
+    recentUserTexts,
     contextVersion: `${messageVersion}|${pinnedVersion}|${resolvedProjectId ?? ""}|${resolvedWorkspaceRoot ?? ""}`,
   };
 }
@@ -1181,7 +1324,7 @@ function capCompletionLength(text: string): string {
   for (let i = 0; i < kept.length; i += 1) {
     const unit = kept[i]!;
     visibleSoFar += unit.visibleLen;
-    if (unit.isModelChip || visibleSoFar < 12) continue;
+    if (unit.isModelChip || visibleSoFar < 14) continue;
     const ch = unit.text;
     const next = kept[i + 1]?.text ?? units[cutIndex]?.text ?? "";
     if (/[，。；！？,;!？?]/u.test(ch)) {
@@ -1195,38 +1338,67 @@ function capCompletionLength(text: string): string {
       .slice(0, bestBoundary)
       .map((u) => u.text)
       .join("")
-      .replace(/[，,;、]+$/u, "")
+      .replace(/[，,;、：:]+$/u, "")
       .trimEnd();
   }
 
-  // Avoid cutting in the middle of an ASCII word.
+  // Avoid cutting in the middle of a Chinese word (e.g. slicing "数据库" into "数") using Intl.Segmenter.
   const joined = kept.map((u) => u.text).join("");
   const nextChar = units[cutIndex]?.text ?? "";
+  if (
+    CJK_WORD_SEGMENTER &&
+    HAN_CHAR_PATTERN.test(joined.slice(-1)) &&
+    HAN_CHAR_PATTERN.test(nextChar)
+  ) {
+    const fullText = units.map((u) => u.text).join("");
+    const cutOffset = joined.length;
+    let lastWordStart = -1;
+    for (const seg of CJK_WORD_SEGMENTER.segment(fullText)) {
+      const segEnd = seg.index + seg.segment.length;
+      if (seg.index < cutOffset && segEnd > cutOffset) {
+        lastWordStart = seg.index;
+        break;
+      }
+    }
+    if (lastWordStart >= 10) {
+      return fullText
+        .slice(0, lastWordStart)
+        .replace(/[，,;、：:]+$/u, "")
+        .trimEnd();
+    }
+  }
+
+  // Avoid cutting in the middle of an ASCII word.
   if (/[a-zA-Z0-9._/-]$/u.test(joined) && /^[a-zA-Z0-9._/-]/u.test(nextChar)) {
     const lastSpace = joined.lastIndexOf(" ");
     if (lastSpace >= 10) {
       return joined.slice(0, lastSpace);
     }
   }
-  return joined.trimEnd();
+  return joined.replace(/[，,;、：:]+$/u, "").trimEnd();
 }
 
-export function parseAndSanitizePrediction(
+type ParseOutcome = "ok" | "empty_abstain" | "filtered_empty";
+
+function parseAndSanitizePredictionWithOutcome(
   rawCompletion: string,
   prefix: string,
   suffix: string = "",
-): SanitizedPrediction {
+  prosePrefix: string = "",
+): SanitizedPrediction & { readonly outcome: ParseOutcome } {
   if (typeof rawCompletion !== "string" || rawCompletion.length === 0) {
-    return { completion: "", replaceChars: 0 };
+    return { completion: "", replaceChars: 0, outcome: "empty_abstain" };
   }
 
   const unfenced = rawCompletion.replace(/^```[a-z]*\r?\n?/i, "").replace(/\r?\n?```$/i, "");
   const firstLine = unfenced.split(/\r?\n/u).find((line) => line.trim().length > 0) ?? "";
-  if (firstLine.length === 0) return { completion: "", replaceChars: 0 };
+  if (firstLine.length === 0) {
+    return { completion: "", replaceChars: 0, outcome: "empty_abstain" };
+  }
 
   const unquoted = stripOuterQuotes(firstLine).replace(/[ \t]+$/u, "");
   if (ABSTAIN_PREFIX_PATTERN.test(unquoted.trim())) {
-    return { completion: "", replaceChars: 0 };
+    return { completion: "", replaceChars: 0, outcome: "empty_abstain" };
   }
 
   let replaceChars = 0;
@@ -1244,13 +1416,13 @@ export function parseAndSanitizePrediction(
       origTail.includes("\n") ||
       !prefix.endsWith(origTail)
     ) {
-      return { completion: "", replaceChars: 0 };
+      return { completion: "", replaceChars: 0, outcome: "filtered_empty" };
     }
     replaceChars = origTail.length;
     effectivePrefix = prefix.slice(0, prefix.length - replaceChars);
     candidate = replacementText.trimStart();
     if (candidate === origTail) {
-      return { completion: "", replaceChars: 0 };
+      return { completion: "", replaceChars: 0, outcome: "filtered_empty" };
     }
     // Narrow replacement range if origTail and candidate share an identical leading prefix
     // (e.g. <REPLACE:方案不错，排两个>方案不错，派发两个... -> only replace "排两个").
@@ -1272,8 +1444,15 @@ export function parseAndSanitizePrediction(
     }
   }
 
+  if (replaceChars === 0 && prosePrefix.includes("[模型:")) {
+    candidate = candidate.replace(LEAKED_MODEL_PLACEHOLDER_PATTERN, "");
+  }
+
   const rawHadLeadingSpace = /^[ \t]+/u.test(candidate);
   let result = trimPrefixOverlap(candidate, effectivePrefix);
+  if (replaceChars === 0 && prosePrefix.length > 0 && prosePrefix !== effectivePrefix) {
+    result = trimPrefixOverlap(result, prosePrefix);
+  }
   result = trimSuffixOverlap(result, suffix);
 
   if (replaceChars === 0 && PREFIX_ENDING_CLAUSE_PUNCT.test(effectivePrefix)) {
@@ -1282,7 +1461,9 @@ export function parseAndSanitizePrediction(
 
   const prefixEndsWithWhitespace = /\s$/u.test(effectivePrefix);
   const trimmedLeading = result.replace(/^[ \t]+/u, "");
-  if (trimmedLeading.length === 0) return { completion: "", replaceChars: 0 };
+  if (trimmedLeading.length === 0) {
+    return { completion: "", replaceChars: 0, outcome: "filtered_empty" };
+  }
 
   if (replaceChars === 0) {
     if (prefixEndsWithWhitespace) {
@@ -1307,7 +1488,7 @@ export function parseAndSanitizePrediction(
   }
 
   if (ASSISTANT_VOICE_PREFIX.test(result.trimStart())) {
-    return { completion: "", replaceChars: 0 };
+    return { completion: "", replaceChars: 0, outcome: "filtered_empty" };
   }
 
   // Ensure every `model:instance/slug` token is preceded by whitespace or an allowed delimiter
@@ -1315,19 +1496,34 @@ export function parseAndSanitizePrediction(
   result = result.replace(/([^\s,(["'])model:([a-zA-Z][a-zA-Z0-9_-]*\/)/gu, "$1 model:$2");
 
   result = capCompletionLength(result);
-  const meaningfulCount = [...result].filter((ch) => MEANINGFUL_CHAR_PATTERN.test(ch)).length;
-  if (meaningfulCount < 2) {
-    return { completion: "", replaceChars: 0 };
+  const meaningfulChars = [...result].filter((ch) => MEANINGFUL_CHAR_PATTERN.test(ch));
+  const isValidSingleHanEnding =
+    meaningfulChars.length === 1 &&
+    replaceChars === 0 &&
+    HAN_CHAR_PATTERN.test(meaningfulChars[0]!) &&
+    PREFIX_ENDING_HAN_PATTERN.test(effectivePrefix);
+  if (meaningfulChars.length < 2 && !isValidSingleHanEnding) {
+    return { completion: "", replaceChars: 0, outcome: "filtered_empty" };
   }
 
   if (replaceChars > 0) {
     const replacedTail = prefix.slice(prefix.length - replaceChars);
     if (result === replacedTail) {
-      return { completion: "", replaceChars: 0 };
+      return { completion: "", replaceChars: 0, outcome: "filtered_empty" };
     }
   }
 
-  return { completion: result, replaceChars };
+  return { completion: result, replaceChars, outcome: "ok" };
+}
+
+export function parseAndSanitizePrediction(
+  rawCompletion: string,
+  prefix: string,
+  suffix: string = "",
+  prosePrefix: string = "",
+): SanitizedPrediction {
+  const parsed = parseAndSanitizePredictionWithOutcome(rawCompletion, prefix, suffix, prosePrefix);
+  return { completion: parsed.completion, replaceChars: parsed.replaceChars };
 }
 
 export function sanitizePredictedCompletion(
@@ -1340,21 +1536,20 @@ export function sanitizePredictedCompletion(
 
 function buildPredictionPrompt(options: {
   readonly prosePrefix: string;
+  readonly draftHead: string;
   readonly mentionedModels: readonly string[];
   readonly suffix: string;
   readonly context: ThreadContextSnapshot;
-  readonly topHabits: readonly string[];
   readonly relevantExamples: readonly string[];
   readonly manual: boolean;
 }): string {
   const sections: string[] = [];
 
   const metaParts: string[] = [];
-  if (options.context.projectTitle) metaParts.push(`项目:${options.context.projectTitle}`);
-  if (options.context.threadTitle) metaParts.push(`当前对话:${options.context.threadTitle}`);
-  if (options.context.folderNames.length > 0) {
-    metaParts.push(`仓库:${options.context.folderNames.join(",")}`);
+  if (options.context.projectTitle && options.context.projectTitle !== "无项目") {
+    metaParts.push(`项目:${options.context.projectTitle}`);
   }
+  if (options.context.threadTitle) metaParts.push(`当前对话:${options.context.threadTitle}`);
   if (options.context.pinnedNames.length > 0) {
     metaParts.push(`常驻页:${options.context.pinnedNames.join("、")}`);
   }
@@ -1372,14 +1567,13 @@ function buildPredictionPrompt(options: {
     sections.push(`【最近对话】\n${turnLines.join("\n")}`);
   }
 
-  if (options.topHabits.length > 0) {
-    const habitLines = options.topHabits.map((line) => `- ${line}`);
-    sections.push(`【高频常用指令】\n${habitLines.join("\n")}`);
-  }
-
   if (options.relevantExamples.length > 0) {
     const exampleLines = options.relevantExamples.map((line) => `- ${line}`);
     sections.push(`【相关历史表达】\n${exampleLines.join("\n")}`);
+  }
+
+  if (options.draftHead.length > 0) {
+    sections.push(`【草稿开头】${options.draftHead} …`);
   }
 
   sections.push(
@@ -1387,8 +1581,8 @@ function buildPredictionPrompt(options: {
       `<prefix>${options.prosePrefix}</prefix>`,
       ...(options.suffix.length > 0 ? [`<suffix>${options.suffix}</suffix>`] : []),
       options.manual
-        ? "请给出最可能紧接在 <prefix> 后的 1 句单行续写（无需解释）："
-        : "直接输出单行续写（无需解释）：",
+        ? "请给出最可能紧接在 <prefix> 后的 1 句简短单行续写（无需解释）："
+        : "直接输出简短单行续写（无需解释）：",
     ].join("\n"),
   );
 
@@ -1407,6 +1601,24 @@ function mapDegradedCode(
     return "provider_failed";
   }
   return "provider_failed";
+}
+
+function computePercentile(samples: readonly number[], percentile: number): number | null {
+  if (samples.length === 0) return null;
+  const sorted = [...samples].toSorted((a, b) => a - b);
+  const index = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1),
+  );
+  return Math.round(sorted[index]!);
+}
+
+function pushBoundedSample(list: number[], value: number): void {
+  if (!Number.isFinite(value) || value < 0) return;
+  list.push(value);
+  if (list.length > MAX_LATENCY_SAMPLES) {
+    list.shift();
+  }
 }
 
 export class PromptPredictService implements PromptPredictServiceLike {
@@ -1432,6 +1644,21 @@ export class PromptPredictService implements PromptPredictServiceLike {
     string,
     { readonly snapshot: ThreadContextSnapshot; readonly cachedAt: number }
   >();
+  readonly #modelLatencies: number[] = [];
+  readonly #e2eShownLatencies: number[] = [];
+  #requests = 0;
+  #cacheHits = 0;
+  #modelCalls = 0;
+  #nonEmpty = 0;
+  #emptyAbstain = 0;
+  #filteredEmpty = 0;
+  #degraded = 0;
+  #aborted = 0;
+  #shown = 0;
+  #acceptedFull = 0;
+  #acceptedChunk = 0;
+  #dismissed = 0;
+  #clientTimeout = 0;
 
   constructor(options: PromptPredictServiceOptions) {
     this.#databasePath = options.databasePath;
@@ -1445,19 +1672,73 @@ export class PromptPredictService implements PromptPredictServiceLike {
     this.#now = options.now ?? Date.now;
   }
 
+  recordFeedback(input: PromptPredictFeedbackInput): void {
+    switch (input.event) {
+      case "shown":
+        this.#shown += 1;
+        if (typeof input.latencyMs === "number") {
+          pushBoundedSample(this.#e2eShownLatencies, input.latencyMs);
+        }
+        break;
+      case "accepted_full":
+        this.#acceptedFull += 1;
+        break;
+      case "accepted_chunk":
+        this.#acceptedChunk += 1;
+        break;
+      case "dismissed":
+        this.#dismissed += 1;
+        break;
+      case "client_timeout":
+        this.#clientTimeout += 1;
+        break;
+    }
+  }
+
+  getStats(): PromptPredictStats {
+    return {
+      requests: this.#requests,
+      cacheHits: this.#cacheHits,
+      modelCalls: this.#modelCalls,
+      nonEmpty: this.#nonEmpty,
+      emptyAbstain: this.#emptyAbstain,
+      filteredEmpty: this.#filteredEmpty,
+      degraded: this.#degraded,
+      aborted: this.#aborted,
+      shown: this.#shown,
+      acceptedFull: this.#acceptedFull,
+      acceptedChunk: this.#acceptedChunk,
+      dismissed: this.#dismissed,
+      clientTimeout: this.#clientTimeout,
+      modelLatencyP50Ms: computePercentile(this.#modelLatencies, 50),
+      modelLatencyP95Ms: computePercentile(this.#modelLatencies, 95),
+      e2eShownP50Ms: computePercentile(this.#e2eShownLatencies, 50),
+      e2eShownP95Ms: computePercentile(this.#e2eShownLatencies, 95),
+    };
+  }
+
   async predict(request: PromptPredictRequest): Promise<PromptPredictResult> {
     if (request.signal?.aborted) {
+      this.#aborted += 1;
       return { completion: "", replaceChars: 0, cached: false, model: null };
     }
 
+    this.#requests += 1;
     const rawPrefix = typeof request.prefix === "string" ? request.prefix : "";
-    const boundedRawPrefix = slicePrefixPreservingTokens(rawPrefix, MAX_PREFIX_CHARS);
+    const isLongDraft = rawPrefix.length > MAX_PREFIX_CHARS;
+    const rawDraftHead = isLongDraft
+      ? sliceHeadPreservingTokens(rawPrefix, LONG_DRAFT_HEAD_CHARS)
+      : "";
+    const boundedRawPrefix = isLongDraft
+      ? slicePrefixPreservingTokens(rawPrefix, LONG_DRAFT_TAIL_CHARS)
+      : rawPrefix;
     const boundedSuffix =
       typeof request.suffix === "string" ? request.suffix.slice(0, MAX_SUFFIX_CHARS) : "";
 
     if (
       boundedRawPrefix.trim().length === 0 ||
       boundedRawPrefix.trimStart().startsWith("/") ||
+      containsSensitiveCredential(rawDraftHead) ||
       containsSensitiveCredential(boundedRawPrefix) ||
       containsSensitiveCredential(boundedSuffix)
     ) {
@@ -1465,6 +1746,8 @@ export class PromptPredictService implements PromptPredictServiceLike {
     }
 
     const cleanedPrefix = cleanPrefixForPrediction(boundedRawPrefix);
+    const draftHead =
+      rawDraftHead.length > 0 ? cleanPrefixForPrediction(rawDraftHead).prosePrefix.trim() : "";
     if (!cleanedPrefix.hasProse || cleanedPrefix.prosePrefix.trim().length === 0) {
       return { completion: "", replaceChars: 0, cached: false, model: null };
     }
@@ -1483,6 +1766,7 @@ export class PromptPredictService implements PromptPredictServiceLike {
     const status = await this.#modelService.status().catch(() => null);
     const modelName = status?.modelName ?? null;
     if (status && !status.gemini.configured) {
+      this.#degraded += 1;
       return {
         completion: "",
         replaceChars: 0,
@@ -1497,14 +1781,19 @@ export class PromptPredictService implements PromptPredictServiceLike {
       projectId: requestedProjectId,
       freshSession,
     });
-    const scopeKey = [threadId ?? "", context.contextVersion, modelName ?? "", boundedSuffix].join(
-      "\u0000",
-    );
+    const scopeKey = [
+      threadId ?? "",
+      context.contextVersion,
+      modelName ?? "",
+      boundedSuffix,
+      draftHead,
+    ].join("\u0000");
 
     const nowMs = this.#now();
     if (!manual) {
       const cached = this.#lookupCache(scopeKey, boundedRawPrefix, nowMs);
       if (cached !== null) {
+        this.#cacheHits += 1;
         return {
           completion: cached.completion,
           replaceChars: cached.replaceChars,
@@ -1527,6 +1816,7 @@ export class PromptPredictService implements PromptPredictServiceLike {
       promise: this.#executePrediction({
         rawPrefix: boundedRawPrefix,
         cleanedPrefix,
+        draftHead,
         boundedSuffix,
         context,
         scopeKey,
@@ -1688,6 +1978,7 @@ export class PromptPredictService implements PromptPredictServiceLike {
   async #executePrediction(options: {
     readonly rawPrefix: string;
     readonly cleanedPrefix: CleanedPrefixForPrediction;
+    readonly draftHead: string;
     readonly boundedSuffix: string;
     readonly context: ThreadContextSnapshot;
     readonly scopeKey: string;
@@ -1700,32 +1991,44 @@ export class PromptPredictService implements PromptPredictServiceLike {
 
     const indexedHistory = await this.#getIndexedHistory();
     if (options.signal.aborted) {
+      this.#aborted += 1;
       return { completion: "", replaceChars: 0, cached: false, model: options.modelName };
     }
 
-    const { topHabits, relevantExamples } = selectHistoryFromIndexed(
+    const { relevantExamples } = selectHistoryFromIndexed(
       indexedHistory,
       options.cleanedPrefix.prosePrefix,
       options.context.projectId,
       this.#now(),
+      options.context.recentUserTexts,
     );
+
+    const allowReplace = relevantExamples.length > 0;
+    const allowModelMention =
+      options.cleanedPrefix.mentionedModels.length === 0 &&
+      relevantExamples.some((example) => example.includes("model:"));
+    const systemInstruction = buildPredictionSystemInstruction({
+      allowReplace,
+      allowModelMention,
+    });
 
     const prompt = buildPredictionPrompt({
       prosePrefix: options.cleanedPrefix.prosePrefix,
+      draftHead: options.draftHead,
       mentionedModels: options.cleanedPrefix.mentionedModels,
       suffix: options.boundedSuffix,
       context: options.context,
-      topHabits,
       relevantExamples,
       manual: options.manual,
     });
 
+    this.#modelCalls += 1;
     const invokeModel = async (
       includeThinkingLevel: boolean,
       timeoutMs: number,
     ): Promise<unknown> =>
       this.#modelService.generateContent({
-        systemInstruction: PREDICT_SYSTEM_INSTRUCTION,
+        systemInstruction,
         prompt,
         temperature: 0.15,
         maxOutputTokens: 96,
@@ -1765,8 +2068,10 @@ export class PromptPredictService implements PromptPredictServiceLike {
     } catch (error) {
       const degraded = mapDegradedCode(error, options.signal.aborted);
       if (degraded === null) {
+        this.#aborted += 1;
         return { completion: "", replaceChars: 0, cached: false, model: options.modelName };
       }
+      this.#degraded += 1;
       await this.#logger?.warn("prompt_predict_failed", {
         degraded,
         durationMs: this.#now() - startedAt,
@@ -1780,16 +2085,41 @@ export class PromptPredictService implements PromptPredictServiceLike {
       };
     }
 
+    const durationMs = this.#now() - startedAt;
+    pushBoundedSample(this.#modelLatencies, durationMs);
     const rawText = extractGeminiRawText(rawResponse) ?? "";
-    const parsed = parseAndSanitizePrediction(rawText, options.rawPrefix, options.boundedSuffix);
-    this.#storeCache(
-      options.scopeKey,
+    const parsed = parseAndSanitizePredictionWithOutcome(
+      rawText,
       options.rawPrefix,
-      parsed.completion,
-      parsed.replaceChars,
-      options.modelName,
-      this.#now(),
+      options.boundedSuffix,
+      options.cleanedPrefix.prosePrefix,
     );
+
+    if (parsed.outcome === "ok") {
+      this.#nonEmpty += 1;
+      // Only cache usable completions so transient empty results never lock out retries.
+      this.#storeCache(
+        options.scopeKey,
+        options.rawPrefix,
+        parsed.completion,
+        parsed.replaceChars,
+        options.modelName,
+        this.#now(),
+      );
+    } else if (parsed.outcome === "empty_abstain") {
+      this.#emptyAbstain += 1;
+    } else {
+      this.#filteredEmpty += 1;
+    }
+
+    await this.#logger?.info("prompt_predict_done", {
+      outcome: parsed.outcome,
+      durationMs,
+      manual: options.manual,
+      historyCount: relevantExamples.length,
+      completionLen: parsed.completion.length,
+      replaceChars: parsed.replaceChars,
+    });
 
     return {
       completion: parsed.completion,
