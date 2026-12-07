@@ -62,7 +62,18 @@ export type ProjectMcpOverrideAction =
 
 export type ProjectSkillOverrideAction =
   | { readonly kind: "toggle"; readonly name: string; readonly enabled: boolean }
-  | { readonly kind: "reset"; readonly name: string };
+  | { readonly kind: "reset"; readonly name: string }
+  | {
+      readonly kind: "batchToggle";
+      readonly names: ReadonlyArray<string>;
+      readonly enabled: boolean;
+      readonly label: string;
+    }
+  | {
+      readonly kind: "batchReset";
+      readonly names: ReadonlyArray<string>;
+      readonly label: string;
+    };
 
 export interface ProjectMcpOverridePatchResult {
   readonly changed: boolean;
@@ -171,37 +182,60 @@ export function buildProjectSkillOverridePatch(
     ? settings.projectSettingsOverrides[projectId]
     : undefined;
   const rawDisabledSkills = rawEntry?.disabledSkills;
-  const existingKey = findCaseInsensitiveKey(rawDisabledSkills, action.name);
-  const existingDisabledValue =
-    existingKey !== undefined && rawDisabledSkills !== undefined
-      ? rawDisabledSkills[existingKey]
-      : undefined;
-
   const nextDisabledSkills: Record<string, boolean> =
     rawDisabledSkills !== undefined ? { ...rawDisabledSkills } : {};
   let changed = false;
 
-  if (action.kind === "toggle") {
-    const targetDisabled = !action.enabled;
-    const globalDisabled = isSkillDisabled(settings.disabledSkills, action.name);
-    if (existingKey !== undefined && existingKey !== action.name) {
+  const applySingleToggle = (name: string, enabled: boolean) => {
+    const existingKey = findCaseInsensitiveKey(nextDisabledSkills, name);
+    const existingDisabledValue =
+      existingKey !== undefined ? nextDisabledSkills[existingKey] : undefined;
+    const targetDisabled = !enabled;
+    const globalDisabled = isSkillDisabled(settings.disabledSkills, name);
+    if (existingKey !== undefined && existingKey !== name) {
       delete nextDisabledSkills[existingKey];
     }
     if (targetDisabled === globalDisabled) {
       if (existingKey !== undefined) {
-        delete nextDisabledSkills[action.name];
+        delete nextDisabledSkills[name];
         changed = true;
       }
     } else {
-      nextDisabledSkills[action.name] = targetDisabled;
-      changed = existingDisabledValue !== targetDisabled;
+      nextDisabledSkills[name] = targetDisabled;
+      if (existingDisabledValue !== targetDisabled) {
+        changed = true;
+      }
+    }
+  };
+
+  const applySingleReset = (name: string) => {
+    const existingKey = findCaseInsensitiveKey(nextDisabledSkills, name);
+    if (existingKey !== undefined) {
+      delete nextDisabledSkills[existingKey];
+      changed = true;
+    }
+  };
+
+  if (action.kind === "toggle") {
+    applySingleToggle(action.name, action.enabled);
+  } else if (action.kind === "reset") {
+    applySingleReset(action.name);
+  } else if (action.kind === "batchToggle") {
+    const seen = new Set<string>();
+    for (const name of action.names) {
+      const lowered = name.trim().toLowerCase();
+      if (!lowered || seen.has(lowered)) continue;
+      seen.add(lowered);
+      applySingleToggle(name, action.enabled);
     }
   } else {
-    if (existingKey === undefined) {
-      return { changed: false, patch: {}, requiredScopes: [] };
+    const seen = new Set<string>();
+    for (const name of action.names) {
+      const lowered = name.trim().toLowerCase();
+      if (!lowered || seen.has(lowered)) continue;
+      seen.add(lowered);
+      applySingleReset(name);
     }
-    delete nextDisabledSkills[existingKey];
-    changed = true;
   }
 
   if (!changed) {
@@ -529,6 +563,33 @@ function normalizePath(value: string): string {
 }
 
 /**
+ * Detects Codex `.system` skills and Claude `synced` (`anthropic-skills:*`) built-in skills
+ * that natively support project-level `disabledSkills` overrides.
+ */
+export function isBuiltInToggleableSkill(
+  skill: Pick<ServerProviderSkill, "name" | "path" | "scope" | "enabled" | "userInvocable">,
+  driver: ProviderDriverKind | null,
+): boolean {
+  if (!skill.enabled) return false;
+  if (skill.userInvocable === false) return false;
+  const lowerName = skill.name.trim().toLowerCase();
+  if (!lowerName || lowerName === "magpie-skills") return false;
+
+  const lowerScope = skill.scope?.trim().toLowerCase() ?? "";
+  const normPath = normalizePath(skill.path).toLowerCase();
+
+  if (driver === "codex") {
+    return lowerScope === "system" || normPath.includes("/.codex/skills/.system/");
+  }
+  if (driver === "claudeAgent") {
+    return (
+      normPath.includes("/.claude/skills/synced/") || lowerName.startsWith("anthropic-skills:")
+    );
+  }
+  return false;
+}
+
+/**
  * Excludes provider-disabled, hidden (`userInvocable === false`), built-in/system skills,
  * Claude synced packs, and the Magpie router wrapper shell.
  * Keeps `userInvocationOnly: true` (user-invocable skills) and personal/project skills.
@@ -673,13 +734,14 @@ export interface ProjectSkillRow {
   readonly description: string;
   readonly path?: string | undefined;
   readonly providerLabels: ReadonlyArray<string>;
+  readonly builtIn: boolean;
   readonly globalDisabled: boolean;
   readonly projectHasOverride: boolean;
   readonly projectEffectiveEnabled: boolean;
 }
 
 /**
- * Aggregates visible, natively toggleable skills (Claude & Codex) for project-level default settings.
+ * Aggregates visible and built-in natively toggleable skills (Claude & Codex) for project-level default settings.
  */
 export function deriveProjectSkillRows(input: {
   readonly providers: ReadonlyArray<ServerProvider>;
@@ -700,6 +762,7 @@ export function deriveProjectSkillRows(input: {
       description: string;
       path: string | undefined;
       providerLabels: string[];
+      builtIn: boolean;
     }
   >();
 
@@ -710,7 +773,8 @@ export function deriveProjectSkillRows(input: {
     const skills = resolveProviderSkillsForCwd(provider, input.cwd);
     const providerLabel = provider.displayName || provider.instanceId;
     for (const skill of skills) {
-      if (isHiddenOrBuiltInSkill(skill, provider.driver)) continue;
+      const builtIn = isBuiltInToggleableSkill(skill, provider.driver);
+      if (!builtIn && isHiddenOrBuiltInSkill(skill, provider.driver)) continue;
       if (isPluginManagedSkill(skill, provider.driver)) continue;
       const key = skill.name.trim().toLowerCase();
       const existing = map.get(key);
@@ -722,6 +786,7 @@ export function deriveProjectSkillRows(input: {
           description,
           path: skill.path || undefined,
           providerLabels: [providerLabel],
+          builtIn,
         });
       } else {
         if (!existing.description && description) {
@@ -729,6 +794,9 @@ export function deriveProjectSkillRows(input: {
         }
         if (!existing.path && skill.path) {
           existing.path = skill.path;
+        }
+        if (!builtIn) {
+          existing.builtIn = false;
         }
         if (!existing.providerLabels.includes(providerLabel)) {
           existing.providerLabels.push(providerLabel);
@@ -744,6 +812,7 @@ export function deriveProjectSkillRows(input: {
       description: entry.description,
       ...(entry.path ? { path: entry.path } : {}),
       providerLabels: entry.providerLabels,
+      builtIn: entry.builtIn,
       globalDisabled: isSkillDisabled(input.settings.disabledSkills, entry.name),
       projectHasOverride: findCaseInsensitiveKey(rawProjectDisabled, entry.name) !== undefined,
       projectEffectiveEnabled: !isSkillDisabled(projectResolved.disabledSkills, entry.name),

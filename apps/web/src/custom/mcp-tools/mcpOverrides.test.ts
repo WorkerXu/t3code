@@ -29,6 +29,7 @@ import {
   deriveProjectSkillRows,
   deriveProviderSkillRows,
   getThreadMcpEditability,
+  isBuiltInToggleableSkill,
   isHiddenOrBuiltInSkill,
   isPluginManagedSkill,
   searchToolsLocalLexical,
@@ -806,6 +807,7 @@ describe("skill filtering, overrides, and local lexical search", () => {
       projectId,
     });
     expect(projectSkills.map((r) => r.name)).toEqual(["grill-me"]);
+    expect(projectSkills[0]?.builtIn).toBe(false);
 
     const hits = searchToolsLocalLexical(
       [
@@ -815,5 +817,175 @@ describe("skill filtering, overrides, and local lexical search", () => {
       "grill-me",
     );
     expect(hits.map((h) => h.name)).toEqual(["grill-me"]);
+  });
+
+  it("exposes Codex .system and Claude synced built-in skills at project level with atomic batch toggle/reset while keeping sidebar filtered", () => {
+    expect(
+      isBuiltInToggleableSkill(
+        {
+          name: "openai-docs",
+          path: "/u/.codex/skills/.system/openai-docs/SKILL.md",
+          scope: "system",
+          enabled: true,
+        },
+        ProviderDriverKind.make("codex"),
+      ),
+    ).toBe(true);
+    expect(
+      isBuiltInToggleableSkill(
+        {
+          name: "anthropic-skills:pdf",
+          path: "/u/.claude/skills/synced/bucket/pdf/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+        ProviderDriverKind.make("claudeAgent"),
+      ),
+    ).toBe(true);
+    expect(
+      isBuiltInToggleableSkill(
+        {
+          name: "antigravity-guide",
+          path: "/u/antigravity-acp/builtin/skills/antigravity-guide/SKILL.md",
+          scope: "system",
+          enabled: true,
+        },
+        ProviderDriverKind.make("antigravity"),
+      ),
+    ).toBe(false);
+
+    const claude = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: "claudeAgent",
+      displayName: "Claude",
+      enabled: true,
+      skills: [
+        {
+          name: "anthropic-skills:pdf",
+          path: "/u/.claude/skills/synced/bucket/pdf/SKILL.md",
+          description: "PDF helper",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "plug:tool",
+          path: "/u/.claude/plugins/plug/skills/tool/SKILL.md",
+          description: "Plugin skill",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const codex = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: "codex",
+      displayName: "Codex",
+      enabled: true,
+      skills: [
+        {
+          name: "openai-docs",
+          path: "/u/.codex/skills/.system/openai-docs/SKILL.md",
+          description: "OpenAI docs",
+          scope: "system",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const antigravity = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: "antigravity",
+      displayName: "Antigravity",
+      enabled: true,
+      skills: [
+        {
+          name: "antigravity-guide",
+          path: "/u/antigravity-acp/builtin/skills/antigravity-guide/SKILL.md",
+          description: "AGY guide",
+          scope: "system",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const settings = makeSettings({
+      projectSettingsOverrides: {
+        [projectId]: {
+          defaultAutoPull: true,
+          disabledSkills: { "agent-browser": true },
+        },
+      },
+    });
+
+    // Right sidebar keeps built-in skills hidden so it stays uncluttered.
+    expect(deriveProviderSkillRows({ provider: codex, cwd: null, settings, projectId })).toEqual(
+      [],
+    );
+    expect(
+      deriveProviderSkillRows({ provider: claude, cwd: null, settings, projectId }).map(
+        (r) => r.name,
+      ),
+    ).toEqual(["plug:tool"]);
+
+    // Project default tools includes Codex .system and Claude synced built-ins, excluding Antigravity & Claude plugins.
+    const projectSkills = deriveProjectSkillRows({
+      providers: [claude, codex, antigravity],
+      cwd: null,
+      settings,
+      projectId,
+    });
+    expect(
+      projectSkills.map((row) => ({
+        name: row.name,
+        builtIn: row.builtIn,
+        providers: row.providerLabels,
+      })),
+    ).toEqual([
+      { name: "anthropic-skills:pdf", builtIn: true, providers: ["Claude"] },
+      { name: "openai-docs", builtIn: true, providers: ["Codex"] },
+    ]);
+
+    // Batch disable writes both in a single atomic patch without clobbering existing overrides or sibling settings.
+    const batchDisable = buildProjectSkillOverridePatch(settings, projectId, {
+      kind: "batchToggle",
+      names: ["anthropic-skills:pdf", "openai-docs"],
+      enabled: false,
+      label: "内置 Skill",
+    });
+    expect(batchDisable.changed).toBe(true);
+    expect(batchDisable.patch.projectSettingsOverrides?.[projectId]).toEqual({
+      defaultAutoPull: true,
+      disabledSkills: {
+        "agent-browser": true,
+        "anthropic-skills:pdf": true,
+        "openai-docs": true,
+      },
+    });
+
+    const afterDisable = applyProjectSkillOverrideActionToSettings(settings, projectId, {
+      kind: "batchToggle",
+      names: ["anthropic-skills:pdf", "openai-docs"],
+      enabled: false,
+      label: "内置 Skill",
+    });
+    const batchReset = buildProjectSkillOverridePatch(afterDisable, projectId, {
+      kind: "batchReset",
+      names: ["anthropic-skills:pdf", "openai-docs"],
+      label: "内置 Skill",
+    });
+    expect(batchReset.changed).toBe(true);
+    expect(batchReset.patch.projectSettingsOverrides?.[projectId]).toEqual({
+      defaultAutoPull: true,
+      disabledSkills: {
+        "agent-browser": true,
+      },
+    });
   });
 });

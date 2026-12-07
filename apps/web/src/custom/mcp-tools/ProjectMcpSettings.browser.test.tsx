@@ -367,7 +367,7 @@ describe("ProjectMcpSettings", () => {
     });
   });
 
-  it("renders project-level Skills in modal (filtering built-ins), translates descriptions, writes inverted disabledSkills boolean, and preserves sibling settings", async () => {
+  it("renders project-level user and built-in Skills in modal, translates descriptions, supports single and batch disabling, and preserves sibling settings", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.includes("/api/workbench/tools/translate-descriptions")) {
@@ -377,10 +377,12 @@ describe("ProjectMcpSettings", () => {
             data: {
               translations: {
                 "skill:agent-browser": "面向 AI 智能体的浏览器自动化命令行工具",
+                "skill:openai-docs": "查询 OpenAI 与 Codex 官方文档",
+                "skill:anthropic-skills:pdf": "处理与生成 PDF 文档",
               },
               degraded: false,
               cachedCount: 0,
-              translatedCount: 1,
+              translatedCount: 3,
             },
           }),
           { status: 200, headers: { "content-type": "application/json" } },
@@ -411,7 +413,29 @@ describe("ProjectMcpSettings", () => {
       {
         name: "openai-docs",
         path: "/home/u/.codex/skills/.system/openai-docs/SKILL.md",
-        description: "System built-in",
+        description: "Consult official OpenAI docs",
+        scope: "system",
+      },
+    ]);
+    const claudeProvider = makeProvider("claudeAgent", [
+      {
+        name: "anthropic-skills:pdf",
+        path: "/home/u/.claude/skills/synced/org_acc/pdf/SKILL.md",
+        description: "Create and edit PDF files",
+        scope: "user",
+      },
+      {
+        name: "plug:tool",
+        path: "/home/u/.claude/plugins/plug/skills/tool/SKILL.md",
+        description: "Plugin managed skill",
+        scope: "plugin",
+      },
+    ]);
+    const antigravityProvider = makeProvider("antigravity", [
+      {
+        name: "antigravity-guide",
+        path: "/home/u/antigravity-acp/builtin/skills/antigravity-guide/SKILL.md",
+        description: "Antigravity built-in",
         scope: "system",
       },
     ]);
@@ -421,7 +445,7 @@ describe("ProjectMcpSettings", () => {
         environmentId: envLocal,
         label: "本机",
         settings: initial,
-        providers: [codexProvider],
+        providers: [codexProvider, claudeProvider, antigravityProvider],
         scopes: [AuthSettingsWriteScope],
       },
     ]);
@@ -446,16 +470,32 @@ describe("ProjectMcpSettings", () => {
       </RegistryContext.Provider>,
     );
 
+    // Compact summary row distinguishes regular and built-in skill counts.
+    await expect.element(page.getByText("1 个 Skill（已开 1） · 2 个内置（已开 2）")).toBeVisible();
+
     await page.getByRole("button", { name: "管理默认工具" }).click();
 
-    // Built-in .system skill is filtered out; user skill is shown with translated Chinese description.
-    expect(document.querySelector('[data-project-skill-row="openai-docs"]')).toBeNull();
+    // User skill + Codex .system + Claude synced built-ins are visible with Chinese descriptions;
+    // Claude plugin and Antigravity built-in stay excluded.
+    expect(document.querySelector('[data-project-skill-row="plug:tool"]')).toBeNull();
+    expect(document.querySelector('[data-project-skill-row="antigravity-guide"]')).toBeNull();
+    expect(
+      document.querySelector(
+        '[data-project-tools-group="builtin"] [data-project-skill-row="openai-docs"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      document.querySelector(
+        '[data-project-tools-group="builtin"] [data-project-skill-row="anthropic-skills:pdf"]',
+      ),
+    ).not.toBeNull();
     await expect.element(page.getByText("面向 AI 智能体的浏览器自动化命令行工具")).toBeVisible();
+    await expect.element(page.getByText("查询 OpenAI 与 Codex 官方文档")).toBeVisible();
+    await expect.element(page.getByText("处理与生成 PDF 文档")).toBeVisible();
 
+    // Toggling user skill off writes disabledSkills: { agent-browser: true } while preserving defaultAutoPull.
     const skillSwitch = page.getByRole("switch", { name: "切换 Skill agent-browser" });
     await expect.element(skillSwitch).toHaveAttribute("aria-checked", "true");
-
-    // Toggling off writes disabledSkills: { agent-browser: true } while preserving defaultAutoPull.
     await skillSwitch.click();
     await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(1));
     expect(
@@ -465,13 +505,54 @@ describe("ProjectMcpSettings", () => {
       disabledSkills: { "agent-browser": true },
     });
 
-    // Resetting removes disabledSkills while keeping defaultAutoPull.
+    // Resetting user skill removes disabledSkills while keeping defaultAutoPull.
     await page.getByRole("button", { name: "恢复 Skill agent-browser 为默认" }).click();
     await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(2));
     expect(
       mocks.updateSettings.mock.calls[1]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
     ).toEqual({
       defaultAutoPull: true,
+    });
+
+    // Switch to 内置 tab and disable all built-in skills in one atomic RPC call.
+    await page.getByRole("button", { name: "内置", exact: true }).click();
+    expect(document.querySelector('[data-project-tools-group="skill"]')).toBeNull();
+    await page.getByRole("button", { name: "全部关闭内置 Skill" }).click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(3));
+    expect(
+      mocks.updateSettings.mock.calls[2]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
+    ).toEqual({
+      defaultAutoPull: true,
+      disabledSkills: {
+        "anthropic-skills:pdf": true,
+        "openai-docs": true,
+      },
+    });
+
+    // Reset all built-ins back to inherited defaults in one atomic call.
+    await page.getByRole("button", { name: "恢复全部内置 Skill 为默认" }).click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(4));
+    expect(
+      mocks.updateSettings.mock.calls[3]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
+    ).toEqual({
+      defaultAutoPull: true,
+    });
+
+    // Searching by provider name ("Claude") scopes batch disable to only Claude's built-in skills.
+    await page.getByLabelText("筛选默认 MCP 或 Skill").fill("Claude");
+    expect(document.querySelector('[data-project-skill-row="openai-docs"]')).toBeNull();
+    expect(
+      document.querySelector('[data-project-skill-row="anthropic-skills:pdf"]'),
+    ).not.toBeNull();
+    await page.getByRole("button", { name: "关闭当前筛选的内置 Skill" }).click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(5));
+    expect(
+      mocks.updateSettings.mock.calls[4]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
+    ).toEqual({
+      defaultAutoPull: true,
+      disabledSkills: {
+        "anthropic-skills:pdf": true,
+      },
     });
     vi.restoreAllMocks();
   });

@@ -82,7 +82,21 @@ interface AcknowledgedSettings {
   readonly settings: ServerSettings;
 }
 
-type ModalKindFilter = "all" | "mcp" | "skill";
+type ModalKindFilter = "all" | "mcp" | "skill" | "builtin";
+
+function formatProjectToolActionLabel(
+  payload:
+    | { readonly category: "mcp"; readonly action: ProjectMcpOverrideAction }
+    | { readonly category: "skill"; readonly action: ProjectSkillOverrideAction },
+): string {
+  if (payload.category === "mcp") {
+    return payload.action.name;
+  }
+  if (payload.action.kind === "batchToggle" || payload.action.kind === "batchReset") {
+    return payload.action.label;
+  }
+  return payload.action.name;
+}
 
 function formatMissingScopeReason(missingScopes: ReadonlyArray<AuthEnvironmentScope>): string {
   if (missingScopes.includes(AuthProvidersManageScope)) {
@@ -106,9 +120,15 @@ function summarizeProjectTools(
     const enabledMcps = mcpRows.filter((row) => row.projectEffectiveEnabled).length;
     parts.push(`${String(mcpRows.length)} 个 MCP（已开 ${String(enabledMcps)}）`);
   }
-  if (skillRows.length > 0) {
-    const enabledSkills = skillRows.filter((row) => row.projectEffectiveEnabled).length;
-    parts.push(`${String(skillRows.length)} 个 Skill（已开 ${String(enabledSkills)}）`);
+  const userSkills = skillRows.filter((row) => !row.builtIn);
+  if (userSkills.length > 0) {
+    const enabledSkills = userSkills.filter((row) => row.projectEffectiveEnabled).length;
+    parts.push(`${String(userSkills.length)} 个 Skill（已开 ${String(enabledSkills)}）`);
+  }
+  const builtInSkills = skillRows.filter((row) => row.builtIn);
+  if (builtInSkills.length > 0) {
+    const enabledBuiltIns = builtInSkills.filter((row) => row.projectEffectiveEnabled).length;
+    parts.push(`${String(builtInSkills.length)} 个内置（已开 ${String(enabledBuiltIns)}）`);
   }
   return parts.join(" · ");
 }
@@ -306,18 +326,20 @@ function MemberProjectToolSummaryRow({
         setAcknowledgedState(nextAck);
         return;
       }
+      const actionLabel = formatProjectToolActionLabel(payload);
       toastManager.add({
         type: "error",
-        title: `无法更新 ${payload.action.name}`,
+        title: `无法更新 ${actionLabel}`,
         description: formatEnvironmentQueryError(result.cause, m),
       });
     };
 
     queueRef.current = queueRef.current.then(runAction).then(clearPending, (error: unknown) => {
       clearPending();
+      const actionLabel = formatProjectToolActionLabel(payload);
       toastManager.add({
         type: "error",
-        title: `无法更新 ${payload.action.name}`,
+        title: `无法更新 ${actionLabel}`,
         description: error instanceof Error ? error.message : String(error),
       });
     });
@@ -448,9 +470,22 @@ function ProjectToolsManagerDialog({
     items: translatableItems,
   });
 
+  const userSkillRows = skillRows.filter((row) => !row.builtIn);
+  const builtInSkillRows = skillRows.filter((row) => row.builtIn);
+
+  const filterTabs: Array<{ readonly id: ModalKindFilter; readonly label: string }> = [
+    { id: "all", label: "全部" },
+  ];
+  if (mcpRows.length > 0) filterTabs.push({ id: "mcp", label: "MCP" });
+  if (userSkillRows.length > 0) filterTabs.push({ id: "skill", label: "Skill" });
+  if (builtInSkillRows.length > 0) filterTabs.push({ id: "builtin", label: "内置" });
+  const effectiveFilter: ModalKindFilter = filterTabs.some((tab) => tab.id === kindFilter)
+    ? kindFilter
+    : "all";
+
   const normalizedQuery = query.trim().toLowerCase();
   const filteredMcpRows =
-    kindFilter === "skill"
+    effectiveFilter === "skill" || effectiveFilter === "builtin"
       ? []
       : normalizedQuery
         ? mcpRows.filter(
@@ -460,26 +495,71 @@ function ProjectToolsManagerDialog({
           )
         : mcpRows;
 
-  const filteredSkillRows =
-    kindFilter === "mcp"
+  const matchesSkillQuery = (row: ProjectSkillRow): boolean => {
+    if (!normalizedQuery) return true;
+    const translated = descTranslations.resolveText(`skill:${row.name}`, row.description);
+    return (
+      row.name.toLowerCase().includes(normalizedQuery) ||
+      row.displayName.toLowerCase().includes(normalizedQuery) ||
+      row.description.toLowerCase().includes(normalizedQuery) ||
+      translated.toLowerCase().includes(normalizedQuery) ||
+      row.providerLabels.some((label) => label.toLowerCase().includes(normalizedQuery))
+    );
+  };
+
+  const filteredUserSkillRows =
+    effectiveFilter === "mcp" || effectiveFilter === "builtin"
       ? []
-      : normalizedQuery
-        ? skillRows.filter((row) => {
-            const translated = descTranslations.resolveText(`skill:${row.name}`, row.description);
-            return (
-              row.name.toLowerCase().includes(normalizedQuery) ||
-              row.displayName.toLowerCase().includes(normalizedQuery) ||
-              row.description.toLowerCase().includes(normalizedQuery) ||
-              translated.toLowerCase().includes(normalizedQuery)
-            );
-          })
-        : skillRows;
+      : userSkillRows.filter(matchesSkillQuery);
+
+  const filteredBuiltInSkillRows =
+    effectiveFilter === "mcp" || effectiveFilter === "skill"
+      ? []
+      : builtInSkillRows.filter(matchesSkillQuery);
 
   const labelSuffix = showMemberHeading ? ` (${environmentLabel})` : "";
   const totalTools = mcpRows.length + skillRows.length;
   const overrideCount =
     mcpRows.filter((row) => row.projectHasOverride).length +
     skillRows.filter((row) => row.projectHasOverride).length;
+
+  const builtInManaged = isManagedSettingPath(policy, "disabledSkills");
+  const visibleBuiltInNames = filteredBuiltInSkillRows.map((row) => row.name);
+  const hasAnyEnabledBuiltIn = filteredBuiltInSkillRows.some((row) => row.projectEffectiveEnabled);
+  const hasAnyOverriddenBuiltIn = filteredBuiltInSkillRows.some((row) => row.projectHasOverride);
+  const batchToggleTargetEnabled = !hasAnyEnabledBuiltIn;
+  const batchToggleAction: ProjectSkillOverrideAction = {
+    kind: "batchToggle",
+    names: visibleBuiltInNames,
+    enabled: batchToggleTargetEnabled,
+    label: normalizedQuery ? "匹配的内置 Skill" : "内置 Skill",
+  };
+  const batchTogglePlan =
+    visibleBuiltInNames.length > 0
+      ? buildProjectSkillOverridePatch(effectiveSettings, projectId, batchToggleAction)
+      : null;
+  const batchToggleDisabled =
+    builtInManaged ||
+    isDisconnected ||
+    batchTogglePlan === null ||
+    !batchTogglePlan.changed ||
+    batchTogglePlan.requiredScopes.some((scope) => !hasScope(scope));
+
+  const batchResetAction: ProjectSkillOverrideAction = {
+    kind: "batchReset",
+    names: visibleBuiltInNames,
+    label: normalizedQuery ? "匹配的内置 Skill" : "内置 Skill",
+  };
+  const batchResetPlan =
+    hasAnyOverriddenBuiltIn && visibleBuiltInNames.length > 0
+      ? buildProjectSkillOverridePatch(effectiveSettings, projectId, batchResetAction)
+      : null;
+  const batchResetDisabled =
+    builtInManaged ||
+    isDisconnected ||
+    batchResetPlan === null ||
+    !batchResetPlan.changed ||
+    batchResetPlan.requiredScopes.some((scope) => !hasScope(scope));
 
   if (typeof document === "undefined") return null;
 
@@ -575,22 +655,16 @@ function ProjectToolsManagerDialog({
             ) : null}
           </div>
 
-          {mcpRows.length > 0 && skillRows.length > 0 ? (
+          {filterTabs.length > 2 ? (
             <div className="flex items-center gap-1">
-              {(
-                [
-                  { id: "all", label: "全部" },
-                  { id: "mcp", label: "MCP" },
-                  { id: "skill", label: "Skill" },
-                ] as const
-              ).map((tab) => (
+              {filterTabs.map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
                   data-project-tools-filter={tab.id}
                   onClick={() => setKindFilter(tab.id)}
                   className={
-                    kindFilter === tab.id
+                    effectiveFilter === tab.id
                       ? "rounded-md bg-secondary px-2 py-0.5 text-xs font-medium text-foreground"
                       : "rounded-md px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
                   }
@@ -603,7 +677,9 @@ function ProjectToolsManagerDialog({
         </div>
 
         <div className="min-h-48 flex-1 overflow-y-auto px-3 py-2">
-          {filteredMcpRows.length === 0 && filteredSkillRows.length === 0 ? (
+          {filteredMcpRows.length === 0 &&
+          filteredUserSkillRows.length === 0 &&
+          filteredBuiltInSkillRows.length === 0 ? (
             <div className="py-10 text-center text-xs text-muted-foreground">无匹配工具</div>
           ) : (
             <div className="space-y-3">
@@ -747,173 +823,114 @@ function ProjectToolsManagerDialog({
                 </div>
               ) : null}
 
-              {filteredSkillRows.length > 0 ? (
+              {filteredUserSkillRows.length > 0 ? (
                 <div data-project-tools-group="skill" className="space-y-1">
                   <div className="flex items-center justify-between px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
                     <span>Skill（Claude / Codex）</span>
-                    <span className="tabular-nums">{filteredSkillRows.length}</span>
+                    <span className="tabular-nums">{filteredUserSkillRows.length}</span>
                   </div>
                   <div className="divide-y divide-border/60 rounded-lg border border-border/70 bg-background/40">
-                    {filteredSkillRows.map((row) => {
-                      const managed = isManagedSettingPath(policy, "disabledSkills");
-                      const managedReason =
-                        managed && policy !== undefined
-                          ? `由 ${policy.organization} 管理`
-                          : undefined;
+                    {filteredUserSkillRows.map((row) => (
+                      <ProjectSkillListItem
+                        key={`skill:${row.name}`}
+                        row={row}
+                        projectId={projectId}
+                        labelSuffix={labelSuffix}
+                        effectiveSettings={effectiveSettings}
+                        policy={policy}
+                        isDisconnected={isDisconnected}
+                        hasScope={hasScope}
+                        displayDescription={
+                          descTranslations.resolveText(`skill:${row.name}`, row.description) ||
+                          row.providerLabels.join(" / ")
+                        }
+                        onEnqueueAction={onEnqueueAction}
+                        onOpenDetail={setDetailSkill}
+                      />
+                    ))}
+                  </div>
+                </div>
+              ) : null}
 
-                      const togglePlan = buildProjectSkillOverridePatch(
-                        effectiveSettings,
-                        projectId,
-                        {
-                          kind: "toggle",
-                          name: row.name,
-                          enabled: !row.projectEffectiveEnabled,
-                        },
-                      );
-                      const missingToggleScopes = togglePlan.requiredScopes.filter(
-                        (scope) => !hasScope(scope),
-                      );
-
-                      const resetPlan = row.projectHasOverride
-                        ? buildProjectSkillOverridePatch(effectiveSettings, projectId, {
-                            kind: "reset",
-                            name: row.name,
-                          })
-                        : null;
-                      const missingResetScopes =
-                        resetPlan !== null
-                          ? resetPlan.requiredScopes.filter((scope) => !hasScope(scope))
-                          : [];
-
-                      const toggleDisabled =
-                        managed || isDisconnected || missingToggleScopes.length > 0;
-                      const resetDisabled =
-                        managed || isDisconnected || missingResetScopes.length > 0;
-                      const scopeDenial =
-                        missingToggleScopes.length > 0
-                          ? formatMissingScopeReason(missingToggleScopes)
-                          : null;
-
-                      const status =
-                        managedReason !== undefined ? (
-                          <ManagedNotice>{managedReason}</ManagedNotice>
-                        ) : isDisconnected ? (
-                          "环境未连接"
-                        ) : scopeDenial !== null ? (
-                          scopeDenial
-                        ) : undefined;
-
-                      const displayDescription =
-                        descTranslations.resolveText(`skill:${row.name}`, row.description) ||
-                        row.providerLabels.join(" / ");
-
-                      return (
-                        <div
-                          key={`skill:${row.name}`}
-                          data-project-skill-row={row.name}
-                          className="group/project-tool flex items-center justify-between gap-3 px-3 py-2.5"
+              {filteredBuiltInSkillRows.length > 0 ? (
+                <div data-project-tools-group="builtin" className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
+                    <span>内置 Skill（Claude / Codex）</span>
+                    <div className="flex items-center gap-1.5">
+                      {hasAnyOverriddenBuiltIn ? (
+                        <Button
+                          type="button"
+                          size="micro"
+                          variant="ghost"
+                          disabled={batchResetDisabled}
+                          data-project-builtin-reset-all="true"
+                          aria-label={
+                            normalizedQuery
+                              ? `恢复当前筛选的内置 Skill${labelSuffix} 为默认`
+                              : `恢复全部内置 Skill${labelSuffix} 为默认`
+                          }
+                          onClick={() =>
+                            onEnqueueAction({
+                              category: "skill",
+                              action: batchResetAction,
+                            })
+                          }
                         >
-                          <div className="min-w-0 flex-1 space-y-0.5">
-                            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm font-medium">
-                              <ZapIcon
-                                className="size-3.5 shrink-0 text-muted-foreground"
-                                aria-hidden
-                              />
-                              <span className="min-w-0 truncate">{row.displayName}</span>
-                              {row.globalDisabled ? (
-                                <Badge
-                                  size="sm"
-                                  variant="outline"
-                                  data-project-skill-global-off="true"
-                                >
-                                  全局关闭
-                                </Badge>
-                              ) : null}
-                              {row.projectHasOverride ? (
-                                <Badge
-                                  size="sm"
-                                  variant="secondary"
-                                  data-project-skill-override="true"
-                                >
-                                  项目覆盖
-                                </Badge>
-                              ) : null}
-                            </div>
-                            <p className="truncate text-xs text-muted-foreground">
-                              {displayDescription}
-                            </p>
-                            {status ? (
-                              <div className="text-xs text-muted-foreground">{status}</div>
-                            ) : null}
-                          </div>
-                          <ManagedControl reason={managedReason}>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {row.projectHasOverride ? (
-                                <span className="inline-flex opacity-0 transition-opacity group-hover/project-tool:opacity-100 group-focus-within/project-tool:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100">
-                                  <Button
-                                    type="button"
-                                    size="xs"
-                                    variant="ghost"
-                                    disabled={resetDisabled}
-                                    aria-label={`恢复 Skill ${row.displayName}${labelSuffix} 为默认`}
-                                    data-project-skill-reset={row.name}
-                                    onClick={() =>
-                                      onEnqueueAction({
-                                        category: "skill",
-                                        action: { kind: "reset", name: row.name },
-                                      })
-                                    }
-                                  >
-                                    恢复默认
-                                  </Button>
-                                </span>
-                              ) : null}
-                              <span className="inline-flex opacity-40 transition-opacity group-hover/project-tool:opacity-100 group-focus-within/project-tool:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100">
-                                <Tooltip>
-                                  <TooltipTrigger
-                                    render={
-                                      <Button
-                                        type="button"
-                                        size="icon-xs"
-                                        variant="ghost"
-                                        aria-label={`查看 Skill ${row.displayName} 详情`}
-                                        data-project-skill-detail={row.name}
-                                        onClick={() =>
-                                          setDetailSkill({
-                                            name: row.name,
-                                            displayName: row.displayName,
-                                            path: row.path,
-                                            description: row.description,
-                                            providerLabels: row.providerLabels,
-                                          })
-                                        }
-                                      >
-                                        <FileTextIcon
-                                          className="size-3 text-muted-foreground"
-                                          aria-hidden
-                                        />
-                                      </Button>
-                                    }
-                                  />
-                                  <TooltipPopup side="top">查看详情与翻译</TooltipPopup>
-                                </Tooltip>
-                              </span>
-                              <Switch
-                                checked={row.projectEffectiveEnabled}
-                                disabled={toggleDisabled}
-                                aria-label={`切换 Skill ${row.displayName}${labelSuffix}`}
-                                onCheckedChange={(checked) =>
-                                  onEnqueueAction({
-                                    category: "skill",
-                                    action: { kind: "toggle", name: row.name, enabled: checked },
-                                  })
-                                }
-                              />
-                            </div>
-                          </ManagedControl>
-                        </div>
-                      );
-                    })}
+                          恢复默认
+                        </Button>
+                      ) : null}
+                      <Button
+                        type="button"
+                        size="micro"
+                        variant="ghost"
+                        disabled={batchToggleDisabled}
+                        data-project-builtin-toggle-all={batchToggleTargetEnabled ? "on" : "off"}
+                        aria-label={
+                          batchToggleTargetEnabled
+                            ? normalizedQuery
+                              ? `开启当前筛选的内置 Skill${labelSuffix}`
+                              : `全部开启内置 Skill${labelSuffix}`
+                            : normalizedQuery
+                              ? `关闭当前筛选的内置 Skill${labelSuffix}`
+                              : `全部关闭内置 Skill${labelSuffix}`
+                        }
+                        onClick={() =>
+                          onEnqueueAction({
+                            category: "skill",
+                            action: batchToggleAction,
+                          })
+                        }
+                      >
+                        {batchToggleTargetEnabled
+                          ? normalizedQuery
+                            ? "开启匹配项"
+                            : "全部开启"
+                          : normalizedQuery
+                            ? "关闭匹配项"
+                            : "全部关闭"}
+                      </Button>
+                      <span className="tabular-nums">{filteredBuiltInSkillRows.length}</span>
+                    </div>
+                  </div>
+                  <div className="divide-y divide-border/60 rounded-lg border border-border/70 bg-background/40">
+                    {filteredBuiltInSkillRows.map((row) => (
+                      <ProjectSkillListItem
+                        key={`builtin:${row.name}`}
+                        row={row}
+                        projectId={projectId}
+                        labelSuffix={labelSuffix}
+                        effectiveSettings={effectiveSettings}
+                        policy={policy}
+                        isDisconnected={isDisconnected}
+                        hasScope={hasScope}
+                        displayDescription={
+                          descTranslations.resolveText(`skill:${row.name}`, row.description) ||
+                          row.providerLabels.join(" / ")
+                        }
+                        onEnqueueAction={onEnqueueAction}
+                        onOpenDetail={setDetailSkill}
+                      />
+                    ))}
                   </div>
                 </div>
               ) : null}
@@ -941,5 +958,164 @@ function ProjectToolsManagerDialog({
       ) : null}
     </div>,
     document.body,
+  );
+}
+
+function ProjectSkillListItem({
+  row,
+  projectId,
+  labelSuffix,
+  effectiveSettings,
+  policy,
+  isDisconnected,
+  hasScope,
+  displayDescription,
+  onEnqueueAction,
+  onOpenDetail,
+}: {
+  readonly row: ProjectSkillRow;
+  readonly projectId: SidebarProjectGroupMember["id"];
+  readonly labelSuffix: string;
+  readonly effectiveSettings: ServerSettings;
+  readonly policy: ReturnType<typeof useManagedPolicy>;
+  readonly isDisconnected: boolean;
+  readonly hasScope: (scope: AuthEnvironmentScope) => boolean;
+  readonly displayDescription: string;
+  readonly onEnqueueAction: ProjectToolsManagerDialogProps["onEnqueueAction"];
+  readonly onOpenDetail: (target: LocalSkillDetailTarget) => void;
+}) {
+  const managed = isManagedSettingPath(policy, "disabledSkills");
+  const managedReason =
+    managed && policy !== undefined ? `由 ${policy.organization} 管理` : undefined;
+
+  const togglePlan = buildProjectSkillOverridePatch(effectiveSettings, projectId, {
+    kind: "toggle",
+    name: row.name,
+    enabled: !row.projectEffectiveEnabled,
+  });
+  const missingToggleScopes = togglePlan.requiredScopes.filter((scope) => !hasScope(scope));
+
+  const resetPlan = row.projectHasOverride
+    ? buildProjectSkillOverridePatch(effectiveSettings, projectId, {
+        kind: "reset",
+        name: row.name,
+      })
+    : null;
+  const missingResetScopes =
+    resetPlan !== null ? resetPlan.requiredScopes.filter((scope) => !hasScope(scope)) : [];
+
+  const toggleDisabled = managed || isDisconnected || missingToggleScopes.length > 0;
+  const resetDisabled = managed || isDisconnected || missingResetScopes.length > 0;
+  const scopeDenial =
+    missingToggleScopes.length > 0 ? formatMissingScopeReason(missingToggleScopes) : null;
+
+  const status =
+    managedReason !== undefined ? (
+      <ManagedNotice>{managedReason}</ManagedNotice>
+    ) : isDisconnected ? (
+      "环境未连接"
+    ) : scopeDenial !== null ? (
+      scopeDenial
+    ) : undefined;
+
+  return (
+    <div
+      data-project-skill-row={row.name}
+      data-project-skill-builtin={row.builtIn ? "true" : undefined}
+      className="group/project-tool flex items-center justify-between gap-3 px-3 py-2.5"
+    >
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm font-medium">
+          <ZapIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="min-w-0 truncate">{row.displayName}</span>
+          {row.builtIn
+            ? row.providerLabels.map((providerLabel) => (
+                <Badge
+                  key={providerLabel}
+                  size="sm"
+                  variant="outline"
+                  data-project-skill-provider={providerLabel}
+                >
+                  {providerLabel}
+                </Badge>
+              ))
+            : null}
+          {row.globalDisabled ? (
+            <Badge size="sm" variant="outline" data-project-skill-global-off="true">
+              全局关闭
+            </Badge>
+          ) : null}
+          {row.projectHasOverride ? (
+            <Badge size="sm" variant="secondary" data-project-skill-override="true">
+              项目覆盖
+            </Badge>
+          ) : null}
+        </div>
+        <p className="truncate text-xs text-muted-foreground">{displayDescription}</p>
+        {status ? <div className="text-xs text-muted-foreground">{status}</div> : null}
+      </div>
+      <ManagedControl reason={managedReason}>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {row.projectHasOverride ? (
+            <span className="inline-flex opacity-0 transition-opacity group-hover/project-tool:opacity-100 group-focus-within/project-tool:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100">
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={resetDisabled}
+                aria-label={`恢复 Skill ${row.displayName}${labelSuffix} 为默认`}
+                data-project-skill-reset={row.name}
+                onClick={() =>
+                  onEnqueueAction({
+                    category: "skill",
+                    action: { kind: "reset", name: row.name },
+                  })
+                }
+              >
+                恢复默认
+              </Button>
+            </span>
+          ) : null}
+          <span className="inline-flex opacity-40 transition-opacity group-hover/project-tool:opacity-100 group-focus-within/project-tool:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={`查看 Skill ${row.displayName} 详情`}
+                    data-project-skill-detail={row.name}
+                    onClick={() =>
+                      onOpenDetail({
+                        name: row.name,
+                        displayName: row.displayName,
+                        path: row.path,
+                        description: row.description,
+                        providerLabels: row.providerLabels,
+                      })
+                    }
+                  >
+                    <FileTextIcon className="size-3 text-muted-foreground" aria-hidden />
+                  </Button>
+                }
+              />
+              <TooltipPopup side="top">查看详情与翻译</TooltipPopup>
+            </Tooltip>
+          </span>
+          <Switch
+            checked={row.projectEffectiveEnabled}
+            disabled={toggleDisabled}
+            aria-label={`切换 Skill ${row.displayName}${labelSuffix}`}
+            onCheckedChange={(checked) =>
+              onEnqueueAction({
+                category: "skill",
+                action: { kind: "toggle", name: row.name, enabled: checked },
+              })
+            }
+          />
+        </div>
+      </ManagedControl>
+    </div>
   );
 }
