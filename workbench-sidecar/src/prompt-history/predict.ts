@@ -252,7 +252,9 @@ export interface PromptPredictServiceOptions {
   readonly databasePath: string;
   readonly promptHistory: PromptHistoryServiceLike;
   readonly modelService: Pick<ModelService, "generateContent" | "status">;
-  readonly threadPinnedPages?: Pick<ThreadPinnedPagesStore, "getThreadState">;
+  readonly threadPinnedPages?: Pick<ThreadPinnedPagesStore, "getThreadState"> &
+    Partial<Pick<ThreadPinnedPagesStore, "getDefaultPinnedItems">>;
+  readonly resolveBankForWorkspace?: (workspaceRoot: string) => string | null;
   readonly logger?: Logger;
   readonly timeoutMs?: number;
   readonly cacheTtlMs?: number;
@@ -518,7 +520,9 @@ function extractFuzzyCjkChars(text: string): Set<string> {
   return chars;
 }
 
-function buildIndexedHistory(entries: readonly PromptHistoryEntry[]): readonly IndexedHistoryEntry[] {
+function buildIndexedHistory(
+  entries: readonly PromptHistoryEntry[],
+): readonly IndexedHistoryEntry[] {
   const indexed: IndexedHistoryEntry[] = [];
   for (const entry of entries) {
     const text = entry.text.trim();
@@ -587,7 +591,9 @@ function selectHistoryFromIndexed(
   }
   habitCandidates.sort(
     (a, b) =>
-      b.score - a.score || b.item.entry.count - a.item.entry.count || b.item.lastUsedMs - a.item.lastUsedMs,
+      b.score - a.score ||
+      b.item.entry.count - a.item.entry.count ||
+      b.item.lastUsedMs - a.item.lastUsedMs,
   );
 
   const topHabits: string[] = [];
@@ -643,8 +649,7 @@ function selectHistoryFromIndexed(
       const exactRatio = exactPrefixTokens.size > 0 ? exactHits / exactPrefixTokens.size : 0;
       const fuzzyTokenRatio =
         fuzzyPrefixTokens.size > 0 ? fuzzyTokenHits / fuzzyPrefixTokens.size : 0;
-      const fuzzyCharRatio =
-        fuzzyPrefixChars.size >= 2 ? fuzzyCharHits / fuzzyPrefixChars.size : 0;
+      const fuzzyCharRatio = fuzzyPrefixChars.size >= 2 ? fuzzyCharHits / fuzzyPrefixChars.size : 0;
 
       // Require a real overlap signal (avoid padding with unrelated recent prompts).
       const matchedEnough =
@@ -670,9 +675,7 @@ function selectHistoryFromIndexed(
     }
   }
 
-  relevantCandidates.sort(
-    (a, b) => b.score - a.score || b.item.lastUsedMs - a.item.lastUsedMs,
-  );
+  relevantCandidates.sort((a, b) => b.score - a.score || b.item.lastUsedMs - a.item.lastUsedMs);
 
   const relevantExamples: string[] = [];
   for (const { item } of relevantCandidates) {
@@ -693,7 +696,10 @@ export function selectRelevantHistoryExamples(
 ): readonly string[] {
   const indexed = buildIndexedHistory(entries);
   const selected = selectHistoryFromIndexed(indexed, prefix, projectId, Date.now());
-  const merged = [...selected.relevantExamples, ...selected.topHabits.map((h) => h.replace(/^\(\d+次\) /, ""))];
+  const merged = [
+    ...selected.relevantExamples,
+    ...selected.topHabits.map((h) => h.replace(/^\(\d+次\) /, "")),
+  ];
   const unique: string[] = [];
   const seen = new Set<string>();
   for (const text of merged) {
@@ -711,7 +717,9 @@ export function extractConversationContext(options: {
   readonly threadId: string | null;
   readonly projectId: string | null;
   readonly freshSession?: boolean;
-  readonly threadPinnedPages?: Pick<ThreadPinnedPagesStore, "getThreadState">;
+  readonly threadPinnedPages?: Pick<ThreadPinnedPagesStore, "getThreadState"> &
+    Partial<Pick<ThreadPinnedPagesStore, "getDefaultPinnedItems">>;
+  readonly resolveBankForWorkspace?: (workspaceRoot: string) => string | null;
 }): ThreadContextSnapshot {
   let threadTitle: string | null = null;
   let resolvedProjectId = options.projectId;
@@ -720,24 +728,6 @@ export function extractConversationContext(options: {
   const folderNameSet = new Set<string>();
   const turns: ConversationTurn[] = [];
   let messageVersion = options.freshSession ? "fresh" : "none";
-
-  const pinnedNames: string[] = [];
-  if (options.threadId && options.threadPinnedPages) {
-    try {
-      const pinnedState = options.threadPinnedPages.getThreadState(options.threadId);
-      if (pinnedState) {
-        for (const item of pinnedState.items) {
-          const label = (item.lastKnownName || item.lastKnownFolderPath || "").trim();
-          if (label.length > 0 && !pinnedNames.includes(label)) {
-            pinnedNames.push(label);
-            if (pinnedNames.length >= MAX_PINNED_NAMES) break;
-          }
-        }
-      }
-    } catch {
-      // Isolate pinned page read failures from prompt prediction.
-    }
-  }
 
   let db: DatabaseSync | null = null;
   try {
@@ -752,9 +742,7 @@ export function extractConversationContext(options: {
     try {
       const tables = new Set<string>();
       try {
-        const tableRows = db
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-          .all();
+        const tableRows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
         for (const row of tableRows) {
           if (isRecord(row) && typeof row.name === "string") {
             tables.add(row.name);
@@ -776,7 +764,10 @@ export function extractConversationContext(options: {
               threadTitle = redactSensitiveText(threadRow.title.trim());
             }
             // Authoritative project resolution from persisted thread row.
-            if (typeof threadRow.project_id === "string" && threadRow.project_id.trim().length > 0) {
+            if (
+              typeof threadRow.project_id === "string" &&
+              threadRow.project_id.trim().length > 0
+            ) {
               resolvedProjectId = threadRow.project_id.trim();
             }
           }
@@ -907,7 +898,10 @@ export function extractConversationContext(options: {
           let totalChars = 0;
           for (const turn of combinedNewestFirst) {
             if (selectedNewestFirst.length >= MAX_CONVERSATION_TURNS) break;
-            if (totalChars + turn.text.length > MAX_CONVERSATION_TOTAL_CHARS && selectedNewestFirst.length >= 2) {
+            if (
+              totalChars + turn.text.length > MAX_CONVERSATION_TOTAL_CHARS &&
+              selectedNewestFirst.length >= 2
+            ) {
               break;
             }
             selectedNewestFirst.push(turn);
@@ -976,6 +970,37 @@ export function extractConversationContext(options: {
     }
   }
 
+  const pinnedNames: string[] = [];
+  if (options.threadId && options.threadPinnedPages) {
+    try {
+      const currentBankId = options.resolveBankForWorkspace
+        ? resolvedWorkspaceRoot
+          ? options.resolveBankForWorkspace(resolvedWorkspaceRoot)
+          : null
+        : undefined;
+      if (currentBankId !== null) {
+        const pinnedState = options.threadPinnedPages.getThreadState(options.threadId);
+        const matchesCurrentBank =
+          pinnedState !== null &&
+          (currentBankId === undefined || pinnedState.bankId === currentBankId);
+        const effectiveItems = matchesCurrentBank
+          ? pinnedState.items
+          : currentBankId !== undefined
+            ? (options.threadPinnedPages.getDefaultPinnedItems?.(currentBankId) ?? [])
+            : [];
+        for (const item of effectiveItems) {
+          const label = (item.lastKnownName || item.lastKnownFolderPath || "").trim();
+          if (label.length > 0 && !pinnedNames.includes(label)) {
+            pinnedNames.push(label);
+            if (pinnedNames.length >= MAX_PINNED_NAMES) break;
+          }
+        }
+      }
+    } catch {
+      // Isolate pinned page read failures from prompt prediction.
+    }
+  }
+
   const pinnedVersion = pinnedNames.join(",");
   return {
     threadTitle,
@@ -1006,11 +1031,7 @@ function stripOuterQuotes(text: string): string {
   return text;
 }
 
-function isAsciiWordOverlapSafe(
-  overlap: string,
-  leftBefore: string,
-  rightAfter: string,
-): boolean {
+function isAsciiWordOverlapSafe(overlap: string, leftBefore: string, rightAfter: string): boolean {
   // Only enforce word boundaries when the overlap involves ASCII word characters.
   if (!/[a-zA-Z0-9_]/u.test(overlap)) return true;
   const startsAsciiWord = ASCII_WORD_CHAR.test(overlap[0] ?? "");
@@ -1268,7 +1289,8 @@ export function parseAndSanitizePrediction(
       result = trimmedLeading;
     } else if (
       (rawHadLeadingSpace || /^[ \t]+/u.test(result)) &&
-      (/[a-zA-Z0-9]$/u.test(effectivePrefix) || PREFIX_ENDING_ASCII_SENTENCE_PUNCT.test(effectivePrefix)) &&
+      (/[a-zA-Z0-9]$/u.test(effectivePrefix) ||
+        PREFIX_ENDING_ASCII_SENTENCE_PUNCT.test(effectivePrefix)) &&
       /^[a-zA-Z0-9]/u.test(trimmedLeading)
     ) {
       result = ` ${trimmedLeading}`;
@@ -1391,7 +1413,11 @@ export class PromptPredictService implements PromptPredictServiceLike {
   readonly #databasePath: string;
   readonly #promptHistory: PromptHistoryServiceLike;
   readonly #modelService: Pick<ModelService, "generateContent" | "status">;
-  readonly #threadPinnedPages: Pick<ThreadPinnedPagesStore, "getThreadState"> | undefined;
+  readonly #threadPinnedPages:
+    | (Pick<ThreadPinnedPagesStore, "getThreadState"> &
+        Partial<Pick<ThreadPinnedPagesStore, "getDefaultPinnedItems">>)
+    | undefined;
+  readonly #resolveBankForWorkspace: ((workspaceRoot: string) => string | null) | undefined;
   readonly #logger: Logger | undefined;
   readonly #timeoutMs: number;
   readonly #cacheTtlMs: number;
@@ -1402,13 +1428,17 @@ export class PromptPredictService implements PromptPredictServiceLike {
   readonly #thinkingUnsupportedModels = new Set<string>();
   #cachedHistoryRevision = -1;
   #cachedIndexedHistory: readonly IndexedHistoryEntry[] = [];
-  readonly #contextCache = new Map<string, { readonly snapshot: ThreadContextSnapshot; readonly cachedAt: number }>();
+  readonly #contextCache = new Map<
+    string,
+    { readonly snapshot: ThreadContextSnapshot; readonly cachedAt: number }
+  >();
 
   constructor(options: PromptPredictServiceOptions) {
     this.#databasePath = options.databasePath;
     this.#promptHistory = options.promptHistory;
     this.#modelService = options.modelService;
     this.#threadPinnedPages = options.threadPinnedPages;
+    this.#resolveBankForWorkspace = options.resolveBankForWorkspace;
     this.#logger = options.logger;
     this.#timeoutMs = Math.max(500, Math.trunc(options.timeoutMs ?? DEFAULT_TIMEOUT_MS));
     this.#cacheTtlMs = Math.max(1_000, Math.trunc(options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS));
@@ -1467,12 +1497,9 @@ export class PromptPredictService implements PromptPredictServiceLike {
       projectId: requestedProjectId,
       freshSession,
     });
-    const scopeKey = [
-      threadId ?? "",
-      context.contextVersion,
-      modelName ?? "",
-      boundedSuffix,
-    ].join("\u0000");
+    const scopeKey = [threadId ?? "", context.contextVersion, modelName ?? "", boundedSuffix].join(
+      "\u0000",
+    );
 
     const nowMs = this.#now();
     if (!manual) {
@@ -1558,13 +1585,19 @@ export class PromptPredictService implements PromptPredictServiceLike {
     const cacheKey = `${options.threadId ?? ""}\u0000${options.projectId ?? ""}\u0000${options.freshSession ? "1" : "0"}`;
     const nowMs = this.#now();
     const cached = this.#contextCache.get(cacheKey);
-    // Cheap freshness check: for active threads without freshSession, verify message count/rowid hasn't changed.
+    // Cheap freshness check: verify thread project assignment and message count/rowid haven't changed.
     if (cached && nowMs - cached.cachedAt < 5_000) {
-      if (!options.threadId || options.freshSession) {
+      if (!options.threadId) {
         return cached.snapshot;
       }
-      const quickVersion = this.#readThreadMessageQuickVersion(options.threadId);
-      if (quickVersion !== null && cached.snapshot.contextVersion.startsWith(`${quickVersion}|`)) {
+      const quick = this.#readThreadQuickVersion(options.threadId, options.freshSession);
+      if (
+        quick !== null &&
+        (quick.projectId ?? options.projectId) === cached.snapshot.projectId &&
+        (options.freshSession ||
+          (quick.messageVersion !== null &&
+            cached.snapshot.contextVersion.startsWith(`${quick.messageVersion}|`)))
+      ) {
         return cached.snapshot;
       }
     }
@@ -1575,6 +1608,9 @@ export class PromptPredictService implements PromptPredictServiceLike {
       projectId: options.projectId,
       freshSession: options.freshSession,
       ...(this.#threadPinnedPages ? { threadPinnedPages: this.#threadPinnedPages } : {}),
+      ...(this.#resolveBankForWorkspace
+        ? { resolveBankForWorkspace: this.#resolveBankForWorkspace }
+        : {}),
     });
     this.#contextCache.delete(cacheKey);
     this.#contextCache.set(cacheKey, { snapshot, cachedAt: nowMs });
@@ -1586,11 +1622,32 @@ export class PromptPredictService implements PromptPredictServiceLike {
     return snapshot;
   }
 
-  #readThreadMessageQuickVersion(threadId: string): string | null {
+  #readThreadQuickVersion(
+    threadId: string,
+    freshSession: boolean,
+  ): { readonly projectId: string | null; readonly messageVersion: string | null } | null {
     let db: DatabaseSync | null = null;
     try {
       if (!fs.existsSync(this.#databasePath)) return null;
       db = openReadOnly(this.#databasePath);
+      let projectId: string | null = null;
+      try {
+        const threadRow = db
+          .prepare("SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id = ?")
+          .get(threadId);
+        if (
+          isRecord(threadRow) &&
+          typeof threadRow.project_id === "string" &&
+          threadRow.project_id.trim().length > 0
+        ) {
+          projectId = threadRow.project_id.trim();
+        }
+      } catch {
+        // Ignore missing table / query failure.
+      }
+      if (freshSession) {
+        return { projectId, messageVersion: "fresh" };
+      }
       const row = db
         .prepare(
           `SELECT COUNT(*) AS cnt, MAX(rowid) AS max_rowid, MAX(created_at) AS max_at, MAX(length(payload_json)) AS max_len
@@ -1603,7 +1660,10 @@ export class PromptPredictService implements PromptPredictServiceLike {
       const maxRow = typeof row.max_rowid === "number" ? row.max_rowid : 0;
       const maxAt = typeof row.max_at === "string" ? row.max_at : "";
       const maxLen = typeof row.max_len === "number" ? row.max_len : 0;
-      return `${String(cnt)}:${String(maxRow)}:${maxAt}:${String(maxLen)}`;
+      return {
+        projectId,
+        messageVersion: `${String(cnt)}:${String(maxRow)}:${maxAt}:${String(maxLen)}`,
+      };
     } catch {
       return null;
     } finally {
@@ -1660,7 +1720,10 @@ export class PromptPredictService implements PromptPredictServiceLike {
       manual: options.manual,
     });
 
-    const invokeModel = async (includeThinkingLevel: boolean, timeoutMs: number): Promise<unknown> =>
+    const invokeModel = async (
+      includeThinkingLevel: boolean,
+      timeoutMs: number,
+    ): Promise<unknown> =>
       this.#modelService.generateContent({
         systemInstruction: PREDICT_SYSTEM_INSTRUCTION,
         prompt,
@@ -1740,7 +1803,11 @@ export class PromptPredictService implements PromptPredictServiceLike {
     scopeKey: string,
     prefix: string,
     nowMs: number,
-  ): { readonly completion: string; readonly replaceChars: number; readonly model: string | null } | null {
+  ): {
+    readonly completion: string;
+    readonly replaceChars: number;
+    readonly model: string | null;
+  } | null {
     const exactKey = `${scopeKey}\u0000${prefix}`;
     const exact = this.#cache.get(exactKey);
     if (exact) {
@@ -1757,19 +1824,29 @@ export class PromptPredictService implements PromptPredictServiceLike {
     }
 
     // Prefer the longest matching cached prefix (most specific), tie-broken by latest entry.
-    let bestMatch: { readonly prefixLen: number; readonly completion: string; readonly model: string | null } | null =
-      null;
+    let bestMatch: {
+      readonly prefixLen: number;
+      readonly completion: string;
+      readonly model: string | null;
+    } | null = null;
     for (const [key, record] of this.#cache.entries()) {
       if (record.expiresAt <= nowMs) {
         this.#cache.delete(key);
         continue;
       }
-      if (record.scopeKey !== scopeKey || record.completion.length === 0 || record.replaceChars > 0) {
+      if (
+        record.scopeKey !== scopeKey ||
+        record.completion.length === 0 ||
+        record.replaceChars > 0
+      ) {
         continue;
       }
       if (prefix.length <= record.prefix.length || !prefix.startsWith(record.prefix)) continue;
       const typedDelta = prefix.slice(record.prefix.length);
-      if (record.completion.startsWith(typedDelta) && record.completion.length > typedDelta.length) {
+      if (
+        record.completion.startsWith(typedDelta) &&
+        record.completion.length > typedDelta.length
+      ) {
         if (!bestMatch || record.prefix.length >= bestMatch.prefixLen) {
           bestMatch = {
             prefixLen: record.prefix.length,

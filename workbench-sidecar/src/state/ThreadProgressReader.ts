@@ -113,6 +113,60 @@ function extractTurnItemSummary(type: string, payloadJson: string): string | nul
   }
 }
 
+const MAX_CONTINUATION_HOPS = 32;
+
+interface ProjectionRunRow {
+  readonly run_id: string;
+  readonly status: string;
+  readonly payload_json: string;
+}
+
+function resolveRestartContinuationChain(
+  db: DatabaseSync,
+  threadId: string,
+  initialRunRow: ProjectionRunRow | undefined,
+  requestedRunId: string | null | undefined,
+): ProjectionRunRow | undefined {
+  const continuationStmt = db.prepare(
+    `SELECT run_id, status, payload_json
+     FROM orchestration_v2_projection_runs
+     WHERE thread_id = ?
+       AND json_valid(payload_json)
+       AND json_extract(payload_json, '$.restartContinuationOfRunId') IS NOT NULL
+       AND json_extract(payload_json, '$.restartContinuationOfRunId') = ?
+     ORDER BY ordinal DESC
+     LIMIT 1`,
+  );
+
+  const visited = new Set<string>();
+  if (requestedRunId) {
+    visited.add(requestedRunId);
+  }
+
+  let currentRow = initialRunRow;
+  if (!currentRow && requestedRunId) {
+    const directContinuation = continuationStmt.get(threadId, requestedRunId) as
+      | ProjectionRunRow
+      | undefined;
+    if (!directContinuation || visited.has(directContinuation.run_id)) {
+      return undefined;
+    }
+    currentRow = directContinuation;
+  }
+  if (!currentRow) return undefined;
+
+  visited.add(currentRow.run_id);
+  for (let hop = 0; hop < MAX_CONTINUATION_HOPS; hop += 1) {
+    const nextRow = continuationStmt.get(threadId, currentRow.run_id) as
+      | ProjectionRunRow
+      | undefined;
+    if (!nextRow || visited.has(nextRow.run_id)) break;
+    visited.add(nextRow.run_id);
+    currentRow = nextRow;
+  }
+  return currentRow;
+}
+
 export class ThreadProgressReader implements ThreadProgressReaderLike {
   readonly #databasePath: string;
 
@@ -142,7 +196,7 @@ export class ThreadProgressReader implements ThreadProgressReaderLike {
       );
     }
     try {
-      const runRow = input.runId
+      const initialRunRow = input.runId
         ? (db
             .prepare(
               `SELECT run_id, status, payload_json
@@ -150,9 +204,7 @@ export class ThreadProgressReader implements ThreadProgressReaderLike {
                WHERE thread_id = ? AND run_id = ?
                LIMIT 1`,
             )
-            .get(input.threadId, input.runId) as
-            | { run_id: string; status: string; payload_json: string }
-            | undefined)
+            .get(input.threadId, input.runId) as ProjectionRunRow | undefined)
         : (db
             .prepare(
               `SELECT run_id, status, payload_json
@@ -161,9 +213,14 @@ export class ThreadProgressReader implements ThreadProgressReaderLike {
                ORDER BY ordinal DESC
                LIMIT 1`,
             )
-            .get(input.threadId) as
-            | { run_id: string; status: string; payload_json: string }
-            | undefined);
+            .get(input.threadId) as ProjectionRunRow | undefined);
+
+      const runRow = resolveRestartContinuationChain(
+        db,
+        input.threadId,
+        initialRunRow,
+        input.runId,
+      );
 
       const resolvedRunId = runRow?.run_id ?? input.runId ?? null;
       const status = normalizeRunStatus(runRow?.status ?? null);

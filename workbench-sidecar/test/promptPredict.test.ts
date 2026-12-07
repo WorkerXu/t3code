@@ -84,7 +84,10 @@ describe("cleanPrefixForPrediction", () => {
     const cleaned = cleanPrefixForPrediction(
       "让 model:codex/eshetang/gpt-6.2-astra 和 (model:antigravity/claude-opus-5-5), 对比一下",
     );
-    assert.equal(cleaned.prosePrefix, "让 [模型:gpt-6.2-astra] 和 ([模型:claude-opus-5-5]), 对比一下");
+    assert.equal(
+      cleaned.prosePrefix,
+      "让 [模型:gpt-6.2-astra] 和 ([模型:claude-opus-5-5]), 对比一下",
+    );
     assert.deepEqual(cleaned.mentionedModels, ["gpt-6.2-astra", "claude-opus-5-5"]);
     assert.equal(cleaned.hasProse, true);
   });
@@ -254,7 +257,12 @@ describe("extractConversationContext & PromptPredictService", () => {
       db.exec(SCHEMA);
       db.prepare(
         "INSERT INTO projection_projects (project_id, title, workspace_root, tracked_folders_json) VALUES (?, ?, ?, ?)",
-      ).run("proj-main", "主工作区", workspaceDir, JSON.stringify([{ name: "Luxury", path: "/x/Luxury" }]));
+      ).run(
+        "proj-main",
+        "主工作区",
+        workspaceDir,
+        JSON.stringify([{ name: "Luxury", path: "/x/Luxury" }]),
+      );
       db.prepare(
         "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, payload_json) VALUES (?, ?, ?, '{}')",
       ).run("thread-1", "proj-main", "工作台优化");
@@ -468,6 +476,145 @@ describe("extractConversationContext & PromptPredictService", () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("isolates old project pinned page names after a thread moves to another bound or unbound project", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-prompt-predict-move-"));
+    try {
+      const workspaceA = path.join(tmpDir, "proj-a");
+      const workspaceB = path.join(tmpDir, "proj-b");
+      const workspaceC = path.join(tmpDir, "proj-c-unbound");
+      await fs.mkdir(workspaceA, { recursive: true });
+      await fs.mkdir(workspaceB, { recursive: true });
+      await fs.mkdir(workspaceC, { recursive: true });
+
+      const dbPath = path.join(tmpDir, "statev2.sqlite");
+      const db = new DatabaseSync(dbPath);
+      db.exec(SCHEMA);
+      db.prepare(
+        "INSERT INTO projection_projects (project_id, title, workspace_root, tracked_folders_json) VALUES (?, ?, ?, '[]')",
+      ).run("proj-a", "项目 A", workspaceA);
+      db.prepare(
+        "INSERT INTO projection_projects (project_id, title, workspace_root, tracked_folders_json) VALUES (?, ?, ?, '[]')",
+      ).run("proj-b", "项目 B", workspaceB);
+      db.prepare(
+        "INSERT INTO projection_projects (project_id, title, workspace_root, tracked_folders_json) VALUES (?, ?, ?, '[]')",
+      ).run("proj-c", "项目 C", workspaceC);
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, payload_json) VALUES (?, ?, ?, '{}')",
+      ).run("thread-move", "proj-a", "迁移会话");
+      db.close();
+
+      const pinnedStore = new ThreadPinnedPagesStore({ dataDir: tmpDir });
+      await pinnedStore.setThreadPinnedItems({
+        threadId: "thread-move",
+        bankId: "bank-a",
+        items: [{ kind: "page", id: "kp-a", lastKnownName: "项目A专属架构页" }],
+      });
+      await pinnedStore.setDefaultPinnedItems("bank-b", [
+        { kind: "page", id: "kp-b-def", lastKnownName: "项目B默认规范页" },
+      ]);
+
+      const resolveBankForWorkspace = (root: string): string | null => {
+        if (root === workspaceA) return "bank-a";
+        if (root === workspaceB) return "bank-b";
+        return null;
+      };
+
+      const prompts: string[] = [];
+      let nowMs = 1_760_000_000_000;
+      const service = new PromptPredictService({
+        databasePath: dbPath,
+        promptHistory: new PromptHistoryService({ databasePath: dbPath }),
+        modelService: {
+          status: async () => makeModelStatus(true),
+          generateContent: async (input) => {
+            prompts.push(input.prompt);
+            return geminiTextResponse("继续处理当前任务");
+          },
+        },
+        threadPinnedPages: pinnedStore,
+        resolveBankForWorkspace,
+        now: () => nowMs,
+      });
+
+      // Initially in Project A: Project A's pinned page is included
+      const ctxA = extractConversationContext({
+        databasePath: dbPath,
+        threadId: "thread-move",
+        projectId: "proj-a",
+        threadPinnedPages: pinnedStore,
+        resolveBankForWorkspace,
+      });
+      assert.deepEqual(ctxA.pinnedNames, ["项目A专属架构页"]);
+
+      await service.predict({
+        prefix: "帮我检查一下",
+        threadId: "thread-move",
+        projectId: "proj-a",
+      });
+      assert.ok(prompts[0]?.includes("常驻页:项目A专属架构页"));
+
+      // Move thread from Project A -> Project B (bound to bank-b)
+      const dbMoveB = new DatabaseSync(dbPath);
+      dbMoveB
+        .prepare(
+          "UPDATE orchestration_v2_projection_threads SET project_id = ? WHERE thread_id = ?",
+        )
+        .run("proj-b", "thread-move");
+      dbMoveB.close();
+
+      // Within the 5s context cache window, cache must still invalidate on project_id change
+      nowMs += 500;
+      const ctxB = extractConversationContext({
+        databasePath: dbPath,
+        threadId: "thread-move",
+        projectId: "proj-a",
+        threadPinnedPages: pinnedStore,
+        resolveBankForWorkspace,
+      });
+      assert.equal(ctxB.projectId, "proj-b");
+      assert.deepEqual(ctxB.pinnedNames, ["项目B默认规范页"]);
+
+      await service.predict({
+        prefix: "帮我检查一下",
+        threadId: "thread-move",
+        projectId: "proj-a",
+      });
+      assert.ok(!prompts[1]?.includes("项目A专属架构页"));
+      assert.ok(prompts[1]?.includes("常驻页:项目B默认规范页"));
+
+      // Move thread from Project B -> Project C (unbound)
+      const dbMoveC = new DatabaseSync(dbPath);
+      dbMoveC
+        .prepare(
+          "UPDATE orchestration_v2_projection_threads SET project_id = ? WHERE thread_id = ?",
+        )
+        .run("proj-c", "thread-move");
+      dbMoveC.close();
+
+      nowMs += 500;
+      const ctxC = extractConversationContext({
+        databasePath: dbPath,
+        threadId: "thread-move",
+        projectId: "proj-c",
+        threadPinnedPages: pinnedStore,
+        resolveBankForWorkspace,
+      });
+      assert.equal(ctxC.projectId, "proj-c");
+      assert.deepEqual(ctxC.pinnedNames, []);
+
+      await service.predict({
+        prefix: "帮我检查一下",
+        threadId: "thread-move",
+        projectId: "proj-c",
+      });
+      assert.ok(!prompts[2]?.includes("常驻页:"));
+      assert.ok(!prompts[2]?.includes("项目A专属架构页"));
+      assert.ok(!prompts[2]?.includes("项目B默认规范页"));
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("POST /api/workbench/prompt-history/predict", () => {
@@ -548,7 +695,10 @@ describe("POST /api/workbench/prompt-history/predict", () => {
         } as never,
         promptPredict: {
           predict: async (req) => {
-            received.push({ prefix: req.prefix, ...(req.freshSession ? { freshSession: true } : {}) });
+            received.push({
+              prefix: req.prefix,
+              ...(req.freshSession ? { freshSession: true } : {}),
+            });
             if (req.prefix === "__hang_for_abort__") {
               predictStartedResolve?.();
               await new Promise<void>((resolve) => {
@@ -663,12 +813,7 @@ describe("POST /api/workbench/prompt-history/predict", () => {
 
       await predictStartedPromise;
       abortController.abort();
-      await Promise.race([
-        signalAbortedPromise,
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("Expected server abort signal on client disconnect")), 2_000),
-        ),
-      ]);
+      await signalAbortedPromise;
       await hangingFetch;
     } finally {
       if (server) {

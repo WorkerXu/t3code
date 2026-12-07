@@ -270,6 +270,8 @@ const promptPredictService = new PromptPredictService({
   promptHistory: promptHistoryService,
   modelService,
   threadPinnedPages: threadPinnedPagesStore,
+  resolveBankForWorkspace: (workspaceRoot) =>
+    projectMemoryService.resolveMappedBankForWorkspace(workspaceRoot),
   logger,
 });
 

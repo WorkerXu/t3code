@@ -415,6 +415,336 @@ describe("ThreadProgressReader, DingTalkDispatcher & mentions expand", () => {
     }
   });
 
+  it("follows single-hop and multi-hop restartContinuationOfRunId chains, preserves true interrupts, and guards against cycles", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const dbPath = path.join(tmp.path, "statev2.sqlite");
+      const db = createSyntheticProgressDb(dbPath);
+
+      // 1. Single-hop continuation: r1 interrupted -> r2 completed
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+         VALUES (?, ?, ?, 'codex', ?, '2026-10-01T00:00:00Z', ?)`,
+      ).run("r-single-1", "t-single", 1, "interrupted", "{}");
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+         VALUES ('m-s1', 't-single', 'r-single-1', 'assistant', 0, '2026-10-01T00:00:01Z', '2026-10-01T00:00:01Z', '{"text":"半截旧回复"}')`,
+      ).run();
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+         VALUES (?, ?, ?, 'codex', ?, '2026-10-01T00:00:05Z', ?)`,
+      ).run(
+        "r-single-2",
+        "t-single",
+        2,
+        "completed",
+        JSON.stringify({ restartContinuationOfRunId: "r-single-1" }),
+      );
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+         VALUES ('ti-s2', 't-single', 'r-single-2', 1, 'tool_call', 'completed', '2026-10-01T00:00:06Z', '{"title":"续跑核验完成"}')`,
+      ).run();
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+         VALUES ('m-s2', 't-single', 'r-single-2', 'assistant', 0, '2026-10-01T00:00:07Z', '2026-10-01T00:00:07Z', '{"text":"重启续跑后的最终答复"}')`,
+      ).run();
+
+      // 2. Multi-hop continuation: r1 interrupted -> r2 interrupted -> r3 running
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+         VALUES (?, ?, ?, 'codex', ?, '2026-10-01T00:01:00Z', ?)`,
+      ).run("r-multi-1", "t-multi", 1, "interrupted", "{}");
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+         VALUES (?, ?, ?, 'codex', ?, '2026-10-01T00:01:10Z', ?)`,
+      ).run(
+        "r-multi-2",
+        "t-multi",
+        2,
+        "interrupted",
+        JSON.stringify({ restartContinuationOfRunId: "r-multi-1" }),
+      );
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+         VALUES (?, ?, ?, 'codex', ?, '2026-10-01T00:01:20Z', ?)`,
+      ).run(
+        "r-multi-3",
+        "t-multi",
+        3,
+        "running",
+        JSON.stringify({ restartContinuationOfRunId: "r-multi-2" }),
+      );
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+         VALUES ('ti-m3', 't-multi', 'r-multi-3', 1, 'tool_call', 'running', '2026-10-01T00:01:21Z', '{"title":"第三次续跑中"}')`,
+      ).run();
+
+      // 3. True interrupt (no continuation)
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+         VALUES (?, ?, ?, 'codex', ?, '2026-10-01T00:02:00Z', ?)`,
+      ).run("r-stop-1", "t-stop", 1, "interrupted", "{}");
+
+      // 4. Cycle protection: self-loop and 2-node cycle
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+         VALUES (?, ?, ?, 'codex', ?, '2026-10-01T00:03:00Z', ?)`,
+      ).run(
+        "r-self-1",
+        "t-self",
+        1,
+        "interrupted",
+        JSON.stringify({ restartContinuationOfRunId: "r-self-1" }),
+      );
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+         VALUES (?, ?, ?, 'codex', ?, '2026-10-01T00:04:00Z', ?)`,
+      ).run(
+        "r-cyc-1",
+        "t-cyc",
+        1,
+        "interrupted",
+        JSON.stringify({ restartContinuationOfRunId: "r-cyc-2" }),
+      );
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+         VALUES (?, ?, ?, 'codex', ?, '2026-10-01T00:04:05Z', ?)`,
+      ).run(
+        "r-cyc-2",
+        "t-cyc",
+        2,
+        "running",
+        JSON.stringify({ restartContinuationOfRunId: "r-cyc-1" }),
+      );
+      db.close();
+
+      const reader = new ThreadProgressReader(dbPath);
+
+      const single = await reader.readThreadProgress({ threadId: "t-single", runId: "r-single-1" });
+      assert.equal(single.runId, "r-single-2");
+      assert.equal(single.status, "completed");
+      assert.equal(single.progress, "续跑核验完成");
+      assert.equal(single.answer, "重启续跑后的最终答复");
+
+      const multi = await reader.readThreadProgress({ threadId: "t-multi", runId: "r-multi-1" });
+      assert.equal(multi.runId, "r-multi-3");
+      assert.equal(multi.status, "running");
+      assert.equal(multi.progress, "第三次续跑中");
+      assert.equal(multi.answer, null);
+
+      const stopped = await reader.readThreadProgress({ threadId: "t-stop", runId: "r-stop-1" });
+      assert.equal(stopped.runId, "r-stop-1");
+      assert.equal(stopped.status, "interrupted");
+
+      const selfLoop = await reader.readThreadProgress({ threadId: "t-self", runId: "r-self-1" });
+      assert.equal(selfLoop.runId, "r-self-1");
+      assert.equal(selfLoop.status, "interrupted");
+
+      const twoCycle = await reader.readThreadProgress({ threadId: "t-cyc", runId: "r-cyc-1" });
+      assert.equal(twoCycle.runId, "r-cyc-2");
+      assert.equal(twoCycle.status, "running");
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+
+  it("waits briefly on interrupted run for restart continuation takeover before confirming cancellation", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const dataDir = path.join(tmp.path, "wb-data-restart");
+      const dbPath = path.join(tmp.path, "statev2.sqlite");
+      const db = createSyntheticProgressDb(dbPath);
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+         VALUES ('r-cont-1', 't-cont', 1, 'codex', 'interrupted', '2026-10-01T00:00:00Z', '{}')`,
+      ).run();
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+         VALUES ('r-cancel-1', 't-cancel', 1, 'codex', 'interrupted', '2026-10-01T00:00:00Z', '{}')`,
+      ).run();
+      db.close();
+
+      const logger = new Logger(dataDir);
+      const cardUpdates: Array<{ bizId: string; flowStatus: string; content: string }> = [];
+      let currentNow = 1_760_000_000_000;
+      const waiters: Array<() => void> = [];
+      const notify = () => {
+        for (const fn of waiters.splice(0)) fn();
+      };
+      const waitUntil = async (predicate: () => boolean) => {
+        if (predicate()) return;
+        const channel = new MessageChannel();
+        channel.port1.on("message", () => undefined);
+        try {
+          await new Promise<void>((resolve) => {
+            const check = () => {
+              if (predicate()) resolve();
+              else waiters.push(check);
+            };
+            waiters.push(check);
+          });
+        } finally {
+          channel.port1.close();
+          channel.port2.close();
+        }
+      };
+
+      const fakeMessage = {
+        messageId: "m-restart-1",
+        conversationId: "cid-group-restart",
+        senderName: "测试用户",
+        senderId: "dt-user-1",
+        createdAt: currentNow,
+        text: "请排查线上告警",
+        unsupported: false,
+        mine: false,
+      };
+      const fakeConv = {
+        conversationId: "cid-group-restart",
+        title: "告警群",
+        singleChat: false,
+        unreadCount: 0,
+        lastMessageAt: currentNow,
+        muted: false,
+      };
+      const fakeService = {
+        message: async () => fakeMessage,
+        conversation: async () => fakeConv,
+        resolveDirectPeerId: async () => null,
+        recordDispatch: () => undefined,
+        restoreDispatchMarks: () => undefined,
+      } as unknown as DingTalkService;
+
+      let cardSeq = 0;
+      const fakeClient = {
+        testSendMode: async () => false,
+        executable: async () => "/opt/dws/dws",
+        environment: async () => ({ HOME: "/home/tester" }),
+        messages: async () => ({ messages: [], hasMore: false, nextCursor: null, errorCode: null }),
+        assertCanSend: async () => undefined,
+        sendA2uiCard: async () => {
+          cardSeq += 1;
+          return { ok: true, bizId: `biz-restart-${cardSeq}`, errorCode: null };
+        },
+        updateA2uiCard: async (input: { bizId: string; flowStatus: string; content: string }) => {
+          cardUpdates.push(input);
+          notify();
+          return { ok: true, errorCode: null };
+        },
+        sendMessage: async () => ({ ok: true, openTaskId: "task-r", errorCode: null }),
+      } as unknown as DingTalkDwsClient;
+
+      const realReader = new ThreadProgressReader(dbPath);
+      const readsByThread = new Map<string, number>();
+      const instrumentedReader = {
+        readThreadProgress: async (input: { threadId: string; runId?: string | null }) => {
+          const count = (readsByThread.get(input.threadId) ?? 0) + 1;
+          readsByThread.set(input.threadId, count);
+          const snapshot = await realReader.readThreadProgress(input);
+          notify();
+          return snapshot;
+        },
+      };
+
+      const dispatcher = new DingTalkDispatcher({
+        service: fakeService,
+        settings: { read: async () => ({}) } as unknown as DingTalkAgentSettingsStore,
+        agents: {
+          listWithSettings: async () => ({ agents: [] }),
+        } as unknown as DingTalkAgentCatalog,
+        model: { generateContent: async () => null } as unknown as ModelService,
+        client: fakeClient,
+        progressReader: instrumentedReader,
+        logger,
+        dataDir,
+        now: () => currentNow,
+        pollIntervalMs: 10,
+        interruptGraceMs: 5_000,
+      });
+
+      try {
+        // Case A: r-cont-1 is interrupted initially, then continuation r-cont-2 takes over within grace window -> finishes with r-cont-2's answer.
+        await dispatcher.track({
+          conversationId: "cid-group-restart",
+          messageId: "m-restart-1",
+          agentId: "direct:t-cont",
+          threadId: "t-cont",
+          runId: "r-cont-1",
+          environmentId: "env-local",
+          replyScope: "group",
+        });
+
+        await waitUntil(() => (readsByThread.get("t-cont") ?? 0) >= 2);
+        // Must NOT have cancelled yet inside grace window
+        assert.equal(
+          cardUpdates.some((u) => u.bizId === "biz-restart-1" && u.flowStatus === "FINISH"),
+          false,
+        );
+
+        // Now T3 server creates continuation run r-cont-2 and completes it
+        const rw = new DatabaseSync(dbPath);
+        rw.prepare(
+          `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+           VALUES ('r-cont-2', 't-cont', 2, 'codex', 'completed', '2026-10-01T00:00:03Z', ?)`,
+        ).run(JSON.stringify({ restartContinuationOfRunId: "r-cont-1" }));
+        rw.prepare(
+          `INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+           VALUES ('m-cont-2', 't-cont', 'r-cont-2', 'assistant', 0, '2026-10-01T00:00:04Z', '2026-10-01T00:00:04Z', '{"text":"续跑完成：根因已定位"}')`,
+        ).run();
+        rw.close();
+
+        await waitUntil(() =>
+          cardUpdates.some(
+            (u) => u.bizId === "biz-restart-1" && u.content.includes("续跑完成：根因已定位"),
+          ),
+        );
+        assert.ok(
+          cardUpdates.some(
+            (u) =>
+              u.bizId === "biz-restart-1" &&
+              u.flowStatus === "FINISH" &&
+              u.content.includes("续跑完成：根因已定位"),
+          ),
+        );
+
+        // Case B: r-cancel-1 is truly interrupted with no continuation -> cancels once grace window expires.
+        await dispatcher.track({
+          conversationId: "cid-group-restart",
+          messageId: "m-restart-1",
+          agentId: "direct:t-cancel",
+          threadId: "t-cancel",
+          runId: "r-cancel-1",
+          environmentId: "env-local",
+          replyScope: "group",
+        });
+
+        await waitUntil(() => (readsByThread.get("t-cancel") ?? 0) >= 1);
+        assert.equal(
+          cardUpdates.some((u) => u.bizId === "biz-restart-2" && u.content.includes("处理已中断")),
+          false,
+        );
+
+        // Advance virtual clock past interruptGraceMs
+        currentNow += 6_000;
+        await waitUntil(() =>
+          cardUpdates.some(
+            (u) => u.bizId === "biz-restart-2" && u.content.includes("处理已中断，可重新派发"),
+          ),
+        );
+        assert.ok(
+          cardUpdates.some(
+            (u) => u.bizId === "biz-restart-2" && u.content.includes("处理已中断，可重新派发"),
+          ),
+        );
+      } finally {
+        dispatcher.dispose();
+        await logger.close();
+      }
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+
   it("scores, prepares, tracks dispatch with A2UI updates, and expands mentions via HTTP", async () => {
     const tmp = await makeTempDir();
     try {

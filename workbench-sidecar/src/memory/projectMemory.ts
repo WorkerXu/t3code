@@ -2057,40 +2057,83 @@ export class ProjectMemoryService {
     return next;
   }
 
+  resolveMappedBankForWorkspace(workspaceRoot: string): string | null {
+    const trimmed = workspaceRoot.trim();
+    if (trimmed.length === 0) return null;
+    try {
+      const normalizedRoot = normalizeAbsoluteWorkspaceRoot(trimmed, this.#homeDir);
+      if (isScratchWorkspace(normalizedRoot, this.#homeDir, this.#t3StateDir)) {
+        return null;
+      }
+      const rawConfig = readConfigObject(this.#configPath);
+      const mapPathToBank = readStringMap(rawConfig.mapPathToBank);
+      return findLongestPrefixMappedBank(mapPathToBank, normalizedRoot, this.#homeDir);
+    } catch {
+      return null;
+    }
+  }
+
+  #resolveWorkspaceBankId(
+    workspaceRoot: string,
+    rawConfig: Record<string, unknown>,
+    options: { readonly strictMapOnly?: boolean } = {},
+  ): string | null {
+    const normalizedRoot = normalizeAbsoluteWorkspaceRoot(workspaceRoot, this.#homeDir);
+    if (
+      options.strictMapOnly &&
+      isScratchWorkspace(normalizedRoot, this.#homeDir, this.#t3StateDir)
+    ) {
+      return null;
+    }
+    const mapPathToBank = readStringMap(rawConfig.mapPathToBank);
+    const mapped = findLongestPrefixMappedBank(mapPathToBank, normalizedRoot, this.#homeDir);
+    if (mapped) return mapped;
+    if (!options.strictMapOnly) {
+      const resolved = this.#hindsight?.resolveBankForCwd(normalizedRoot) ?? null;
+      if (resolved) return resolved;
+    }
+    return null;
+  }
+
   #resolveBankId(
     input: { readonly bankId?: string | null; readonly workspaceRoot?: string | null },
     rawConfig: Record<string, unknown>,
     options: { readonly allowUnbound?: boolean; readonly strictMapOnly?: boolean } = {},
   ): string | null {
-    if (input.bankId && input.bankId.trim().length > 0) {
-      return validateBankId(input.bankId);
-    }
-    if (input.workspaceRoot && input.workspaceRoot.trim().length > 0) {
-      const normalizedRoot = normalizeAbsoluteWorkspaceRoot(input.workspaceRoot, this.#homeDir);
-      if (
-        options.strictMapOnly &&
-        isScratchWorkspace(normalizedRoot, this.#homeDir, this.#t3StateDir)
-      ) {
-        if (options.allowUnbound) return null;
-        throw new SidecarError(
-          "invalid_request",
-          "该项目尚未绑定记忆库，请先启用统一项目记忆库。",
-          400,
-        );
+    const explicitBankId =
+      input.bankId && input.bankId.trim().length > 0 ? validateBankId(input.bankId) : null;
+    const hasWorkspaceRoot = Boolean(input.workspaceRoot && input.workspaceRoot.trim().length > 0);
+
+    if (hasWorkspaceRoot && input.workspaceRoot) {
+      const workspaceBankId = this.#resolveWorkspaceBankId(input.workspaceRoot, rawConfig, options);
+      if (explicitBankId !== null) {
+        if (workspaceBankId === null) {
+          throw new SidecarError(
+            "invalid_request",
+            "当前项目尚未绑定记忆库，所传 bankId 与当前工作区不一致，请刷新后重试。",
+            400,
+          );
+        }
+        if (workspaceBankId !== explicitBankId) {
+          throw new SidecarError(
+            "invalid_request",
+            "所传 bankId 与当前项目工作区绑定的记忆库不一致，请刷新后重试。",
+            400,
+          );
+        }
+        return workspaceBankId;
       }
-      const mapPathToBank = readStringMap(rawConfig.mapPathToBank);
-      const mapped = findLongestPrefixMappedBank(mapPathToBank, normalizedRoot, this.#homeDir);
-      if (mapped) return mapped;
-      if (!options.strictMapOnly) {
-        const resolved = this.#hindsight?.resolveBankForCwd(normalizedRoot) ?? null;
-        if (resolved) return resolved;
-      }
+      if (workspaceBankId !== null) return workspaceBankId;
       if (options.allowUnbound) return null;
       throw new SidecarError(
         "invalid_request",
         "该项目尚未绑定记忆库，请先启用统一项目记忆库。",
         400,
       );
+    }
+
+    if (explicitBankId !== null) {
+      return explicitBankId;
     }
     if (options.allowUnbound) return null;
     throw new SidecarError("invalid_request", '"bankId" or "workspaceRoot" is required.', 400);

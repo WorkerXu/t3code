@@ -26,6 +26,7 @@ const CONTEXT_FETCH_MESSAGES = 40;
 const MAX_RUN_AGENTS = 32;
 const POLL_INTERVAL_MS = 3_000;
 const LONG_RUN_POLL_INTERVAL_MS = 30_000;
+const INTERRUPT_RECOVERY_GRACE_MS = 15_000;
 const PENDING_EXPIRE_MS = 10 * 60_000;
 const LONG_RUN_THRESHOLD_MS = 60 * 60_000;
 const MAX_TRACKING_MS = 24 * 60 * 60_000;
@@ -300,6 +301,7 @@ export class DingTalkDispatcher {
     readonly longRunPollIntervalMs?: number;
     readonly longRunThresholdMs?: number;
     readonly maxTrackingMs?: number;
+    readonly interruptGraceMs?: number;
     readonly getWebPublicUrl?: () => Promise<string | null>;
   };
   readonly #now: () => number;
@@ -329,6 +331,7 @@ export class DingTalkDispatcher {
     readonly longRunPollIntervalMs?: number;
     readonly longRunThresholdMs?: number;
     readonly maxTrackingMs?: number;
+    readonly interruptGraceMs?: number;
     readonly getWebPublicUrl?: () => Promise<string | null>;
   }) {
     this.#options = options;
@@ -494,7 +497,7 @@ export class DingTalkDispatcher {
         continue;
       }
       const snapshot = await this.#options.progressReader
-        .readThreadProgress({ threadId: record.threadId, runId: null })
+        .readThreadProgress({ threadId: record.threadId, runId: record.runId })
         .catch(() => null);
       if (snapshot && snapshot.status !== "unknown") {
         void this.#activateRecord(record, snapshot.runId).catch(() => undefined);
@@ -1151,6 +1154,10 @@ export class DingTalkDispatcher {
       this.#options.longRunPollIntervalMs ?? Math.max(pollIntervalMs, LONG_RUN_POLL_INTERVAL_MS);
     const longRunThresholdMs = this.#options.longRunThresholdMs ?? LONG_RUN_THRESHOLD_MS;
     const maxTrackingMs = this.#options.maxTrackingMs ?? MAX_TRACKING_MS;
+    const interruptGraceMs = Math.max(
+      0,
+      this.#options.interruptGraceMs ?? INTERRUPT_RECOVERY_GRACE_MS,
+    );
     const steps: Array<{
       id: string;
       kind: "context" | "command" | "tool" | "file" | "search" | "answer";
@@ -1161,13 +1168,19 @@ export class DingTalkDispatcher {
     let failures = 0;
     let inLongRun = false;
     let unknownAfterLongRun = 0;
+    let interruptedSince: number | null = null;
+    let interruptedRunId: string | null = null;
     try {
       for (;;) {
         if (this.#disposed) return;
-        const waitMs =
+        const baseWaitMs =
           inLongRun || this.#now() - startedAt > longRunThresholdMs
             ? longRunPollIntervalMs
             : pollIntervalMs;
+        const waitMs =
+          interruptedSince !== null && interruptGraceMs > 0
+            ? Math.min(baseWaitMs, Math.max(10, Math.min(pollIntervalMs, interruptGraceMs)))
+            : baseWaitMs;
         await new Promise((resolve) => {
           const timer = setTimeout(resolve, waitMs);
           timer.unref?.();
@@ -1194,6 +1207,14 @@ export class DingTalkDispatcher {
           }
           continue;
         }
+        if (snapshot.runId && snapshot.runId !== record.runId) {
+          record.runId = snapshot.runId;
+          void this.#persist();
+        }
+        if (snapshot.status !== "interrupted") {
+          interruptedSince = null;
+          interruptedRunId = null;
+        }
         if (snapshot.status === "completed") {
           const finalAnswer = snapshot.answer?.trim() || "已完成，但没有返回文本。";
           if (card) {
@@ -1215,6 +1236,17 @@ export class DingTalkDispatcher {
           return;
         }
         if (snapshot.status === "interrupted") {
+          if (interruptGraceMs > 0) {
+            const now = this.#now();
+            if (interruptedSince === null || interruptedRunId !== snapshot.runId) {
+              interruptedSince = now;
+              interruptedRunId = snapshot.runId;
+              continue;
+            }
+            if (now - interruptedSince < interruptGraceMs) {
+              continue;
+            }
+          }
           const cancelText = "处理已中断，可重新派发";
           if (card) {
             const ok = await card.finish("cancelled", cancelText);

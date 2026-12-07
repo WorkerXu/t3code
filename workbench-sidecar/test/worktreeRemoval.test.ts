@@ -907,6 +907,50 @@ test("CAS conflict aborts without overwriting concurrent change; Step 3 recheck 
     assert.equal(stored.length, 3);
     assert.ok(stored.some((entry) => entry.repositoryPath === ctx.apiRepoPath));
   });
+
+  // 3. Step 3 recheck detects target thread moved to another worktree or local root (targetThreadWorktreeMismatch) -> CAS rollback + worktree untouched
+  for (const mode of ["moved-other", "moved-local"] as const) {
+    await withFixture(async (ctx) => {
+      const movedWorktreePath =
+        mode === "moved-other" ? path.join(ctx.tempRoot, "other-worktree") : null;
+      const service = ctx.makeService({
+        onAfterDbWrite: () => {
+          ctx.withDb((db) => {
+            db.prepare(
+              "UPDATE orchestration_v2_projection_threads SET payload_json = ? WHERE thread_id = ?",
+            ).run(
+              JSON.stringify({
+                id: ctx.threadId,
+                worktreePath: movedWorktreePath,
+              }),
+              ctx.threadId,
+            );
+          });
+        },
+      });
+      await assert.rejects(
+        () =>
+          service.removeRepository({
+            threadId: ctx.threadId,
+            worktreePath: ctx.projectWorktreePath,
+            repositoryPath: ctx.apiRepoPath,
+          }),
+        (error: unknown) =>
+          error instanceof SidecarError &&
+          error.code === "worktree_busy_recheck" &&
+          error.message.includes("工作树路径与目标 TaskFolder 不一致"),
+      );
+      assert.equal(fs.existsSync(ctx.apiWorktreePath), true);
+      const stored = ctx.withDb((db) => {
+        const row = db
+          .prepare("SELECT repositories_json FROM task_folders WHERE root = ?")
+          .get(ctx.taskFolderRoot) as { repositories_json: string };
+        return JSON.parse(row.repositories_json) as Array<{ repositoryPath: string }>;
+      });
+      assert.equal(stored.length, 3);
+      assert.ok(stored.some((entry) => entry.repositoryPath === ctx.apiRepoPath));
+    });
+  }
 });
 
 test("Step 5 rolls back on git worktree remove failure, never overwrites concurrent DB writes, and Step 7 detects resurrection", async () => {

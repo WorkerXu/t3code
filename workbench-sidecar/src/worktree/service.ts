@@ -449,6 +449,9 @@ export class WorktreeRemovalService {
       if (recheckedThreads.targetThreadArchived) {
         recheckProblems.push("当前会话已归档。");
       }
+      if (recheckedThreads.targetThreadWorktreeMismatch) {
+        recheckProblems.push("当前会话的工作树路径与目标 TaskFolder 不一致。");
+      }
       for (const reason of recheckedThreads.busyReasons) {
         recheckProblems.push(reason);
       }

@@ -1729,4 +1729,92 @@ describe("Thread pinned knowledge pages & consultScenario decoupling", () => {
       await h.close();
     }
   });
+
+  it("rejects mismatched explicit bankId when workspaceRoot belongs to another bank or is unbound", async () => {
+    const h = await createTestHarness();
+    try {
+      const secondWorkspaceRoot = path.join(path.dirname(h.workspaceRoot), "project-b");
+      mkdirSync(secondWorkspaceRoot, { recursive: true });
+      // Bind secondWorkspaceRoot to a distinct bank "project-b-bank" while keeping existing apiUrl/settings
+      const existingConfig = JSON.parse(readFileSync(h.configPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      writeFileSync(
+        h.configPath,
+        JSON.stringify(
+          {
+            ...existingConfig,
+            mapPathToBank: {
+              [h.workspaceRoot]: h.bankId,
+              [secondWorkspaceRoot]: "project-b-bank",
+            },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      // 1. Matching bankId + workspaceRoot succeeds
+      const matchingRes = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages?environmentId=env-local&threadId=t-move&workspaceRoot=${encodeURIComponent(h.workspaceRoot)}&bankId=${encodeURIComponent(h.bankId)}`,
+        { headers: h.readHeaders },
+      );
+      assert.equal(matchingRes.status, 200);
+
+      // 2. Stale bankId from Project A sent with Project B's workspaceRoot -> rejected (400)
+      const mismatchGetRes = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages?environmentId=env-local&threadId=t-move&workspaceRoot=${encodeURIComponent(secondWorkspaceRoot)}&bankId=${encodeURIComponent(h.bankId)}`,
+        { headers: h.readHeaders },
+      );
+      assert.equal(mismatchGetRes.status, 400);
+
+      const mismatchPutRes = await fetch(`${h.base}/api/workbench/hindsight/thread/pinned-pages`, {
+        method: "PUT",
+        headers: h.writeHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          threadId: "t-move",
+          workspaceRoot: secondWorkspaceRoot,
+          bankId: h.bankId,
+          items: [{ kind: "page", id: "kp-default-1" }],
+        }),
+      });
+      assert.equal(mismatchPutRes.status, 400);
+      assert.equal(h.pinnedStore.getThreadState("t-move"), null);
+
+      const mismatchPrepareRes = await fetch(
+        `${h.base}/api/workbench/hindsight/thread/pinned-pages/prepare-send`,
+        {
+          method: "POST",
+          headers: h.writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            threadId: "t-move",
+            workspaceRoot: secondWorkspaceRoot,
+            bankId: h.bankId,
+          }),
+        },
+      );
+      assert.equal(mismatchPrepareRes.status, 400);
+
+      // 3. Stale bankId from Project A sent with an unbound workspaceRoot -> rejected (400)
+      const unboundPutRes = await fetch(`${h.base}/api/workbench/hindsight/thread/pinned-pages`, {
+        method: "PUT",
+        headers: h.writeHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          threadId: "t-move",
+          workspaceRoot: h.unboundWorkspaceRoot,
+          bankId: h.bankId,
+          items: [{ kind: "page", id: "kp-default-1" }],
+        }),
+      });
+      assert.equal(unboundPutRes.status, 400);
+      assert.equal(h.pinnedStore.getThreadState("t-move"), null);
+    } finally {
+      await h.close();
+    }
+  });
 });
