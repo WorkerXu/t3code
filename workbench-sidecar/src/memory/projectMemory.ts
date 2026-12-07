@@ -54,6 +54,7 @@ const PAGE_SCENARIO_MAX_LEN = 300;
 const PAGE_MIN_TOKENS = 256;
 const PAGE_MAX_TOKENS = 8192;
 const DEFAULT_PAGE_MAX_TOKENS = 4096;
+export const DEFAULT_FULL_REFRESH_CRON = "0 3 * * 0";
 const DEFAULT_TOOL_GUIDE_HEADER =
   "命中以下场景时在动手前先调 hindsight_search_pages / hindsight_read_page 查阅对应页面：";
 
@@ -659,6 +660,9 @@ function buildValidatedTrigger(
       wire.full_refresh_cron = cron;
       normalized.fullRefreshCron = cron;
     }
+  } else if (options.kind === "create") {
+    wire.full_refresh_cron = DEFAULT_FULL_REFRESH_CRON;
+    normalized.fullRefreshCron = DEFAULT_FULL_REFRESH_CRON;
   }
 
   if (src.minRefreshIntervalSeconds !== undefined) {

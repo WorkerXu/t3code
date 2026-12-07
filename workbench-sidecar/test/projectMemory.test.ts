@@ -11,10 +11,12 @@ import type { SidecarConfig } from "../src/config.ts";
 import { SidecarError } from "../src/errors.ts";
 import { HindsightClient } from "../src/memory/hindsightClient.ts";
 import {
+  DEFAULT_FULL_REFRESH_CRON,
   ProjectMemoryService,
   defaultBankIdForWorkspace,
   extractConsultScenarioFromToolGuide,
   extractFolderConsultScenarioFromToolGuide,
+  isPluginDefaultTrigger,
   resolveHourlyHashedCron,
   updateFolderToolGuideExtraRouting,
   updateToolGuideExtraRouting,
@@ -1984,7 +1986,8 @@ describe("ProjectMemoryService", () => {
         (err: unknown) => err instanceof SidecarError && err.status === 400,
       );
 
-      // 2. Create root page with default trigger -> written into coding-agent.json customPages
+      // 2. Create root page with default trigger -> gets weekly Sunday 03:00 full_refresh_cron
+      //    and stays eligible for coding-agent.json customPages
       const created = await service.createCustomPage({
         bankId: "主工作区",
         name: "运维指南",
@@ -1994,6 +1997,16 @@ describe("ProjectMemoryService", () => {
         tags: ["ops"],
       });
       const pageId = created.page.id;
+      assert.equal(DEFAULT_FULL_REFRESH_CRON, "0 3 * * 0");
+      assert.deepEqual(createPayloads[0]?.trigger, {
+        refresh_after_consolidation: false,
+        refresh_cron: resolveHourlyHashedCron("主工作区", "运维指南"),
+        full_refresh_cron: "0 3 * * 0",
+        fact_types: ["world", "experience", "observation"],
+        tags_match: "all",
+      });
+      assert.equal(created.page.trigger?.fullRefreshCron, "0 3 * * 0");
+      assert.equal(isPluginDefaultTrigger(created.page.trigger, "主工作区", "运维指南"), true);
       assert.ok(readConfig().banks?.["主工作区"]?.customPages?.["运维指南"]);
       assert.ok(readConfig().banks?.["主工作区"]?.toolGuideExtra?.includes("运维指南"));
 
@@ -2123,7 +2136,72 @@ describe("ProjectMemoryService", () => {
         },
       });
       assert.ok(readConfig().banks?.["主工作区"]?.customPages?.["线上运维指南"]);
-      assert.equal(createPayloads.length, 1);
+      assert.equal(
+        "full_refresh_cron" in ((patchPayloads[3]?.trigger as Record<string, unknown>) ?? {}),
+        false,
+      );
+
+      // 8. Create with partial trigger (omitting fullRefreshCron) -> defaults to "0 3 * * 0"
+      const createdPartial = await service.createCustomPage({
+        bankId: "主工作区",
+        name: "部分选项页",
+        sourceQuery: "整理部分选项",
+        trigger: { tagsMatch: "any" },
+      });
+      assert.equal(
+        (createPayloads[1]?.trigger as Record<string, unknown> | undefined)?.full_refresh_cron,
+        "0 3 * * 0",
+      );
+      assert.equal(createdPartial.page.trigger?.fullRefreshCron, "0 3 * * 0");
+
+      // 9. Create with fullRefreshCron: null or "" -> explicitly disabled (null), and update omitting it keeps null
+      const createdDisabledNull = await service.createCustomPage({
+        bankId: "主工作区",
+        name: "禁用完整刷新页",
+        sourceQuery: "禁用定期完整刷新",
+        trigger: { fullRefreshCron: null },
+      });
+      assert.equal(
+        (createPayloads[2]?.trigger as Record<string, unknown> | undefined)?.full_refresh_cron,
+        null,
+      );
+      assert.equal(createdDisabledNull.page.trigger?.fullRefreshCron, null);
+
+      const createdDisabledEmpty = await service.createCustomPage({
+        bankId: "主工作区",
+        name: "空串禁用完整刷新页",
+        sourceQuery: "空串禁用定期完整刷新",
+        trigger: { fullRefreshCron: "" },
+      });
+      assert.equal(
+        (createPayloads[3]?.trigger as Record<string, unknown> | undefined)?.full_refresh_cron,
+        null,
+      );
+      assert.equal(createdDisabledEmpty.page.trigger?.fullRefreshCron, null);
+
+      const updatedDisabled = await service.updateCustomPage({
+        bankId: "主工作区",
+        pageId: createdDisabledNull.page.id,
+        trigger: { tagsMatch: "any_strict" },
+      });
+      const disabledPatchTrigger = (patchPayloads[4]?.trigger ?? {}) as Record<string, unknown>;
+      assert.equal("full_refresh_cron" in disabledPatchTrigger, false);
+      assert.equal(updatedDisabled.page.trigger?.fullRefreshCron, null);
+
+      // 10. Create with custom fullRefreshCron -> sends custom cron verbatim
+      const createdCustomFull = await service.createCustomPage({
+        bankId: "主工作区",
+        name: "每月完整刷新页",
+        sourceQuery: "每月完整刷新",
+        trigger: { fullRefreshCron: "0 3 1 * *" },
+      });
+      assert.equal(
+        (createPayloads[4]?.trigger as Record<string, unknown> | undefined)?.full_refresh_cron,
+        "0 3 1 * *",
+      );
+      assert.equal(createdCustomFull.page.trigger?.fullRefreshCron, "0 3 1 * *");
+
+      assert.equal(createPayloads.length, 5);
     } finally {
       await hindsightListener.close();
     }
