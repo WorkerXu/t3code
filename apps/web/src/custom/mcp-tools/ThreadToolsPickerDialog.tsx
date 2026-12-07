@@ -42,7 +42,7 @@ import {
 
 const SEARCH_DEBOUNCE_MS = 250;
 
-type KindFilter = "all" | "mcp" | "skill";
+type KindFilter = "all" | "mcp" | "skill" | "builtin";
 
 export interface ThreadToolsPickerSavePayload {
   readonly selectedMcpNames: ReadonlySet<string>;
@@ -150,13 +150,60 @@ export function ThreadToolsPickerDialog({
 
   const [searchState, setSearchState] = useState<{
     readonly key: string;
-    readonly items: readonly ToolSearchResultItemData[];
+    readonly items: readonly ToolSearchResultItemData[] | null;
     readonly mode: "hybrid" | "lexical";
     readonly degraded: boolean;
-    readonly error: string | null;
   } | null>(null);
 
   const debounceTimerRef = useRef<number | null>(null);
+
+  const translatableItems: TranslatableDescriptionItem[] = [];
+  for (const row of skillRows) {
+    if (row.description) {
+      translatableItems.push({ id: `skill:${row.name}`, text: row.description });
+    }
+  }
+  for (const row of mcpRows) {
+    const meta = mcpMetadata[row.name];
+    const summary = mcpRowSummary(row, meta);
+    if (summary && !meta?.note) {
+      translatableItems.push({ id: `mcp:${row.name}`, text: summary });
+    }
+  }
+  const descTranslations = useToolDescriptionTranslations({
+    environmentId,
+    enabled: isLocalWorkbench,
+    items: translatableItems,
+  });
+
+  const userSkillRows = skillRows.filter((row) => !row.builtIn);
+  const builtInSkillRows = skillRows.filter((row) => row.builtIn);
+
+  const filterTabs: Array<{ readonly id: KindFilter; readonly label: string }> = [
+    { id: "all", label: "全部" },
+  ];
+  if (mcpRows.length > 0) filterTabs.push({ id: "mcp", label: "MCP" });
+  if (userSkillRows.length > 0) filterTabs.push({ id: "skill", label: "Skill" });
+  if (builtInSkillRows.length > 0) filterTabs.push({ id: "builtin", label: "内置" });
+  const effectiveFilter: KindFilter = filterTabs.some((tab) => tab.id === kindFilter)
+    ? kindFilter
+    : "all";
+
+  const apiKindFilter: "all" | "mcp" | "skill" =
+    effectiveFilter === "all" ? "all" : effectiveFilter === "mcp" ? "mcp" : "skill";
+  const visibleMcpGroup = effectiveFilter === "all" || effectiveFilter === "mcp" ? mcpRows : [];
+  const visibleSkillGroup =
+    effectiveFilter === "all" || effectiveFilter === "skill" ? userSkillRows : [];
+  const visibleBuiltInSkillGroup =
+    effectiveFilter === "all" || effectiveFilter === "builtin" ? builtInSkillRows : [];
+  const scopedSkillRows =
+    effectiveFilter === "all"
+      ? skillRows
+      : effectiveFilter === "skill"
+        ? userSkillRows
+        : effectiveFilter === "builtin"
+          ? builtInSkillRows
+          : [];
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounces non-empty tool search queries by 250ms to match knowledge page search without pre-filter list jumping
   useEffect(() => {
@@ -182,87 +229,54 @@ export function ThreadToolsPickerDialog({
   }, [query, debouncedQuery]);
 
   const catalogSignature = [
-    ...mcpRows.map((row) => {
+    ...visibleMcpGroup.map((row) => {
       const meta = mcpMetadata[row.name];
       return `m:${row.name}:${meta?.note ?? ""}:${String(meta?.tools.length ?? 0)}:${meta?.updatedAt ?? ""}`;
     }),
-    ...skillRows.map((row) => `s:${row.name}:${row.description.length}`),
+    ...scopedSkillRows.map((row) => `s:${row.name}:${row.description.length}`),
   ].join("|");
 
   const activeQuery = debouncedQuery.trim();
-  const searchRequestKey =
-    activeQuery.length > 0
-      ? `${environmentId}\0${projectId ?? ""}\0${cwd ?? ""}\0${providerInstanceId ?? ""}\0${kindFilter}\0${activeQuery}\0${catalogSignature}\0${String(searchNonce)}`
-      : "";
-
-  const searchLoading = Boolean(searchRequestKey) && searchState?.key !== searchRequestKey;
-  const searchResults =
-    searchRequestKey && searchState?.key === searchRequestKey ? searchState.items : [];
-  const searchError =
-    searchRequestKey && searchState?.key === searchRequestKey ? searchState.error : null;
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- executes a single debounced backend vector+BM25 search (or client lexical fallback on remote environments)
-  useEffect(() => {
-    if (!searchRequestKey || !activeQuery) return;
-
-    const candidates: ToolSearchCandidatePayload[] = [
-      ...mcpRows.map((row): ToolSearchCandidatePayload => ({
-        id: `mcp:${row.name}`,
-        kind: "mcp",
-        name: row.name,
-        transportType: row.transportType,
-      })),
-      ...skillRows.map((row): ToolSearchCandidatePayload => ({
-        id: `skill:${row.name}`,
-        kind: "skill",
-        name: row.name,
-        ...(row.displayName !== row.name ? { displayName: row.displayName } : {}),
-        ...(row.description ? { description: row.description } : {}),
-        sourceLabel: row.sourceLabel,
-      })),
-    ];
-
-    const runLocalFallback = () => {
-      const filtered: LocalToolSearchCandidate[] = [];
-      if (kindFilter === "all" || kindFilter === "mcp") {
-        for (const row of mcpRows) {
-          const meta = mcpMetadata[row.name];
-          filtered.push({
+  const isSearchActive = activeQuery.length > 0;
+  const remoteCandidatesPayload =
+    isLocalWorkbench && isSearchActive
+      ? JSON.stringify([
+          ...visibleMcpGroup.map((row): ToolSearchCandidatePayload => ({
             id: `mcp:${row.name}`,
             kind: "mcp",
             name: row.name,
-            description: mcpRowSummary(row, meta),
-            extraText: [
-              meta?.note ?? "",
-              meta?.instructions ?? "",
-              ...(meta?.tools.map((t) => `${t.name} ${t.description}`) ?? []),
-            ].join(" "),
-          });
-        }
-      }
-      if (kindFilter === "all" || kindFilter === "skill") {
-        for (const row of skillRows) {
-          filtered.push({
+            transportType: row.transportType,
+          })),
+          ...scopedSkillRows.map((row): ToolSearchCandidatePayload => ({
             id: `skill:${row.name}`,
             kind: "skill",
             name: row.name,
-            displayName: row.displayName,
-            description: row.description,
-          });
-        }
-      }
-      const hits = searchToolsLocalLexical(filtered, activeQuery);
-      setSearchState({
-        key: searchRequestKey,
-        items: hits,
-        mode: "lexical",
-        degraded: true,
-        error: null,
-      });
-    };
+            ...(row.displayName !== row.name ? { displayName: row.displayName } : {}),
+            ...(row.description ? { description: row.description } : {}),
+            sourceLabel: row.builtIn ? "内置" : row.sourceLabel,
+          })),
+        ])
+      : "";
 
-    if (!isLocalWorkbench) {
-      runLocalFallback();
+  const searchRequestKey = isSearchActive
+    ? `${environmentId}\0${projectId ?? ""}\0${cwd ?? ""}\0${providerInstanceId ?? ""}\0${effectiveFilter}\0${activeQuery}\0${catalogSignature}\0${remoteCandidatesPayload}\0${String(searchNonce)}`
+    : "";
+
+  const currentRemoteState =
+    isLocalWorkbench && Boolean(searchRequestKey) && searchState?.key === searchRequestKey
+      ? searchState
+      : null;
+  const searchLoading =
+    isLocalWorkbench && Boolean(searchRequestKey) && currentRemoteState === null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- executes a single debounced backend vector+BM25 search on local workbench and degrades cleanly to client lexical search on failure
+  useEffect(() => {
+    if (!isLocalWorkbench || !searchRequestKey || !activeQuery || !remoteCandidatesPayload) return;
+
+    let candidates: ToolSearchCandidatePayload[];
+    try {
+      candidates = JSON.parse(remoteCandidatesPayload) as ToolSearchCandidatePayload[];
+    } catch {
       return;
     }
 
@@ -271,7 +285,7 @@ export function ThreadToolsPickerDialog({
       environmentId,
       projectId,
       query: activeQuery,
-      kindFilter,
+      kindFilter: apiKindFilter,
       candidates,
       signal: controller.signal,
     })
@@ -279,31 +293,33 @@ export function ThreadToolsPickerDialog({
         if (controller.signal.aborted) return;
         setSearchState({
           key: searchRequestKey,
-          items: res.items,
-          mode: res.mode,
-          degraded: res.degraded,
-          error: null,
+          items: Array.isArray(res?.items) ? res.items : null,
+          mode: res?.mode === "hybrid" ? "hybrid" : "lexical",
+          degraded: res?.degraded ?? !Array.isArray(res?.items),
         });
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
         if (error instanceof DOMException && error.name === "AbortError") return;
-        runLocalFallback();
+        setSearchState({
+          key: searchRequestKey,
+          items: null,
+          mode: "lexical",
+          degraded: true,
+        });
       });
 
     return () => {
       controller.abort();
     };
   }, [
+    isLocalWorkbench,
     searchRequestKey,
     activeQuery,
+    remoteCandidatesPayload,
     environmentId,
     projectId,
-    isLocalWorkbench,
-    kindFilter,
-    mcpRows,
-    skillRows,
-    mcpMetadata,
+    apiKindFilter,
   ]);
 
   const triggerImmediateSearch = () => {
@@ -403,35 +419,114 @@ export function ThreadToolsPickerDialog({
     setSavingNote(false);
   };
 
-  const mcpByName = new Map<string, GlobalMcpRow>(mcpRows.map((row) => [row.name, row]));
+  const useLocalFallback =
+    isSearchActive &&
+    (!isLocalWorkbench || (currentRemoteState !== null && currentRemoteState.items === null));
+
+  const buildLocalSearchResults = (): readonly ToolSearchResultItemData[] => {
+    const filtered: LocalToolSearchCandidate[] = [];
+    for (const row of visibleMcpGroup) {
+      const meta = mcpMetadata[row.name];
+      const rawSummary = mcpRowSummary(row, meta);
+      const translatedSummary = descTranslations.resolveText(`mcp:${row.name}`, rawSummary);
+      filtered.push({
+        id: `mcp:${row.name}`,
+        kind: "mcp",
+        name: row.name,
+        description: rawSummary,
+        extraText: [
+          meta?.note ?? "",
+          meta?.instructions ?? "",
+          ...(translatedSummary && translatedSummary !== rawSummary ? [translatedSummary] : []),
+          ...(meta?.tools.map((t) => `${t.name} ${t.description}`) ?? []),
+        ].join(" "),
+      });
+    }
+    for (const row of scopedSkillRows) {
+      const translated = descTranslations.resolveText(`skill:${row.name}`, row.description);
+      const sourceLabel = row.builtIn ? "内置" : row.sourceLabel;
+      const extraParts = [
+        sourceLabel,
+        ...(translated && translated !== row.description ? [translated] : []),
+      ];
+      filtered.push({
+        id: `skill:${row.name}`,
+        kind: "skill",
+        name: row.name,
+        displayName: row.displayName,
+        description: row.description,
+        extraText: extraParts.join(" "),
+      });
+    }
+    return searchToolsLocalLexical(filtered, activeQuery);
+  };
+
+  const searchResults: readonly ToolSearchResultItemData[] = useLocalFallback
+    ? buildLocalSearchResults()
+    : (currentRemoteState?.items ?? []);
+
+  const mcpByName = new Map<string, GlobalMcpRow>(visibleMcpGroup.map((row) => [row.name, row]));
   const skillByLowerName = new Map<string, EffectiveSkillRow>(
-    skillRows.map((row) => [row.name.toLowerCase(), row]),
+    scopedSkillRows.map((row) => [row.name.toLowerCase(), row]),
   );
 
-  const visibleMcpGroup = kindFilter === "all" || kindFilter === "mcp" ? mcpRows : [];
-  const visibleSkillGroup = kindFilter === "all" || kindFilter === "skill" ? skillRows : [];
+  const renderedSearchEntries: Array<
+    | { readonly kind: "mcp"; readonly row: GlobalMcpRow; readonly hit: ToolSearchResultItemData }
+    | {
+        readonly kind: "skill";
+        readonly row: EffectiveSkillRow;
+        readonly hit: ToolSearchResultItemData;
+      }
+  > = [];
+  if (isSearchActive && !searchLoading) {
+    const seenMcp = new Set<string>();
+    const seenSkill = new Set<string>();
+    for (const hit of searchResults) {
+      if (hit.kind === "mcp") {
+        const row = mcpByName.get(hit.name);
+        if (row && !seenMcp.has(row.name)) {
+          seenMcp.add(row.name);
+          renderedSearchEntries.push({ kind: "mcp", row, hit });
+        }
+      } else {
+        const lowerName = hit.name.toLowerCase();
+        const row = skillByLowerName.get(lowerName);
+        if (row && !seenSkill.has(lowerName)) {
+          seenSkill.add(lowerName);
+          renderedSearchEntries.push({ kind: "skill", row, hit });
+        }
+      }
+    }
+  }
+
+  const toggleableBuiltInRows = visibleBuiltInSkillGroup.filter((row) => !row.pluginManaged);
+  const anyBuiltInSelected = toggleableBuiltInRows.some((row) => isSkillChecked(row.name));
+  const toggleAllBuiltInSkills = () => {
+    if (saving || toggleableBuiltInRows.length === 0) return;
+    const builtInLowerSet = new Set(toggleableBuiltInRows.map((row) => row.name.toLowerCase()));
+    setSelectedSkillNames((prev) => {
+      const next = new Set(prev);
+      if (anyBuiltInSelected) {
+        for (const entry of prev) {
+          if (builtInLowerSet.has(entry.toLowerCase())) {
+            next.delete(entry);
+          }
+        }
+      } else {
+        for (const row of toggleableBuiltInRows) {
+          const already = [...next].some((entry) => entry.toLowerCase() === row.name.toLowerCase());
+          if (!already) {
+            next.add(row.name);
+          }
+        }
+      }
+      return next;
+    });
+  };
+
   const totalCandidates = mcpRows.length + skillRows.length;
   const totalSelected = selectedMcpNames.size + selectedSkillNames.size;
   const anyProbing = Object.values(mcpMetadata).some((meta) => meta.probing);
-
-  const translatableItems: TranslatableDescriptionItem[] = [];
-  for (const row of skillRows) {
-    if (row.description) {
-      translatableItems.push({ id: `skill:${row.name}`, text: row.description });
-    }
-  }
-  for (const row of mcpRows) {
-    const meta = mcpMetadata[row.name];
-    const summary = mcpRowSummary(row, meta);
-    if (summary && !meta?.note) {
-      translatableItems.push({ id: `mcp:${row.name}`, text: summary });
-    }
-  }
-  const descTranslations = useToolDescriptionTranslations({
-    environmentId,
-    enabled: isLocalWorkbench,
-    items: translatableItems,
-  });
 
   const renderMcpRow = (row: GlobalMcpRow, searchHit?: ToolSearchResultItemData) => {
     const checked = selectedMcpNames.has(row.name);
@@ -584,12 +679,49 @@ export function ThreadToolsPickerDialog({
               {row.displayName}
             </span>
             {row.pluginManaged ? (
-              <Badge variant="outline" size="sm" className="shrink-0">
+              <Badge variant="outline" size="sm">
                 由插件管理
               </Badge>
             ) : null}
+            {searchHit && row.builtIn ? (
+              <Badge variant="outline" size="sm" data-tools-picker-skill-builtin="true">
+                内置
+              </Badge>
+            ) : null}
+            {row.userInvocationOnly ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Badge variant="outline" size="sm" data-tools-picker-skill-manual-only="true">
+                      仅手动
+                    </Badge>
+                  }
+                />
+                <TooltipPopup side="top">
+                  不会自动注入模型上下文，仅在手动输入 /技能名 时触发
+                </TooltipPopup>
+              </Tooltip>
+            ) : null}
+            {row.syncedAliasCollision ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Badge
+                      variant="outline"
+                      size="sm"
+                      data-tools-picker-skill-alias-collision="true"
+                    >
+                      含同名联动
+                    </Badge>
+                  }
+                />
+                <TooltipPopup side="top">
+                  {`关闭同名 ${row.name} 会同时关闭 Claude 的 anthropic-skills:${row.name}`}
+                </TooltipPopup>
+              </Tooltip>
+            ) : null}
             {searchHit ? (
-              <Badge variant="outline" size="sm" className="shrink-0">
+              <Badge variant="outline" size="sm">
                 <span className="tabular-nums">{matchKindBadge(searchHit)}</span>
               </Badge>
             ) : null}
@@ -626,7 +758,7 @@ export function ThreadToolsPickerDialog({
                       setDetailSkill({
                         name: row.name,
                         displayName: row.displayName,
-                        path: row.path,
+                        path: row.path || undefined,
                         description: row.description,
                         sourceLabel: row.sourceLabel,
                       })
@@ -781,34 +913,30 @@ export function ThreadToolsPickerDialog({
             ) : null}
           </div>
 
-          <div className="flex items-center gap-1" role="tablist" aria-label="工具类型筛选">
-            {(
-              [
-                { id: "all", label: "全部" },
-                { id: "mcp", label: "MCP" },
-                { id: "skill", label: "Skill" },
-              ] as const
-            ).map((tab) => {
-              const active = kindFilter === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  data-tools-picker-filter={tab.id}
-                  onClick={() => setKindFilter(tab.id)}
-                  className={
-                    active
-                      ? "rounded-md bg-secondary px-2 py-0.5 text-xs font-medium text-foreground"
-                      : "rounded-md px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
-                  }
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
+          {filterTabs.length > 1 ? (
+            <div className="flex items-center gap-1" role="tablist" aria-label="工具类型筛选">
+              {filterTabs.map((tab) => {
+                const active = effectiveFilter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    data-tools-picker-filter={tab.id}
+                    onClick={() => setKindFilter(tab.id)}
+                    className={
+                      active
+                        ? "rounded-md bg-secondary px-2 py-0.5 text-xs font-medium text-foreground"
+                        : "rounded-md px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+                    }
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
 
           {syncError ? (
             <div
@@ -822,27 +950,12 @@ export function ThreadToolsPickerDialog({
         </div>
 
         <div className="min-h-48 flex-1 overflow-y-auto px-2 py-2">
-          {activeQuery.length > 0 ? (
-            searchLoading && searchResults.length === 0 ? (
+          {isSearchActive ? (
+            searchLoading ? (
               <div className="flex items-center justify-center py-10">
                 <Spinner className="size-4" />
               </div>
-            ) : searchError ? (
-              <div
-                role="alert"
-                className="mx-2 flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-              >
-                <span className="truncate">{searchError}</span>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => setSearchNonce((n) => n + 1)}
-                >
-                  重试
-                </Button>
-              </div>
-            ) : searchResults.length === 0 ? (
+            ) : renderedSearchEntries.length === 0 ? (
               <div
                 data-tools-picker-empty="true"
                 className="py-10 text-center text-xs text-muted-foreground"
@@ -851,14 +964,11 @@ export function ThreadToolsPickerDialog({
               </div>
             ) : (
               <div className="space-y-0.5" data-tools-picker-search-results="true">
-                {searchResults.map((hit) => {
-                  if (hit.kind === "mcp") {
-                    const row = mcpByName.get(hit.name);
-                    return row ? renderMcpRow(row, hit) : null;
-                  }
-                  const row = skillByLowerName.get(hit.name.toLowerCase());
-                  return row ? renderSkillRow(row, hit) : null;
-                })}
+                {renderedSearchEntries.map((entry) =>
+                  entry.kind === "mcp"
+                    ? renderMcpRow(entry.row, entry.hit)
+                    : renderSkillRow(entry.row, entry.hit),
+                )}
               </div>
             )
           ) : totalCandidates === 0 ? (
@@ -875,7 +985,9 @@ export function ThreadToolsPickerDialog({
                 <span>暂无可管理工具</span>
               )}
             </div>
-          ) : visibleMcpGroup.length === 0 && visibleSkillGroup.length === 0 ? (
+          ) : visibleMcpGroup.length === 0 &&
+            visibleSkillGroup.length === 0 &&
+            visibleBuiltInSkillGroup.length === 0 ? (
             <div
               data-tools-picker-empty="true"
               className="py-10 text-center text-xs text-muted-foreground"
@@ -911,6 +1023,54 @@ export function ThreadToolsPickerDialog({
                   </div>
                   <div className="space-y-0.5">
                     {visibleSkillGroup.map((row) => renderSkillRow(row))}
+                  </div>
+                </div>
+              ) : null}
+
+              {visibleBuiltInSkillGroup.length > 0 ? (
+                <div data-tools-picker-group="builtin">
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1 text-2xs font-medium text-muted-foreground select-none">
+                    <span className="flex items-center gap-1.5">
+                      <span>内置 Skill</span>
+                      {isAntigravityPriorityMode && visibleSkillGroup.length === 0 ? (
+                        <Badge variant="outline" size="sm">
+                          优先启用
+                        </Badge>
+                      ) : null}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {toggleableBuiltInRows.length > 0 ? (
+                        <Button
+                          type="button"
+                          size="micro"
+                          variant="ghost"
+                          disabled={saving}
+                          data-tools-picker-builtin-toggle-all={anyBuiltInSelected ? "off" : "on"}
+                          aria-label={
+                            isAntigravityPriorityMode
+                              ? anyBuiltInSelected
+                                ? "取消全选内置 Skill"
+                                : "全选内置 Skill"
+                              : anyBuiltInSelected
+                                ? "全部关闭内置 Skill"
+                                : "全部开启内置 Skill"
+                          }
+                          onClick={toggleAllBuiltInSkills}
+                        >
+                          {isAntigravityPriorityMode
+                            ? anyBuiltInSelected
+                              ? "取消全选"
+                              : "全选"
+                            : anyBuiltInSelected
+                              ? "全部关闭"
+                              : "全部开启"}
+                        </Button>
+                      ) : null}
+                      <span className="tabular-nums">{visibleBuiltInSkillGroup.length}</span>
+                    </div>
+                  </div>
+                  <div className="space-y-0.5">
+                    {visibleBuiltInSkillGroup.map((row) => renderSkillRow(row))}
                   </div>
                 </div>
               ) : null}

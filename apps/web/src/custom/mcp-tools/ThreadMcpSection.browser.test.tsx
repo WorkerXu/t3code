@@ -148,7 +148,14 @@ function makeProvider(
     readonly scope?: string;
     readonly enabled?: boolean;
     readonly userInvocable?: boolean;
+    readonly userInvocationOnly?: boolean;
   }>,
+  options?: {
+    readonly slashCommands?: ReadonlyArray<{
+      readonly name: string;
+      readonly description?: string;
+    }>;
+  },
 ): ServerProvider {
   return {
     instanceId: ProviderInstanceId.make(driver),
@@ -162,9 +169,10 @@ function makeProvider(
       ...(s.description ? { description: s.description } : {}),
       ...(s.scope ? { scope: s.scope } : {}),
       ...(s.userInvocable !== undefined ? { userInvocable: s.userInvocable } : {}),
+      ...(s.userInvocationOnly !== undefined ? { userInvocationOnly: s.userInvocationOnly } : {}),
     })),
     models: [],
-    slashCommands: [],
+    slashCommands: options?.slashCommands ?? [],
   } as unknown as ServerProvider;
 }
 
@@ -234,7 +242,7 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
     expect(document.querySelector('[data-thread-tools-section="true"]')).toBeNull();
   });
 
-  it("shows ONLY enabled MCPs and visible Skills in sidebar, folds after 3 items, and hides disabled & built-in items", async () => {
+  it("shows enabled MCPs, personal Skills, then built-in Skills in sidebar, folds after 3 items, and hides disabled & router wrapper items", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ ok: true, data: { servers: {}, probingMcpNames: [] } }), {
         status: 200,
@@ -258,7 +266,7 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
       {
         name: "openai-docs",
         path: "/home/u/.codex/skills/.system/openai-docs/SKILL.md",
-        description: "System hidden",
+        description: "Official OpenAI docs",
         scope: "system",
       },
       {
@@ -293,18 +301,21 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
       </RegistryContext.Provider>,
     );
 
-    // 4 enabled items total (alpha, gamma, grill-me, quarkclouddrive); beta is disabled, openai-docs & magpie-skills are filtered.
-    expect(document.querySelector('[data-thread-tools-count="true"]')?.textContent).toBe("4");
+    // 5 enabled items total: MCPs (alpha, gamma), regular Skills (grill-me, quarkclouddrive), built-in Skill (openai-docs).
+    // Disabled MCP beta & magpie-skills wrapper remain hidden.
+    expect(document.querySelector('[data-thread-tools-count="true"]')?.textContent).toBe("5");
     const collapsedNames = [
       ...document.querySelectorAll<HTMLElement>("[data-thread-tool-name]"),
     ].map((el) => el.dataset.threadToolName);
     expect(collapsedNames).toEqual(["alpha", "gamma", "grill-me"]);
 
-    await page.getByRole("button", { name: "展开其余 1 项" }).click();
+    await page.getByRole("button", { name: "展开其余 2 项" }).click();
     const expandedNames = [
       ...document.querySelectorAll<HTMLElement>("[data-thread-tool-name]"),
     ].map((el) => el.dataset.threadToolName);
-    expect(expandedNames).toEqual(["alpha", "gamma", "grill-me", "quarkclouddrive"]);
+    expect(expandedNames).toEqual(["alpha", "gamma", "grill-me", "quarkclouddrive", "openai-docs"]);
+    const builtInRow = document.querySelector('[data-thread-tool-name="openai-docs"]');
+    expect(builtInRow?.textContent).toContain("内置");
 
     // Switching thread collapses back to 3 rows.
     await screen.rerender(
@@ -545,19 +556,33 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
 
     await page.getByRole("button", { name: "添加工具" }).click();
     await expect.element(page.getByText("优先启用")).toBeVisible();
-    // Built-in Antigravity skill must not appear in picker.
-    expect(document.querySelector('[data-tools-picker-item="skill:swarm_pane"]')).toBeNull();
+    // Built-in Antigravity skill now appears in the 内置 Skill group with 全选 / 取消全选 batch toggle.
+    expect(
+      document.querySelector(
+        '[data-tools-picker-group="builtin"] [data-tools-picker-item="skill:swarm_pane"]',
+      ),
+    ).not.toBeNull();
+    expect(document.querySelector('[data-tools-picker-builtin-toggle-all="on"]')?.textContent).toBe(
+      "全选",
+    );
 
     await userEvent.click(page.getByRole("checkbox", { name: /hindsight-recall/ }));
+    await userEvent.click(page.getByRole("button", { name: "全选内置 Skill" }));
+    expect(
+      document.querySelector('[data-tools-picker-builtin-toggle-all="off"]')?.textContent,
+    ).toBe("取消全选");
     await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
 
     await vi.waitFor(() =>
-      expect(savedPinnedItems.map((i) => i.name)).toEqual(["hindsight-recall"]),
+      expect(savedPinnedItems.map((i) => i.name)).toEqual(["hindsight-recall", "swarm_pane"]),
     );
     // Native toolOverrides was NOT called because only Antigravity priority skills changed.
     expect(mocks.setToolOverrides).toHaveBeenCalledTimes(0);
     await expect.element(page.getByText("下轮生效")).toBeVisible();
     await expect.element(page.getByText("hindsight-recall")).toBeVisible();
+    expect(document.querySelector('[data-thread-tool-name="swarm_pane"]')?.textContent).toContain(
+      "优先 · 内置",
+    );
   });
 
   it("supports quick remove button in sidebar and marks Claude plugin skills read-only", async () => {
@@ -792,5 +817,190 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
     expect(document.querySelector('[data-thread-mcp-readonly-badge="true"]')?.textContent).toBe(
       "只读",
     );
+  });
+
+  it("supports built-in filter tab, batch toggle, manual-only and alias-collision badges, and empty-path bundled skill detail", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/metadata")) {
+        return new Response(
+          JSON.stringify({ ok: true, data: { servers: {}, probingMcpNames: [] } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/translate-descriptions")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: { translations: {}, degraded: false, cachedCount: 0, translatedCount: 0 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/search")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              query: "simplify",
+              mode: "hybrid",
+              degraded: false,
+              items: [
+                {
+                  id: "skill:simplify",
+                  kind: "skill",
+                  name: "simplify",
+                  matchKind: "exact",
+                  similarity: null,
+                  snippet: "Review changed code for reuse and quality",
+                },
+              ],
+              probingMcpNames: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const claudeProvider = makeProvider(
+      "claudeAgent",
+      [
+        {
+          name: "deploy-prod",
+          path: "/home/u/.claude/skills/deploy-prod/SKILL.md",
+          description: "Manual deploy only",
+          scope: "user",
+          userInvocationOnly: true,
+        },
+        {
+          name: "skill-creator",
+          path: "/home/u/.claude/skills/skill-creator/SKILL.md",
+          description: "Local skill creator",
+          scope: "user",
+        },
+        {
+          name: "anthropic-skills:skill-creator",
+          path: "/home/u/.claude/skills/synced/org/skill-creator/SKILL.md",
+          description: "Synced skill creator",
+          scope: "user",
+        },
+      ],
+      {
+        slashCommands: [
+          { name: "simplify", description: "Review changed code for reuse and quality" },
+          { name: "compact", description: "Compact thread" },
+        ],
+      },
+    );
+
+    using ctx = setup(makeSettings([]), [claudeProvider]);
+    mocks.projectionByThread.set(threadA, makeProjection(threadA));
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <div className="w-[280px]">
+            <ThreadMcpSection
+              environmentId={envId}
+              threadId={threadA}
+              projectId={projectId}
+              providerInstanceId={ProviderInstanceId.make("claudeAgent")}
+            />
+          </div>
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // Expand sidebar so binary-bundled `simplify` is visible after personal skills.
+    await page.getByRole("button", { name: "展开其余 1 项" }).click();
+    const expandedNames = [
+      ...document.querySelectorAll<HTMLElement>("[data-thread-tool-name]"),
+    ].map((el) => el.dataset.threadToolName);
+    expect(expandedNames).toEqual([
+      "deploy-prod",
+      "skill-creator",
+      "anthropic-skills:skill-creator",
+      "simplify",
+    ]);
+
+    // Clicking binary-bundled `simplify` (empty path) opens LocalSkillDetailDialog with the built-in notice.
+    await userEvent.click(
+      document.querySelector<HTMLElement>('[data-thread-tool-detail="skill:simplify"]')!,
+    );
+    await expect.element(page.getByRole("dialog", { name: "Skill 详情：simplify" })).toBeVisible();
+    await expect
+      .element(page.getByText("该 Skill 为内置技能，无独立本地 SKILL.md 文件。"))
+      .toBeVisible();
+    await expect.element(page.getByText("Review changed code for reuse and quality")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "关闭 Skill 详情" }));
+
+    // Open picker dialog -> verify 仅手动, 含同名联动 badges, 内置 tab, search 内置 badge, and 全部关闭 / 全部开启 batch toggle.
+    await userEvent.click(page.getByRole("button", { name: "添加工具" }));
+    await expect.element(page.getByRole("dialog", { name: "添加工具" })).toBeVisible();
+    expect(
+      document.querySelector(
+        '[data-tools-picker-item="skill:deploy-prod"] [data-tools-picker-skill-manual-only="true"]',
+      )?.textContent,
+    ).toBe("仅手动");
+    expect(
+      document.querySelector(
+        '[data-tools-picker-item="skill:skill-creator"] [data-tools-picker-skill-alias-collision="true"]',
+      )?.textContent,
+    ).toBe("含同名联动");
+    expect(
+      document.querySelector(
+        '[data-tools-picker-item="skill:anthropic-skills:skill-creator"] [data-tools-picker-skill-alias-collision="true"]',
+      ),
+    ).toBeNull();
+
+    // Switch to 内置 tab -> only built-in group visible.
+    await userEvent.click(page.getByRole("tab", { name: "内置", exact: true }));
+    expect(document.querySelector('[data-tools-picker-group="skill"]')).toBeNull();
+    expect(
+      document.querySelector(
+        '[data-tools-picker-group="builtin"] [data-tools-picker-item="skill:simplify"]',
+      ),
+    ).not.toBeNull();
+
+    // Search while on 内置 tab -> search hit shows 内置 badge.
+    const searchInput = page.getByLabelText("搜索 MCP 或 Skill");
+    await searchInput.fill("simplify");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() =>
+      expect(
+        document.querySelector(
+          '[data-tools-picker-search-results="true"] [data-tools-picker-skill-builtin="true"]',
+        )?.textContent,
+      ).toBe("内置"),
+    );
+
+    // Clear search, batch toggle built-ins off -> on -> off, and save.
+    await userEvent.click(page.getByRole("button", { name: "清空搜索" }));
+    expect(
+      document.querySelector('[data-tools-picker-builtin-toggle-all="off"]')?.textContent,
+    ).toBe("全部关闭");
+    await userEvent.click(page.getByRole("button", { name: "全部关闭内置 Skill" }));
+    expect(document.querySelector('[data-tools-picker-builtin-toggle-all="on"]')?.textContent).toBe(
+      "全部开启",
+    );
+    await userEvent.click(page.getByRole("button", { name: "全部开启内置 Skill" }));
+    expect(
+      document.querySelector('[data-tools-picker-builtin-toggle-all="off"]')?.textContent,
+    ).toBe("全部关闭");
+    await userEvent.click(page.getByRole("button", { name: "全部关闭内置 Skill" }));
+
+    await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
+    await vi.waitFor(() => expect(mocks.setToolOverrides).toHaveBeenCalledTimes(1));
+    expect(mocks.setToolOverrides.mock.calls[0]?.[0].input.toolOverrides).toEqual({
+      skills: {
+        "anthropic-skills:skill-creator": false,
+        simplify: false,
+      },
+    });
   });
 });

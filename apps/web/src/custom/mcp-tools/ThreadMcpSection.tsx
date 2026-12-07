@@ -296,6 +296,7 @@ export function ThreadMcpSection({
   });
   const skillRows = deriveProviderSkillRows({
     provider: activeProvider,
+    providers: providers ?? undefined,
     cwd: effectiveCwd,
     settings,
     projectId,
@@ -320,7 +321,7 @@ export function ThreadMcpSection({
     antigravityPinnedItems.map((item) => [item.name.toLowerCase(), item]),
   );
 
-  // Build enabled-only sidebar rows: MCPs first, then Skills.
+  // Build enabled-only sidebar rows: MCPs first, then regular Skills, then built-in Skills.
   const enabledRows: EnabledSidebarToolRow[] = [];
   for (const row of mcpRows) {
     if (!row.threadEffectiveEnabled) continue;
@@ -340,33 +341,50 @@ export function ThreadMcpSection({
     const skillByLower = new Map<string, EffectiveSkillRow>(
       skillRows.map((row) => [row.name.toLowerCase(), row]),
     );
+    const regularPinnedRows: EnabledSidebarToolRow[] = [];
+    const builtInPinnedRows: EnabledSidebarToolRow[] = [];
     for (const pinned of antigravityPinnedItems) {
       const liveSkill = skillByLower.get(pinned.name.toLowerCase()) ?? null;
-      enabledRows.push({
+      const isBuiltIn = liveSkill?.builtIn === true;
+      const entry: EnabledSidebarToolRow = {
         kind: "skill",
         key: `skill:${pinned.name}`,
         name: liveSkill?.name ?? pinned.name,
         displayName: liveSkill?.displayName ?? pinned.displayName ?? pinned.name,
         tooltip: liveSkill?.description || pinned.description || pinned.name,
         removable: editability.editable && isLocalWorkbench,
-        badge: "优先",
+        badge: isBuiltIn ? "优先 · 内置" : "优先",
         skillRow: liveSkill,
-      });
+      };
+      if (isBuiltIn) {
+        builtInPinnedRows.push(entry);
+      } else {
+        regularPinnedRows.push(entry);
+      }
     }
+    enabledRows.push(...regularPinnedRows, ...builtInPinnedRows);
   } else {
+    const regularSkillRows: EnabledSidebarToolRow[] = [];
+    const builtInSkillRows: EnabledSidebarToolRow[] = [];
     for (const row of skillRows) {
       if (!row.threadEffectiveEnabled) continue;
-      enabledRows.push({
+      const entry: EnabledSidebarToolRow = {
         kind: "skill",
         key: `skill:${row.name}`,
         name: row.name,
         displayName: row.displayName,
         tooltip: row.description || row.name,
         removable: editability.editable && !row.pluginManaged,
-        badge: row.pluginManaged ? "由插件管理" : null,
+        badge: row.pluginManaged ? "由插件管理" : row.builtIn ? "内置" : null,
         skillRow: row,
-      });
+      };
+      if (row.builtIn) {
+        builtInSkillRows.push(entry);
+      } else {
+        regularSkillRows.push(entry);
+      }
     }
+    enabledRows.push(...regularSkillRows, ...builtInSkillRows);
   }
 
   const showAll = expandedThreadKey === threadKey;
@@ -712,8 +730,12 @@ export function ThreadMcpSection({
                               setDetailSkill({
                                 name: row.name,
                                 displayName: row.displayName,
-                                path: row.skillRow?.path,
-                                description: row.skillRow?.description || row.tooltip,
+                                path: row.skillRow?.path || undefined,
+                                description: row.skillRow
+                                  ? row.skillRow.description || undefined
+                                  : row.tooltip !== row.name
+                                    ? row.tooltip
+                                    : undefined,
                                 sourceLabel: row.skillRow?.sourceLabel,
                               })
                             }

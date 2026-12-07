@@ -95,6 +95,11 @@ interface AcknowledgedSettings {
 }
 
 type ModalKindFilter = "all" | "mcp" | "skill" | "builtin";
+type BuiltInProviderFilter = "claudeAgent" | "codex" | "all";
+
+function rowHasDriver(row: ProjectSkillRow, driver: "claudeAgent" | "codex"): boolean {
+  return row.providerDrivers.some((entry) => entry === driver);
+}
 
 function matchKindBadge(hit: ToolSearchResultItemData): string {
   switch (hit.matchKind) {
@@ -473,6 +478,9 @@ function MemberProjectToolSummaryRow({
   const scannableProviderIds = providers
     .filter(isScannableProjectSkillProvider)
     .map((provider) => provider.instanceId);
+  const hasAntigravityProvider = providers.some(
+    (provider) => provider.enabled && provider.driver === "antigravity",
+  );
 
   const overrideCount =
     mcpRows.filter((row) => row.projectHasOverride).length +
@@ -538,6 +546,7 @@ function MemberProjectToolSummaryRow({
           showMemberHeading={showMemberHeading}
           isLocalWorkbench={isLocalWorkbench}
           isDisconnected={isDisconnected}
+          hasAntigravityProvider={hasAntigravityProvider}
           scannableProviderIds={scannableProviderIds}
           effectiveSettings={effectiveSettings}
           mcpRows={mcpRows}
@@ -566,6 +575,7 @@ interface ProjectToolsManagerDialogProps {
   readonly showMemberHeading: boolean;
   readonly isLocalWorkbench: boolean;
   readonly isDisconnected: boolean;
+  readonly hasAntigravityProvider: boolean;
   readonly scannableProviderIds: ReadonlyArray<ProviderInstanceId>;
   readonly effectiveSettings: ServerSettings;
   readonly mcpRows: ReadonlyArray<GlobalMcpRow>;
@@ -589,6 +599,7 @@ function ProjectToolsManagerDialog({
   showMemberHeading,
   isLocalWorkbench,
   isDisconnected,
+  hasAntigravityProvider,
   scannableProviderIds,
   effectiveSettings,
   mcpRows,
@@ -601,6 +612,8 @@ function ProjectToolsManagerDialog({
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<ModalKindFilter>("all");
+  const [builtInProviderFilter, setBuiltInProviderFilter] =
+    useState<BuiltInProviderFilter>("claudeAgent");
   const [searchNonce, setSearchNonce] = useState(0);
   const [detailSkill, setDetailSkill] = useState<LocalSkillDetailTarget | null>(null);
   const [searchState, setSearchState] = useState<{
@@ -882,12 +895,68 @@ function ProjectToolsManagerDialog({
     mcpRows.filter((row) => row.projectHasOverride).length +
     skillRows.filter((row) => row.projectHasOverride).length;
 
+  const hasClaudeBuiltIns = builtInSkillRows.some((row) => rowHasDriver(row, "claudeAgent"));
+  const hasCodexBuiltIns = builtInSkillRows.some((row) => rowHasDriver(row, "codex"));
+  const hasBothBuiltInProviders = hasClaudeBuiltIns && hasCodexBuiltIns;
+  const singleBuiltInProviderLabel =
+    hasClaudeBuiltIns && !hasCodexBuiltIns
+      ? "Claude"
+      : !hasClaudeBuiltIns && hasCodexBuiltIns
+        ? "Codex"
+        : null;
+
+  const claudeBuiltInEntries = matchedBuiltInSkillEntries.filter(({ row }) =>
+    rowHasDriver(row, "claudeAgent"),
+  );
+  const codexBuiltInEntries = matchedBuiltInSkillEntries.filter(({ row }) =>
+    rowHasDriver(row, "codex"),
+  );
+
+  const effectiveBuiltInProvider: BuiltInProviderFilter = !hasBothBuiltInProviders
+    ? "all"
+    : isSearchActive &&
+        matchedBuiltInSkillEntries.length > 0 &&
+        ((builtInProviderFilter === "claudeAgent" && claudeBuiltInEntries.length === 0) ||
+          (builtInProviderFilter === "codex" && codexBuiltInEntries.length === 0))
+      ? "all"
+      : builtInProviderFilter;
+
+  const displayedBuiltInSkillEntries =
+    effectiveBuiltInProvider === "claudeAgent"
+      ? claudeBuiltInEntries
+      : effectiveBuiltInProvider === "codex"
+        ? codexBuiltInEntries
+        : matchedBuiltInSkillEntries;
+
+  const builtInProviderPills: ReadonlyArray<{
+    readonly id: BuiltInProviderFilter;
+    readonly label: string;
+    readonly count: number;
+  }> = [
+    { id: "claudeAgent", label: "Claude", count: claudeBuiltInEntries.length },
+    { id: "codex", label: "Codex", count: codexBuiltInEntries.length },
+    { id: "all", label: "全部", count: matchedBuiltInSkillEntries.length },
+  ];
+
+  const builtInProviderScopeLabel =
+    effectiveBuiltInProvider === "claudeAgent"
+      ? "Claude 内置 Skill"
+      : effectiveBuiltInProvider === "codex"
+        ? "Codex 内置 Skill"
+        : "内置 Skill";
+
+  const builtInBatchActionLabel = isSearchActive
+    ? effectiveBuiltInProvider === "all"
+      ? "匹配的内置 Skill"
+      : `匹配的 ${builtInProviderScopeLabel}`
+    : builtInProviderScopeLabel;
+
   const builtInManaged = isManagedSettingPath(policy, "disabledSkills");
-  const visibleBuiltInNames = matchedBuiltInSkillEntries.map((entry) => entry.row.name);
-  const hasAnyEnabledBuiltIn = matchedBuiltInSkillEntries.some(
+  const visibleBuiltInNames = displayedBuiltInSkillEntries.map((entry) => entry.row.name);
+  const hasAnyEnabledBuiltIn = displayedBuiltInSkillEntries.some(
     (entry) => entry.row.projectEffectiveEnabled,
   );
-  const hasAnyOverriddenBuiltIn = matchedBuiltInSkillEntries.some(
+  const hasAnyOverriddenBuiltIn = displayedBuiltInSkillEntries.some(
     (entry) => entry.row.projectHasOverride,
   );
   const batchToggleTargetEnabled = !hasAnyEnabledBuiltIn;
@@ -895,7 +964,7 @@ function ProjectToolsManagerDialog({
     kind: "batchToggle",
     names: visibleBuiltInNames,
     enabled: batchToggleTargetEnabled,
-    label: isSearchActive ? "匹配的内置 Skill" : "内置 Skill",
+    label: builtInBatchActionLabel,
   };
   const batchTogglePlan =
     visibleBuiltInNames.length > 0
@@ -911,7 +980,7 @@ function ProjectToolsManagerDialog({
   const batchResetAction: ProjectSkillOverrideAction = {
     kind: "batchReset",
     names: visibleBuiltInNames,
-    label: isSearchActive ? "匹配的内置 Skill" : "内置 Skill",
+    label: builtInBatchActionLabel,
   };
   const batchResetPlan =
     hasAnyOverriddenBuiltIn && visibleBuiltInNames.length > 0
@@ -923,6 +992,24 @@ function ProjectToolsManagerDialog({
     batchResetPlan === null ||
     !batchResetPlan.changed ||
     batchResetPlan.requiredScopes.some((scope) => !hasScope(scope));
+
+  const builtInBatchResetAriaLabel = isSearchActive
+    ? `恢复当前筛选的内置 Skill${labelSuffix} 为默认`
+    : effectiveBuiltInProvider === "all"
+      ? `恢复全部内置 Skill${labelSuffix} 为默认`
+      : `恢复 ${builtInProviderScopeLabel}${labelSuffix} 为默认`;
+
+  const builtInBatchToggleAriaLabel = batchToggleTargetEnabled
+    ? isSearchActive
+      ? `开启当前筛选的内置 Skill${labelSuffix}`
+      : effectiveBuiltInProvider === "all"
+        ? `全部开启内置 Skill${labelSuffix}`
+        : `开启 ${builtInProviderScopeLabel}${labelSuffix}`
+    : isSearchActive
+      ? `关闭当前筛选的内置 Skill${labelSuffix}`
+      : effectiveBuiltInProvider === "all"
+        ? `全部关闭内置 Skill${labelSuffix}`
+        : `关闭 ${builtInProviderScopeLabel}${labelSuffix}`;
 
   if (typeof document === "undefined") return null;
 
@@ -1069,6 +1156,15 @@ function ProjectToolsManagerDialog({
                 </button>
               ))}
             </div>
+          ) : null}
+
+          {hasAntigravityProvider ? (
+            <p
+              data-project-tools-antigravity-note="true"
+              className="text-2xs text-muted-foreground"
+            >
+              Skill 开关仅对 Claude / Codex 生效；Antigravity 请在对话右侧栏标记优先使用
+            </p>
           ) : null}
         </div>
 
@@ -1276,8 +1372,47 @@ function ProjectToolsManagerDialog({
               {matchedBuiltInSkillEntries.length > 0 ? (
                 <div data-project-tools-group="builtin" className="space-y-1">
                   <div className="flex items-center justify-between gap-2 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
-                    <span>内置 Skill（Claude / Codex）</span>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <span>
+                        {hasBothBuiltInProviders
+                          ? "内置 Skill"
+                          : singleBuiltInProviderLabel
+                            ? `内置 Skill（${singleBuiltInProviderLabel}）`
+                            : "内置 Skill"}
+                      </span>
+                      {hasBothBuiltInProviders ? (
+                        <div
+                          role="tablist"
+                          aria-label="按供应商筛选内置 Skill"
+                          className="inline-flex items-center rounded-md bg-muted/60 p-0.5"
+                        >
+                          {builtInProviderPills.map((pill) => {
+                            const active = effectiveBuiltInProvider === pill.id;
+                            const disabled = isSearchActive && pill.count === 0;
+                            return (
+                              <button
+                                key={pill.id}
+                                type="button"
+                                role="tab"
+                                aria-selected={active}
+                                disabled={disabled}
+                                data-project-builtin-provider={pill.id}
+                                onClick={() => setBuiltInProviderFilter(pill.id)}
+                                className={
+                                  active
+                                    ? "inline-flex items-center gap-1 rounded bg-background px-1.5 py-0.5 text-2xs font-medium text-foreground shadow-2xs"
+                                    : "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+                                }
+                              >
+                                <span>{pill.label}</span>
+                                <span className="tabular-nums">{pill.count}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
                       {hasAnyOverriddenBuiltIn ? (
                         <Button
                           type="button"
@@ -1285,11 +1420,7 @@ function ProjectToolsManagerDialog({
                           variant="ghost"
                           disabled={batchResetDisabled}
                           data-project-builtin-reset-all="true"
-                          aria-label={
-                            isSearchActive
-                              ? `恢复当前筛选的内置 Skill${labelSuffix} 为默认`
-                              : `恢复全部内置 Skill${labelSuffix} 为默认`
-                          }
+                          aria-label={builtInBatchResetAriaLabel}
                           onClick={() =>
                             onEnqueueAction({
                               category: "skill",
@@ -1306,15 +1437,7 @@ function ProjectToolsManagerDialog({
                         variant="ghost"
                         disabled={batchToggleDisabled}
                         data-project-builtin-toggle-all={batchToggleTargetEnabled ? "on" : "off"}
-                        aria-label={
-                          batchToggleTargetEnabled
-                            ? isSearchActive
-                              ? `开启当前筛选的内置 Skill${labelSuffix}`
-                              : `全部开启内置 Skill${labelSuffix}`
-                            : isSearchActive
-                              ? `关闭当前筛选的内置 Skill${labelSuffix}`
-                              : `全部关闭内置 Skill${labelSuffix}`
-                        }
+                        aria-label={builtInBatchToggleAriaLabel}
                         onClick={() =>
                           onEnqueueAction({
                             category: "skill",
@@ -1330,15 +1453,20 @@ function ProjectToolsManagerDialog({
                             ? "关闭匹配项"
                             : "全部关闭"}
                       </Button>
-                      <span className="tabular-nums">{matchedBuiltInSkillEntries.length}</span>
+                      {!hasBothBuiltInProviders ? (
+                        <span className="tabular-nums">{displayedBuiltInSkillEntries.length}</span>
+                      ) : null}
                     </div>
                   </div>
                   <div className="divide-y divide-border/60 rounded-lg border border-border/70 bg-background/40">
-                    {matchedBuiltInSkillEntries.map(({ row, hit }) => (
+                    {displayedBuiltInSkillEntries.map(({ row, hit }) => (
                       <ProjectSkillListItem
                         key={`builtin:${row.name}`}
                         row={row}
                         searchHit={hit}
+                        hideProviderBadge={
+                          effectiveBuiltInProvider !== "all" || singleBuiltInProviderLabel !== null
+                        }
                         projectId={projectId}
                         labelSuffix={labelSuffix}
                         effectiveSettings={effectiveSettings}
@@ -1395,6 +1523,7 @@ function ProjectToolsManagerDialog({
 function ProjectSkillListItem({
   row,
   searchHit,
+  hideProviderBadge = false,
   projectId,
   labelSuffix,
   effectiveSettings,
@@ -1407,6 +1536,7 @@ function ProjectSkillListItem({
 }: {
   readonly row: ProjectSkillRow;
   readonly searchHit?: ToolSearchResultItemData | undefined;
+  readonly hideProviderBadge?: boolean;
   readonly projectId: SidebarProjectGroupMember["id"];
   readonly labelSuffix: string;
   readonly effectiveSettings: ServerSettings;
@@ -1471,7 +1601,7 @@ function ProjectSkillListItem({
               <span className="tabular-nums">{matchKindBadge(searchHit)}</span>
             </Badge>
           ) : null}
-          {row.builtIn
+          {row.builtIn && !hideProviderBadge
             ? row.providerLabels.map((providerLabel) => (
                 <Badge
                   key={providerLabel}
@@ -1483,6 +1613,34 @@ function ProjectSkillListItem({
                 </Badge>
               ))
             : null}
+          {row.userInvocationOnly ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Badge size="sm" variant="outline" data-project-skill-manual-only="true">
+                    仅手动
+                  </Badge>
+                }
+              />
+              <TooltipPopup side="top">
+                不会自动注入模型上下文，仅在手动输入 /技能名 时触发
+              </TooltipPopup>
+            </Tooltip>
+          ) : null}
+          {row.syncedAliasCollision ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Badge size="sm" variant="outline" data-project-skill-alias-collision="true">
+                    含同名联动
+                  </Badge>
+                }
+              />
+              <TooltipPopup side="top">
+                {`关闭同名 ${row.name} 会同时关闭 Claude 的 anthropic-skills:${row.name}`}
+              </TooltipPopup>
+            </Tooltip>
+          ) : null}
           {row.globalDisabled ? (
             <Badge size="sm" variant="outline" data-project-skill-global-off="true">
               全局关闭
@@ -1533,8 +1691,9 @@ function ProjectSkillListItem({
                       onOpenDetail({
                         name: row.name,
                         displayName: row.displayName,
-                        path: row.path,
+                        path: row.path || undefined,
                         description: row.description,
+                        sourceLabel: row.builtIn ? "内置" : undefined,
                         providerLabels: row.providerLabels,
                       })
                     }

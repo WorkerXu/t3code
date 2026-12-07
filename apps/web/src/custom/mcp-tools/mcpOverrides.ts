@@ -17,7 +17,10 @@ import {
   type ServerSettingsPatch,
   type ThreadToolOverrides,
 } from "@t3tools/contracts";
-import { resolveProviderSkillsForCwd } from "@t3tools/client-runtime/providerSkills";
+import {
+  resolveProviderSkillsForCwd,
+  resolveProviderSlashCommandsForCwd,
+} from "@t3tools/client-runtime/providerSkills";
 import { applyThreadToolOverrides, isSkillDisabled } from "@t3tools/shared/agentTools";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 
@@ -558,23 +561,66 @@ export function deriveGlobalMcpRows(input: DeriveGlobalMcpRowsInput): ReadonlyAr
   return rows;
 }
 
+const CLAUDE_BUNDLED_SKILL_NAMES: ReadonlySet<string> = new Set([
+  "artifact-capabilities",
+  "artifact-design",
+  "artifact-diagramming",
+  "batch",
+  "claude-api",
+  "code-review",
+  "dataviz",
+  "debug",
+  "design",
+  "design-sync",
+  "doctor",
+  "fewer-permission-prompts",
+  "init",
+  "keybindings-help",
+  "loop",
+  "plugin-authoring",
+  "run",
+  "run-skill-generator",
+  "schedule",
+  "security-review",
+  "simplify",
+  "slides",
+  "update-config",
+  "verify",
+  "whiteboard",
+]);
+
+const ANTIGRAVITY_BUNDLED_SKILL_NAMES: ReadonlySet<string> = new Set([
+  "agy-customizations",
+  "antigravity-guide",
+  "conversations",
+  "run-workflow",
+  "swarm_monitor",
+  "swarm_pane",
+]);
+
 function normalizePath(value: string): string {
   return value.replaceAll("\\", "/");
 }
 
+function isAlwaysHiddenSkill(
+  skill: Pick<ServerProviderSkill, "name" | "enabled" | "userInvocable">,
+): boolean {
+  if (!skill.enabled) return true;
+  if (skill.userInvocable === false) return true;
+  const lowerName = skill.name.trim().toLowerCase();
+  return !lowerName || lowerName === "magpie-skills";
+}
+
 /**
- * Detects Codex `.system` / plugin skills and Claude `synced` (`anthropic-skills:*`) built-in skills
- * that natively support project-level `disabledSkills` overrides.
+ * Detects Codex `.system` / plugin skills and Claude `synced` (`anthropic-skills:*`) or binary-bundled
+ * built-in skills that natively support project- and thread-level `disabledSkills` overrides.
  */
 export function isBuiltInToggleableSkill(
   skill: Pick<ServerProviderSkill, "name" | "path" | "scope" | "enabled" | "userInvocable">,
   driver: ProviderDriverKind | null,
 ): boolean {
-  if (!skill.enabled) return false;
-  if (skill.userInvocable === false) return false;
+  if (isAlwaysHiddenSkill(skill)) return false;
   const lowerName = skill.name.trim().toLowerCase();
-  if (!lowerName || lowerName === "magpie-skills") return false;
-
   const lowerScope = skill.scope?.trim().toLowerCase() ?? "";
   const normPath = normalizePath(skill.path).toLowerCase();
 
@@ -588,7 +634,34 @@ export function isBuiltInToggleableSkill(
   }
   if (driver === "claudeAgent") {
     return (
-      normPath.includes("/.claude/skills/synced/") || lowerName.startsWith("anthropic-skills:")
+      normPath.includes("/.claude/skills/synced/") ||
+      lowerName.startsWith("anthropic-skills:") ||
+      (!normPath && CLAUDE_BUNDLED_SKILL_NAMES.has(lowerName))
+    );
+  }
+  return false;
+}
+
+/**
+ * Detects any built-in/system/synced/plugin-bundled skill across Claude, Codex, and Antigravity.
+ */
+export function isBuiltInSkill(
+  skill: Pick<ServerProviderSkill, "name" | "path" | "scope" | "enabled" | "userInvocable">,
+  driver: ProviderDriverKind | null,
+): boolean {
+  if (isBuiltInToggleableSkill(skill, driver)) return true;
+  if (isAlwaysHiddenSkill(skill)) return false;
+  const lowerName = skill.name.trim().toLowerCase();
+  const lowerScope = skill.scope?.trim().toLowerCase() ?? "";
+  const normPath = normalizePath(skill.path).toLowerCase();
+
+  if (lowerScope === "system") return true;
+  if (normPath.includes("/.codex/skills/.system/")) return true;
+  if (normPath.includes("/antigravity-acp/builtin/skills/")) return true;
+  if (driver === "antigravity") {
+    return (
+      normPath.includes("/builtin/skills/") ||
+      (!normPath && ANTIGRAVITY_BUNDLED_SKILL_NAMES.has(lowerName))
     );
   }
   return false;
@@ -596,37 +669,68 @@ export function isBuiltInToggleableSkill(
 
 /**
  * Excludes provider-disabled, hidden (`userInvocable === false`), built-in/system skills,
- * Codex bundled/remote plugin skills, Claude synced packs, and the Magpie router wrapper shell.
+ * Codex bundled/remote plugin skills, Claude synced/bundled packs, and the Magpie router wrapper shell.
  * Keeps `userInvocationOnly: true` (user-invocable skills) and personal/project skills.
  */
 export function isHiddenOrBuiltInSkill(
   skill: Pick<ServerProviderSkill, "name" | "path" | "scope" | "enabled" | "userInvocable">,
   driver: ProviderDriverKind | null,
 ): boolean {
-  if (!skill.enabled) return true;
-  if (skill.userInvocable === false) return true;
-  const lowerName = skill.name.trim().toLowerCase();
-  if (!lowerName || lowerName === "magpie-skills") return true;
+  if (isAlwaysHiddenSkill(skill)) return true;
+  return isBuiltInSkill(skill, driver);
+}
 
-  const lowerScope = skill.scope?.trim().toLowerCase() ?? "";
-  if (lowerScope === "system") return true;
+/**
+ * Unions Codex machine built-in/plugin skills into workspace snapshots and synthesizes
+ * Claude/Antigravity bundled skills from `slashCommands`.
+ */
+export function resolveEffectiveProviderSkillsForCwd(
+  provider: ServerProvider,
+  cwd: string | null | undefined,
+): ReadonlyArray<ServerProviderSkill> {
+  const baseSkills = resolveProviderSkillsForCwd(provider, cwd);
+  const seen = new Set<string>();
+  const combined: ServerProviderSkill[] = [];
 
-  const normPath = normalizePath(skill.path).toLowerCase();
-  if (normPath.includes("/.codex/skills/.system/")) return true;
-  if (
-    driver === "codex" &&
-    (normPath.includes("/.codex/plugins/") || normPath.includes("/.agents/plugins/"))
-  ) {
-    return true;
+  const append = (skill: ServerProviderSkill) => {
+    const key = skill.name.trim().toLowerCase();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    combined.push(skill);
+  };
+
+  for (const skill of baseSkills) {
+    append(skill);
   }
-  if (normPath.includes("/antigravity-acp/builtin/skills/")) return true;
-  if (normPath.includes("/.claude/skills/synced/") || lowerName.startsWith("anthropic-skills:")) {
-    return true;
+
+  if (provider.driver === "codex" && baseSkills !== provider.skills) {
+    for (const machineSkill of provider.skills) {
+      if (!isBuiltInToggleableSkill(machineSkill, provider.driver)) continue;
+      append(machineSkill);
+    }
   }
-  if (driver === "antigravity" && normPath.includes("/builtin/skills/")) {
-    return true;
+
+  if (provider.driver === "claudeAgent" || provider.driver === "antigravity") {
+    const allowlist =
+      provider.driver === "claudeAgent"
+        ? CLAUDE_BUNDLED_SKILL_NAMES
+        : ANTIGRAVITY_BUNDLED_SKILL_NAMES;
+    const slashCommands = resolveProviderSlashCommandsForCwd(provider, cwd);
+    for (const command of slashCommands) {
+      const trimmedName = command.name.trim();
+      const lowerName = trimmedName.toLowerCase();
+      if (!allowlist.has(lowerName) || seen.has(lowerName)) continue;
+      append({
+        name: trimmedName,
+        path: "",
+        enabled: true,
+        scope: "system",
+        ...(command.description?.trim() ? { description: command.description.trim() } : {}),
+      });
+    }
   }
-  return false;
+
+  return combined;
 }
 
 /**
@@ -672,6 +776,9 @@ export interface EffectiveSkillRow {
   readonly description: string;
   readonly sourceLabel: string;
   readonly path: string;
+  readonly builtIn: boolean;
+  readonly userInvocationOnly: boolean;
+  readonly syncedAliasCollision: boolean;
   readonly pluginManaged: boolean;
   readonly globalDisabled: boolean;
   readonly projectHasOverride: boolean;
@@ -682,6 +789,7 @@ export interface EffectiveSkillRow {
 
 export function deriveProviderSkillRows(input: {
   readonly provider: ServerProvider | null | undefined;
+  readonly providers?: ReadonlyArray<ServerProvider> | undefined;
   readonly cwd: string | null | undefined;
   readonly settings: ServerSettings;
   readonly projectId: ProjectId | null;
@@ -689,7 +797,7 @@ export function deriveProviderSkillRows(input: {
 }): ReadonlyArray<EffectiveSkillRow> {
   if (!input.provider) return [];
   const driver = input.provider.driver;
-  const rawSkills = resolveProviderSkillsForCwd(input.provider, input.cwd);
+  const rawSkills = resolveEffectiveProviderSkillsForCwd(input.provider, input.cwd);
   if (rawSkills.length === 0) return [];
 
   const projectResolved = resolveProjectSettings(input.settings, input.projectId).settings;
@@ -701,16 +809,30 @@ export function deriveProviderSkillRows(input: {
       : undefined;
   const rawThreadSkills = input.threadToolOverrides?.skills;
 
+  const syncedAliasNames = new Set<string>();
+  const providersForAlias = input.providers ?? [input.provider];
+  for (const candidateProvider of providersForAlias) {
+    if (!candidateProvider.enabled || candidateProvider.driver !== "claudeAgent") continue;
+    for (const skill of resolveEffectiveProviderSkillsForCwd(candidateProvider, input.cwd)) {
+      if (isAlwaysHiddenSkill(skill)) continue;
+      const lower = skill.name.trim().toLowerCase();
+      if (lower.startsWith("anthropic-skills:")) {
+        syncedAliasNames.add(lower.slice("anthropic-skills:".length));
+      }
+    }
+  }
+
   const seen = new Set<string>();
   const rows: EffectiveSkillRow[] = [];
 
   for (const skill of rawSkills) {
-    if (isHiddenOrBuiltInSkill(skill, driver)) continue;
+    if (isAlwaysHiddenSkill(skill)) continue;
     const lowerKey = skill.name.trim().toLowerCase();
     if (seen.has(lowerKey)) continue;
     seen.add(lowerKey);
 
     const pluginManaged = isPluginManagedSkill(skill, driver);
+    const builtIn = !pluginManaged && isBuiltInSkill(skill, driver);
     const projectOverrideKey = findCaseInsensitiveKey(rawProjectDisabled, skill.name);
     const threadOverrideKey = findCaseInsensitiveKey(rawThreadSkills, skill.name);
     const projectEffectiveEnabled = pluginManaged
@@ -724,8 +846,15 @@ export function deriveProviderSkillRows(input: {
       name: skill.name,
       displayName: skill.displayName?.trim() || skill.name,
       description: skill.shortDescription?.trim() || skill.description?.trim() || "",
-      sourceLabel: skillSourceLabel(skill),
+      sourceLabel: builtIn ? "内置" : pluginManaged ? "插件" : skillSourceLabel(skill),
       path: skill.path,
+      builtIn,
+      userInvocationOnly: skill.userInvocationOnly === true,
+      syncedAliasCollision:
+        (driver === "codex" || driver === "claudeAgent") &&
+        !pluginManaged &&
+        !skill.name.includes(":") &&
+        syncedAliasNames.has(lowerKey),
       pluginManaged,
       globalDisabled: isSkillDisabled(input.settings.disabledSkills, skill.name),
       projectHasOverride: projectOverrideKey !== undefined,
@@ -745,7 +874,10 @@ export interface ProjectSkillRow {
   readonly description: string;
   readonly path?: string | undefined;
   readonly providerLabels: ReadonlyArray<string>;
+  readonly providerDrivers: ReadonlyArray<ProviderDriverKind>;
   readonly builtIn: boolean;
+  readonly userInvocationOnly: boolean;
+  readonly syncedAliasCollision: boolean;
   readonly globalDisabled: boolean;
   readonly projectHasOverride: boolean;
   readonly projectEffectiveEnabled: boolean;
@@ -773,7 +905,9 @@ export function deriveProjectSkillRows(input: {
       description: string;
       path: string | undefined;
       providerLabels: string[];
+      providerDrivers: ProviderDriverKind[];
       builtIn: boolean;
+      userInvocationOnly: boolean;
     }
   >();
 
@@ -781,12 +915,12 @@ export function deriveProjectSkillRows(input: {
     if (!provider.enabled) continue;
     // Project disabledSkills only take effect on providers that honor tools.disabledSkills.
     if (provider.driver !== "claudeAgent" && provider.driver !== "codex") continue;
-    const skills = resolveProviderSkillsForCwd(provider, input.cwd);
+    const skills = resolveEffectiveProviderSkillsForCwd(provider, input.cwd);
     const providerLabel = provider.displayName || provider.instanceId;
     for (const skill of skills) {
-      const builtIn = isBuiltInToggleableSkill(skill, provider.driver);
-      if (!builtIn && isHiddenOrBuiltInSkill(skill, provider.driver)) continue;
+      if (isAlwaysHiddenSkill(skill)) continue;
       if (isPluginManagedSkill(skill, provider.driver)) continue;
+      const builtIn = isBuiltInToggleableSkill(skill, provider.driver);
       const key = skill.name.trim().toLowerCase();
       const existing = map.get(key);
       const description = skill.shortDescription?.trim() || skill.description?.trim() || "";
@@ -797,7 +931,9 @@ export function deriveProjectSkillRows(input: {
           description,
           path: skill.path || undefined,
           providerLabels: [providerLabel],
+          providerDrivers: [provider.driver],
           builtIn,
+          userInvocationOnly: skill.userInvocationOnly === true,
         });
       } else {
         if (!existing.description && description) {
@@ -809,25 +945,44 @@ export function deriveProjectSkillRows(input: {
         if (!builtIn) {
           existing.builtIn = false;
         }
+        if (skill.userInvocationOnly === true) {
+          existing.userInvocationOnly = true;
+        }
         if (!existing.providerLabels.includes(providerLabel)) {
           existing.providerLabels.push(providerLabel);
+        }
+        if (!existing.providerDrivers.includes(provider.driver)) {
+          existing.providerDrivers.push(provider.driver);
         }
       }
     }
   }
 
+  const syncedAliasNames = new Set<string>();
+  for (const key of map.keys()) {
+    if (key.startsWith("anthropic-skills:")) {
+      syncedAliasNames.add(key.slice("anthropic-skills:".length));
+    }
+  }
+
   return [...map.values()]
-    .map((entry): ProjectSkillRow => ({
-      name: entry.name,
-      displayName: entry.displayName,
-      description: entry.description,
-      ...(entry.path ? { path: entry.path } : {}),
-      providerLabels: entry.providerLabels,
-      builtIn: entry.builtIn,
-      globalDisabled: isSkillDisabled(input.settings.disabledSkills, entry.name),
-      projectHasOverride: findCaseInsensitiveKey(rawProjectDisabled, entry.name) !== undefined,
-      projectEffectiveEnabled: !isSkillDisabled(projectResolved.disabledSkills, entry.name),
-    }))
+    .map((entry): ProjectSkillRow => {
+      const lower = entry.name.trim().toLowerCase();
+      return {
+        name: entry.name,
+        displayName: entry.displayName,
+        description: entry.description,
+        ...(entry.path ? { path: entry.path } : {}),
+        providerLabels: entry.providerLabels,
+        providerDrivers: entry.providerDrivers,
+        builtIn: entry.builtIn,
+        userInvocationOnly: entry.userInvocationOnly,
+        syncedAliasCollision: !entry.name.includes(":") && syncedAliasNames.has(lower),
+        globalDisabled: isSkillDisabled(input.settings.disabledSkills, entry.name),
+        projectHasOverride: findCaseInsensitiveKey(rawProjectDisabled, entry.name) !== undefined,
+        projectEffectiveEnabled: !isSkillDisabled(projectResolved.disabledSkills, entry.name),
+      };
+    })
     .sort((left, right) => left.name.localeCompare(right.name));
 }
 

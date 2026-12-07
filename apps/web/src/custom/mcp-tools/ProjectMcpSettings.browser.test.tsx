@@ -161,22 +161,62 @@ function makeProvider(
     readonly description?: string;
     readonly scope?: string;
     readonly enabled?: boolean;
+    readonly userInvocationOnly?: boolean;
   }>,
+  options?: {
+    readonly slashCommands?: ReadonlyArray<{
+      readonly name: string;
+      readonly description?: string;
+    }>;
+    readonly workspaceSnapshots?: ReadonlyArray<{
+      readonly cwd: string;
+      readonly checkedAt: string;
+      readonly slashCommands: ReadonlyArray<{
+        readonly name: string;
+        readonly description?: string;
+      }>;
+      readonly skills: ReadonlyArray<{
+        readonly name: string;
+        readonly path: string;
+        readonly description?: string;
+        readonly scope?: string;
+        readonly enabled?: boolean;
+        readonly userInvocationOnly?: boolean;
+      }>;
+    }>;
+  },
 ): ServerProvider {
+  const mapSkill = (s: {
+    readonly name: string;
+    readonly path: string;
+    readonly description?: string;
+    readonly scope?: string;
+    readonly enabled?: boolean;
+    readonly userInvocationOnly?: boolean;
+  }) => ({
+    name: s.name,
+    path: s.path,
+    enabled: s.enabled ?? true,
+    ...(s.description ? { description: s.description } : {}),
+    ...(s.scope ? { scope: s.scope } : {}),
+    ...(s.userInvocationOnly !== undefined ? { userInvocationOnly: s.userInvocationOnly } : {}),
+  });
   return {
     instanceId: ProviderInstanceId.make(driver),
     driver,
     displayName: driver === "claudeAgent" ? "Claude" : driver === "codex" ? "Codex" : "Antigravity",
     enabled: true,
-    skills: skills.map((s) => ({
-      name: s.name,
-      path: s.path,
-      enabled: s.enabled ?? true,
-      ...(s.description ? { description: s.description } : {}),
-      ...(s.scope ? { scope: s.scope } : {}),
-    })),
+    skills: skills.map(mapSkill),
     models: [],
-    slashCommands: [],
+    slashCommands: options?.slashCommands ?? [],
+    ...(options?.workspaceSnapshots
+      ? {
+          workspaceSnapshots: options.workspaceSnapshots.map((snapshot) => ({
+            ...snapshot,
+            skills: snapshot.skills.map(mapSkill),
+          })),
+        }
+      : {}),
   } as unknown as ServerProvider;
 }
 
@@ -602,8 +642,8 @@ describe("ProjectMcpSettings", () => {
     // Subtle scanning indicator appears inside dialog while Claude snapshot is scanning.
     await expect.element(page.getByText("正在扫描项目 Skill…")).toBeVisible();
 
-    // User skill + Codex .system + Codex plugin + Claude synced built-ins are visible with Chinese descriptions;
-    // Codex plugin skill stays in 内置 group, not user Skill group; Claude plugin & Antigravity built-in stay excluded.
+    // User skill + Claude synced built-ins are visible by default (Claude pill active);
+    // Codex built-ins stay hidden until switching pills; Claude plugin & Antigravity built-in stay excluded.
     expect(document.querySelector('[data-project-skill-row="plug:tool"]')).toBeNull();
     expect(document.querySelector('[data-project-skill-row="antigravity-guide"]')).toBeNull();
     expect(
@@ -611,6 +651,21 @@ describe("ProjectMcpSettings", () => {
         '[data-project-tools-group="skill"] [data-project-skill-row="visualize:visualize"]',
       ),
     ).toBeNull();
+    expect(
+      document.querySelector(
+        '[data-project-tools-group="builtin"] [data-project-skill-row="anthropic-skills:pdf"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      document.querySelector(
+        '[data-project-tools-group="builtin"] [data-project-skill-row="openai-docs"]',
+      ),
+    ).toBeNull();
+    await expect.element(page.getByText("面向 AI 智能体的浏览器自动化命令行工具")).toBeVisible();
+    await expect.element(page.getByText("处理与生成 PDF 文档")).toBeVisible();
+
+    // Switching to Codex pill reveals Codex .system & plugin built-ins in 内置 group with Chinese descriptions.
+    await page.getByRole("tab", { name: /^Codex/ }).click();
     expect(
       document.querySelector(
         '[data-project-tools-group="builtin"] [data-project-skill-row="visualize:visualize"]',
@@ -625,11 +680,10 @@ describe("ProjectMcpSettings", () => {
       document.querySelector(
         '[data-project-tools-group="builtin"] [data-project-skill-row="anthropic-skills:pdf"]',
       ),
-    ).not.toBeNull();
-    await expect.element(page.getByText("面向 AI 智能体的浏览器自动化命令行工具")).toBeVisible();
+    ).toBeNull();
     await expect.element(page.getByText("查询 OpenAI 与 Codex 官方文档")).toBeVisible();
     await expect.element(page.getByText("将复杂概念转化为直观图表")).toBeVisible();
-    await expect.element(page.getByText("处理与生成 PDF 文档")).toBeVisible();
+    await page.getByRole("tab", { name: /^Claude/ }).click();
 
     // Toggling user skill off writes disabledSkills: { agent-browser: true } while preserving defaultAutoPull.
     const skillSwitch = page.getByRole("switch", { name: "切换 Skill agent-browser" });
@@ -671,10 +725,11 @@ describe("ProjectMcpSettings", () => {
       document.querySelector('[data-project-skill-row="anthropic-skills:pdf"]'),
     ).not.toBeNull();
 
-    // Clear search and switch to 内置 tab, then disable all built-in skills in one atomic RPC call.
+    // Clear search and switch to 内置 tab + 全部 pill, then disable all built-in skills in one atomic RPC call.
     await page.getByRole("button", { name: "清空筛选" }).click();
     await page.getByRole("button", { name: "内置", exact: true }).click();
     expect(document.querySelector('[data-project-tools-group="skill"]')).toBeNull();
+    await page.getByRole("tab", { name: /^全部/ }).click();
     await page.getByRole("button", { name: "全部关闭内置 Skill" }).click();
     await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(3));
     expect(
@@ -768,6 +823,7 @@ describe("ProjectMcpSettings", () => {
     );
 
     await page.getByRole("button", { name: "管理默认工具" }).click();
+    expect(document.querySelector('[data-project-tools-antigravity-note="true"]')).toBeNull();
     const searchInput = page.getByLabelText("筛选默认 MCP 或 Skill");
     await searchInput.fill("Claude");
     await userEvent.keyboard("{Enter}");
@@ -925,6 +981,518 @@ describe("ProjectMcpSettings", () => {
       ).toEqual(["zeta"]),
     );
     await expect.element(page.getByText("精确")).toBeVisible();
+    vi.restoreAllMocks();
+  });
+
+  it("renders Claude binary-bundled skills, Codex machine-union plugin skills, manual-only and alias-collision badges, and Antigravity capability notice", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, data: { translations: {}, degraded: false } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const initial: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpGatewayEnabled: false,
+      projectSettingsOverrides: {
+        [projLocal]: {
+          defaultAutoPull: true,
+        },
+      },
+    };
+    const codexProvider = makeProvider(
+      "codex",
+      [
+        {
+          name: "skill-creator",
+          path: "/home/u/.codex/skills/.system/skill-creator/SKILL.md",
+          description: "Create new skills",
+          scope: "system",
+        },
+        {
+          name: "curated-remote:design",
+          path: "/home/u/.codex/plugins/cache/openai-curated/design/SKILL.md",
+          description: "Remote curated plugin missing from workspace snapshot",
+          scope: "user",
+        },
+      ],
+      {
+        workspaceSnapshots: [
+          {
+            cwd: "/local/repo",
+            checkedAt: "2026-12-07T15:00:00.000Z",
+            slashCommands: [],
+            skills: [
+              {
+                name: "skill-creator",
+                path: "/home/u/.codex/skills/.system/skill-creator/SKILL.md",
+                description: "Create new skills",
+                scope: "system",
+              },
+            ],
+          },
+        ],
+      },
+    );
+    const claudeProvider = makeProvider(
+      "claudeAgent",
+      [
+        {
+          name: "anthropic-skills:skill-creator",
+          path: "/home/u/.claude/skills/synced/org/skill-creator/SKILL.md",
+          description: "Claude synced skill creator",
+          scope: "user",
+        },
+        {
+          name: "release-prod",
+          path: "/home/u/.claude/skills/release-prod/SKILL.md",
+          description: "Manual release command",
+          scope: "user",
+          userInvocationOnly: true,
+        },
+      ],
+      {
+        slashCommands: [
+          { name: "simplify", description: "Review changed code for reuse and quality" },
+          { name: "compact", description: "Compact thread" },
+        ],
+      },
+    );
+    const antigravityProvider = makeProvider("antigravity", []);
+
+    using ctx = setup([
+      {
+        environmentId: envLocal,
+        label: "本机",
+        settings: initial,
+        providers: [codexProvider, claudeProvider, antigravityProvider],
+        scopes: [AuthSettingsWriteScope],
+      },
+    ]);
+    let saved = initial;
+    mocks.updateSettings.mockImplementation(async (req) => {
+      saved = {
+        ...saved,
+        projectSettingsOverrides: {
+          ...saved.projectSettingsOverrides,
+          ...(req.input.patch
+            .projectSettingsOverrides as ServerSettings["projectSettingsOverrides"]),
+        },
+      };
+      return AsyncResult.success(saved);
+    });
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <ProjectMcpSettings members={[makeMember(envLocal, projLocal, "本机", "/local/repo")]} />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await page.getByRole("button", { name: "管理默认工具" }).click();
+
+    // Antigravity capability notice is shown when Antigravity is enabled.
+    const antigravityNote = document.querySelector('[data-project-tools-antigravity-note="true"]');
+    expect(antigravityNote?.textContent).toBe(
+      "Skill 开关仅对 Claude / Codex 生效；Antigravity 请在对话右侧栏标记优先使用",
+    );
+
+    // Claude binary-bundled `simplify` (ignoring `compact`) appears immediately on default Claude pill;
+    // switching to 全部 reveals Codex machine-union `curated-remote:design` and `skill-creator` as well.
+    expect(document.querySelector('[data-project-skill-row="compact"]')).toBeNull();
+    expect(
+      document.querySelector(
+        '[data-project-tools-group="builtin"] [data-project-skill-row="simplify"]',
+      ),
+    ).not.toBeNull();
+    await page.getByRole("tab", { name: /^全部/ }).click();
+    expect(
+      document.querySelector(
+        '[data-project-tools-group="builtin"] [data-project-skill-row="curated-remote:design"]',
+      ),
+    ).not.toBeNull();
+
+    // Manual-only and alias-collision badges render on the exact expected rows.
+    expect(
+      document.querySelector(
+        '[data-project-skill-row="release-prod"] [data-project-skill-manual-only="true"]',
+      )?.textContent,
+    ).toBe("仅手动");
+    expect(
+      document.querySelector(
+        '[data-project-skill-row="skill-creator"] [data-project-skill-alias-collision="true"]',
+      )?.textContent,
+    ).toBe("含同名联动");
+    expect(
+      document.querySelector(
+        '[data-project-skill-row="anthropic-skills:skill-creator"] [data-project-skill-alias-collision="true"]',
+      ),
+    ).toBeNull();
+
+    // Opening detail dialog on binary-bundled `simplify` (no local SKILL.md) shows the built-in notice cleanly.
+    await page.getByRole("button", { name: "查看 Skill simplify 详情" }).click();
+    const detailDialog = page.getByRole("dialog", { name: "Skill 详情：simplify" });
+    await expect.element(detailDialog).toBeVisible();
+    await expect
+      .element(detailDialog.getByText("该 Skill 为内置技能，无独立本地 SKILL.md 文件。"))
+      .toBeVisible();
+    await expect
+      .element(detailDialog.getByText("Review changed code for reuse and quality"))
+      .toBeVisible();
+    await detailDialog.getByRole("button", { name: "关闭 Skill 详情" }).click();
+
+    // Toggling `simplify` individually and batch-disabling built-in skills both work cleanly.
+    await page.getByRole("switch", { name: "切换 Skill simplify" }).click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(1));
+    expect(
+      mocks.updateSettings.mock.calls[0]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
+    ).toEqual({
+      defaultAutoPull: true,
+      disabledSkills: { simplify: true },
+    });
+
+    await page.getByRole("button", { name: "全部关闭内置 Skill" }).click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(2));
+    expect(
+      mocks.updateSettings.mock.calls[1]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
+    ).toEqual({
+      defaultAutoPull: true,
+      disabledSkills: {
+        "anthropic-skills:skill-creator": true,
+        "curated-remote:design": true,
+        simplify: true,
+        "skill-creator": true,
+      },
+    });
+    vi.restoreAllMocks();
+  });
+
+  it("separates Claude and Codex built-ins via segmented pills inside one built-in card, scopes batch actions per pill, and auto-falls back on cross-provider search", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/translate-descriptions")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: { translations: {}, degraded: false, cachedCount: 0, translatedCount: 0 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/search")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as { readonly query: string };
+        if (parsed.query === "openai-docs") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: {
+                query: parsed.query,
+                mode: "hybrid",
+                degraded: false,
+                items: [
+                  {
+                    id: "skill:openai-docs",
+                    kind: "skill",
+                    name: "openai-docs",
+                    matchKind: "exact",
+                    similarity: null,
+                    snippet: "Consult official OpenAI docs",
+                  },
+                ],
+                probingMcpNames: [],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              query: parsed.query,
+              mode: "hybrid",
+              degraded: false,
+              items: [],
+              probingMcpNames: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const initial = makeSettingsWithMcps({
+      projectSettingsOverrides: {
+        [projLocal]: {
+          defaultAutoPull: true,
+        },
+      },
+    });
+    const claudeProvider = makeProvider(
+      "claudeAgent",
+      [
+        {
+          name: "anthropic-skills:pdf",
+          path: "/home/u/.claude/skills/synced/org_acc/pdf/SKILL.md",
+          description: "Create and edit PDF files",
+          scope: "user",
+        },
+      ],
+      {
+        slashCommands: [{ name: "simplify", description: "Simplify changed code" }],
+      },
+    );
+    const codexProvider = makeProvider("codex", [
+      {
+        name: "agent-browser",
+        path: "/home/u/.codex/skills/agent-browser/SKILL.md",
+        description: "Browser automation CLI",
+        scope: "user",
+      },
+      {
+        name: "openai-docs",
+        path: "/home/u/.codex/skills/.system/openai-docs/SKILL.md",
+        description: "Consult official OpenAI docs",
+        scope: "system",
+      },
+      {
+        name: "visualize:visualize",
+        path: "/home/u/.codex/plugins/cache/openai-curated/visualize/SKILL.md",
+        description: "Visualize concepts",
+        scope: "user",
+      },
+    ]);
+
+    using ctx = setup([
+      {
+        environmentId: envLocal,
+        label: "本机",
+        settings: initial,
+        providers: [claudeProvider, codexProvider],
+        scopes: [AuthSettingsWriteScope],
+      },
+    ]);
+    let saved = initial;
+    mocks.updateSettings.mockImplementation(async (req) => {
+      saved = {
+        ...saved,
+        projectSettingsOverrides: {
+          ...saved.projectSettingsOverrides,
+          ...(req.input.patch
+            .projectSettingsOverrides as ServerSettings["projectSettingsOverrides"]),
+        },
+      };
+      return AsyncResult.success(saved);
+    });
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <ProjectMcpSettings members={[makeMember(envLocal, projLocal, "本机", "/local/repo")]} />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await page.getByRole("button", { name: "管理默认工具" }).click();
+
+    // Top filter stays cleanly at 4 tabs (全部 | MCP | Skill | 内置) with one unified built-in card.
+    expect(
+      [...document.querySelectorAll<HTMLElement>("[data-project-tools-filter]")].map((el) =>
+        el.textContent?.trim(),
+      ),
+    ).toEqual(["全部", "MCP", "Skill", "内置"]);
+    expect(document.querySelectorAll('[data-project-tools-group="builtin"]').length).toBe(1);
+
+    const claudePill = page.getByRole("tab", { name: /^Claude/ });
+    const codexPill = page.getByRole("tab", { name: /^Codex/ });
+    const allPill = page.getByRole("tab", { name: /^全部/ });
+    await expect.element(claudePill).toHaveAttribute("aria-selected", "true");
+    await expect.element(codexPill).toHaveAttribute("aria-selected", "false");
+    await expect.element(allPill).toHaveAttribute("aria-selected", "false");
+
+    // Default Claude pill shows only Claude built-ins WITHOUT redundant per-row Claude badges.
+    expect(
+      [
+        ...document.querySelectorAll<HTMLElement>(
+          '[data-project-tools-group="builtin"] [data-project-skill-row]',
+        ),
+      ].map((el) => el.dataset.projectSkillRow),
+    ).toEqual(["anthropic-skills:pdf", "simplify"]);
+    expect(
+      document.querySelectorAll(
+        '[data-project-tools-group="builtin"] [data-project-skill-provider]',
+      ).length,
+    ).toBe(0);
+
+    // Clicking 全部关闭 while on Claude pill disables ONLY Claude built-ins in 1 atomic patch.
+    await page.getByRole("button", { name: "关闭 Claude 内置 Skill" }).click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(1));
+    expect(
+      mocks.updateSettings.mock.calls[0]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
+    ).toEqual({
+      defaultAutoPull: true,
+      disabledSkills: {
+        "anthropic-skills:pdf": true,
+        simplify: true,
+      },
+    });
+
+    // Reset Claude built-ins back to default before verifying Codex-only batch disable.
+    await page.getByRole("button", { name: "恢复 Claude 内置 Skill 为默认" }).click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(2));
+    expect(
+      mocks.updateSettings.mock.calls[1]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
+    ).toEqual({
+      defaultAutoPull: true,
+    });
+
+    // Switching to Codex pill shows only Codex built-ins WITHOUT redundant per-row Codex badges.
+    await codexPill.click();
+    await expect.element(codexPill).toHaveAttribute("aria-selected", "true");
+    expect(
+      [
+        ...document.querySelectorAll<HTMLElement>(
+          '[data-project-tools-group="builtin"] [data-project-skill-row]',
+        ),
+      ].map((el) => el.dataset.projectSkillRow),
+    ).toEqual(["openai-docs", "visualize:visualize"]);
+    expect(
+      document.querySelectorAll(
+        '[data-project-tools-group="builtin"] [data-project-skill-provider]',
+      ).length,
+    ).toBe(0);
+
+    // Clicking 全部关闭 while on Codex pill disables ONLY Codex built-ins in 1 atomic patch.
+    await page.getByRole("button", { name: "关闭 Codex 内置 Skill" }).click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(3));
+    expect(
+      mocks.updateSettings.mock.calls[2]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
+    ).toEqual({
+      defaultAutoPull: true,
+      disabledSkills: {
+        "openai-docs": true,
+        "visualize:visualize": true,
+      },
+    });
+
+    // Also disable Claude built-ins, then switch to 全部 pill and verify badges + atomic reset of all built-ins.
+    await claudePill.click();
+    await page.getByRole("button", { name: "关闭 Claude 内置 Skill" }).click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(4));
+
+    await allPill.click();
+    await expect.element(allPill).toHaveAttribute("aria-selected", "true");
+    expect(
+      [
+        ...document.querySelectorAll<HTMLElement>(
+          '[data-project-tools-group="builtin"] [data-project-skill-row]',
+        ),
+      ].map((el) => el.dataset.projectSkillRow),
+    ).toEqual(["anthropic-skills:pdf", "openai-docs", "simplify", "visualize:visualize"]);
+    expect(
+      document.querySelector(
+        '[data-project-skill-row="anthropic-skills:pdf"] [data-project-skill-provider="Claude"]',
+      )?.textContent,
+    ).toBe("Claude");
+    expect(
+      document.querySelector(
+        '[data-project-skill-row="openai-docs"] [data-project-skill-provider="Codex"]',
+      )?.textContent,
+    ).toBe("Codex");
+
+    await page.getByRole("button", { name: "恢复全部内置 Skill 为默认" }).click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(5));
+    expect(
+      mocks.updateSettings.mock.calls[4]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
+    ).toEqual({
+      defaultAutoPull: true,
+    });
+
+    // Searching a Codex-only skill while Claude pill is selected auto-falls back to 全部 so matches are never hidden.
+    await claudePill.click();
+    await expect.element(claudePill).toHaveAttribute("aria-selected", "true");
+    const searchInput = page.getByLabelText("筛选默认 MCP 或 Skill");
+    await searchInput.fill("openai-docs");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => {
+      expect(
+        document.querySelector(
+          '[data-project-tools-group="builtin"] [data-project-skill-row="openai-docs"]',
+        ),
+      ).not.toBeNull();
+    });
+    await expect.element(allPill).toHaveAttribute("aria-selected", "true");
+    expect(
+      document.querySelector(
+        '[data-project-skill-row="openai-docs"] [data-project-skill-provider="Codex"]',
+      )?.textContent,
+    ).toBe("Codex");
+
+    // Clearing search restores the user's selected Claude pill cleanly.
+    await page.getByRole("button", { name: "清空筛选" }).click();
+    await expect.element(claudePill).toHaveAttribute("aria-selected", "true");
+    expect(
+      document.querySelector(
+        '[data-project-tools-group="builtin"] [data-project-skill-row="openai-docs"]',
+      ),
+    ).toBeNull();
+    vi.restoreAllMocks();
+  });
+
+  it("omits the built-in provider pill switcher when only one provider has built-in skills", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, data: { translations: {}, degraded: false } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const codexOnly = makeProvider("codex", [
+      {
+        name: "openai-docs",
+        path: "/home/u/.codex/skills/.system/openai-docs/SKILL.md",
+        description: "Consult official OpenAI docs",
+        scope: "system",
+      },
+    ]);
+
+    using ctx = setup([
+      {
+        environmentId: envLocal,
+        label: "本机",
+        settings: DEFAULT_SERVER_SETTINGS,
+        providers: [codexOnly],
+        scopes: [AuthSettingsWriteScope],
+      },
+    ]);
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <ProjectMcpSettings members={[makeMember(envLocal, projLocal, "本机", "/local/repo")]} />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await page.getByRole("button", { name: "管理默认工具" }).click();
+    await expect.element(page.getByText("内置 Skill（Codex）")).toBeVisible();
+    expect(document.querySelector('[role="tablist"]')).toBeNull();
+    expect(
+      document.querySelector(
+        '[data-project-tools-group="builtin"] [data-project-skill-row="openai-docs"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      document.querySelectorAll(
+        '[data-project-tools-group="builtin"] [data-project-skill-provider]',
+      ).length,
+    ).toBe(0);
     vi.restoreAllMocks();
   });
 });

@@ -335,6 +335,10 @@ export function LocalSkillDetailDialog({
                       : markdownBody
                   }
                 />
+              ) : !skill.path ? (
+                <p className="text-xs text-muted-foreground">
+                  该 Skill 为内置技能，无独立本地 SKILL.md 文件。
+                </p>
               ) : !isLocalWorkbench ? (
                 <p className="text-xs text-muted-foreground">
                   远程环境暂不支持读取本地 SKILL.md 全文。
@@ -348,7 +352,7 @@ export function LocalSkillDetailDialog({
 
         <div className="flex items-center justify-between gap-2 border-t border-border px-4 py-2">
           <span className="min-w-0 truncate font-mono text-2xs text-muted-foreground">
-            {skill.path ?? skill.name}
+            {skill.path || skill.name}
           </span>
           <Button type="button" size="xs" variant="ghost" onClick={onClose}>
             关闭

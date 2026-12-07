@@ -29,9 +29,11 @@ import {
   deriveProjectSkillRows,
   deriveProviderSkillRows,
   getThreadMcpEditability,
+  isBuiltInSkill,
   isBuiltInToggleableSkill,
   isHiddenOrBuiltInSkill,
   isPluginManagedSkill,
+  resolveEffectiveProviderSkillsForCwd,
   searchToolsLocalLexical,
 } from "./mcpOverrides";
 import type { ServerProvider } from "@t3tools/contracts";
@@ -808,6 +810,7 @@ describe("skill filtering, overrides, and local lexical search", () => {
     });
     expect(projectSkills.map((r) => r.name)).toEqual(["grill-me"]);
     expect(projectSkills[0]?.builtIn).toBe(false);
+    expect(projectSkills[0]?.providerDrivers).toEqual(["claudeAgent"]);
 
     const hits = searchToolsLocalLexical(
       [
@@ -989,17 +992,35 @@ describe("skill filtering, overrides, and local lexical search", () => {
       },
     });
 
-    // Right sidebar keeps built-in and Codex plugin skills hidden so only personal skills appear.
+    // Right sidebar now unlocks built-in and Codex plugin skills with builtIn: true & sourceLabel: "内置".
     expect(
-      deriveProviderSkillRows({ provider: codex, cwd: null, settings, projectId }).map(
-        (r) => r.name,
-      ),
-    ).toEqual(["agent-browser"]);
+      deriveProviderSkillRows({ provider: codex, cwd: null, settings, projectId }).map((r) => ({
+        name: r.name,
+        builtIn: r.builtIn,
+        sourceLabel: r.sourceLabel,
+      })),
+    ).toEqual([
+      { name: "agent-browser", builtIn: false, sourceLabel: "个人" },
+      { name: "openai-curated-remote:helper", builtIn: true, sourceLabel: "内置" },
+      { name: "openai-docs", builtIn: true, sourceLabel: "内置" },
+      { name: "visualize:visualize", builtIn: true, sourceLabel: "内置" },
+    ]);
     expect(
-      deriveProviderSkillRows({ provider: claude, cwd: null, settings, projectId }).map(
-        (r) => r.name,
-      ),
-    ).toEqual(["plug:tool"]);
+      deriveProviderSkillRows({ provider: claude, cwd: null, settings, projectId }).map((r) => ({
+        name: r.name,
+        builtIn: r.builtIn,
+        pluginManaged: r.pluginManaged,
+        sourceLabel: r.sourceLabel,
+      })),
+    ).toEqual([
+      {
+        name: "anthropic-skills:pdf",
+        builtIn: true,
+        pluginManaged: false,
+        sourceLabel: "内置",
+      },
+      { name: "plug:tool", builtIn: false, pluginManaged: true, sourceLabel: "插件" },
+    ]);
 
     // Project default tools includes Codex .system, Codex plugin skills, and Claude synced built-ins, excluding Antigravity & Claude plugins.
     const projectSkills = deriveProjectSkillRows({
@@ -1013,13 +1034,24 @@ describe("skill filtering, overrides, and local lexical search", () => {
         name: row.name,
         builtIn: row.builtIn,
         providers: row.providerLabels,
+        drivers: row.providerDrivers,
       })),
     ).toEqual([
-      { name: "agent-browser", builtIn: false, providers: ["Codex"] },
-      { name: "anthropic-skills:pdf", builtIn: true, providers: ["Claude"] },
-      { name: "openai-curated-remote:helper", builtIn: true, providers: ["Codex"] },
-      { name: "openai-docs", builtIn: true, providers: ["Codex"] },
-      { name: "visualize:visualize", builtIn: true, providers: ["Codex"] },
+      { name: "agent-browser", builtIn: false, providers: ["Codex"], drivers: ["codex"] },
+      {
+        name: "anthropic-skills:pdf",
+        builtIn: true,
+        providers: ["Claude"],
+        drivers: ["claudeAgent"],
+      },
+      {
+        name: "openai-curated-remote:helper",
+        builtIn: true,
+        providers: ["Codex"],
+        drivers: ["codex"],
+      },
+      { name: "openai-docs", builtIn: true, providers: ["Codex"], drivers: ["codex"] },
+      { name: "visualize:visualize", builtIn: true, providers: ["Codex"], drivers: ["codex"] },
     ]);
 
     // Batch disable writes both in a single atomic patch without clobbering existing overrides or sibling settings.
@@ -1057,5 +1089,442 @@ describe("skill filtering, overrides, and local lexical search", () => {
         "agent-browser": true,
       },
     });
+  });
+
+  it("unions Codex machine built-in/plugin skills into workspace snapshots and synthesizes Claude & Antigravity bundled skills from slashCommands", () => {
+    const cwd = "/home/ubuntu/agent/t3code";
+
+    const codex = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: "codex",
+      displayName: "Codex",
+      enabled: true,
+      skills: [
+        {
+          name: "openai-docs",
+          path: "/u/.codex/skills/.system/openai-docs/SKILL.md",
+          description: "OpenAI docs",
+          scope: "system",
+          enabled: true,
+        },
+        {
+          name: "visualize:visualize",
+          path: "/u/.codex/plugins/cache/openai-curated/visualize/SKILL.md",
+          description: "Remote curated plugin skill",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "machine-personal-only",
+          path: "/u/.codex/skills/machine-personal-only/SKILL.md",
+          description: "Not a built-in plugin skill",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      workspaceSnapshots: [
+        {
+          cwd,
+          checkedAt: "2026-12-07T15:00:00.000Z",
+          slashCommands: [],
+          skills: [
+            {
+              name: "agent-browser",
+              path: "/u/.codex/skills/agent-browser/SKILL.md",
+              description: "Workspace browser skill",
+              scope: "user",
+              enabled: true,
+            },
+            {
+              name: "openai-docs",
+              path: "/u/.codex/skills/.system/openai-docs/SKILL.md",
+              description: "Workspace OpenAI docs",
+              scope: "system",
+              enabled: true,
+            },
+          ],
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const codexEffective = resolveEffectiveProviderSkillsForCwd(codex, cwd);
+    expect(codexEffective.map((s) => s.name)).toEqual([
+      "agent-browser",
+      "openai-docs",
+      "visualize:visualize",
+    ]);
+    // Dedupes openai-docs in favor of the workspace snapshot entry and skips non-built-in machine skills.
+    expect(codexEffective.find((s) => s.name === "openai-docs")?.description).toBe(
+      "Workspace OpenAI docs",
+    );
+
+    const claude = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: "claudeAgent",
+      displayName: "Claude",
+      enabled: true,
+      skills: [
+        {
+          name: "grill-me",
+          path: "/u/.claude/skills/grill-me/SKILL.md",
+          description: "Personal skill",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      slashCommands: [
+        { name: "simplify", description: "Review changed code for reuse and quality" },
+        { name: "dataviz", description: "Create interactive data visualizations" },
+        { name: "compact", description: "Compact conversation" },
+        { name: "clear", description: "Clear conversation" },
+        { name: "model", description: "Switch model" },
+        { name: "effort", description: "Set reasoning effort" },
+      ],
+      models: [],
+    } as unknown as ServerProvider;
+
+    const claudeEffective = resolveEffectiveProviderSkillsForCwd(claude, null);
+    expect(claudeEffective.map((s) => s.name)).toEqual(["grill-me", "simplify", "dataviz"]);
+    expect(claudeEffective.find((s) => s.name === "simplify")).toEqual({
+      name: "simplify",
+      path: "",
+      enabled: true,
+      scope: "system",
+      description: "Review changed code for reuse and quality",
+    });
+    expect(
+      isBuiltInToggleableSkill(
+        claudeEffective.find((s) => s.name === "simplify")!,
+        ProviderDriverKind.make("claudeAgent"),
+      ),
+    ).toBe(true);
+
+    const antigravity = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: "antigravity",
+      displayName: "Antigravity",
+      enabled: true,
+      skills: [
+        {
+          name: "hindsight-recall",
+          path: "/u/.gemini/config/skills/hindsight-recall/SKILL.md",
+          description: "Recall memories",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      slashCommands: [
+        { name: "antigravity-guide", description: "Guide for Antigravity" },
+        { name: "compact", description: "Compact conversation" },
+      ],
+      models: [],
+    } as unknown as ServerProvider;
+
+    const agyEffective = resolveEffectiveProviderSkillsForCwd(antigravity, null);
+    expect(agyEffective.map((s) => s.name)).toEqual(["hindsight-recall", "antigravity-guide"]);
+    expect(
+      isBuiltInSkill(
+        agyEffective.find((s) => s.name === "antigravity-guide")!,
+        ProviderDriverKind.make("antigravity"),
+      ),
+    ).toBe(true);
+    expect(
+      isBuiltInToggleableSkill(
+        agyEffective.find((s) => s.name === "antigravity-guide")!,
+        ProviderDriverKind.make("antigravity"),
+      ),
+    ).toBe(false);
+  });
+
+  it("derives builtIn, userInvocationOnly, and syncedAliasCollision across provider and project rows while still excluding disabled, non-user-invocable, and magpie-skills", () => {
+    const cwd = "/home/ubuntu/agent/t3code";
+
+    const claude = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: "claudeAgent",
+      displayName: "Claude",
+      enabled: true,
+      skills: [
+        {
+          name: "anthropic-skills:skill-creator",
+          path: "/u/.claude/skills/synced/org/skill-creator/SKILL.md",
+          description: "Create Claude skills",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "deploy-prod",
+          path: "/u/.claude/skills/deploy-prod/SKILL.md",
+          description: "Manual deploy only",
+          scope: "user",
+          enabled: true,
+          userInvocationOnly: true,
+        },
+        {
+          name: "disabled-skill",
+          path: "/u/.claude/skills/disabled-skill/SKILL.md",
+          description: "Disabled",
+          scope: "user",
+          enabled: false,
+        },
+        {
+          name: "agent-only",
+          path: "/u/.claude/skills/agent-only/SKILL.md",
+          description: "Hidden from user",
+          scope: "user",
+          enabled: true,
+          userInvocable: false,
+        },
+        {
+          name: "magpie-skills",
+          path: "/u/.claude/skills/magpie-skills/SKILL.md",
+          description: "Router wrapper",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      slashCommands: [
+        { name: "simplify", description: "Simplify changed code" },
+        { name: "compact", description: "Compact thread" },
+      ],
+      models: [],
+    } as unknown as ServerProvider;
+
+    const codex = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: "codex",
+      displayName: "Codex",
+      enabled: true,
+      skills: [
+        {
+          name: "skill-creator",
+          path: "/u/.codex/skills/.system/skill-creator/SKILL.md",
+          description: "Codex skill creator",
+          scope: "system",
+          enabled: true,
+        },
+        {
+          name: "curated-remote:chart",
+          path: "/u/.codex/plugins/cache/openai-curated/chart/SKILL.md",
+          description: "Chart plugin",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      workspaceSnapshots: [
+        {
+          cwd,
+          checkedAt: "2026-12-07T15:00:00.000Z",
+          slashCommands: [],
+          skills: [
+            {
+              name: "skill-creator",
+              path: "/u/.codex/skills/.system/skill-creator/SKILL.md",
+              description: "Codex skill creator",
+              scope: "system",
+              enabled: true,
+            },
+          ],
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const settings = makeSettings();
+
+    const claudeRows = deriveProviderSkillRows({
+      provider: claude,
+      providers: [claude, codex],
+      cwd,
+      settings,
+      projectId,
+    });
+    expect(
+      claudeRows.map((row) => ({
+        name: row.name,
+        builtIn: row.builtIn,
+        sourceLabel: row.sourceLabel,
+        userInvocationOnly: row.userInvocationOnly,
+        syncedAliasCollision: row.syncedAliasCollision,
+      })),
+    ).toEqual([
+      {
+        name: "anthropic-skills:skill-creator",
+        builtIn: true,
+        sourceLabel: "内置",
+        userInvocationOnly: false,
+        syncedAliasCollision: false,
+      },
+      {
+        name: "deploy-prod",
+        builtIn: false,
+        sourceLabel: "个人",
+        userInvocationOnly: true,
+        syncedAliasCollision: false,
+      },
+      {
+        name: "simplify",
+        builtIn: true,
+        sourceLabel: "内置",
+        userInvocationOnly: false,
+        syncedAliasCollision: false,
+      },
+    ]);
+
+    const codexRows = deriveProviderSkillRows({
+      provider: codex,
+      providers: [claude, codex],
+      cwd,
+      settings,
+      projectId,
+    });
+    expect(
+      codexRows.map((row) => ({
+        name: row.name,
+        builtIn: row.builtIn,
+        sourceLabel: row.sourceLabel,
+        syncedAliasCollision: row.syncedAliasCollision,
+      })),
+    ).toEqual([
+      {
+        name: "curated-remote:chart",
+        builtIn: true,
+        sourceLabel: "内置",
+        syncedAliasCollision: false,
+      },
+      {
+        name: "skill-creator",
+        builtIn: true,
+        sourceLabel: "内置",
+        syncedAliasCollision: true,
+      },
+    ]);
+
+    const projectRows = deriveProjectSkillRows({
+      providers: [claude, codex],
+      cwd,
+      settings,
+      projectId,
+    });
+    expect(
+      projectRows.map((row) => ({
+        name: row.name,
+        builtIn: row.builtIn,
+        userInvocationOnly: row.userInvocationOnly,
+        syncedAliasCollision: row.syncedAliasCollision,
+        providers: row.providerLabels,
+        drivers: row.providerDrivers,
+      })),
+    ).toEqual([
+      {
+        name: "anthropic-skills:skill-creator",
+        builtIn: true,
+        userInvocationOnly: false,
+        syncedAliasCollision: false,
+        providers: ["Claude"],
+        drivers: ["claudeAgent"],
+      },
+      {
+        name: "curated-remote:chart",
+        builtIn: true,
+        userInvocationOnly: false,
+        syncedAliasCollision: false,
+        providers: ["Codex"],
+        drivers: ["codex"],
+      },
+      {
+        name: "deploy-prod",
+        builtIn: false,
+        userInvocationOnly: true,
+        syncedAliasCollision: false,
+        providers: ["Claude"],
+        drivers: ["claudeAgent"],
+      },
+      {
+        name: "simplify",
+        builtIn: true,
+        userInvocationOnly: false,
+        syncedAliasCollision: false,
+        providers: ["Claude"],
+        drivers: ["claudeAgent"],
+      },
+      {
+        name: "skill-creator",
+        builtIn: true,
+        userInvocationOnly: false,
+        syncedAliasCollision: true,
+        providers: ["Codex"],
+        drivers: ["codex"],
+      },
+    ]);
+  });
+
+  it("deduplicates providerDrivers across multiple instances and shared skills in deriveProjectSkillRows", () => {
+    const claudePrimary = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: "claudeAgent",
+      displayName: "Claude Personal",
+      enabled: true,
+      skills: [
+        {
+          name: "shared-skill",
+          path: "/u/.claude/skills/shared-skill/SKILL.md",
+          description: "Shared across providers",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const claudeWork = {
+      instanceId: ProviderInstanceId.make("claude-work"),
+      driver: "claudeAgent",
+      displayName: "Claude Work",
+      enabled: true,
+      skills: [
+        {
+          name: "shared-skill",
+          path: "/u/.claude/skills/shared-skill/SKILL.md",
+          description: "Shared across providers",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const codex = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: "codex",
+      displayName: "My Custom Codex",
+      enabled: true,
+      skills: [
+        {
+          name: "shared-skill",
+          path: "/u/.codex/skills/shared-skill/SKILL.md",
+          description: "Shared across providers",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const rows = deriveProjectSkillRows({
+      providers: [claudePrimary, claudeWork, codex],
+      cwd: null,
+      settings: makeSettings(),
+      projectId,
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.providerLabels).toEqual(["Claude Personal", "Claude Work", "My Custom Codex"]);
+    expect(rows[0]?.providerDrivers).toEqual(["claudeAgent", "codex"]);
   });
 });
