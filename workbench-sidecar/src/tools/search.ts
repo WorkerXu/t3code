@@ -327,6 +327,7 @@ export function scoreToolsLexical(
       candidate.name,
       candidate.displayName ?? "",
       candidate.description ?? "",
+      candidate.sourceLabel ?? "",
       meta?.note ?? "",
       meta?.instructions ?? "",
       ...(meta?.tools.map((t) => `${t.name} ${t.description}`) ?? []),
@@ -353,6 +354,7 @@ export function scoreToolsLexical(
     const lowerName = candidate.name.toLowerCase();
     const lowerDisplay = (candidate.displayName ?? "").toLowerCase();
     const lowerDesc = (candidate.description ?? "").toLowerCase();
+    const lowerSource = (candidate.sourceLabel ?? "").toLowerCase();
     const lowerNote = (meta?.note ?? "").toLowerCase();
     const lowerToolNames = (meta?.tools.map((t) => t.name).join(" ") ?? "").toLowerCase();
     const lowerToolDescs = [
@@ -384,6 +386,7 @@ export function scoreToolsLexical(
     if (lowerNote.includes(lowerQuery)) score += 160;
     if (lowerDesc.includes(lowerQuery)) score += 110;
     if (lowerToolDescs.includes(lowerQuery)) score += 100;
+    if (lowerSource.includes(lowerQuery)) score += 90;
 
     let matchedTokenCount = 0;
     for (const token of tokens) {
@@ -410,6 +413,10 @@ export function scoreToolsLexical(
       }
       if (fieldContainsToken(lowerToolDescs, token)) {
         score += 16 * idf;
+        tokenHit = true;
+      }
+      if (fieldContainsToken(lowerSource, token)) {
+        score += 14 * idf;
         tokenHit = true;
       }
       if (tokenHit) matchedTokenCount += 1;

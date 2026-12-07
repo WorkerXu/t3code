@@ -648,4 +648,33 @@ describe("LocalSkillDetailService (safe SKILL.md read + detail & batch descripti
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("scores candidate sourceLabel in lexical search for provider/built-in filtering", () => {
+    const candidates: ToolSearchCandidate[] = [
+      {
+        id: "skill:anthropic-skills:pdf",
+        kind: "skill",
+        name: "anthropic-skills:pdf",
+        description: "Work with PDF files",
+        sourceLabel: "Claude 内置",
+      },
+      {
+        id: "skill:openai-docs",
+        kind: "skill",
+        name: "openai-docs",
+        description: "OpenAI docs",
+        sourceLabel: "Codex 内置",
+      },
+    ];
+    const claudeHits = scoreToolsLexical(candidates, "Claude");
+    assert.deepEqual(
+      claudeHits.map((h) => h.candidate.id),
+      ["skill:anthropic-skills:pdf"],
+    );
+    const codexHits = scoreToolsLexical(candidates, "Codex");
+    assert.deepEqual(
+      codexHits.map((h) => h.candidate.id),
+      ["skill:openai-docs"],
+    );
+  });
 });
