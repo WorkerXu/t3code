@@ -1,14 +1,17 @@
+import { useAtomValue } from "@effect/atom-react";
 import { useMessages } from "gt-react";
 import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
 import { AuthEnvironmentMaintainScope } from "@t3tools/contracts";
 
 import { usePrimaryCloudLinkState } from "~/cloud/cloudLinkState";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { useWorkbenchLocalEnvironment } from "~/custom/skill-search/useSkillSearchInstall";
 import { isElectron } from "~/env";
 import { isLocalEnvironmentDisabled } from "~/localEnvironment";
 import { desktopWslStateAtom } from "~/state/desktopWslState";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 import { usePeerLinkHosts } from "~/state/peerLinks";
+import { localEnvironmentIdAtom } from "~/state/primaryEnvironment";
 import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentScope } from "~/state/session";
 import { isWslSettingsRowVisible } from "./ConnectionsSettings.logic";
@@ -69,6 +72,8 @@ export function useAvailableSettingsSearchItems() {
   const hasMcpGatewayEnvironment = useHasMcpGatewayEnvironment();
   const hasThreadAutoSettlement =
     getThreadAutoSettlementSearchAvailability(environments).eligibleEnvironmentIds.length > 0;
+  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
+  const hasLocalWorkbench = useWorkbenchLocalEnvironment(localEnvironmentId);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const canMaintain = useEnvironmentScope(primaryEnvironmentId, AuthEnvironmentMaintainScope);
   const hasPeerLinkHost = usePeerLinkHosts().length > 0;
@@ -103,5 +108,6 @@ export function useAvailableSettingsSearchItems() {
     hasPrimaryEnvironment: primaryEnvironmentId !== null,
     hasSecretProvidersEnvironment,
     hasMcpGatewayEnvironment,
+    hasLocalWorkbench,
   });
 }

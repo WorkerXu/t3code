@@ -15,6 +15,7 @@ import {
   AddProjectFolderDialog,
   type ClonedProjectFolderResult,
 } from "../../custom/my-repositories/AddProjectFolderDialog";
+import { finalizeClonedProjectFolder } from "../../custom/my-repositories/addProjectFolder.logic";
 import {
   DeleteProjectFolderDialog,
   DeleteProjectFolderTriggerButton,
@@ -82,7 +83,10 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
       ? filesystemEnvironment.listFolders({ environmentId, input: { projectId: member.id } })
       : null,
   );
-  const waitList = useAtomQueryRunner(filesystemEnvironment.listFolders, { reportFailure: false });
+  const waitList = useAtomQueryRunner(filesystemEnvironment.listFolders, {
+    reportFailure: false,
+    refresh: true,
+  });
   const folders: ReadonlyArray<ProjectTrackedFolder & { state?: WorkspaceFolderState }> =
     listQuery.data?.folders ?? tracked;
   // Only a workspace file's folders are offered: the rest is found without asking.
@@ -152,21 +156,28 @@ function CheckoutRepositories({ member }: { member: SidebarProjectGroupMember })
   };
 
   const handleClonedFolder = async (cloned: ClonedProjectFolderResult) => {
-    if (cloned.autoDiscovered) {
-      if (folders.length + 1 > PROJECT_FOLDERS_DEFAULT_VISIBLE) {
+    const outcome = await finalizeClonedProjectFolder({
+      cloned,
+      canReadFiles: access.canReadFiles,
+      refreshServerFolders: async () => {
+        listQuery.refresh();
+        const refreshed = await waitList({ environmentId, input: { projectId: member.id } });
+        return refreshed._tag === "Success"
+          ? { ok: true, folders: refreshed.value.folders }
+          : { ok: false };
+      },
+      trackFolder: (folder) => save({ track: folder }, gt`Failed to add folder`),
+    });
+    if (outcome.status === "failed") return;
+    if (outcome.status === "auto-discovered") {
+      if (outcome.folderCount > PROJECT_FOLDERS_DEFAULT_VISIBLE) {
         setExpanded(true);
       }
-      listQuery.refresh();
       notifyProjectMemoryChanged(member.workspaceRoot);
-      setIsAddingFolder(false);
-    } else {
-      const ok = await save(
-        { track: { path: cloned.path, name: cloned.name } },
-        gt`Failed to add folder`,
-      );
-      if (!ok) return;
-      setIsAddingFolder(false);
+    } else if (access.canReadFiles) {
+      await waitList({ environmentId, input: { projectId: member.id } });
     }
+    setIsAddingFolder(false);
   };
 
   return (

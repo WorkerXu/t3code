@@ -153,4 +153,53 @@ describe("searchSettings", () => {
       to: "/settings/keybindings",
     });
   });
+
+  it("drops disallowed provider keywords and indexes workbench settings with reachability gating", () => {
+    for (const disallowed of ["kiro", "cursor", "opencode"]) {
+      const matchedIds = searchSettings(disallowed).map((item) => item.id);
+      expect(matchedIds, disallowed).not.toContain("providers");
+      expect(matchedIds, disallowed).not.toContain("mcp-servers");
+      expect(matchedIds, disallowed).not.toContain("provider-update-checks");
+    }
+    const grokIds = searchSettings("grok").map((item) => item.id);
+    expect(grokIds).not.toContain("providers");
+    expect(grokIds).not.toContain("mcp-servers");
+    expect(grokIds).not.toContain("provider-update-checks");
+
+    const baseAvailability = {
+      hasCloudPublicConfig: false,
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: false,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+    };
+    const withoutWorkbench = filterAvailableSettingsSearchItems({
+      ...baseAvailability,
+      hasLocalWorkbench: false,
+    });
+    expect(searchSettings("模型服务", withoutWorkbench)).toEqual([]);
+    expect(searchSettings("Jarvis", withoutWorkbench)).toEqual([]);
+    expect(searchSettings("提示词补全", withoutWorkbench)[0]).toMatchObject({
+      id: "prompt-autocomplete",
+      to: "/settings/chat",
+    });
+
+    const withWorkbench = filterAvailableSettingsSearchItems({
+      ...baseAvailability,
+      hasLocalWorkbench: true,
+    });
+    expect(searchSettings("模型服务", withWorkbench)[0]).toMatchObject({
+      id: "workbench-model-service",
+      to: "/settings/model-service",
+    });
+    expect(searchSettings("Jarvis", withWorkbench)[0]).toMatchObject({
+      id: "workbench-jarvis",
+      to: "/settings/jarvis",
+    });
+    expect(searchSettings("提示词补全", withWorkbench)[0]).toMatchObject({
+      id: "prompt-autocomplete",
+      to: "/settings/chat",
+    });
+  });
 });

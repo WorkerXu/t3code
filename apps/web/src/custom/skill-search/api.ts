@@ -204,8 +204,17 @@ export async function fetchWorkbenchHealth(): Promise<WorkbenchHealth | null> {
         headers: { accept: "application/json" },
       });
       if (!response.ok) return null;
+      const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+      if (!contentType.includes("json")) return null;
       const body = (await response.json()) as Partial<WorkbenchHealth> | null;
-      if (body === null || body.ok !== true || typeof body.pid !== "number") return null;
+      if (
+        body === null ||
+        typeof body !== "object" ||
+        body.ok !== true ||
+        typeof body.pid !== "number"
+      ) {
+        return null;
+      }
       return {
         ok: true,
         pid: body.pid,

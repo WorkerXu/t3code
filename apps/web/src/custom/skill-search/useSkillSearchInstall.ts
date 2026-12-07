@@ -6,7 +6,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { m } from "../../i18n/messages";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { fetchWorkbenchHealth, type WorkbenchInstallResult } from "./api";
+import { fetchWorkbenchHealth, getCachedWorkbenchHealth, type WorkbenchInstallResult } from "./api";
 
 const SKILL_REFRESH_TIMEOUT_MS = 12_000;
 
@@ -43,25 +43,31 @@ interface PendingInstall {
  * never sees an entry it cannot use.
  */
 export function useWorkbenchLocalEnvironment(
-  environmentId: EnvironmentId,
+  environmentId: EnvironmentId | null,
   probeToken?: unknown,
 ): boolean {
-  const [localEnvironmentId, setLocalEnvironmentId] = useState<string | null | undefined>(
-    undefined,
-  );
+  const [localEnvironmentId, setLocalEnvironmentId] = useState<string | null | undefined>(() => {
+    const cached = getCachedWorkbenchHealth();
+    return cached === undefined ? undefined : (cached?.localEnvironmentId ?? null);
+  });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the sidecar health probe is an external system this page can only poll
   useEffect(() => {
     void probeToken;
+    if (environmentId === null) return;
     let active = true;
     void fetchWorkbenchHealth().then((health) => {
-      if (active) setLocalEnvironmentId(health?.localEnvironmentId ?? null);
+      if (active) setLocalEnvironmentId(health?.ok === true ? health.localEnvironmentId : null);
     });
     return () => {
       active = false;
     };
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- the token exists only to re-run this external probe
-  }, [probeToken]);
-  return localEnvironmentId !== undefined && localEnvironmentId === environmentId;
+  }, [environmentId, probeToken]);
+  return (
+    environmentId !== null &&
+    localEnvironmentId !== undefined &&
+    localEnvironmentId === environmentId
+  );
 }
 
 /**

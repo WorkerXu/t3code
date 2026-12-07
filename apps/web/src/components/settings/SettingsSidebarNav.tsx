@@ -72,6 +72,11 @@ import {
 import { handleSettingsSectionKeyDown } from "./settingsSectionNavigation";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import { useWorkbenchLocalEnvironment } from "../../custom/skill-search/useSkillSearchInstall";
+import {
+  WORKBENCH_JARVIS_LABEL,
+  WORKBENCH_MODEL_SERVICE_LABEL,
+} from "../../custom/workbench/workbenchSettingsSearch";
 
 const SnapShotIcon = createLucideIcon("snap-shot", [
   [
@@ -123,6 +128,8 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/labs": FlaskConicalIcon,
   "/settings/about": InfoIcon,
   "/settings/archived": ArchiveIcon,
+  "/settings/model-service": CpuIcon,
+  "/settings/jarvis": WrenchIcon,
 };
 
 // Detail pages without a nav entry highlight the page that links to them.
@@ -132,8 +139,6 @@ const SETTINGS_DETAIL_PAGE_PARENTS: Readonly<Record<string, SettingsPath>> = {
 };
 
 const WORKBENCH_SETTINGS_HEADING = "工作台";
-const WORKBENCH_MODEL_SERVICE_LABEL = "模型服务";
-const WORKBENCH_JARVIS_LABEL = "Jarvis";
 
 // Attached only to the highlighted result, so it runs whenever the highlight lands on a row.
 function scrollResultIntoView(row: HTMLElement | null) {
@@ -165,6 +170,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     useHasMcpGatewayEnvironment(),
   );
   const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
+  const isLocalWorkbenchReachable = useWorkbenchLocalEnvironment(localEnvironmentId);
   const results = searchSettings(query, searchableItems, m);
   const isSearching = query.trim().length > 0;
   const hasResults = results.length > 0;
@@ -471,7 +477,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                       </div>
                     </div>
                   ))}
-                  {localEnvironmentId !== null ? (
+                  {localEnvironmentId !== null && isLocalWorkbenchReachable ? (
                     <div className="flex flex-col gap-1 border-t border-sidebar-border pt-3">
                       <span
                         className={cn(

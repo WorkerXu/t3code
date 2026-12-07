@@ -10,6 +10,8 @@ import { CommandPalette } from "./CommandPalette";
 import { openCommandPalette } from "../commandPaletteBus";
 import { DraftId } from "../composerDraftStore";
 import { primaryServerKeybindingsAtom } from "../state/server";
+import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
+import { resetWorkbenchHealthCache } from "../custom/skill-search/api";
 import { filesystemEnvironment } from "../state/filesystem";
 import { projectEnvironment } from "../state/projects";
 import { sourceControlEnvironment } from "../state/sourceControl";
@@ -21,6 +23,7 @@ const createdProject = {
 
 const scopes = vi.hoisted(() => ({
   denied: undefined as string | undefined,
+  localEnvironmentId: null as EnvironmentId | null,
   sourceControl: undefined as unknown,
   isBrowsePending: false,
   lookupRepository: vi.fn(),
@@ -40,6 +43,8 @@ const scopes = vi.hoisted(() => ({
 }));
 const setup = (deniedScope?: string, sourceControl?: unknown, isBrowsePending = false) => {
   scopes.denied = deniedScope;
+  scopes.localEnvironmentId = null;
+  resetWorkbenchHealthCache();
   scopes.sourceControl = sourceControl;
   scopes.hasRemote = false;
   scopes.browse.mockClear();
@@ -57,7 +62,11 @@ const setup = (deniedScope?: string, sourceControl?: unknown, isBrowsePending = 
 vi.mock("@effect/atom-react", async (original) => ({
   ...(await original<typeof import("@effect/atom-react")>()),
   useAtomValue: (atom: unknown) =>
-    atom === primaryServerKeybindingsAtom ? DEFAULT_RESOLVED_KEYBINDINGS : [],
+    atom === primaryServerKeybindingsAtom
+      ? DEFAULT_RESOLVED_KEYBINDINGS
+      : atom === localEnvironmentIdAtom
+        ? scopes.localEnvironmentId
+        : [],
 }));
 vi.mock("../hooks/useTheme", () => ({
   useRenderedAppearance: () => "light",
@@ -239,4 +248,24 @@ it.each([
   expect(scopes.openDraft).toHaveBeenLastCalledWith(
     expect.objectContaining({ environmentId, projectId: opened?.input.projectId }),
   );
+});
+
+it("falls back to native directory browse when Sidecar health returns HTML 200 on direct T3 connection", async () => {
+  setup();
+  scopes.localEnvironmentId = environmentId;
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    new Response("<!doctype html><html><body>T3 SPA</body></html>", {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    }),
+  );
+  try {
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    await act(() => openCommandPalette({ open: "add-project" }));
+    await page.getByText("Local folder", { exact: true }).click();
+    await expect.element(page.getByRole("combobox")).toBeVisible();
+    expect(document.querySelector('[data-mac-file-picker="true"]')).toBeNull();
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });

@@ -325,6 +325,8 @@ import {
   useThreadCheckpointSummaries,
 } from "../state/entities";
 import { useEnvironmentShellHasSnapshot } from "../state/shell";
+import { resolveProviderDriverForInstance } from "../custom/providers/allowedProviders";
+import { disallowedProviderSendBlock } from "./chat/composerSend.logic";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import {
   buildComposerPromptHistoryEntries,
@@ -2211,6 +2213,17 @@ export default function ChatView(props: ChatViewProps) {
     if (!isServerThread || activeThreadId === null) {
       throw new Error(gt`Messages from apps need a started thread.`);
     }
+    const targetInstanceId =
+      activeRuntime?.providerInstanceId ?? activeThread?.modelSelection.instanceId ?? null;
+    const appMessageDriver =
+      targetInstanceId !== null
+        ? resolveProviderDriverForInstance(targetInstanceId, providerStatuses, settings)
+        : (conversationProviderStatus?.driver ?? selectedProvider);
+    const providerBlock = disallowedProviderSendBlock(appMessageDriver);
+    if (providerBlock !== null) {
+      setThreadError(activeThreadId, providerBlock);
+      throw new Error(providerBlock);
+    }
     const result = await startThreadTurn({
       environmentId,
       input: {
@@ -3347,6 +3360,7 @@ export default function ChatView(props: ChatViewProps) {
     activeProject,
     activeEnvironmentUnavailable,
     defaultRuntimeMode,
+    composerDraftTarget,
   });
   const onImplementPlanInNewThreadStable = useStableCallback(onImplementPlanInNewThread);
   const { onSend, captureDetachedSend } = useComposerSend({

@@ -1,12 +1,17 @@
 import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { createModelSelection } from "@t3tools/shared/model";
 import { describe, expect, it } from "vite-plus/test";
 
+import { disallowedProviderSendBlock } from "../../components/chat/composerSend.logic";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import {
+  filterAllowedAgentMcpServers,
   filterAllowedProviderDefinitions,
   filterAllowedProviderInstanceEntries,
   filterAllowedProviders,
   isAllowedProviderDriver,
+  resolveAllowedDirectModelSelection,
+  resolveProviderDriverForInstance,
 } from "./allowedProviders";
 
 const DISALLOWED = [
@@ -77,5 +82,79 @@ describe("provider allowlist", () => {
         providers.map((provider) => ({ driverKind: provider.driver })),
       ),
     ).toEqual([]);
+  });
+
+  it("excludes disallowed stored/project/env defaults in DingTalk direct selection and blocks disallowed drivers", () => {
+    const grokProvider = {
+      ...serverProvider("grok"),
+      models: [{ slug: "grok-4", name: "Grok 4" }],
+    } as unknown as ServerProvider;
+    const codexProvider = {
+      ...serverProvider("codex"),
+      models: [{ slug: "gpt-5.4", name: "GPT-5.4" }],
+    } as unknown as ServerProvider;
+    const entries = deriveProviderInstanceEntries([grokProvider, codexProvider]);
+
+    const resolved = resolveAllowedDirectModelSelection({
+      entries,
+      storedSelection: createModelSelection(ProviderInstanceId.make("grok"), "grok-4"),
+      projectDefaultSelection: createModelSelection(ProviderInstanceId.make("grok"), "grok-4"),
+      envDefaultSelection: createModelSelection(ProviderInstanceId.make("grok"), "grok-4"),
+      createSelection: (instanceId, model) => createModelSelection(instanceId, model),
+    });
+    expect(resolved.allowedEntries.map((entry) => entry.driverKind)).toEqual(["codex"]);
+    expect(resolved.activeSelection?.instanceId).toBe("codex");
+    expect(resolved.activeSelection?.model).toBe("gpt-5.4");
+
+    const grokDriver = resolveProviderDriverForInstance("grok", [grokProvider, codexProvider], {
+      providerInstances: {
+        custom_kiro: { driver: ProviderDriverKind.make("kiro") },
+      },
+    });
+    expect(grokDriver).toBe("grok");
+    expect(disallowedProviderSendBlock(grokDriver)).toMatch(/not available in this build/);
+
+    const customKiroDriver = resolveProviderDriverForInstance("custom_kiro", [codexProvider], {
+      providerInstances: {
+        custom_kiro: { driver: ProviderDriverKind.make("kiro") },
+      },
+    });
+    expect(customKiroDriver).toBe("kiro");
+    expect(disallowedProviderSendBlock(customKiroDriver)).toMatch(/not available in this build/);
+    expect(
+      disallowedProviderSendBlock(resolveProviderDriverForInstance("codex", [codexProvider])),
+    ).toBeNull();
+  });
+
+  it("filters disallowed agent MCP server sources while keeping allowed sources", () => {
+    const servers = [
+      {
+        name: "grok-only",
+        sources: [{ driver: "grok", agent: "Grok Build" }],
+      },
+      {
+        name: "shared-server",
+        sources: [
+          { driver: "kiro", agent: "Kiro" },
+          { driver: "codex", agent: "Codex" },
+          { driver: "cursor", agent: "Cursor" },
+        ],
+      },
+      {
+        name: "claude-server",
+        sources: [{ driver: "claudeAgent", agent: "Claude" }],
+      },
+    ];
+    const filtered = filterAllowedAgentMcpServers(servers);
+    expect(filtered).toEqual([
+      {
+        name: "shared-server",
+        sources: [{ driver: "codex", agent: "Codex" }],
+      },
+      {
+        name: "claude-server",
+        sources: [{ driver: "claudeAgent", agent: "Claude" }],
+      },
+    ]);
   });
 });

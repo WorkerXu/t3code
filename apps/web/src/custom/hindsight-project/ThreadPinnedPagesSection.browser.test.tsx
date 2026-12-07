@@ -1643,4 +1643,147 @@ describe("ThreadPinnedPagesSection & settings & send integration (mocked API)", 
       fetchSpy.mockRestore();
     }
   });
+
+  it("isolates cached Project A pinned pages and bankId while moving a thread to Project B", async () => {
+    const moveThreadId = ThreadId.make("thread-moved-project");
+    useThreadPinnedPagesStore.setState({
+      entries: {},
+      revisionByThread: {},
+      bankRevision: 0,
+      autoSearchEnabledByDraft: {},
+      autoSearchRevisionByDraft: {},
+    });
+
+    const projectBDeferred = Promise.withResolvers<Response>();
+    const putCalls: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+        window.location.origin,
+      );
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname === "/api/workbench/hindsight/thread/pinned-pages" && method === "GET") {
+        const ws = url.searchParams.get("workspaceRoot");
+        if (ws === "/work/proj-a") {
+          return jsonResponse({
+            bound: true,
+            bankId: "bank-a",
+            items: [
+              {
+                kind: "page",
+                id: "kp-a1",
+                name: "项目A架构约定",
+                folderPath: "",
+                consultScenario: "",
+                globalConsult: false,
+                exists: true,
+              },
+            ],
+            usingProjectDefaults: false,
+            pendingInjection: false,
+            lastInjectedAt: "2026-12-06T09:00:00Z",
+          });
+        }
+        if (ws === "/work/proj-b") {
+          return projectBDeferred.promise;
+        }
+        if (ws === "/work/proj-c-error") {
+          return jsonResponse({ error: { code: "internal", message: "boom" } }, 500);
+        }
+      }
+      if (url.pathname === "/api/workbench/hindsight/thread/pinned-pages" && method === "PUT") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        putCalls.push(body);
+        return jsonResponse({
+          bound: true,
+          bankId: body.bankId,
+          items: [],
+          usingProjectDefaults: false,
+          pendingInjection: false,
+          lastInjectedAt: null,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    try {
+      await using screen = await render(
+        <SharedTooltipProvider>
+          <ThreadPinnedPagesSection
+            environmentId={LOCAL_ENV_ID}
+            threadId={moveThreadId}
+            workspaceRoot="/work/proj-a"
+          />
+        </SharedTooltipProvider>,
+      );
+
+      await expect.element(page.getByText("项目A架构约定")).toBeVisible();
+
+      // Move thread to Project B: while Project B response is still pending, Project A's cached data MUST NOT render
+      await screen.rerender(
+        <SharedTooltipProvider>
+          <ThreadPinnedPagesSection
+            environmentId={LOCAL_ENV_ID}
+            threadId={moveThreadId}
+            workspaceRoot="/work/proj-b"
+          />
+        </SharedTooltipProvider>,
+      );
+      expect(document.querySelector('[data-thread-pinned-pages-section="true"]')).toBeNull();
+      expect(document.body.textContent).not.toContain("项目A架构约定");
+
+      // Resolve Project B response -> Project B's bankId and items render and save under bank-b
+      projectBDeferred.resolve(
+        jsonResponse({
+          bound: true,
+          bankId: "bank-b",
+          items: [
+            {
+              kind: "page",
+              id: "kp-b1",
+              name: "项目B发布规范",
+              folderPath: "",
+              consultScenario: "",
+              globalConsult: false,
+              exists: true,
+            },
+          ],
+          usingProjectDefaults: false,
+          pendingInjection: false,
+          lastInjectedAt: null,
+        }),
+      );
+      await expect.element(page.getByText("项目B发布规范")).toBeVisible();
+      expect(document.body.textContent).not.toContain("项目A架构约定");
+
+      await userEvent.click(page.getByRole("button", { name: "移除 项目B发布规范" }));
+      await vi.waitFor(() => {
+        expect(putCalls).toHaveLength(1);
+      });
+      expect(putCalls[0]).toMatchObject({
+        bankId: "bank-b",
+        workspaceRoot: "/work/proj-b",
+      });
+
+      // Moving to Project C whose fetch fails must NOT fall back to Project B's cached items
+      await screen.rerender(
+        <SharedTooltipProvider>
+          <ThreadPinnedPagesSection
+            environmentId={LOCAL_ENV_ID}
+            threadId={moveThreadId}
+            workspaceRoot="/work/proj-c-error"
+          />
+        </SharedTooltipProvider>,
+      );
+      await vi.waitFor(() => {
+        const stored =
+          useThreadPinnedPagesStore.getState().entries[`${LOCAL_ENV_ID}\0${moveThreadId}`];
+        expect(stored?.error).toBeTruthy();
+        expect(stored?.data).toBeNull();
+      });
+      expect(document.querySelector('[data-thread-pinned-pages-section="true"]')).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

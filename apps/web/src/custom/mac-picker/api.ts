@@ -117,6 +117,15 @@ async function requestFsPickerJson<T>(path: string, init: RequestInit = {}): Pro
     throw new WorkbenchApiError(code, message ?? describeWorkbenchError(code), response.status);
   }
 
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (!contentType.includes("json")) {
+    throw new WorkbenchApiError(
+      "workbench_unreachable",
+      "当前连接未接入本机工作台服务，无法使用文件选择器。",
+      response.status,
+    );
+  }
+
   try {
     return (await response.json()) as T;
   } catch {

@@ -213,6 +213,8 @@ export function AddProviderInstanceDialog({
   const driverOption = providerClients.get(driver) ?? DEFAULT_DRIVER_OPTION;
   const isAcpRegistry = driver === ACP_REGISTRY_DRIVER_KIND;
   const showRegistrySearch =
+    open &&
+    acpRegistryAllowed &&
     !createdInstanceId &&
     !addingChatGptAccount &&
     wizardStep === 0 &&

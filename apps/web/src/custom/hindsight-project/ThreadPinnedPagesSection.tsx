@@ -90,15 +90,20 @@ export function ThreadPinnedPagesSection({
     ? `${environmentId}\0${threadId}\0${trimmedRoot}\0${latestCompactionId ?? ""}\0${providerInstanceId ?? ""}\0${String(threadRevision)}\0${String(bankRevision)}`
     : null;
 
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerRequestKey, setPickerRequestKey] = useState<string | null>(null);
   const [expandedThreadKey, setExpandedThreadKey] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [viewingPage, setViewingPage] = useState<{
+    readonly requestKey: string;
     readonly id: string;
     readonly name: string;
   } | null>(null);
   const [folderOptions, setFolderOptions] = useState<readonly FolderOption[]>([]);
+
+  const pickerOpen = requestKey !== null && pickerRequestKey === requestKey;
+  const activeViewingPage =
+    requestKey !== null && viewingPage?.requestKey === requestKey ? viewingPage : null;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads thread pinned knowledge pages from sidecar whenever thread, workspace, compaction, or store revision changes
   useEffect(() => {
@@ -126,7 +131,7 @@ export function ThreadPinnedPagesSection({
         const prev = useThreadPinnedPagesStore.getState().entries[threadKey];
         useThreadPinnedPagesStore.getState().setEntry(threadKey, {
           requestKey,
-          data: prev?.data ?? null,
+          data: prev?.requestKey === requestKey ? prev.data : null,
           error: err instanceof Error ? err.message : "读取常驻知识页失败。",
         });
       });
@@ -144,12 +149,13 @@ export function ThreadPinnedPagesSection({
     threadKey,
   ]);
 
-  const data = entry?.data ?? null;
+  const matchedEntry = requestKey !== null && entry?.requestKey === requestKey ? entry : null;
+  const data = matchedEntry?.data ?? null;
   const bankId = data?.bankId ?? null;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads folder options when opening a pinned knowledge page viewer so inline edits have folder targets
   useEffect(() => {
-    if (!viewingPage || !bankId || !trimmedRoot) return;
+    if (!activeViewingPage || !bankId || !trimmedRoot) return;
     const controller = new AbortController();
     void fetchProjectCustomPages({
       environmentId,
@@ -167,9 +173,9 @@ export function ThreadPinnedPagesSection({
     return () => {
       controller.abort();
     };
-  }, [viewingPage, environmentId, bankId, trimmedRoot]);
+  }, [activeViewingPage, environmentId, bankId, trimmedRoot]);
 
-  if (!isLocalWorkbench || !trimmedRoot || !data?.bound || !data.bankId) {
+  if (!isLocalWorkbench || !trimmedRoot || !requestKey || !data?.bound || !data.bankId) {
     return null;
   }
 
@@ -185,6 +191,15 @@ export function ThreadPinnedPagesSection({
     options?: { readonly expandOnOverflow?: boolean },
   ) => {
     if (!canOperate || saving) return;
+    const requestKeyAtSave = requestKey;
+    const latestEntry = useThreadPinnedPagesStore.getState().entries[threadKey];
+    if (
+      !latestEntry ||
+      latestEntry.requestKey !== requestKeyAtSave ||
+      latestEntry.data?.bankId !== activeBankId
+    ) {
+      return;
+    }
     setSaving(true);
     setSaveError(null);
     try {
@@ -197,9 +212,10 @@ export function ThreadPinnedPagesSection({
         providerInstanceId,
         items: nextItems,
       });
-      if (requestKey) {
+      const currentEntry = useThreadPinnedPagesStore.getState().entries[threadKey];
+      if (!currentEntry || currentEntry.requestKey === requestKeyAtSave) {
         useThreadPinnedPagesStore.getState().setEntry(threadKey, {
-          requestKey,
+          requestKey: requestKeyAtSave,
           data: updated,
           error: null,
         });
@@ -209,7 +225,7 @@ export function ThreadPinnedPagesSection({
       } else if (options?.expandOnOverflow) {
         setExpandedThreadKey(threadKey);
       }
-      setPickerOpen(false);
+      setPickerRequestKey((current) => (current === requestKeyAtSave ? null : current));
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : "保存常驻知识页失败。");
     }
@@ -264,7 +280,7 @@ export function ThreadPinnedPagesSection({
                     disabled={!canOperate || saving}
                     onClick={() => {
                       setSaveError(null);
-                      setPickerOpen(true);
+                      setPickerRequestKey(requestKey);
                     }}
                   >
                     <PlusIcon className="size-3.5 text-muted-foreground" aria-hidden />
@@ -369,7 +385,7 @@ export function ThreadPinnedPagesSection({
                     {canOpenPage ? (
                       <button
                         type="button"
-                        onClick={() => setViewingPage({ id: item.id, name: item.name })}
+                        onClick={() => setViewingPage({ requestKey, id: item.id, name: item.name })}
                         className="flex min-w-0 flex-1 cursor-pointer items-start gap-2 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                       >
                         {content}
@@ -432,18 +448,18 @@ export function ThreadPinnedPagesSection({
           initialItems={items.map(toItemRef)}
           saving={saving}
           saveError={saveError}
-          onClose={() => setPickerOpen(false)}
+          onClose={() => setPickerRequestKey(null)}
           onSave={handleSaveFromPicker}
         />
       ) : null}
 
-      {viewingPage ? (
+      {activeViewingPage ? (
         <ProjectCustomPageViewDialog
           environmentId={environmentId}
           bankId={activeBankId}
           workspaceRoot={trimmedRoot}
-          pageId={viewingPage.id}
-          initialName={viewingPage.name}
+          pageId={activeViewingPage.id}
+          initialName={activeViewingPage.name}
           canOperate={canOperate}
           folderOptions={folderOptions}
           onClose={() => setViewingPage(null)}

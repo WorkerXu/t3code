@@ -69,7 +69,6 @@ export function MarkdownHindsightPageDraftLink({
     return (
       <HindsightPageViewChip
         environmentId={environmentId}
-        cwd={cwd}
         bankId={link.bankId}
         pageId={link.pageId}
         label={normalizedLabel}
@@ -304,7 +303,6 @@ function HindsightPageDraftChip({
 
 function HindsightPageViewChip({
   environmentId,
-  cwd,
   bankId,
   pageId,
   label,
@@ -312,7 +310,6 @@ function HindsightPageViewChip({
   isLocalWorkbench,
 }: {
   readonly environmentId: EnvironmentId | null;
-  readonly cwd?: string | undefined;
   readonly bankId: string;
   readonly pageId: string;
   readonly label: string | null;
@@ -361,7 +358,6 @@ function HindsightPageViewChip({
     void fetchProjectCustomPages({
       environmentId,
       bankId,
-      workspaceRoot: cwd ?? null,
       signal: controller.signal,
     })
       .then((res) => {
@@ -394,7 +390,7 @@ function HindsightPageViewChip({
         <ProjectCustomPageViewDialog
           environmentId={environmentId}
           bankId={bankId}
-          workspaceRoot={cwd ?? ""}
+          workspaceRoot=""
           pageId={pageId}
           initialName={displayLabel}
           canOperate={canOperate}

@@ -313,6 +313,8 @@ import {
 import { MyRepositoriesToolbar } from "../custom/my-repositories/MyRepositoriesToolbar";
 import { useMyRepositoriesSearch } from "../custom/my-repositories/useMyRepositoriesSearch";
 import { MacFilePickerDialog } from "../custom/mac-picker/MacFilePickerDialog";
+import { fetchWorkbenchHealth } from "../custom/skill-search/api";
+import { useWorkbenchLocalEnvironment } from "../custom/skill-search/useSkillSearchInstall";
 import type { ChatComposerHandle } from "./chat/ChatComposer";
 import {
   isPickableProjectMember,
@@ -632,6 +634,7 @@ function OpenCommandPaletteDialog(props: {
   const [gitlabConfigOpen, setGitlabConfigOpen] = useState(false);
   const [localMacPickerEnvId, setLocalMacPickerEnvId] = useState<EnvironmentId | null>(null);
   const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
+  const isLocalWorkbenchReachable = useWorkbenchLocalEnvironment(localEnvironmentId);
   const [newProjectFlow, setNewProjectFlow] = useState<{
     readonly environmentId: EnvironmentId;
     readonly sourcesEnvironmentId: EnvironmentId | null;
@@ -1351,8 +1354,11 @@ function OpenCommandPaletteDialog(props: {
             typeof window !== "undefined" &&
             window.desktopBridge?.pickFolder === undefined;
           if (canUseLocalWebPicker) {
-            setLocalMacPickerEnvId(environmentId);
-            return;
+            const health = await fetchWorkbenchHealth();
+            if (health?.ok === true && health.localEnvironmentId === environmentId) {
+              setLocalMacPickerEnvId(environmentId);
+              return;
+            }
           }
           await startAddProjectBrowse(environmentId);
         },
@@ -1425,7 +1431,11 @@ function OpenCommandPaletteDialog(props: {
           ...(titleTrailingContent ? { titleTrailingContent } : {}),
           run: async () => {},
         });
-        if (source === "github" && environmentId === localEnvironmentId) {
+        if (
+          source === "github" &&
+          isLocalWorkbenchReachable &&
+          environmentId === localEnvironmentId
+        ) {
           sourceItems.push(
             buildMyRepositoriesSourceItem({
               environmentId,
@@ -1451,7 +1461,11 @@ function OpenCommandPaletteDialog(props: {
           startAddProjectClone(environmentId, source);
         },
       });
-      if (source === "github" && environmentId === localEnvironmentId) {
+      if (
+        source === "github" &&
+        isLocalWorkbenchReachable &&
+        environmentId === localEnvironmentId
+      ) {
         sourceItems.push(
           buildMyRepositoriesSourceItem({
             environmentId,
@@ -1464,6 +1478,7 @@ function OpenCommandPaletteDialog(props: {
     }
 
     if (
+      isLocalWorkbenchReachable &&
       environmentId === localEnvironmentId &&
       !orderedSources.includes(SourceControlProviderKind.make("github"))
     ) {

@@ -16,6 +16,10 @@ import { writeLocalStorageValue } from "../../hooks/useLocalStorage";
 import type { MessageResolver } from "../../i18n/messages";
 import { commandLabel } from "./KeybindingsSettings.logic";
 import type { ResolvedSettingsScope } from "./settingsScope";
+import {
+  WORKBENCH_SETTINGS_SEARCH_ITEMS,
+  WORKBENCH_SETTINGS_SECTION_LABELS,
+} from "../../custom/workbench/workbenchSettingsSearch";
 
 export type SettingsPath =
   | "/settings/projects"
@@ -41,7 +45,9 @@ export type SettingsPath =
   | "/settings/maintenance"
   | "/settings/labs"
   | "/settings/about"
-  | "/settings/archived";
+  | "/settings/archived"
+  | "/settings/model-service"
+  | "/settings/jarvis";
 
 export type SettingsSearchScope =
   | "environment"
@@ -56,7 +62,7 @@ export interface SettingsSearchItem {
   readonly title: string | Msg;
   readonly to: SettingsPath;
   readonly targetId?: string;
-  readonly searchTerms?: ReadonlyArray<string>;
+  readonly searchTerms?: ReadonlyArray<string | Msg>;
   readonly scope?: SettingsSearchScope;
   readonly desktopOnly?: boolean;
   readonly macOnly?: boolean;
@@ -79,6 +85,7 @@ export interface SettingsSearchItem {
   readonly textGeneratorsOnly?: boolean;
   readonly secondary?: boolean;
   readonly requiresThreadAutoSettlement?: boolean;
+  readonly localWorkbenchOnly?: boolean;
 }
 
 export interface SettingsSearchAvailability {
@@ -98,6 +105,7 @@ export interface SettingsSearchAvailability {
   readonly hasPrimaryEnvironment?: boolean;
   readonly hasSecretProvidersEnvironment?: boolean;
   readonly hasMcpGatewayEnvironment?: boolean;
+  readonly hasLocalWorkbench?: boolean;
 }
 
 export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
@@ -125,6 +133,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/about": msg("About"),
   "/settings/voice": msg("Voice"),
   "/settings/archived": msg("Archive"),
+  ...WORKBENCH_SETTINGS_SECTION_LABELS,
 };
 
 /** Sidebar labels; an entry of its own lets a translator shorten one below its page title. */
@@ -907,11 +916,9 @@ const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "provider-update-checks",
-    title: msg("Provider update checks"),
+    title: msg`Provider update checks`,
     to: "/settings/maintenance",
-    searchTerms: [
-      msg("installed cli versions newer available codex claude cursor grok fx kiro opencode"),
-    ],
+    searchTerms: [msg`installed cli versions newer available codex claude antigravity`],
     scope: "environment-defaults",
   },
   {
@@ -1147,13 +1154,11 @@ const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "providers",
-    title: msg("Providers"),
+    title: msg`Providers`,
     to: "/settings/providers",
     searchTerms: [
-      msg("ChatGPT account"),
-      msg(
-        "agents cli codex claude cursor grok fx kiro opencode antigravity google sign in sign out install subscription instances authentication api key models configuration binary path config directory codex_home shadow home endpoint arguments environment variables display name accent color custom favorite hidden auto compact native sessions import resume",
-      ),
+      msg`ChatGPT account`,
+      msg`agents cli codex claude antigravity google sign in sign out install subscription instances authentication api key models configuration binary path config directory codex_home shadow home endpoint arguments environment variables display name accent color custom favorite hidden auto compact native sessions import resume`,
     ],
   },
   {
@@ -1195,16 +1200,17 @@ const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "mcp-servers",
-    title: msg("MCP servers"),
+    title: msg`MCP servers`,
     to: "/settings/tools",
     scope: "environment",
     mcpGatewayOnly: true,
     // One entry: Found in your agents is hidden from connections that can't add servers.
     searchTerms: [
-      msg("tools mcp server add edit remove sign in sign out oauth gateway connector token revoke"),
-      msg("import mcp servers claude codex grok cursor kiro antigravity config"),
+      msg`tools mcp server add edit remove sign in sign out oauth gateway connector token revoke`,
+      msg`import mcp servers claude codex antigravity config`,
     ],
   },
+  ...WORKBENCH_SETTINGS_SEARCH_ITEMS,
   {
     id: "agent-browser-access",
     title: msg("Agent browser access"),
@@ -1642,6 +1648,8 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/labs": null,
   "/settings/about": null,
   "/settings/archived": "project-defaults",
+  "/settings/model-service": null,
+  "/settings/jarvis": null,
 };
 
 const RENAMED_SETTINGS_PATHS: ReadonlyMap<string, SettingsPath> = new Map([
@@ -1781,7 +1789,8 @@ export function filterAvailableSettingsSearchItems(
       (!item.agentFeedbackOnly || availability.hasAgentFeedbackEnvironment === true) &&
       (!item.textGeneratorsOnly || availability.hasTextGeneratorsEnvironment === true) &&
       (!item.secretProvidersOnly || availability.hasSecretProvidersEnvironment === true) &&
-      (!item.mcpGatewayOnly || availability.hasMcpGatewayEnvironment === true),
+      (!item.mcpGatewayOnly || availability.hasMcpGatewayEnvironment === true) &&
+      (!item.localWorkbenchOnly || availability.hasLocalWorkbench === true),
   );
 }
 
@@ -1828,7 +1837,7 @@ export function searchSettings(
         displayedTitle,
         normalizeSearchText(translate(SETTINGS_SECTION_LABELS[item.to])),
         normalizeSearchText(displayedNavLabel),
-        ...(item.searchTerms ?? []).map(normalizeSearchText),
+        ...(item.searchTerms ?? []).map((term) => normalizeSearchText(mFallback(term))),
         ...(item.searchTerms ?? []).map((term) => normalizeSearchText(translate(term))),
       ];
       if (!queryTokens.every((token) => fields.some((field) => field.includes(token)))) return [];

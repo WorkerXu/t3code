@@ -1,12 +1,14 @@
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
+  type MessageId,
   type ModelSelection,
   type ProviderInteractionMode,
   type RuntimeMode,
 } from "@t3tools/contracts";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import type { StartThreadTurnInput } from "@t3tools/client-runtime/operations";
 import {
   isAtomCommandInterrupted,
   settlePromise,
@@ -23,14 +25,28 @@ import { msg } from "gt-react";
 import type { Dispatch, SetStateAction } from "react";
 import { m } from "~/i18n/messages";
 import { newMessageId, newThreadId } from "~/lib/utils";
-import { useComposerDraftStore } from "../../composerDraftStore";
+import {
+  type ComposerThreadTarget,
+  composerTargetKey,
+  useComposerDraftStore,
+} from "../../composerDraftStore";
 import type { ComposerHandleRef } from "../../composerHandleContext";
-import type { buildMessageContext } from "../../lib/composerContextRecords";
+import {
+  applyWorkbenchContextToMessage,
+  commitWorkbenchSendPostEffects,
+  consumeSentWorkbenchExtras,
+  prepareWorkbenchSendContext,
+  snapshotWorkbenchExtras,
+} from "../../custom/workbench-mentions/workbenchSendContext";
+import { releaseDraftAttachments } from "../../lib/attachmentUploadQueue";
+import { buildMessageContext } from "../../lib/composerContextRecords";
 import {
   buildPlanImplementationPrompt,
   buildPlanImplementationThreadTitle,
 } from "../../proposedPlan";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import type { LatestProposedPlanState } from "../../session-logic";
+import { environmentPresentations } from "../../state/presentation";
 import { readEnvironmentScope } from "../../state/session";
 import { threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
@@ -38,11 +54,14 @@ import { buildThreadRouteParams } from "../../threadRoutes";
 import type { ChatMessage } from "../../types";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
+  boundAttachmentIds,
   formatOutgoingPrompt,
   type makeThreadErrorSetter,
   waitForStartedServerThread,
+  withMessageContext,
 } from "../ChatView.logic";
-import { draftSendState } from "./chatViewSend";
+import { draftSendState, prepareTurnAttachments } from "./chatViewSend";
+import { disallowedProviderSendBlock } from "./composerSend.logic";
 import type { useLocalDispatchState } from "./useLocalDispatchState";
 import type { useTimelineFollow } from "./useTimelineFollow";
 
@@ -108,13 +127,17 @@ export function usePlanFollowUpSend(input: PlanFollowUpSendInput) {
 
   return async function submitPlanFollowUp({
     text,
+    attachments,
+    optimisticAttachments,
     context,
     interactionMode: nextInteractionMode,
   }: {
     text: string;
+    attachments?: StartThreadTurnInput["message"]["attachments"];
+    optimisticAttachments?: ChatMessage["attachments"];
     context?: ReturnType<typeof buildMessageContext>;
     interactionMode: "default" | "plan";
-  }) {
+  }): Promise<MessageId | null> {
     if (
       !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope) ||
       !activeThread ||
@@ -122,17 +145,22 @@ export function usePlanFollowUpSend(input: PlanFollowUpSendInput) {
       isSendBusy ||
       sendInFlightRef.current
     ) {
-      return false;
+      return null;
     }
 
     const trimmed = text.trim();
     if (!trimmed) {
-      return false;
+      return null;
     }
 
     const sendCtx = composerRef.current?.getSendContext();
     if (!sendCtx?.providerAvailable || !sendCtx.interactionModeEnabled) {
-      return false;
+      return null;
+    }
+    const providerBlock = disallowedProviderSendBlock(sendCtx.selectedProvider);
+    if (providerBlock !== null) {
+      setThreadError(activeThread.id, providerBlock);
+      return null;
     }
 
     const threadIdForSend = activeThread.id;
@@ -161,6 +189,9 @@ export function usePlanFollowUpSend(input: PlanFollowUpSendInput) {
         id: messageIdForSend,
         role: "user",
         text: outgoingMessageText,
+        ...(optimisticAttachments && optimisticAttachments.length > 0
+          ? { attachments: optimisticAttachments }
+          : {}),
         ...(context ? { context } : {}),
         runId: null,
         createdAt: messageCreatedAt,
@@ -192,9 +223,8 @@ export function usePlanFollowUpSend(input: PlanFollowUpSendInput) {
           message: {
             messageId: messageIdForSend,
             role: "user",
-            text: outgoingMessageText,
-            ...(context ? { context } : {}),
-            attachments: [],
+            ...withMessageContext({ text: outgoingMessageText, context }),
+            attachments: attachments ?? [],
           },
           modelSelection: sendCtx.selectedModelSelection,
           titleSeed: activeThread.title,
@@ -217,7 +247,7 @@ export function usePlanFollowUpSend(input: PlanFollowUpSendInput) {
     if (failure === null) {
       sendInFlightRef.current = false;
       resetLocalDispatch();
-      return true;
+      return messageIdForSend;
     }
 
     setOptimisticUserMessages((existing) =>
@@ -227,12 +257,12 @@ export function usePlanFollowUpSend(input: PlanFollowUpSendInput) {
       const error = squashAtomCommandFailure(failure);
       setThreadError(
         threadIdForSend,
-        thrownErrorMessage(error, m) ?? m(msg("Failed to send plan follow-up.")),
+        thrownErrorMessage(error, m) ?? m(msg`Failed to send plan follow-up.`),
       );
     }
     sendInFlightRef.current = false;
     resetLocalDispatch();
-    return false;
+    return null;
   };
 }
 
@@ -240,6 +270,7 @@ interface ImplementPlanInNewThreadInput extends PlanSendBase {
   readonly activeProject: EnvironmentProject | null;
   readonly activeEnvironmentUnavailable: boolean;
   readonly defaultRuntimeMode: RuntimeMode;
+  readonly composerDraftTarget: ComposerThreadTarget;
 }
 
 /**
@@ -261,6 +292,7 @@ export function useImplementPlanInNewThread(input: ImplementPlanInNewThreadInput
     activeProject,
     activeEnvironmentUnavailable,
     defaultRuntimeMode,
+    composerDraftTarget,
   } = input;
   const navigate = useNavigate();
   const createThread = useOrchestrationCommand(threadEnvironment.create, { reportFailure: false });
@@ -288,9 +320,21 @@ export function useImplementPlanInNewThread(input: ImplementPlanInNewThreadInput
     if (!sendCtx?.providerAvailable || !sendCtx.interactionModeEnabled) {
       return;
     }
+    const providerBlock = disallowedProviderSendBlock(sendCtx.selectedProvider);
+    if (providerBlock !== null) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: m(msg`Could not start implementation thread`),
+          description: providerBlock,
+        }),
+      );
+      return;
+    }
 
     const createdAt = new Date().toISOString();
     const nextThreadId = newThreadId();
+    const startMessageId = newMessageId();
     const planMarkdown = activeProposedPlan.planMarkdown;
     const outgoingImplementationPrompt = formatOutgoingPrompt({
       provider: sendCtx.selectedProvider,
@@ -301,9 +345,92 @@ export function useImplementPlanInNewThread(input: ImplementPlanInNewThreadInput
     });
     const nextThreadTitle = truncate(buildPlanImplementationThreadTitle(planMarkdown));
     const nextThreadModelSelection: ModelSelection = sendCtx.selectedModelSelection;
+    const workbenchDraftKey = composerTargetKey(composerDraftTarget);
+    const workbenchExtrasSnapshot = snapshotWorkbenchExtras(workbenchDraftKey);
+    const usesAttachmentUploads =
+      (appAtomRegistry.get(environmentPresentations.presentationAtom(environmentId))
+        ?.serverConfig ?? null) !== null;
 
     sendInFlightRef.current = true;
     beginLocalDispatch({ preparingWorktree: false });
+
+    const preparedWorkbench = await prepareWorkbenchSendContext({
+      environmentId,
+      threadId: nextThreadId,
+      draftKey: workbenchDraftKey,
+      promptText: outgoingImplementationPrompt,
+      workspaceRoot: activeProject.workspaceRoot,
+      latestCompactionId: null,
+      providerInstanceId: nextThreadModelSelection.instanceId,
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads,
+      extrasSnapshot: workbenchExtrasSnapshot,
+    });
+    if (!preparedWorkbench.ok) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: m(msg`Could not start implementation thread`),
+          description: preparedWorkbench.message,
+        }),
+      );
+      sendInFlightRef.current = false;
+      resetLocalDispatch();
+      return;
+    }
+
+    let turnAttachments: StartThreadTurnInput["message"]["attachments"] = [];
+    if (preparedWorkbench.attachments.length > 0) {
+      const preparedAttachments = await settlePromise(() =>
+        prepareTurnAttachments({
+          environmentId,
+          attachments: preparedWorkbench.attachments,
+          usesAttachmentUploads,
+          draftTarget: composerDraftTarget,
+        }),
+      );
+      if (preparedAttachments._tag === "Failure") {
+        releaseDraftAttachments(preparedWorkbench.attachments);
+        if (!isAtomCommandInterrupted(preparedAttachments)) {
+          const error = squashAtomCommandFailure(preparedAttachments);
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: m(msg`Could not start implementation thread`),
+              description:
+                thrownErrorMessage(error, m) ??
+                m(msg`An error occurred while creating the new thread.`),
+            }),
+          );
+        }
+        sendInFlightRef.current = false;
+        resetLocalDispatch();
+        return;
+      }
+      turnAttachments = preparedAttachments.value;
+    }
+
+    const attachmentIds = boundAttachmentIds(turnAttachments, preparedWorkbench.attachments);
+    const attachmentContext =
+      preparedWorkbench.attachments.length > 0
+        ? buildMessageContext({
+            terminalContexts: [],
+            reviewComments: [],
+            previewAnnotations: [],
+            threadContexts: [],
+            environmentContexts: [],
+            attachments: preparedWorkbench.attachments.map((attachment, index) => ({
+              attachment,
+              attachmentId: attachmentIds[index] ?? attachment.id,
+            })),
+          })
+        : undefined;
+    const messagePayload = applyWorkbenchContextToMessage({
+      text: outgoingImplementationPrompt,
+      context: attachmentContext,
+      contextRecords: preparedWorkbench.contextRecords,
+    });
 
     const createResult = await createThread({
       environmentId,
@@ -328,10 +455,10 @@ export function useImplementPlanInNewThread(input: ImplementPlanInNewThreadInput
         input: {
           threadId: nextThreadId,
           message: {
-            messageId: newMessageId(),
+            messageId: startMessageId,
             role: "user",
-            text: outgoingImplementationPrompt,
-            attachments: [],
+            ...withMessageContext(messagePayload),
+            attachments: turnAttachments,
           },
           modelSelection: nextThreadModelSelection,
           titleSeed: nextThreadTitle,
@@ -348,6 +475,18 @@ export function useImplementPlanInNewThread(input: ImplementPlanInNewThreadInput
     }
 
     if (failure === null) {
+      consumeSentWorkbenchExtras(workbenchDraftKey, workbenchExtrasSnapshot);
+      commitWorkbenchSendPostEffects({
+        environmentId,
+        threadId: nextThreadId,
+        draftKey: workbenchDraftKey,
+        pinnedPrepared: preparedWorkbench.pinnedPrepared,
+        messageId: startMessageId,
+        providerInstanceId: nextThreadModelSelection.instanceId,
+      });
+      if (preparedWorkbench.attachments.length > 0 && usesAttachmentUploads) {
+        releaseDraftAttachments(preparedWorkbench.attachments);
+      }
       const startedResult = await settlePromise(() =>
         waitForStartedServerThread(scopeThreadRef(activeThread.environmentId, nextThreadId)),
       );
@@ -365,6 +504,9 @@ export function useImplementPlanInNewThread(input: ImplementPlanInNewThreadInput
     }
 
     if (failure !== null) {
+      if (preparedWorkbench.attachments.length > 0 && usesAttachmentUploads) {
+        releaseDraftAttachments(preparedWorkbench.attachments);
+      }
       const cleanupResult = await deleteThread({
         environmentId,
         input: {
@@ -382,10 +524,10 @@ export function useImplementPlanInNewThread(input: ImplementPlanInNewThreadInput
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: m(msg("Could not start implementation thread")),
+            title: m(msg`Could not start implementation thread`),
             description:
               thrownErrorMessage(error, m) ??
-              m(msg("An error occurred while creating the new thread.")),
+              m(msg`An error occurred while creating the new thread.`),
           }),
         );
       }

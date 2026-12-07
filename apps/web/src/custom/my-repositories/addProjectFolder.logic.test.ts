@@ -1,10 +1,12 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   defaultProjectFolderCloneDestination,
+  finalizeClonedProjectFolder,
   isAutoDiscoveredProjectSubrepo,
   isPathInsideWorkspaceRoot,
   matchIntranetGitLabSshUrl,
+  serverFoldersContainPath,
 } from "./addProjectFolder.logic";
 
 describe("addProjectFolder.logic", () => {
@@ -56,5 +58,71 @@ describe("addProjectFolder.logic", () => {
     expect(
       matchIntranetGitLabSshUrl("https://github.com/acme/demo-api.git", "gitlab.xianghuanji.com"),
     ).toBeNull();
+  });
+
+  it("verifies cloned folder against live server list and falls back to explicit tracking when not auto-discovered", async () => {
+    expect(
+      serverFoldersContainPath(
+        [{ path: "/home/ubuntu/workspace/sub-repo/" }],
+        "/home/ubuntu/workspace/sub-repo",
+      ),
+    ).toBe(true);
+
+    // 1. Server confirms auto-discovery -> does NOT call trackFolder
+    const trackNotCalled = vi.fn(async () => true);
+    const confirmed = await finalizeClonedProjectFolder({
+      cloned: {
+        path: "/home/ubuntu/workspace/sub-repo",
+        name: "sub-repo",
+        autoDiscovered: true,
+      },
+      canReadFiles: true,
+      refreshServerFolders: async () => ({
+        ok: true,
+        folders: [
+          { path: "/home/ubuntu/workspace/other" },
+          { path: "/home/ubuntu/workspace/sub-repo/" },
+        ],
+      }),
+      trackFolder: trackNotCalled,
+    });
+    expect(confirmed).toEqual({ status: "auto-discovered", folderCount: 2 });
+    expect(trackNotCalled).not.toHaveBeenCalled();
+
+    // 2. Heuristic guessed autoDiscovered=true, but t3.json ignored it / nested under git repo -> server omits it -> falls back to trackFolder
+    const trackFallback = vi.fn(async () => true);
+    const tracked = await finalizeClonedProjectFolder({
+      cloned: {
+        path: "/home/ubuntu/workspace/ignored-dir/nested-repo",
+        name: "nested-repo",
+        autoDiscovered: true,
+      },
+      canReadFiles: true,
+      refreshServerFolders: async () => ({
+        ok: true,
+        folders: [{ path: "/home/ubuntu/workspace/existing-repo" }],
+      }),
+      trackFolder: trackFallback,
+    });
+    expect(tracked).toEqual({ status: "tracked" });
+    expect(trackFallback).toHaveBeenCalledExactlyOnceWith({
+      path: "/home/ubuntu/workspace/ignored-dir/nested-repo",
+      name: "nested-repo",
+    });
+
+    // 3. Explicit tracking fails -> returns failed so caller keeps dialog open
+    const trackFailed = vi.fn(async () => false);
+    const failed = await finalizeClonedProjectFolder({
+      cloned: {
+        path: "/home/ubuntu/workspace/ignored-dir/nested-repo",
+        name: "nested-repo",
+        autoDiscovered: true,
+      },
+      canReadFiles: true,
+      refreshServerFolders: async () => ({ ok: false }),
+      trackFolder: trackFailed,
+    });
+    expect(failed).toEqual({ status: "failed" });
+    expect(trackFailed).toHaveBeenCalledOnce();
   });
 });

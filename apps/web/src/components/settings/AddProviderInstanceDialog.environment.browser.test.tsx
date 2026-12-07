@@ -7,6 +7,7 @@ const actions = vi.hoisted(() => ({
   toast: vi.fn(),
   onOpenChange: vi.fn(),
   canManageProviders: true,
+  searchAcpRegistryCalls: [] as unknown[],
 }));
 const settingsHooks = vi.hoisted(() => ({
   read: vi.fn(() => ({ providerInstances: {} })),
@@ -48,6 +49,19 @@ vi.mock(import("../../state/session"), async (original) => {
 vi.mock(import("../ui/toast"), async (original) => {
   const actual = await original();
   return { ...actual, toastManager: { ...actual.toastManager, add: actions.toast } };
+});
+vi.mock(import("../../state/server"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    serverEnvironment: {
+      ...actual.serverEnvironment,
+      searchAcpRegistry: ((input: unknown) => {
+        actions.searchAcpRegistryCalls.push(input);
+        return actual.serverEnvironment.searchAcpRegistry(input as never);
+      }) as typeof actual.serverEnvironment.searchAcpRegistry,
+    },
+  };
 });
 vi.mock(import("./AcpRegistrySearchStep"), async (original) => ({
   ...(await original()),
@@ -122,6 +136,7 @@ function setup() {
   actions.canManageProviders = true;
   actions.toast.mockReset();
   actions.onOpenChange.mockReset();
+  actions.searchAcpRegistryCalls.length = 0;
   settingsHooks.read.mockReset().mockReturnValue({ providerInstances: {} });
   settingsHooks.mutate.mockReset().mockResolvedValue({ _tag: "Success", value: {} });
   settingsHooks.useMutation.mockReset().mockReturnValue(settingsHooks.mutate);
@@ -158,6 +173,7 @@ describe("AddProviderInstanceDialog environment routing", () => {
     expect(radio("fx")).toBeUndefined();
     expect(radio("Cursor")).toBeUndefined();
     expect(document.body.textContent).not.toContain("Use Kilo Code");
+    expect(actions.searchAcpRegistryCalls).toEqual([]);
   });
 
   it("awaits an atomic create before closing and retains prepared ACP metadata", async () => {

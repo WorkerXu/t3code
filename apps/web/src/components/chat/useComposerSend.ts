@@ -1,15 +1,16 @@
-import { useMemoryAssistStore } from "../../custom/memory-assist/memoryAssistStore";
 import {
   appendKnowledgeContextReferences,
   mergeMessageContextWithRecords,
 } from "../../custom/hindsight-project/knowledgeContextRecords";
 import {
-  clearThreadAutoPageSearch,
-  commitThreadPinnedPagesInjection,
-  prepareThreadPinnedPagesContextForSend,
-} from "../../custom/hindsight-project/threadPinnedPagesSend";
-import { expandWorkbenchMentionsForSend } from "../../custom/workbench-mentions/expandWorkbenchMentionsForSend";
-import { useWorkbenchMentionStore } from "../../custom/workbench-mentions/workbenchMentionStore";
+  applyWorkbenchContextToMessage,
+  commitWorkbenchSendPostEffects,
+  consumeSentWorkbenchExtras,
+  prepareWorkbenchSendContext,
+  restoreWorkbenchExtrasIfEmpty,
+  snapshotWorkbenchExtras,
+  workbenchExtrasChanged,
+} from "../../custom/workbench-mentions/workbenchSendContext";
 import * as Equal from "effect/Equal";
 import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -710,6 +711,11 @@ export function useComposerSend(input: ComposerSendInput) {
       const replyTo =
         useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null;
       const prompt = withReplyReference(sideChatCommand.prompt, replyTo);
+      const sideWorkbenchDraftKey = composerTargetKey(composerDraftTarget);
+      const sideWorkbenchExtrasSnapshot = snapshotWorkbenchExtras(sideWorkbenchDraftKey);
+      const sideWorkbenchExtrasCount =
+        sideWorkbenchExtrasSnapshot.mentions.length +
+        sideWorkbenchExtrasSnapshot.memoryItems.length;
       const { sendableTerminalContexts, hasSendableContent } = deriveComposerSendState({
         prompt,
         imageCount: sendCtx.images.length + sendCtx.files.length,
@@ -719,7 +725,8 @@ export function useComposerSend(input: ComposerSendInput) {
           sendCtx.previewAnnotations.length +
           sendCtx.reviewComments.length +
           sendCtx.threadContexts.length +
-          sendCtx.environmentContexts.length,
+          sendCtx.environmentContexts.length +
+          sideWorkbenchExtrasCount,
       });
       // An answer's text and attachments live in the question's draft, apart from this one.
       if (
@@ -731,13 +738,14 @@ export function useComposerSend(input: ComposerSendInput) {
           sendCtx.previewAnnotations.length > 0 ||
           sendCtx.reviewComments.length > 0 ||
           sendCtx.threadContexts.length > 0 ||
-          sendCtx.environmentContexts.length > 0)
+          sendCtx.environmentContexts.length > 0 ||
+          sideWorkbenchExtrasCount > 0)
       ) {
         toastManager.add(
           stackedThreadToast({
             type: "warning",
-            title: m(msg("Side chat not started")),
-            description: m(msg("Remove the attachments and context, then send it again.")),
+            title: m(msg`Side chat not started`),
+            description: m(msg`Remove the attachments and context, then send it again.`),
           }),
         );
         return;
@@ -764,12 +772,74 @@ export function useComposerSend(input: ComposerSendInput) {
         setThreadError(activeThread.id, capabilities.fileBlockReason);
         return;
       }
+      const sideUsesAttachmentUploads =
+        snapshot.files.length > 0
+          ? capabilities.supportsAttachmentUploads
+          : (readEnvironmentPresentation(environmentId)?.serverConfig ?? null) !== null;
       const sendsDraft = hasSendableContent && !sendCtx.answeringPendingUserInput;
+      const draftBeforeSidePrep = useComposerDraftStore
+        .getState()
+        .getComposerDraft(composerDraftTarget);
+      const sideDraftChanged = () => {
+        if (
+          currentRouteThreadKeyRef.current === routeThreadKey &&
+          composerRef.current?.hasPendingAttachments() === true
+        ) {
+          return true;
+        }
+        const liveDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+        if (composerDraftContentChanged(draftBeforeSidePrep, liveDraft)) return true;
+        return workbenchExtrasChanged(sideWorkbenchExtrasSnapshot, sideWorkbenchDraftKey);
+      };
       sendInFlightRef.current = true;
+      let preparedSideWorkbench: Awaited<ReturnType<typeof prepareWorkbenchSendContext>> | null =
+        null;
+      if (hasSendableContent) {
+        preparedSideWorkbench = await prepareWorkbenchSendContext({
+          environmentId,
+          threadId: activeThread.id,
+          draftKey: sideWorkbenchDraftKey,
+          promptText: sideChatCommand.prompt,
+          workspaceRoot: workspaceRoot ?? activeProject?.workspaceRoot ?? null,
+          latestCompactionId: latestCompactionId ?? null,
+          providerInstanceId: sendCtx.selectedModelSelection.instanceId,
+          freshSession: true,
+          isFirstTurn: false,
+          usesAttachmentUploads: sideUsesAttachmentUploads,
+          extrasSnapshot: sideWorkbenchExtrasSnapshot,
+        });
+        if (!preparedSideWorkbench.ok) {
+          sendInFlightRef.current = false;
+          setThreadError(activeThread.id, preparedSideWorkbench.message);
+          return;
+        }
+        if (sideDraftChanged()) {
+          if (preparedSideWorkbench.attachments.length > 0 && sideUsesAttachmentUploads) {
+            releaseDraftAttachments(preparedSideWorkbench.attachments);
+          }
+          sendInFlightRef.current = false;
+          setThreadError(
+            activeThread.id,
+            m(msg`Draft changed while preparing this message. Review it and send again.`),
+          );
+          return;
+        }
+      }
+      const sideWorkbenchAttachments =
+        preparedSideWorkbench && preparedSideWorkbench.ok ? preparedSideWorkbench.attachments : [];
+      const sideWorkbenchContextRecords =
+        preparedSideWorkbench && preparedSideWorkbench.ok
+          ? preparedSideWorkbench.contextRecords
+          : [];
+      const effectiveSideAttachments =
+        sideWorkbenchAttachments.length > 0
+          ? [...snapshot.attachments, ...sideWorkbenchAttachments]
+          : snapshot.attachments;
       if (capabilities.supportsAttachmentUploads) startDraftAttachmentUploads(snapshot.attachments);
       // Cleared at send, like a regular message, so nothing in it can change or vanish mid-start.
       if (sendsDraft) {
         clearComposerDraftContent(composerDraftTarget);
+        consumeSentWorkbenchExtras(sideWorkbenchDraftKey, sideWorkbenchExtrasSnapshot);
         if (currentRouteThreadKeyRef.current === routeThreadKey) {
           promptRef.current = "";
           composerRef.current?.resetCursorState();
@@ -779,25 +849,28 @@ export function useComposerSend(input: ComposerSendInput) {
         if (!hasSendableContent) return onSideChat(undefined);
         const attachments = await prepareTurnAttachments({
           environmentId,
-          attachments: snapshot.attachments,
-          usesAttachmentUploads: capabilities.supportsAttachmentUploads,
+          attachments: effectiveSideAttachments,
+          usesAttachmentUploads: sideUsesAttachmentUploads,
           draftTarget: composerDraftTarget,
         });
         // `onSideChat` forks the thread on screen, which may have changed during the upload.
         if (currentRouteThreadKeyRef.current !== routeThreadKey) return false;
-        const attachmentIds = boundAttachmentIds(attachments, snapshot.attachments);
+        const attachmentIds = boundAttachmentIds(attachments, effectiveSideAttachments);
+        const baseContext = buildMessageContext({
+          ...snapshot,
+          attachments: effectiveSideAttachments.map((attachment, index) => ({
+            attachment,
+            attachmentId: attachmentIds[index] ?? attachment.id,
+          })),
+        });
+        const sideMessage = applyWorkbenchContextToMessage({
+          text: snapshot.messageText || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+          context: baseContext,
+          contextRecords: sideWorkbenchContextRecords,
+        });
         return onSideChat({
           attachments,
-          ...withMessageContext({
-            text: snapshot.messageText || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
-            context: buildMessageContext({
-              ...snapshot,
-              attachments: snapshot.attachments.map((attachment, index) => ({
-                attachment,
-                attachmentId: attachmentIds[index]!,
-              })),
-            }),
-          }),
+          ...withMessageContext(sideMessage),
           titleSeed: deriveComposerSendTitle(snapshot),
         });
       }).finally(() => {
@@ -808,16 +881,31 @@ export function useComposerSend(input: ComposerSendInput) {
         const error = squashAtomCommandFailure(started);
         setThreadError(
           activeThread.id,
-          error instanceof Error ? error.message : m(msg("Could not start a side chat.")),
+          error instanceof Error ? error.message : m(msg`Could not start a side chat.`),
         );
       }
       if (sendsDraft) {
-        if (startedOk && capabilities.supportsAttachmentUploads) {
-          releaseDraftAttachments(snapshot.attachments);
-        }
-        // A restore clones the images first, so the sent previews can go either way.
-        if (!startedOk)
+        if (startedOk) {
+          if (sideUsesAttachmentUploads) {
+            releaseDraftAttachments(effectiveSideAttachments);
+          }
+          if (preparedSideWorkbench && preparedSideWorkbench.ok) {
+            commitWorkbenchSendPostEffects({
+              environmentId,
+              threadId: activeThread.id,
+              draftKey: sideWorkbenchDraftKey,
+              pinnedPrepared: preparedSideWorkbench.pinnedPrepared,
+              commitPinnedPages: false,
+            });
+          }
+        } else {
+          if (sideWorkbenchAttachments.length > 0 && sideUsesAttachmentUploads) {
+            releaseDraftAttachments(sideWorkbenchAttachments);
+          }
+          // A restore clones the images first, so the sent previews can go either way.
           restoreComposerDraft(composerDraftTarget, { ...snapshot, draftText: promptAtSend });
+          restoreWorkbenchExtrasIfEmpty(sideWorkbenchDraftKey, sideWorkbenchExtrasSnapshot);
+        }
         for (const image of snapshot.images) {
           if (image.previewUrl.startsWith("blob:")) URL.revokeObjectURL(image.previewUrl);
         }
@@ -963,6 +1051,10 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       return;
     }
+    const workbenchDraftKey = composerTargetKey(composerDraftTarget);
+    const workbenchExtrasAtSend = snapshotWorkbenchExtras(workbenchDraftKey);
+    const workbenchExtrasCountAtSend =
+      workbenchExtrasAtSend.mentions.length + workbenchExtrasAtSend.memoryItems.length;
     const {
       trimmedPrompt: trimmed,
       sendableTerminalContexts: sendableComposerTerminalContexts,
@@ -976,7 +1068,8 @@ export function useComposerSend(input: ComposerSendInput) {
         composerPreviewAnnotations.length +
         composerReviewComments.length +
         composerThreadContexts.length +
-        composerEnvironmentContexts.length,
+        composerEnvironmentContexts.length +
+        workbenchExtrasCountAtSend,
     });
     const feedbackCommand =
       ctxSelectedProvider === "codex" &&
@@ -986,7 +1079,8 @@ export function useComposerSend(input: ComposerSendInput) {
       composerPreviewAnnotations.length === 0 &&
       composerReviewComments.length === 0 &&
       composerThreadContexts.length === 0 &&
-      composerEnvironmentContexts.length === 0
+      composerEnvironmentContexts.length === 0 &&
+      workbenchExtrasCountAtSend === 0
         ? parseCodexFeedbackCommand(trimmed)
         : null;
     if (feedbackCommand && multipleModelSelections === null) {
@@ -1050,6 +1144,7 @@ export function useComposerSend(input: ComposerSendInput) {
       composerReviewComments.length === 0 &&
       composerThreadContexts.length === 0 &&
       composerEnvironmentContexts.length === 0 &&
+      workbenchExtrasCountAtSend === 0 &&
       replyTo === null;
     if (freshSessionAvailable && composerHoldsOnlyText && isClearComposerCommand(trimmed)) {
       armFreshSession(routeThreadKey);
@@ -1062,10 +1157,6 @@ export function useComposerSend(input: ComposerSendInput) {
     }
     // Read once: an arm made while this send is in flight belongs to the next message.
     const freshArm = freshSessionAvailable ? readFreshSessionArm(routeThreadKey) : undefined;
-    const planFollowUpDraftKey = composerTargetKey(composerDraftTarget);
-    const hasWorkbenchExtrasForFollowUp =
-      useWorkbenchMentionStore.getState().getMentions(planFollowUpDraftKey).length > 0 ||
-      useMemoryAssistStore.getState().getSelectedItems(planFollowUpDraftKey).length > 0;
     if (
       !directAnnotation &&
       freshArm === undefined &&
@@ -1073,8 +1164,7 @@ export function useComposerSend(input: ComposerSendInput) {
       showPlanFollowUpPrompt &&
       activeProposedPlan &&
       composerImages.length === 0 &&
-      composerFiles.length === 0 &&
-      !hasWorkbenchExtrasForFollowUp
+      composerFiles.length === 0
     ) {
       const followUp = resolvePlanFollowUpSubmission({
         draftText: promptForSend,
@@ -1090,27 +1180,150 @@ export function useComposerSend(input: ComposerSendInput) {
       if (composerRef.current?.validateProviderInput(outgoingFollowUpText) === false) {
         return;
       }
+      const planFollowUpExtrasSnapshot = snapshotWorkbenchExtras(workbenchDraftKey);
+      const draftBeforePlanPrep = useComposerDraftStore
+        .getState()
+        .getComposerDraft(composerDraftTarget);
+      const planDraftChanged = () => {
+        if (
+          currentRouteThreadKeyRef.current === routeThreadKey &&
+          composerRef.current?.hasPendingAttachments() === true
+        ) {
+          return true;
+        }
+        const liveDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+        if (composerDraftContentChanged(draftBeforePlanPrep, liveDraft)) return true;
+        return workbenchExtrasChanged(planFollowUpExtrasSnapshot, workbenchDraftKey);
+      };
+      const followUpUsesAttachmentUploads =
+        (readEnvironmentPresentation(environmentId)?.serverConfig ?? null) !== null;
       const followUpPromptSnapshot = promptRef.current;
       const followUpTerminalContexts = [...sendableComposerTerminalContexts];
       const followUpReviewComments = [...composerReviewComments];
       const followUpPreviewAnnotations = [...composerPreviewAnnotations];
       const followUpThreadContexts = [...composerThreadContexts];
       const followUpEnvironmentContexts = [...composerEnvironmentContexts];
+
+      sendInFlightRef.current = true;
+      let preparedPlanWorkbench: Extract<
+        Awaited<ReturnType<typeof prepareWorkbenchSendContext>>,
+        { readonly ok: true }
+      > | null = null;
+      let planTurnAttachments: Awaited<ReturnType<typeof prepareTurnAttachments>> = [];
+      try {
+        const prepared = await prepareWorkbenchSendContext({
+          environmentId,
+          threadId: activeThread.id,
+          draftKey: workbenchDraftKey,
+          promptText: followUp.text,
+          workspaceRoot: workspaceRoot ?? activeProject?.workspaceRoot ?? null,
+          latestCompactionId: latestCompactionId ?? null,
+          providerInstanceId: ctxSelectedModelSelection.instanceId,
+          freshSession: false,
+          isFirstTurn: false,
+          usesAttachmentUploads: followUpUsesAttachmentUploads,
+          extrasSnapshot: planFollowUpExtrasSnapshot,
+        });
+        if (!prepared.ok) {
+          setThreadError(activeThread.id, prepared.message);
+          return;
+        }
+        preparedPlanWorkbench = prepared;
+        if (planDraftChanged()) {
+          if (preparedPlanWorkbench.attachments.length > 0 && followUpUsesAttachmentUploads) {
+            releaseDraftAttachments(preparedPlanWorkbench.attachments);
+          }
+          setThreadError(
+            activeThread.id,
+            m(msg`Draft changed while preparing this message. Review it and send again.`),
+          );
+          return;
+        }
+        if (prepared.attachments.length > 0) {
+          const preparedAttachments = await settlePromise(() =>
+            prepareTurnAttachments({
+              environmentId,
+              attachments: prepared.attachments,
+              usesAttachmentUploads: followUpUsesAttachmentUploads,
+              draftTarget: composerDraftTarget,
+            }),
+          );
+          if (preparedAttachments._tag === "Failure") {
+            if (followUpUsesAttachmentUploads) {
+              releaseDraftAttachments(prepared.attachments);
+            }
+            if (!isAtomCommandInterrupted(preparedAttachments)) {
+              const error = squashAtomCommandFailure(preparedAttachments);
+              setThreadError(
+                activeThread.id,
+                thrownErrorMessage(error, m) ?? m(msg`Failed to send plan follow-up.`),
+              );
+            }
+            return;
+          }
+          planTurnAttachments = preparedAttachments.value;
+          if (planDraftChanged()) {
+            if (followUpUsesAttachmentUploads) {
+              releaseDraftAttachments(prepared.attachments);
+            }
+            setThreadError(
+              activeThread.id,
+              m(msg`Draft changed while preparing this message. Review it and send again.`),
+            );
+            return;
+          }
+        }
+      } finally {
+        sendInFlightRef.current = false;
+      }
+      if (!preparedPlanWorkbench) {
+        return;
+      }
+
+      const planAttachmentIds = boundAttachmentIds(
+        planTurnAttachments,
+        preparedPlanWorkbench.attachments,
+      );
+      const basePlanContext = buildMessageContext({
+        terminalContexts: sendableComposerTerminalContexts,
+        reviewComments: composerReviewComments,
+        previewAnnotations: composerPreviewAnnotations,
+        threadContexts: composerThreadContexts,
+        environmentContexts: composerEnvironmentContexts,
+        ...(preparedPlanWorkbench.attachments.length > 0
+          ? {
+              attachments: preparedPlanWorkbench.attachments.map((attachment, index) => ({
+                attachment,
+                attachmentId: planAttachmentIds[index] ?? attachment.id,
+              })),
+            }
+          : {}),
+      });
+      const planMessage = applyWorkbenchContextToMessage({
+        text: followUp.text,
+        context: basePlanContext,
+        contextRecords: preparedPlanWorkbench.contextRecords,
+      });
+      const planOptimisticAttachments = optimisticMessageAttachments(
+        preparedPlanWorkbench.attachments,
+      );
+
       promptRef.current = "";
       clearComposerDraftContent(composerDraftTarget);
+      consumeSentWorkbenchExtras(workbenchDraftKey, planFollowUpExtrasSnapshot);
       composerRef.current?.resetCursorState();
-      const followUpSent = await submitPlanFollowUp({
-        text: followUp.text,
-        context: buildMessageContext({
-          terminalContexts: sendableComposerTerminalContexts,
-          reviewComments: composerReviewComments,
-          previewAnnotations: composerPreviewAnnotations,
-          threadContexts: composerThreadContexts,
-          environmentContexts: composerEnvironmentContexts,
-        }),
+
+      const followUpMessageId = await submitPlanFollowUp({
+        text: planMessage.text,
+        attachments: planTurnAttachments,
+        optimisticAttachments: planOptimisticAttachments,
+        context: planMessage.context,
         interactionMode: followUp.interactionMode,
       });
-      if (!followUpSent) {
+      if (followUpMessageId === null) {
+        if (preparedPlanWorkbench.attachments.length > 0 && followUpUsesAttachmentUploads) {
+          releaseDraftAttachments(preparedPlanWorkbench.attachments);
+        }
         restorePlanFollowUpComposer({
           snapshot: {
             prompt: followUpPromptSnapshot,
@@ -1141,11 +1354,25 @@ export function useComposerSend(input: ComposerSendInput) {
             setComposerDraftEnvironmentContexts(composerDraftTarget, [...records]),
           resetCursor: (options) => composerRef.current?.resetCursorState(options),
         });
-      } else if (
-        submissionIntent === "background" &&
-        currentRouteThreadKeyRef.current === routeThreadKey
-      ) {
-        handleNewThreadInActiveProject();
+        restoreWorkbenchExtrasIfEmpty(workbenchDraftKey, planFollowUpExtrasSnapshot);
+      } else {
+        if (preparedPlanWorkbench.attachments.length > 0 && followUpUsesAttachmentUploads) {
+          releaseDraftAttachments(preparedPlanWorkbench.attachments);
+        }
+        commitWorkbenchSendPostEffects({
+          environmentId,
+          threadId: activeThread.id,
+          draftKey: workbenchDraftKey,
+          pinnedPrepared: preparedPlanWorkbench.pinnedPrepared,
+          messageId: followUpMessageId,
+          providerInstanceId: ctxSelectedModelSelection.instanceId,
+        });
+        if (
+          submissionIntent === "background" &&
+          currentRouteThreadKeyRef.current === routeThreadKey
+        ) {
+          handleNewThreadInActiveProject();
+        }
       }
       return;
     }
@@ -1377,6 +1604,7 @@ export function useComposerSend(input: ComposerSendInput) {
       multipleTargets.push(resolved);
     }
 
+    const workbenchExtrasBeforePreparation = snapshotWorkbenchExtras(workbenchDraftKey);
     const draftBeforePreparation = useComposerDraftStore
       .getState()
       .getComposerDraft(composerDraftTarget);
@@ -1384,7 +1612,8 @@ export function useComposerSend(input: ComposerSendInput) {
       if (isCurrentRouteThread() && composerRef.current?.hasPendingAttachments() === true)
         return true;
       const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
-      return composerDraftContentChanged(draftBeforePreparation, draft);
+      if (composerDraftContentChanged(draftBeforePreparation, draft)) return true;
+      return workbenchExtrasChanged(workbenchExtrasBeforePreparation, workbenchDraftKey);
     };
     sendInFlightRef.current = true;
     const sendGeneration = ++composerSendGenerationRef.current;
@@ -1616,34 +1845,7 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
     }
-    const workbenchDraftKey = composerTargetKey(composerDraftTarget);
-    const workbenchMentionsSnapshot = useWorkbenchMentionStore
-      .getState()
-      .getMentions(workbenchDraftKey);
-    const selectedMemoriesSnapshot = useMemoryAssistStore
-      .getState()
-      .getSelectedItems(workbenchDraftKey);
-    let expandedWorkbenchAttachments: readonly ComposerFileAttachment[] = [];
-    let expandedWorkbenchContextRecords: readonly ComposerContextRecord[] = [];
-    if (workbenchMentionsSnapshot.length > 0 || selectedMemoriesSnapshot.length > 0) {
-      const expanded = await expandWorkbenchMentionsForSend({
-        environmentId,
-        mentions: workbenchMentionsSnapshot,
-        memoryItems: selectedMemoriesSnapshot,
-        usesAttachmentUploads: turnUsesAttachmentUploads,
-      });
-      if (!expanded.ok) {
-        sendInFlightRef.current = false;
-        setThreadError(threadIdForSend, expanded.message);
-        setDockedDraftHeroThreadKey((currentThreadKey) =>
-          currentThreadKey === activeThreadKey ? null : currentThreadKey,
-        );
-        return;
-      }
-      expandedWorkbenchAttachments = expanded.attachments;
-      expandedWorkbenchContextRecords = expanded.contextRecords;
-    }
-    const pinnedPrepared = await prepareThreadPinnedPagesContextForSend({
+    const preparedWorkbench = await prepareWorkbenchSendContext({
       environmentId,
       threadId: threadIdForSend,
       draftKey: workbenchDraftKey,
@@ -1654,12 +1856,34 @@ export function useComposerSend(input: ComposerSendInput) {
       freshSession: freshArm !== undefined,
       forceCompaction: compactBeforeSend,
       isFirstTurn: !isServerThread || activeMessageCount === 0 || freshArm !== undefined,
-      memoryItems: selectedMemoriesSnapshot,
+      usesAttachmentUploads: turnUsesAttachmentUploads,
+      extrasSnapshot: workbenchExtrasBeforePreparation,
     });
-    const extraKnowledgeContextRecords = [
-      ...expandedWorkbenchContextRecords,
-      ...pinnedPrepared.contextRecords,
-    ];
+    if (!preparedWorkbench.ok) {
+      sendInFlightRef.current = false;
+      setThreadError(threadIdForSend, preparedWorkbench.message);
+      setDockedDraftHeroThreadKey((currentThreadKey) =>
+        currentThreadKey === activeThreadKey ? null : currentThreadKey,
+      );
+      return;
+    }
+    if (draftChangedDuringPreparation()) {
+      if (preparedWorkbench.attachments.length > 0 && turnUsesAttachmentUploads) {
+        releaseDraftAttachments(preparedWorkbench.attachments);
+      }
+      sendInFlightRef.current = false;
+      setThreadError(
+        threadIdForSend,
+        m(msg`Draft changed while preparing this message. Review it and send again.`),
+      );
+      setDockedDraftHeroThreadKey((currentThreadKey) =>
+        currentThreadKey === activeThreadKey ? null : currentThreadKey,
+      );
+      return;
+    }
+    const expandedWorkbenchAttachments = preparedWorkbench.attachments;
+    const pinnedPrepared = preparedWorkbench.pinnedPrepared;
+    const extraKnowledgeContextRecords = preparedWorkbench.contextRecords;
     const effectiveOutgoingMessageText = appendKnowledgeContextReferences(
       outgoingMessageText,
       extraKnowledgeContextRecords,
@@ -1725,6 +1949,20 @@ export function useComposerSend(input: ComposerSendInput) {
         isCurrentSend: () => composerSendGenerationRef.current === sendGeneration,
         draftChangedDuringPreparation,
       });
+      if (
+        !composerDraftHasUserContent(
+          useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
+        )
+      ) {
+        consumeSentWorkbenchExtras(workbenchDraftKey, workbenchExtrasBeforePreparation);
+        commitWorkbenchSendPostEffects({
+          environmentId,
+          threadId: threadIdForSend,
+          draftKey: workbenchDraftKey,
+          pinnedPrepared,
+          commitPinnedPages: false,
+        });
+      }
       return;
     }
     const optimisticAttachments = optimisticMessageAttachments(effectiveAttachmentsSnapshot);
@@ -1779,16 +2017,15 @@ export function useComposerSend(input: ComposerSendInput) {
       : null;
     // Keep new-thread flows from reusing this draft while attachments and worktree setup settle.
     if (sentDraftThreadRef) markPromotedDraftThreadByRef(sentDraftThreadRef);
-    clearComposerDraftContent(composerDraftTarget);
-    if (workbenchMentionsSnapshot.length > 0) {
-      useWorkbenchMentionStore.getState().clearMentions(workbenchDraftKey);
+    if (!draftChangedDuringPreparation()) {
+      clearComposerDraftContent(composerDraftTarget);
+      // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
+      if (currentRouteThreadKeyRef.current === routeThreadKey) {
+        promptRef.current = "";
+        composerRef.current?.resetCursorState();
+      }
     }
-    useMemoryAssistStore.getState().clearDraft(workbenchDraftKey);
-    // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
-    if (currentRouteThreadKeyRef.current === routeThreadKey) {
-      promptRef.current = "";
-      composerRef.current?.resetCursorState();
-    }
+    consumeSentWorkbenchExtras(workbenchDraftKey, workbenchExtrasBeforePreparation);
 
     const title = deriveComposerSendTitle(sendSnapshot);
     const threadCreateModelSelection = createModelSelection(
@@ -1946,18 +2183,14 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
-        if (pinnedPrepared.autoSearchConsumed) {
-          clearThreadAutoPageSearch(workbenchDraftKey, pinnedPrepared.autoSearchRevision);
-        }
-        if (pinnedPrepared.commitState) {
-          void commitThreadPinnedPagesInjection({
-            environmentId,
-            threadId: threadIdForSend,
-            commitState: pinnedPrepared.commitState,
-            messageId: messageIdForSend,
-            providerInstanceId: ctxSelectedModelSelection.instanceId,
-          });
-        }
+        commitWorkbenchSendPostEffects({
+          environmentId,
+          threadId: threadIdForSend,
+          draftKey: workbenchDraftKey,
+          pinnedPrepared,
+          messageId: messageIdForSend,
+          providerInstanceId: ctxSelectedModelSelection.instanceId,
+        });
         if (isSkillReloadCommand(trimmed)) {
           void refreshProviders({
             environmentId,
@@ -1978,7 +2211,7 @@ export function useComposerSend(input: ComposerSendInput) {
         if (freshArm !== undefined) disarmFreshSession(routeThreadKey, freshArm);
         clearUsageLimitsFor(routeThreadKey);
         if (turnUsesAttachmentUploads) {
-          releaseDraftAttachments(composerAttachmentsSnapshot);
+          releaseDraftAttachments(effectiveAttachmentsSnapshot);
         }
         acknowledgeActiveThreadWoke();
         // A draft still on screen finalizes once its thread route takes over.
@@ -2145,6 +2378,7 @@ export function useComposerSend(input: ComposerSendInput) {
         );
       } else {
         const retryComposerImages = restoreComposerDraft(composerDraftTarget, sendSnapshot);
+        restoreWorkbenchExtrasIfEmpty(workbenchDraftKey, workbenchExtrasBeforePreparation);
         if (currentRouteThreadKeyRef.current === routeThreadKey) {
           promptRef.current = sendSnapshot.draftText;
           composerImagesRef.current = retryComposerImages;

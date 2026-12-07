@@ -15,6 +15,7 @@ import {
 } from "../../navigationHistory";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import { useWorkbenchLocalEnvironment } from "../../custom/skill-search/useSkillSearchInstall";
 import { cn } from "../../lib/utils";
 import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
 import { T3Wordmark } from "../T3Wordmark";
@@ -239,6 +240,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   const pullRequestsSupported = usePullRequestsSupported();
   const issuesSupported = useIssuesSupported();
   const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
+  const isLocalWorkbenchReachable = useWorkbenchLocalEnvironment(localEnvironmentId);
   const [hiddenEntries] = useHiddenNavigationEntries();
   const closeMobileSidebar = () => {
     if (isMobile) {
@@ -317,7 +319,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
               onClick={handleUsageClick}
             />
           ) : null}
-          {localEnvironmentId !== null ? (
+          {localEnvironmentId !== null && isLocalWorkbenchReachable ? (
             <SidebarDingTalkUtilityItem
               environmentId={localEnvironmentId}
               onClick={handleDingTalkClick}

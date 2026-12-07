@@ -38,12 +38,17 @@ import {
 
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
+import { disallowedProviderSendBlock } from "../../components/chat/composerSend.logic";
 import { ProviderModelPicker } from "../../components/chat/ProviderModelPicker";
 import { TraitsPicker } from "../../components/chat/TraitsPicker";
 import { Button } from "../../components/ui/button";
 import { SidebarInset } from "../../components/ui/sidebar";
 import { Spinner } from "../../components/ui/spinner";
 import { stackedThreadToast, toastManager } from "../../components/ui/toast";
+import {
+  resolveAllowedDirectModelSelection,
+  resolveProviderDriverForInstance,
+} from "../providers/allowedProviders";
 import { newMessageId, newThreadId } from "../../lib/utils";
 import { getCustomModelOptionsByInstance, selectsPlanAgent } from "../../modelSelection";
 import { providerInstanceEntriesFor } from "../../providerInstances";
@@ -458,33 +463,18 @@ export function DingTalkPage() {
     EMPTY_SERVER_PROVIDERS;
   const selectedDirectProject =
     localProjects.find((project) => project.id === directProjectId) ?? localProjects[0] ?? null;
-  const directInstanceEntries = providerInstanceEntriesFor(
-    envProviders,
-    envSettings,
-    selectedDirectProject?.id ?? null,
-  );
-  const defaultDirectModelSelection: ModelSelection | null = (() => {
-    const enabledEntries = directInstanceEntries.filter((entry) => entry.enabled);
-    const candidates: (ModelSelection | null | undefined)[] = [
-      selectedDirectProject?.defaultModelSelection,
-      envSettings.defaultModelSelection,
-    ];
-    for (const candidate of candidates) {
-      if (candidate && enabledEntries.some((entry) => entry.instanceId === candidate.instanceId)) {
-        return candidate;
-      }
-    }
-    const first = enabledEntries[0] ?? directInstanceEntries[0];
-    const firstModel = first?.models[0]?.slug;
-    return first && firstModel ? createModelSelection(first.instanceId, firstModel) : null;
-  })();
-  const activeDirectModelSelection: ModelSelection | null =
-    directModelSelection &&
-    directInstanceEntries.some(
-      (entry) => entry.instanceId === directModelSelection.instanceId && entry.enabled,
-    )
-      ? directModelSelection
-      : defaultDirectModelSelection;
+  const { allowedEntries: directInstanceEntries, activeSelection: activeDirectModelSelection } =
+    resolveAllowedDirectModelSelection({
+      entries: providerInstanceEntriesFor(
+        envProviders,
+        envSettings,
+        selectedDirectProject?.id ?? null,
+      ),
+      storedSelection: directModelSelection,
+      projectDefaultSelection: selectedDirectProject?.defaultModelSelection,
+      envDefaultSelection: envSettings.defaultModelSelection,
+      createSelection: (instanceId, model) => createModelSelection(instanceId, model),
+    });
   const activeDirectInstanceId =
     activeDirectModelSelection?.instanceId ??
     directInstanceEntries[0]?.instanceId ??
@@ -1132,6 +1122,16 @@ export function DingTalkPage() {
                   ? [{ id: "reasoningEffort", value: item.reasoningEffort }]
                   : undefined,
               );
+          const targetDriver = resolveProviderDriverForInstance(
+            modelSelection.instanceId,
+            envProviders,
+            envSettings,
+          );
+          const providerBlock = disallowedProviderSendBlock(targetDriver);
+          if (providerBlock !== null) {
+            errors.push(`${item.name}：${providerBlock}`);
+            continue;
+          }
           const turnResult = await startThreadTurn({
             environmentId: envId as EnvironmentId,
             input: {

@@ -104,6 +104,7 @@ export function useAcpRegistrySearch(environmentId: EnvironmentId, enabled: bool
       });
     },
     submit: () => {
+      if (!enabled) return;
       const trimmed = input.text.trim();
       setPrepareError(null);
       setInput({ text: trimmed, submitted: trimmed, typedAt: null });

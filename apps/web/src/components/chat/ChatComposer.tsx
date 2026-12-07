@@ -282,13 +282,17 @@ import { ComposerMemoryTriggerButton } from "../../custom/memory-assist/Composer
 import { ComposerPageSearchTriggerButton } from "../../custom/memory-assist/ComposerPageSearchTriggerButton";
 import { KnowledgePageSearchDialog } from "../../custom/memory-assist/KnowledgePageSearchDialog";
 import { MemoryPickerDialog } from "../../custom/memory-assist/MemoryPickerDialog";
+import { useDraftSelectedMemories } from "../../custom/memory-assist/memoryAssistStore";
 import { MacFilePickerDialog } from "../../custom/mac-picker/MacFilePickerDialog";
 import { ComposerAutoPageSearchToggleButton } from "../../custom/hindsight-project/ComposerAutoPageSearchToggleButton";
 import { usePromptAutocomplete } from "../../custom/prompt-autocomplete/usePromptAutocomplete";
 import { SkillSearchDialog } from "../../custom/skill-search/SkillSearchDialog";
 import { WorkbenchMentionChips } from "../../custom/workbench-mentions/WorkbenchMentionChips";
 import { WorkbenchMentionPicker } from "../../custom/workbench-mentions/WorkbenchMentionPicker";
-import { useWorkbenchMentionStore } from "../../custom/workbench-mentions/workbenchMentionStore";
+import {
+  useDraftWorkbenchMentions,
+  useWorkbenchMentionStore,
+} from "../../custom/workbench-mentions/workbenchMentionStore";
 import {
   useSkillSearchInstall,
   useWorkbenchLocalEnvironment,
@@ -1323,6 +1327,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     };
   }, [backgroundThread]);
 
+  const draftWorkbenchMentions = useDraftWorkbenchMentions(composerDraftTargetKey);
+  const draftSelectedMemories = useDraftSelectedMemories(composerDraftTargetKey);
+  const workbenchExtrasCount = draftWorkbenchMentions.length + draftSelectedMemories.length;
+
   const composerSendState = deriveComposerSendState({
     prompt,
     imageCount: composerImages.length + composerFiles.length,
@@ -1332,7 +1340,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       composerPreviewAnnotations.length +
       composerReviewComments.length +
       composerThreadContexts.length +
-      composerEnvironmentContexts.length,
+      composerEnvironmentContexts.length +
+      workbenchExtrasCount,
   });
   const composerTriggerKind = composerTrigger?.kind ?? null;
   const compactSlashCommandAvailable =
@@ -1344,7 +1353,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerDraft.persistedAttachments.length === 0 &&
     composerTerminalContexts.length === 0 &&
     composerPreviewAnnotations.length === 0 &&
-    composerReviewComments.length === 0;
+    composerReviewComments.length === 0 &&
+    workbenchExtrasCount === 0;
   const linkedEnvironments = useLinkedEnvironments(environmentId);
   const {
     items: composerMenuItems,
@@ -1466,6 +1476,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const showResumeAction =
     canResume &&
     !composerDraftHasUserContent(composerDraft) &&
+    workbenchExtrasCount === 0 &&
     !messageHasPreparingImages &&
     !isEditingQueuedMessage;
   const collapsedComposerPrimaryActionDisabled =
@@ -4686,7 +4697,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     showPlanFollowUpPrompt={
                       pendingUserInputs.length === 0 &&
                       !isEditingQueuedMessage &&
-                      showPlanFollowUpPrompt
+                      showPlanFollowUpPrompt &&
+                      composerImages.length === 0 &&
+                      composerFiles.length === 0
                     }
                     promptHasText={prompt.trim().length > 0 || voiceInputActive}
                     voiceInputActive={voiceInputActive}

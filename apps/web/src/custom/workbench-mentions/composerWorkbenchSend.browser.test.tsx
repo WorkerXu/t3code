@@ -1,0 +1,599 @@
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { createModelSelection } from "@t3tools/shared/model";
+import { AsyncResult } from "effect/reactivity";
+import { describe, expect, it, vi } from "vite-plus/test";
+
+import { act, render } from "../../../test/render";
+import { useComposerSend } from "../../components/chat/useComposerSend";
+import { useImplementPlanInNewThread } from "../../components/chat/useProposedPlanSend";
+import type { SideChatMessage } from "../../components/chat/useSideChat";
+import { composerTargetKey, useComposerDraftStore } from "../../composerDraftStore";
+import type { ComposerHandleRef } from "../../composerHandleContext";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { environmentPresentations } from "../../state/presentation";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import { threadEnvironment } from "../../state/threads";
+import { useThreadPinnedPagesStore } from "../hindsight-project/threadPinnedPagesStore";
+import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
+import { useWorkbenchMentionStore } from "./workbenchMentionStore";
+
+const ENV_ID = EnvironmentId.make("env-local");
+const THREAD_ID = ThreadId.make("thread-plan-send");
+const PROJECT_ID = ProjectId.make("proj-plan-send");
+const CODEX_INSTANCE_ID = ProviderInstanceId.make("codex");
+const CODEX_SELECTION = createModelSelection(CODEX_INSTANCE_ID, "gpt-5.4");
+const ROUTE_KEY = `${ENV_ID}:${THREAD_ID}`;
+
+const harnessMocks = vi.hoisted(() => ({
+  startTurnCalls: [] as Array<Record<string, unknown>>,
+  createThreadCalls: [] as Array<Record<string, unknown>>,
+  sideChatMessages: [] as Array<SideChatMessage | undefined>,
+  threadErrors: [] as Array<{ threadId: string | null; error: string | null }>,
+  navigateCalls: [] as unknown[],
+}));
+
+vi.mock("@tanstack/react-router", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-router")>()),
+  useNavigate: () => async (args: unknown) => {
+    harnessMocks.navigateCalls.push(args);
+  },
+}));
+
+vi.mock("../../state/session", async (original) => ({
+  ...(await original<typeof import("../../state/session")>()),
+  readEnvironmentScope: () => true,
+  useEnvironmentScope: () => true,
+}));
+
+vi.mock("../../state/use-orchestration-command", () => ({
+  useOrchestrationCommand: (command: unknown) => async (payload: Record<string, unknown>) => {
+    if (command === threadEnvironment.startTurn) {
+      harnessMocks.startTurnCalls.push(payload);
+    } else if (command === threadEnvironment.create) {
+      harnessMocks.createThreadCalls.push(payload);
+    }
+    return { _tag: "Success" as const, value: undefined };
+  },
+}));
+
+vi.mock("../../state/use-atom-command", () => ({
+  useAtomCommand: () => async () => ({ _tag: "Success" as const, value: undefined }),
+}));
+
+vi.mock("../../components/ChatView.logic", async (original) => ({
+  ...(await original<typeof import("../../components/ChatView.logic")>()),
+  waitForStartedServerThread: async () => undefined,
+}));
+
+function makeMemory(id: string): SelectedMemoryItem {
+  return {
+    key: `memory:bank-1:${id}`,
+    ref: { kind: "memory", bankId: "bank-1", id },
+    badge: "记忆",
+    bankId: "bank-1",
+    title: `架构记忆 ${id}`,
+    text: `重要约定 ${id}`,
+    context: null,
+  };
+}
+
+function makeStubHarnessProps(options: {
+  readonly promptRef: { current: string };
+  readonly showPlanFollowUpPrompt: boolean;
+  readonly onSideChat?: (message: SideChatMessage | undefined) => Promise<boolean>;
+}) {
+  const draftTarget = scopeThreadRef(ENV_ID, THREAD_ID);
+  const composerRef = {
+    current: {
+      getSendContext: () => ({
+        prompt: options.promptRef.current,
+        images: [],
+        files: [],
+        terminalContexts: [],
+        previewAnnotations: [],
+        reviewComments: [],
+        threadContexts: [],
+        environmentContexts: [],
+        providerAvailable: true,
+        selectedProvider: ProviderDriverKind.make("codex"),
+        selectedModel: "gpt-5.4",
+        selectedProviderModels: [],
+        selectedPromptEffort: null,
+        selectedModelSelection: CODEX_SELECTION,
+        interactionMode: "plan" as const,
+        interactionModeEnabled: true,
+        multipleModelSelections: null,
+        shownPendingApprovalIds: [],
+        answeringPendingUserInput: false,
+      }),
+      validateProviderInput: () => true,
+      hasPendingAttachments: () => false,
+      resetCursorState: () => undefined,
+    },
+  } as unknown as ComposerHandleRef;
+
+  const activeThread = {
+    id: THREAD_ID,
+    environmentId: ENV_ID,
+    projectId: PROJECT_ID,
+    title: "Plan thread",
+    modelSelection: CODEX_SELECTION,
+    worktreePath: null,
+    activeProviderThreadId: "pt-1",
+    createdAt: "2026-12-07T00:00:00Z",
+  } as never;
+
+  const activeProject = {
+    id: PROJECT_ID,
+    environmentId: ENV_ID,
+    title: "Demo project",
+    workspaceRoot: "/work/demo",
+  } as never;
+
+  const activeProposedPlan = options.showPlanFollowUpPrompt
+    ? {
+        id: "plan-1",
+        planMarkdown: "# Plan\n1. Do the thing",
+      }
+    : null;
+
+  return {
+    draftTarget,
+    composerRef,
+    activeThread,
+    activeProject,
+    activeProposedPlan: activeProposedPlan as never,
+  };
+}
+
+function createHarnessCleanup(): Disposable {
+  return {
+    [Symbol.dispose]() {
+      harnessMocks.startTurnCalls.length = 0;
+      harnessMocks.createThreadCalls.length = 0;
+      harnessMocks.sideChatMessages.length = 0;
+      harnessMocks.threadErrors.length = 0;
+      harnessMocks.navigateCalls.length = 0;
+      useWorkbenchMentionStore.setState({ byDraftKey: {} });
+      useMemoryAssistStore.setState({ selectedByDraft: {}, reflectByDraft: {} });
+      useThreadPinnedPagesStore.setState({
+        entries: {},
+        revisionByThread: {},
+        bankRevision: 0,
+        autoSearchEnabledByDraft: {},
+        autoSearchRevisionByDraft: {},
+      });
+      useComposerDraftStore.getState().clearComposerContent(scopeThreadRef(ENV_ID, THREAD_ID));
+      vi.restoreAllMocks();
+    },
+  };
+}
+
+describe("composer workbench send integration (Items 4 & 8)", () => {
+  it("attaches workbench memories + pinned pages on Plan Implement (empty text + memory), Plan Refine, Implement in new thread, and /side", async () => {
+    using _cleanup = createHarnessCleanup();
+    const presentationAtom = environmentPresentations.presentationAtom(ENV_ID);
+    const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) => {
+      if (atom === localEnvironmentIdAtom) return ENV_ID as never;
+      if (atom === presentationAtom) {
+        return { serverConfig: { environment: { capabilities: {} } } } as never;
+      }
+      return originalGet(atom as never);
+    });
+
+    const markInjectedCalls: Array<Record<string, unknown>> = [];
+    const prepareSendCalls: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.includes("/api/workbench/mentions/expand")) {
+        return new Response(
+          JSON.stringify({
+            blocks: [
+              {
+                sourceId: "memory",
+                filename: "memory.txt",
+                text: "<hindsight_memory>\n工作台手选记忆内容\n</hindsight_memory>",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/prepare-send")) {
+        prepareSendCalls.push(body);
+        return new Response(
+          JSON.stringify({
+            shouldInject: true,
+            reason: "first_turn",
+            pinnedCount: 1,
+            block: { filename: "thread-knowledge-guide.txt", text: "常驻知识页指南" },
+            commitState: {
+              bankId: "bank-1",
+              signature: "sig-plan",
+              compactionId: null,
+              reason: "first_turn",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/mark-injected")) {
+        markInjectedCalls.push(body);
+        return new Response(JSON.stringify({ ok: true, lastInjectedAt: "2026-12-07T00:00:00Z" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const promptRef = { current: "" };
+    const currentRouteThreadKeyRef = { current: ROUTE_KEY };
+    const stub = makeStubHarnessProps({
+      promptRef,
+      showPlanFollowUpPrompt: true,
+      onSideChat: async (message) => {
+        harnessMocks.sideChatMessages.push(message);
+        return true;
+      },
+    });
+    const draftKey = composerTargetKey(stub.draftTarget);
+
+    let sendFn!: ReturnType<typeof useComposerSend>["onSend"];
+    let implementNewThreadFn!: ReturnType<typeof useImplementPlanInNewThread>;
+
+    function Harness() {
+      const { onSend } = useComposerSend({
+        environmentId: ENV_ID,
+        workspaceMissing: false,
+        routeThreadKey: ROUTE_KEY,
+        currentRouteThreadKeyRef,
+        draftId: null,
+        draftThread: null,
+        activeThread: stub.activeThread,
+        activeThreadKey: ROUTE_KEY,
+        activeThreadBranch: null,
+        activeProject: stub.activeProject,
+        workspaceRoot: "/work/demo",
+        latestCompactionId: null,
+        activeProjectIsScratch: false,
+        activeProjectDefaultModelSelection: null,
+        activeProposedPlan: stub.activeProposedPlan,
+        activeMessageCount: 2,
+        isServerThread: true,
+        isLocalDraftThread: false,
+        isGitRepo: false,
+        knownIsGitRepo: false,
+        phase: "ready",
+        runtimeMode: "full-access",
+        sendEnvMode: "local",
+        worktreeRepositories: undefined,
+        startFromOrigin: false,
+        localCheckoutBranchMismatch: null,
+        logicalProjectEnvironments: [],
+        providerInstanceEntries: [],
+        composerRef: stub.composerRef,
+        composerDraftTarget: stub.draftTarget,
+        promptRef,
+        composerImagesRef: { current: [] },
+        composerFilesRef: { current: [] },
+        composerTerminalContextsRef: { current: [] },
+        feedbackUploadsInFlightRef: { current: new Set() },
+        queuedRunEdit: { isEditing: false, saveEdit: async () => undefined } as never,
+        isRevertingCheckpoint: false,
+        threadDetailLoading: false,
+        activeEnvironmentUnavailable: false,
+        isSendBusy: false,
+        sendQueuesBehindSetup: false,
+        isDraftHeroState: false,
+        panelAnimationsActive: false,
+        panelAnimationDurationMs: 0,
+        keepFullHistory: false,
+        freshSessionAvailable: false,
+        resumeCompactionTokens: null,
+        showPlanFollowUpPrompt: true,
+        usageLimitsKey: ROUTE_KEY,
+        usageLimitsOffered: false,
+        openUsageLimits: () => false,
+        clearUsageLimitsFor: () => undefined,
+        needsLoadBalancing: false,
+        loadBalancing: {
+          refresh: () => undefined,
+          refreshSelection: async () => null,
+          pending: false,
+          environmentId: null,
+          failed: false,
+        },
+        refreshBeforeSend: () => null,
+        readPendingEnvironmentChange: () => null,
+        pendingApprovals: [],
+        respondingRequestIds: [],
+        activePendingUserInput: null,
+        onAdvanceActivePendingUserInput: () => undefined,
+        onRespondToApproval: async () => undefined,
+        beginLocalDispatch: () => undefined,
+        resetLocalDispatch: () => undefined,
+        beginWorktreeSetup: () => undefined,
+        captureDraftHeroComposerRect: () => undefined,
+        setDockedDraftHeroThreadKey: () => undefined,
+        setSetupQueueSendThreadKey: () => undefined,
+        setOptimisticUserMessages: () => undefined,
+        optimisticBlobPreviews: { track: () => undefined, release: () => undefined },
+        setFeedbackSubmissionsByThreadKey: () => undefined,
+        setThreadError: (threadId, error) => {
+          harnessMocks.threadErrors.push({ threadId, error });
+        },
+        setKeepFullHistory: () => undefined,
+        anchorNewTurn: () => undefined,
+        acknowledgeActiveThreadWoke: () => undefined,
+        handleInteractionModeChange: () => undefined,
+        onSideChat: async (message) => {
+          harnessMocks.sideChatMessages.push(message);
+          return true;
+        },
+        sideChatDisabledReason: null,
+        handleNewThreadInActiveProject: () => undefined,
+        persistThreadSettingsForNextTurn: async () => AsyncResult.success(undefined),
+        linkCheckoutPullRequest: () => undefined,
+      });
+      const onImplementNewThread = useImplementPlanInNewThread({
+        environmentId: ENV_ID,
+        routeThreadKey: ROUTE_KEY,
+        activeThread: stub.activeThread,
+        activeThreadBranch: null,
+        activeProposedPlan: stub.activeProposedPlan,
+        isServerThread: true,
+        isSendBusy: false,
+        composerRef: stub.composerRef,
+        beginLocalDispatch: () => undefined,
+        resetLocalDispatch: () => undefined,
+        activeProject: stub.activeProject,
+        activeEnvironmentUnavailable: false,
+        defaultRuntimeMode: "full-access",
+        composerDraftTarget: stub.draftTarget,
+      });
+      sendFn = onSend;
+      implementNewThreadFn = onImplementNewThread;
+      return null;
+    }
+
+    await using _screen = await render(<Harness />);
+
+    // 1. Plan Implement with EMPTY text + ONLY selected memory -> must NOT no-op; sends plan prompt + memory + pinned pages
+    promptRef.current = "";
+    useComposerDraftStore.getState().setPrompt(stub.draftTarget, "");
+    useMemoryAssistStore.getState().setItems(draftKey, [makeMemory("plan-impl")]);
+    await act(async () => {
+      await sendFn();
+    });
+    expect(harnessMocks.startTurnCalls).toHaveLength(1);
+    const implInput = (harnessMocks.startTurnCalls[0] as { input: Record<string, unknown> }).input;
+    expect(implInput.interactionMode).toBe("default");
+    expect(implInput.sourceProposedPlan).toEqual({ threadId: THREAD_ID, planId: "plan-1" });
+    const implMsg = implInput.message as { context?: { records: unknown[] } };
+    expect(implMsg.context?.records).toHaveLength(2);
+    expect(useMemoryAssistStore.getState().getSelectedItems(draftKey)).toEqual([]);
+    await vi.waitFor(() => expect(markInjectedCalls).toHaveLength(1));
+
+    // 2. Plan Refine with text + selected memory -> sends interactionMode="plan" + memory + pinned pages
+    promptRef.current = "请把第二阶段拆分得更细";
+    useComposerDraftStore.getState().setPrompt(stub.draftTarget, promptRef.current);
+    useMemoryAssistStore.getState().setItems(draftKey, [makeMemory("plan-refine")]);
+    await act(async () => {
+      await sendFn();
+    });
+    expect(harnessMocks.startTurnCalls).toHaveLength(2);
+    const refineInput = (harnessMocks.startTurnCalls[1] as { input: Record<string, unknown> })
+      .input;
+    expect(refineInput.interactionMode).toBe("plan");
+    expect(
+      (refineInput.message as { context?: { records: unknown[] } }).context?.records,
+    ).toHaveLength(2);
+
+    // 3. Implement in a new thread -> attaches selected memory + pinned pages prepared for the new thread ID
+    useMemoryAssistStore.getState().setItems(draftKey, [makeMemory("plan-new-thread")]);
+    await act(async () => {
+      await implementNewThreadFn();
+    });
+    expect(harnessMocks.createThreadCalls).toHaveLength(1);
+    expect(harnessMocks.startTurnCalls).toHaveLength(3);
+    const newThreadInput = (harnessMocks.startTurnCalls[2] as { input: Record<string, unknown> })
+      .input;
+    expect(
+      (newThreadInput.message as { context?: { records: unknown[] } }).context?.records,
+    ).toHaveLength(2);
+    expect(useMemoryAssistStore.getState().getSelectedItems(draftKey)).toEqual([]);
+    await vi.waitFor(() => expect(markInjectedCalls).toHaveLength(3));
+    expect(markInjectedCalls[2]?.threadId).toBe(newThreadInput.threadId);
+
+    // 4. /side with prompt + selected memory + one-shot auto search -> strips /side, sends context to onSideChat, does not mark parent thread injected
+    const marksBeforeSide = markInjectedCalls.length;
+    promptRef.current = "/side 顺手查一下缓存问题";
+    useComposerDraftStore.getState().setPrompt(stub.draftTarget, promptRef.current);
+    useMemoryAssistStore.getState().setItems(draftKey, [makeMemory("side-mem")]);
+    useThreadPinnedPagesStore.getState().toggleAutoSearch(draftKey);
+    await act(async () => {
+      await sendFn();
+    });
+    expect(harnessMocks.sideChatMessages).toHaveLength(1);
+    expect(harnessMocks.sideChatMessages[0]?.context?.records).toHaveLength(2);
+    expect(prepareSendCalls.at(-1)?.autoSearchQuery).toBe("顺手查一下缓存问题");
+    expect(useThreadPinnedPagesStore.getState().autoSearchEnabledByDraft[draftKey]).toBeUndefined();
+    expect(markInjectedCalls).toHaveLength(marksBeforeSide);
+  });
+
+  it("aborts and preserves newly typed draft and newly added mention if user edits while Sidecar preparation is in flight", async () => {
+    using _cleanup = createHarnessCleanup();
+    const presentationAtom = environmentPresentations.presentationAtom(ENV_ID);
+    const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) => {
+      if (atom === localEnvironmentIdAtom) return ENV_ID as never;
+      if (atom === presentationAtom) {
+        return { serverConfig: { environment: { capabilities: {} } } } as never;
+      }
+      return originalGet(atom as never);
+    });
+
+    const prepareDeferred = Promise.withResolvers<Response>();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/prepare-send")) {
+        return prepareDeferred.promise;
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const promptRef = { current: "初始消息" };
+    const currentRouteThreadKeyRef = { current: ROUTE_KEY };
+    const stub = makeStubHarnessProps({
+      promptRef,
+      showPlanFollowUpPrompt: false,
+    });
+    const draftKey = composerTargetKey(stub.draftTarget);
+    useComposerDraftStore.getState().setPrompt(stub.draftTarget, "初始消息");
+
+    let sendFn!: ReturnType<typeof useComposerSend>["onSend"];
+    function Harness() {
+      const { onSend } = useComposerSend({
+        environmentId: ENV_ID,
+        workspaceMissing: false,
+        routeThreadKey: ROUTE_KEY,
+        currentRouteThreadKeyRef,
+        draftId: null,
+        draftThread: null,
+        activeThread: stub.activeThread,
+        activeThreadKey: ROUTE_KEY,
+        activeThreadBranch: null,
+        activeProject: stub.activeProject,
+        workspaceRoot: "/work/demo",
+        latestCompactionId: null,
+        activeProjectIsScratch: false,
+        activeProjectDefaultModelSelection: null,
+        activeProposedPlan: null,
+        activeMessageCount: 2,
+        isServerThread: true,
+        isLocalDraftThread: false,
+        isGitRepo: false,
+        knownIsGitRepo: false,
+        phase: "ready",
+        runtimeMode: "full-access",
+        sendEnvMode: "local",
+        worktreeRepositories: undefined,
+        startFromOrigin: false,
+        localCheckoutBranchMismatch: null,
+        logicalProjectEnvironments: [],
+        providerInstanceEntries: [],
+        composerRef: stub.composerRef,
+        composerDraftTarget: stub.draftTarget,
+        promptRef,
+        composerImagesRef: { current: [] },
+        composerFilesRef: { current: [] },
+        composerTerminalContextsRef: { current: [] },
+        feedbackUploadsInFlightRef: { current: new Set() },
+        queuedRunEdit: { isEditing: false, saveEdit: async () => undefined } as never,
+        isRevertingCheckpoint: false,
+        threadDetailLoading: false,
+        activeEnvironmentUnavailable: false,
+        isSendBusy: false,
+        sendQueuesBehindSetup: false,
+        isDraftHeroState: false,
+        panelAnimationsActive: false,
+        panelAnimationDurationMs: 0,
+        keepFullHistory: false,
+        freshSessionAvailable: false,
+        resumeCompactionTokens: null,
+        showPlanFollowUpPrompt: false,
+        usageLimitsKey: ROUTE_KEY,
+        usageLimitsOffered: false,
+        openUsageLimits: () => false,
+        clearUsageLimitsFor: () => undefined,
+        needsLoadBalancing: false,
+        loadBalancing: {
+          refresh: () => undefined,
+          refreshSelection: async () => null,
+          pending: false,
+          environmentId: null,
+          failed: false,
+        },
+        refreshBeforeSend: () => null,
+        readPendingEnvironmentChange: () => null,
+        pendingApprovals: [],
+        respondingRequestIds: [],
+        activePendingUserInput: null,
+        onAdvanceActivePendingUserInput: () => undefined,
+        onRespondToApproval: async () => undefined,
+        beginLocalDispatch: () => undefined,
+        resetLocalDispatch: () => undefined,
+        beginWorktreeSetup: () => undefined,
+        captureDraftHeroComposerRect: () => undefined,
+        setDockedDraftHeroThreadKey: () => undefined,
+        setSetupQueueSendThreadKey: () => undefined,
+        setOptimisticUserMessages: () => undefined,
+        optimisticBlobPreviews: { track: () => undefined, release: () => undefined },
+        setFeedbackSubmissionsByThreadKey: () => undefined,
+        setThreadError: (threadId, error) => {
+          harnessMocks.threadErrors.push({ threadId, error });
+        },
+        setKeepFullHistory: () => undefined,
+        anchorNewTurn: () => undefined,
+        acknowledgeActiveThreadWoke: () => undefined,
+        handleInteractionModeChange: () => undefined,
+        onSideChat: undefined,
+        sideChatDisabledReason: null,
+        handleNewThreadInActiveProject: () => undefined,
+        persistThreadSettingsForNextTurn: async () => AsyncResult.success(undefined),
+        linkCheckoutPullRequest: () => undefined,
+      });
+      sendFn = onSend;
+      return null;
+    }
+
+    await using _screen = await render(<Harness />);
+
+    // Trigger send (pauses while Sidecar prepare-send is pending)
+    const sendPromise = sendFn();
+
+    // While waiting for Sidecar, user types extra text and adds a new workbench mention
+    promptRef.current = "初始消息 + 等待期间新增文字";
+    useComposerDraftStore.getState().setPrompt(stub.draftTarget, promptRef.current);
+    useWorkbenchMentionStore.getState().addMention(draftKey, {
+      sourceId: "dingtalk",
+      itemId: "new-msg-1",
+      label: "新选钉钉消息",
+    });
+
+    prepareDeferred.resolve(
+      new Response(JSON.stringify({ shouldInject: false }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    await act(async () => {
+      await sendPromise;
+    });
+
+    // Must NOT have started a turn, and MUST preserve the user's newly typed prompt & mention
+    expect(harnessMocks.startTurnCalls).toHaveLength(0);
+    expect(useComposerDraftStore.getState().getComposerDraft(stub.draftTarget)?.prompt).toBe(
+      "初始消息 + 等待期间新增文字",
+    );
+    expect(promptRef.current).toBe("初始消息 + 等待期间新增文字");
+    expect(
+      useWorkbenchMentionStore
+        .getState()
+        .getMentions(draftKey)
+        .map((c) => c.itemId),
+    ).toEqual(["new-msg-1"]);
+    expect(harnessMocks.threadErrors.at(-1)?.error).toContain("Draft changed while preparing");
+  });
+});

@@ -13,6 +13,7 @@ import { T, useGT, useMessages } from "gt-react";
 import { EllipsisIcon, PlusIcon } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 
+import { filterAllowedAgentMcpServers } from "../../custom/providers/allowedProviders";
 import { useManagedPolicy } from "../../state/managedPolicy";
 import { formatEnvironmentQueryError, useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
@@ -551,25 +552,22 @@ function AgentMcpServerRows({
         mcpServerTransportSummary(config.transport) === summary,
     );
   };
+  const allowedServers = filterAllowedAgentMcpServers(query.data.servers);
   // The agents found, once each, in the order they first appear.
   const agents = [
     ...new Map(
-      query.data.servers
-        .flatMap((server) => server.sources)
-        .map((source) => [source.driver, source]),
+      allowedServers.flatMap((server) => server.sources).map((source) => [source.driver, source]),
     ).values(),
   ];
   const shown = agents.some((source) => source.driver === agentFilter) ? agentFilter : "all";
-  const servers = query.data.servers
+  const servers = allowedServers
     .filter((server) => shown === "all" || server.sources.some((source) => source.driver === shown))
     .toSorted((left, right) => Number(inT3(left)) - Number(inT3(right)));
   if (servers.length === 0) {
     return section(
       <SettingsRow
         title={<T>No MCP servers found</T>}
-        description={
-          <T>None of Claude, Codex, Grok Build, Kiro, Antigravity or fx names one in its config.</T>
-        }
+        description={<T>None of Claude, Codex or Antigravity names one in its config.</T>}
       />,
     );
   }

@@ -58,6 +58,56 @@ export function isPathInsideWorkspaceRoot(candidatePath: string, workspaceRoot: 
   return relative !== null && relative !== ".";
 }
 
+export function serverFoldersContainPath(
+  folders: ReadonlyArray<{ readonly path: string }>,
+  targetPath: string,
+): boolean {
+  const normalizedTarget = normalizeProjectPathForComparison(targetPath);
+  if (!normalizedTarget) return false;
+  return folders.some(
+    (folder) => normalizeProjectPathForComparison(folder.path) === normalizedTarget,
+  );
+}
+
+/**
+ * Verifies a freshly cloned folder against the live server folder list before
+ * trusting the client auto-discovery heuristic. If the server did not discover
+ * the folder (for example, it was ignored by t3.json or nested under an existing
+ * Git repository), falls back to explicitly tracking the folder.
+ */
+export async function finalizeClonedProjectFolder(input: {
+  readonly cloned: {
+    readonly path: string;
+    readonly name: string;
+    readonly autoDiscovered: boolean;
+  };
+  readonly canReadFiles: boolean;
+  readonly refreshServerFolders: () => Promise<
+    | { readonly ok: true; readonly folders: ReadonlyArray<{ readonly path: string }> }
+    | { readonly ok: false }
+  >;
+  readonly trackFolder: (folder: {
+    readonly path: string;
+    readonly name: string;
+  }) => Promise<boolean>;
+}): Promise<
+  | { readonly status: "auto-discovered"; readonly folderCount: number }
+  | { readonly status: "tracked" }
+  | { readonly status: "failed" }
+> {
+  if (input.cloned.autoDiscovered && input.canReadFiles) {
+    const refreshed = await input.refreshServerFolders();
+    if (refreshed.ok && serverFoldersContainPath(refreshed.folders, input.cloned.path)) {
+      return { status: "auto-discovered", folderCount: refreshed.folders.length };
+    }
+  }
+  const tracked = await input.trackFolder({
+    path: input.cloned.path,
+    name: input.cloned.name,
+  });
+  return tracked ? { status: "tracked" } : { status: "failed" };
+}
+
 /**
  * If a pasted Git URL targets the configured intranet GitLab host, returns its
  * normalized `git@<host>:<path>.git` SSH URL so cloning goes through Mac SSH.
