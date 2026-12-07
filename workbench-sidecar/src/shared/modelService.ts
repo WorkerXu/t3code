@@ -3,8 +3,11 @@ import { randomUUID } from "node:crypto";
 import { SidecarError } from "../errors.ts";
 import { isRecord } from "../util.ts";
 import {
+  GEMINI_EMBEDDING_DEFAULT_MODEL,
   GeminiClient,
+  type GeminiBatchEmbedInput,
   type GeminiDecisionRequest,
+  type GeminiEmbedInput,
   type GeminiGenerateInput,
   type ModelTestResult,
 } from "./geminiClient.ts";
@@ -415,6 +418,42 @@ export class ModelService {
           apiKey,
         }),
     });
+  }
+
+  async embedContent(input: Omit<GeminiEmbedInput, "apiKey">): Promise<readonly number[]> {
+    const settings = await this.#getSettings();
+    const totalTimeoutMs = input.timeoutMs ?? Math.min(settings.geminiTimeoutMs, 10_000);
+    return (await this.#executeWithFailover({
+      totalTimeoutMs,
+      ...(input.signal ? { signal: input.signal } : {}),
+      invoke: (apiKey, attemptTimeoutMs, attemptSignal) =>
+        this.#gemini.embedContent({
+          ...input,
+          model: input.model ?? GEMINI_EMBEDDING_DEFAULT_MODEL,
+          timeoutMs: attemptTimeoutMs,
+          apiKey,
+          ...(attemptSignal ? { signal: attemptSignal } : {}),
+        }),
+    })) as readonly number[];
+  }
+
+  async batchEmbedContents(
+    input: Omit<GeminiBatchEmbedInput, "apiKey">,
+  ): Promise<readonly (readonly number[])[]> {
+    const settings = await this.#getSettings();
+    const totalTimeoutMs = input.timeoutMs ?? Math.min(settings.geminiTimeoutMs, 15_000);
+    return (await this.#executeWithFailover({
+      totalTimeoutMs,
+      ...(input.signal ? { signal: input.signal } : {}),
+      invoke: (apiKey, attemptTimeoutMs, attemptSignal) =>
+        this.#gemini.batchEmbedContents({
+          ...input,
+          model: input.model ?? GEMINI_EMBEDDING_DEFAULT_MODEL,
+          timeoutMs: attemptTimeoutMs,
+          apiKey,
+          ...(attemptSignal ? { signal: attemptSignal } : {}),
+        }),
+    })) as readonly (readonly number[])[];
   }
 
   async warmUp(): Promise<void> {

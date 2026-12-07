@@ -40,6 +40,9 @@ import {
   type MagpieLibrarySnapshot,
 } from "./skills/targets.ts";
 import { isRecord } from "./util.ts";
+import { McpSchemaService } from "./tools/mcpSchemas.ts";
+import { ThreadPinnedSkillsStore } from "./tools/pinnedSkills.ts";
+import { ToolSearchService } from "./tools/search.ts";
 import { WorktreeAddBranchService } from "./worktree/addBranch.ts";
 import { WorktreeRemovalService } from "./worktree/service.ts";
 
@@ -274,6 +277,20 @@ const promptPredictService = new PromptPredictService({
     projectMemoryService.resolveMappedBankForWorkspace(workspaceRoot),
   logger,
 });
+const mcpSchemaService = new McpSchemaService({
+  t3StateDir: config.t3StateDir,
+  workbenchDataDir: config.workbenchDataDir,
+  logger,
+});
+const toolSearchService = new ToolSearchService({
+  workbenchDataDir: config.workbenchDataDir,
+  mcpSchemas: mcpSchemaService,
+  modelService,
+  logger,
+});
+const threadPinnedSkillsStore = new ThreadPinnedSkillsStore({
+  dataDir: config.workbenchDataDir,
+});
 
 const server = createServer({
   config,
@@ -309,6 +326,11 @@ const server = createServer({
   fsPicker: fsPickerService,
   hostDisk: hostDiskService,
   promptPredict: promptPredictService,
+  tools: {
+    mcpSchemas: mcpSchemaService,
+    search: toolSearchService,
+    pinnedSkills: threadPinnedSkillsStore,
+  },
 });
 
 server.listen(config.port, config.host, () => {

@@ -5,6 +5,34 @@ import { assertModelName, decodeJson, readBoundedBody, stableErrorCode } from ".
 
 export const GEMINI_DEFAULT_ORIGIN = "https://generativelanguage.googleapis.com";
 export const GEMINI_DECISION_MODEL = "gemini-decision-1";
+export const GEMINI_EMBEDDING_DEFAULT_MODEL = "gemini-embedding-001";
+export const GEMINI_EMBEDDING_DEFAULT_DIMS = 768;
+
+export type GeminiEmbeddingTaskType = "RETRIEVAL_DOCUMENT" | "RETRIEVAL_QUERY";
+
+export interface GeminiEmbedInput {
+  readonly model?: string;
+  readonly text: string;
+  readonly taskType?: GeminiEmbeddingTaskType;
+  readonly outputDimensionality?: number;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+  readonly apiKey?: string;
+}
+
+export interface GeminiBatchEmbedItem {
+  readonly text: string;
+  readonly taskType?: GeminiEmbeddingTaskType;
+  readonly outputDimensionality?: number;
+}
+
+export interface GeminiBatchEmbedInput {
+  readonly model?: string;
+  readonly items: readonly GeminiBatchEmbedItem[];
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+  readonly apiKey?: string;
+}
 
 export interface ModelTestResult {
   readonly ok: boolean;
@@ -128,6 +156,67 @@ export class GeminiClient {
     );
   }
 
+  async embedContent(input: GeminiEmbedInput): Promise<readonly number[]> {
+    const key = await this.#requireKey(input.apiKey);
+    const model = assertModelName(input.model, GEMINI_EMBEDDING_DEFAULT_MODEL);
+    const text = input.text.trim();
+    if (!text || text.length > 32 * 1024) {
+      throw new SidecarError("invalid_params", "The Gemini embedding input is invalid.", 400);
+    }
+    const outputDimensionality = input.outputDimensionality ?? GEMINI_EMBEDDING_DEFAULT_DIMS;
+    const body: Record<string, unknown> = {
+      model: `models/${model}`,
+      content: { parts: [{ text }] },
+      outputDimensionality,
+      ...(input.taskType ? { taskType: input.taskType } : {}),
+    };
+    const raw = await this.#post(
+      `/v1beta/models/${encodeURIComponent(model)}:embedContent`,
+      body,
+      key,
+      input.timeoutMs ?? this.#options.timeoutMs ?? 15_000,
+      input.signal,
+    );
+    return extractNormalizedEmbedding(raw, outputDimensionality);
+  }
+
+  async batchEmbedContents(input: GeminiBatchEmbedInput): Promise<readonly (readonly number[])[]> {
+    const key = await this.#requireKey(input.apiKey);
+    const model = assertModelName(input.model, GEMINI_EMBEDDING_DEFAULT_MODEL);
+    if (!Array.isArray(input.items) || input.items.length === 0 || input.items.length > 64) {
+      throw new SidecarError(
+        "invalid_params",
+        "The Gemini batch embedding items are invalid.",
+        400,
+      );
+    }
+    const requests = input.items.map((item) => {
+      const text = item.text.trim();
+      if (!text || text.length > 32 * 1024) {
+        throw new SidecarError("invalid_params", "A Gemini embedding item is invalid.", 400);
+      }
+      const outputDimensionality = item.outputDimensionality ?? GEMINI_EMBEDDING_DEFAULT_DIMS;
+      return {
+        model: `models/${model}`,
+        content: { parts: [{ text }] },
+        outputDimensionality,
+        ...(item.taskType ? { taskType: item.taskType } : {}),
+      };
+    });
+    const raw = await this.#post(
+      `/v1beta/models/${encodeURIComponent(model)}:batchEmbedContents`,
+      { requests },
+      key,
+      input.timeoutMs ?? this.#options.timeoutMs ?? 20_000,
+      input.signal,
+      2 * 1024 * 1024,
+    );
+    return extractNormalizedBatchEmbeddings(
+      raw,
+      requests.map((req) => req.outputDimensionality),
+    );
+  }
+
   async #requireKey(override?: string): Promise<string> {
     const key = override ?? (await this.#options.getApiKey());
     if (!key) throw new SidecarError("missing_key", "Save a Gemini API key first.", 400);
@@ -141,6 +230,7 @@ export class GeminiClient {
     key: string,
     timeoutMs: number,
     signal?: AbortSignal,
+    maxResponseBytes = 1024 * 1024,
   ): Promise<unknown> {
     const origin = (await this.#options.getTestOrigin?.()) ?? GEMINI_DEFAULT_ORIGIN;
     const fetchImpl = this.#options.fetchImpl ?? fetch;
@@ -187,7 +277,7 @@ export class GeminiClient {
         502,
       );
     }
-    const bytes = await readBoundedBody(response, 1024 * 1024).catch((error: unknown) => {
+    const bytes = await readBoundedBody(response, maxResponseBytes).catch((error: unknown) => {
       if (!signal || !requestSignal.aborted) throw error;
       throw new SidecarError(
         stableErrorCode(requestSignal.reason),
@@ -226,6 +316,74 @@ export function extractGeminiText(response: unknown): string | null {
   if (raw === null) return null;
   const trimmed = raw.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeValidatedVector(
+  rawValues: unknown,
+  expectedDimension: number,
+): readonly number[] {
+  if (!Array.isArray(rawValues) || rawValues.length !== expectedDimension) {
+    throw new SidecarError(
+      "provider_failed",
+      "Gemini returned an embedding with unexpected dimensions.",
+      502,
+    );
+  }
+  let sumSq = 0;
+  const values = new Array<number>(expectedDimension);
+  for (let i = 0; i < expectedDimension; i += 1) {
+    const num = rawValues[i];
+    if (typeof num !== "number" || !Number.isFinite(num)) {
+      throw new SidecarError(
+        "provider_failed",
+        "Gemini returned non-finite embedding values.",
+        502,
+      );
+    }
+    values[i] = num;
+    sumSq += num * num;
+  }
+  const norm = Math.sqrt(sumSq);
+  if (!Number.isFinite(norm) || norm <= 1e-12) {
+    throw new SidecarError("provider_failed", "Gemini returned a zero-norm embedding.", 502);
+  }
+  for (let i = 0; i < expectedDimension; i += 1) {
+    values[i] = values[i]! / norm;
+  }
+  return values;
+}
+
+export function extractNormalizedEmbedding(
+  response: unknown,
+  expectedDimension = GEMINI_EMBEDDING_DEFAULT_DIMS,
+): readonly number[] {
+  if (!isRecord(response) || !isRecord(response.embedding)) {
+    throw new SidecarError("provider_failed", "Gemini embedding response is malformed.", 502);
+  }
+  return normalizeValidatedVector(response.embedding.values, expectedDimension);
+}
+
+export function extractNormalizedBatchEmbeddings(
+  response: unknown,
+  expectedDimensions: readonly number[],
+): readonly (readonly number[])[] {
+  if (
+    !isRecord(response) ||
+    !Array.isArray(response.embeddings) ||
+    response.embeddings.length !== expectedDimensions.length
+  ) {
+    throw new SidecarError(
+      "provider_failed",
+      "Gemini batch embedding response count did not match request.",
+      502,
+    );
+  }
+  return response.embeddings.map((entry, index) => {
+    if (!isRecord(entry)) {
+      throw new SidecarError("provider_failed", "Gemini batch embedding entry is malformed.", 502);
+    }
+    return normalizeValidatedVector(entry.values, expectedDimensions[index]!);
+  });
 }
 
 function mapGeminiError(error: unknown): string {

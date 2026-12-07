@@ -38,6 +38,10 @@ import type { ModelService } from "./shared/modelService.ts";
 import type { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
 import type { ThreadLaunchRelationReader } from "./state/ThreadLaunchRelations.ts";
 import { isRecord, readCookieHeader, readJsonBody, readString, sendJson } from "./util.ts";
+import { McpSchemaService } from "./tools/mcpSchemas.ts";
+import { ThreadPinnedSkillsStore } from "./tools/pinnedSkills.ts";
+import { handleToolsRoute, type ToolsRouteDeps } from "./tools/routes.ts";
+import { ToolSearchService } from "./tools/search.ts";
 import type { WorktreeAddBranchService } from "./worktree/addBranch.ts";
 import { handleWorktreeRoute } from "./worktree/routes.ts";
 import type { WorktreeRemovalService } from "./worktree/service.ts";
@@ -64,6 +68,7 @@ export interface ServerDependencies {
   readonly fsPicker?: FsPickerService;
   readonly hostDisk?: HostDiskServiceLike;
   readonly promptPredict?: PromptPredictServiceLike;
+  readonly tools?: ToolsRouteDeps;
   /** Shared with the installer so both see the same live Magpie state. */
   readonly resolveTargets?: (
     environmentId: string,
@@ -97,6 +102,7 @@ const REPOS_PREFIX = "/api/workbench/repos/";
 const WORKTREE_PREFIX = "/api/workbench/worktree/";
 const FS_PICKER_PREFIX = "/api/workbench/fs-picker/";
 const MENTIONS_PREFIX = "/api/workbench/mentions/";
+const TOOLS_PREFIX = "/api/workbench/tools/";
 const SKILLS_PREFIX = "/api/workbench/skills/";
 const SAFE_DETAIL_KEYS: ReadonlySet<string> = new Set([
   "conflict",
@@ -396,6 +402,26 @@ export function createServer(dependencies: ServerDependencies): http.Server {
   const mentionController = new MentionExpandController();
   const projectFolderDelete =
     dependencies.projectFolderDelete ?? new ProjectFolderDeleteService({ homeDir: config.homeDir });
+  const toolsDeps: ToolsRouteDeps =
+    dependencies.tools ??
+    (() => {
+      const mcpSchemas = new McpSchemaService({
+        t3StateDir: config.t3StateDir,
+        workbenchDataDir: config.workbenchDataDir,
+        now,
+      });
+      const search = new ToolSearchService({
+        workbenchDataDir: config.workbenchDataDir,
+        mcpSchemas,
+        ...(modelService ? { modelService } : {}),
+        now,
+      });
+      const pinnedSkills = new ThreadPinnedSkillsStore({
+        dataDir: config.workbenchDataDir,
+        now,
+      });
+      return { mcpSchemas, search, pinnedSkills };
+    })();
   const skillTranslations = new Map<string, string>();
   const MAX_TRANSLATION_CACHE = 64;
   const MAX_TRANSLATE_CHARS = 64 * 1024;
@@ -916,6 +942,24 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         response,
         url,
         dependencies.fsPicker,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
+      );
+      return;
+    }
+
+    if (pathname.startsWith(TOOLS_PREFIX)) {
+      await handleToolsRoute(
+        pathname.slice(TOOLS_PREFIX.length),
+        request,
+        response,
+        url,
+        toolsDeps,
         {
           requireSessionScope,
           requireLocalEnv: async (environmentId) => {
