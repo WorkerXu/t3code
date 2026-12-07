@@ -6,8 +6,20 @@ import { page } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 
-import type { WorktreeRemoveExecuteData, WorktreeRemovePreflightData } from "./api";
+import type {
+  WorktreeMergeToDefaultData,
+  WorktreeRemoveExecuteData,
+  WorktreeRemovePreflightData,
+  WorktreeRepoGitSafetyData,
+} from "./api";
 import { WorktreeRemovalDialog, type WorktreeRemovalTarget } from "./WorktreeRemovalDialog";
+
+const quickActionsMock = vi.hoisted(() => ({
+  runNativeWorktreeGitAction: vi.fn(),
+  refreshWorktreeVcsStatus: vi.fn(async () => undefined),
+}));
+
+vi.mock("./quickActions", () => quickActionsMock);
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -23,6 +35,37 @@ const target: WorktreeRemovalTarget = {
   worktreePath: "/wt/task-1/api",
   name: "api",
 };
+
+function makeSafety(overrides: Partial<WorktreeRepoGitSafetyData> = {}): WorktreeRepoGitSafetyData {
+  return {
+    repositoryName: "api",
+    repositoryPath: target.repositoryPath,
+    worktreePath: target.worktreePath,
+    isProjectRoot: false,
+    branch: "t3/feature",
+    headSha: "1111111111111111111111111111111111111111",
+    inProgressOperation: null,
+    dirtyCount: 0,
+    dirtyFiles: [],
+    remoteName: "origin",
+    hasRemote: true,
+    upstreamRef: "origin/t3/feature",
+    noUpstreamBranch: false,
+    unpushedCommitCount: 0,
+    unpushedCommits: [],
+    defaultBranch: "main",
+    defaultBranchRef: "refs/remotes/origin/main",
+    isOnDefaultBranch: false,
+    isMergedIntoDefaultBranch: true,
+    unmergedCommitCount: 0,
+    unmergedCommits: [],
+    fetchError: null,
+    hasWarnings: false,
+    canMergeToDefault: false,
+    mergeBlockedReason: null,
+    ...overrides,
+  };
+}
 
 function makePreflight(
   overrides: Partial<WorktreeRemovePreflightData> = {},
@@ -42,6 +85,7 @@ function makePreflight(
     repositoryPath: target.repositoryPath,
     worktreePath: target.worktreePath,
     branch: "t3/feature",
+    gitSafety: null,
     ...overrides,
   };
 }
@@ -247,5 +291,180 @@ describe("WorktreeRemovalDialog", () => {
     await expect.element(page.getByText("移除工作树目录失败")).toBeVisible();
     expect(onRemoved).not.toHaveBeenCalled();
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
+  });
+
+  it("displays git safety warnings, refreshes remote, and supports commit_push, push, and merge-to-default quick actions", async () => {
+    let phase: "dirty" | "unpushed" | "unmerged" | "clean" = "dirty";
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+    const buildPreflightForPhase = (): WorktreeRemovePreflightData => {
+      if (phase === "dirty") {
+        return makePreflight({
+          dirtyCount: 1,
+          dirtyFiles: [{ status: "M", path: "src/app.ts" }],
+          requiresForce: true,
+          gitSafety: makeSafety({
+            dirtyCount: 1,
+            dirtyFiles: [{ status: "M", path: "src/app.ts" }],
+            isMergedIntoDefaultBranch: false,
+            unmergedCommitCount: 1,
+            hasWarnings: true,
+            canMergeToDefault: false,
+            mergeBlockedReason: "工作区有 1 处未提交改动，请先提交后再合并。",
+          }),
+        });
+      }
+      if (phase === "unpushed") {
+        return makePreflight({
+          gitSafety: makeSafety({
+            unpushedCommitCount: 1,
+            unpushedCommits: [{ sha: "aaaaaaa", shortSha: "aaaaaaa", subject: "feat: wip" }],
+            isMergedIntoDefaultBranch: false,
+            unmergedCommitCount: 1,
+            unmergedCommits: [{ sha: "aaaaaaa", shortSha: "aaaaaaa", subject: "feat: wip" }],
+            hasWarnings: true,
+            canMergeToDefault: true,
+          }),
+        });
+      }
+      if (phase === "unmerged") {
+        return makePreflight({
+          gitSafety: makeSafety({
+            unpushedCommitCount: 0,
+            isMergedIntoDefaultBranch: false,
+            unmergedCommitCount: 1,
+            unmergedCommits: [{ sha: "aaaaaaa", shortSha: "aaaaaaa", subject: "feat: wip" }],
+            hasWarnings: true,
+            canMergeToDefault: true,
+          }),
+        });
+      }
+      return makePreflight({
+        gitSafety: makeSafety({
+          hasWarnings: false,
+          isMergedIntoDefaultBranch: true,
+        }),
+      });
+    };
+
+    quickActionsMock.runNativeWorktreeGitAction.mockReset().mockImplementation(async (input) => {
+      if (input.action === "commit_push") {
+        phase = "unpushed";
+      } else if (input.action === "push") {
+        phase = "unmerged";
+      }
+      return { ok: true, result: {} as never };
+    });
+    quickActionsMock.refreshWorktreeVcsStatus.mockReset().mockResolvedValue(undefined);
+
+    let mergeCallCount = 0;
+    using _fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requests.push({ url, body });
+      if (url.endsWith("/remove-repository/preflight")) {
+        return jsonResponse(buildPreflightForPhase());
+      }
+      if (url.endsWith("/merge-to-default")) {
+        mergeCallCount += 1;
+        if (mergeCallCount === 1) {
+          return jsonResponse(
+            {
+              error: {
+                code: "merge_conflict",
+                message: "合并分支「t3/feature」到「main」发生冲突，已自动中止合并并保持原状。",
+                details: { conflictFiles: ["src/app.ts"] },
+              },
+            },
+            409,
+          );
+        }
+        if (mergeCallCount === 2) {
+          const partialResult: WorktreeMergeToDefaultData = {
+            repositoryName: "api",
+            branch: "t3/feature",
+            defaultBranch: "main",
+            remoteName: "origin",
+            merged: true,
+            alreadyMerged: false,
+            fastForward: true,
+            pushed: false,
+            pushError: "remote rejected",
+            commitSha: "2222222222222222222222222222222222222222",
+          };
+          return jsonResponse(partialResult);
+        }
+        phase = "clean";
+        const result: WorktreeMergeToDefaultData = {
+          repositoryName: "api",
+          branch: "t3/feature",
+          defaultBranch: "main",
+          remoteName: "origin",
+          merged: true,
+          alreadyMerged: false,
+          fastForward: true,
+          pushed: true,
+          pushError: null,
+          commitSha: "2222222222222222222222222222222222222222",
+        };
+        return jsonResponse(result);
+      }
+      return jsonResponse({});
+    });
+
+    await using _screen = await render(
+      <WorktreeRemovalDialog
+        environmentId={envId}
+        threadId={threadId}
+        taskFolderWorktreePath="/wt/task-1/app"
+        target={target}
+        onOpenChange={() => {}}
+        onSubmittingChange={() => {}}
+        onRemoved={() => {}}
+      />,
+    );
+
+    // Dirty phase: shows commit_push quick action; force confirm is required.
+    await expect.element(page.getByRole("button", { name: "提交并推送" })).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "强制移除（丢弃未提交改动）" }))
+      .toBeDisabled();
+
+    // Refresh remote sends fetchRemote: true.
+    await page.getByRole("button", { name: "刷新远端" }).click();
+    await expect
+      .poll(() =>
+        requests.some(
+          (req) =>
+            req.url.endsWith("/remove-repository/preflight") && req.body.fetchRemote === true,
+        ),
+      )
+      .toBe(true);
+
+    // Click 提交并推送 -> transitions to unpushed phase, requiresForce becomes false -> 确认移除 enabled!
+    await page.getByRole("button", { name: "提交并推送" }).click();
+    await expect.element(page.getByRole("button", { name: "推送", exact: true })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "确认移除" })).toBeEnabled();
+    await expect.element(page.getByText("feat: wip")).toBeVisible();
+
+    // Click 推送 -> transitions to unmerged phase.
+    await page.getByRole("button", { name: "推送", exact: true }).click();
+    await expect.element(page.getByRole("button", { name: "合并到 main 并推送" })).toBeVisible();
+
+    // First merge fails with conflict and lists conflict file.
+    await page.getByRole("button", { name: "合并到 main 并推送" }).click();
+    await expect.element(page.getByText("冲突文件")).toBeVisible();
+    await expect.element(page.getByText("src/app.ts")).toBeVisible();
+
+    // Second merge succeeds locally but push fails -> shows clear warning.
+    await page.getByRole("button", { name: "合并到 main 并推送" }).click();
+    await expect
+      .element(page.getByText("本地已合并到 main，但推送失败：remote rejected"))
+      .toBeVisible();
+
+    // Third merge succeeds completely and flips safety panel to green!
+    await page.getByRole("button", { name: "合并到 main 并推送" }).click();
+    await expect.element(page.getByText("已提交、已推送并合并到 main")).toBeVisible();
+    await expect.element(page.getByText("已合并到 main 并推送。")).toBeVisible();
   });
 });

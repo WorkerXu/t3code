@@ -65,6 +65,7 @@ import { showThreadUndoNotice } from "./showThreadUndoNotice";
 import { useAtomCommand } from "../state/use-atom-command";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
+import { confirmThreadWorktreeGuard } from "../custom/worktree-removal/threadWorktreeGuard";
 
 export class ThreadArchiveBlockedError extends Schema.TaggedError<ThreadArchiveBlockedError>()(
   "ThreadArchiveBlockedError",
@@ -434,6 +435,28 @@ export function useThreadActions() {
         ),
       );
     }
+    if (
+      thread.worktreePath &&
+      readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope)
+    ) {
+      const threadProject = readProject({
+        environmentId: threadRef.environmentId,
+        projectId: thread.projectId,
+      });
+      const scratchRoot = appAtomRegistry
+        .get(environmentServerConfigsAtom)
+        .get(threadRef.environmentId)?.scratchWorkspaceRoot;
+      if (threadProject === null || !isScratchProject(threadProject, scratchRoot)) {
+        const guardAllowed = await confirmThreadWorktreeGuard({
+          action: "archive",
+          environmentId: threadRef.environmentId,
+          threadId: threadRef.threadId,
+          threadTitle: thread.title,
+          worktreePath: thread.worktreePath,
+        });
+        if (!guardAllowed) return AsyncResult.success(undefined);
+      }
+    }
 
     const currentRouteThreadRef = getCurrentRouteThreadRef();
     const shouldNavigateToDraft =
@@ -558,6 +581,20 @@ export function useThreadActions() {
     const environmentConfig = appAtomRegistry
       .get(environmentServerConfigsAtom)
       .get(threadRef.environmentId);
+    if (
+      thread.worktreePath &&
+      (threadProject === null ||
+        !isScratchProject(threadProject, environmentConfig?.scratchWorkspaceRoot))
+    ) {
+      const guardAllowed = await confirmThreadWorktreeGuard({
+        action: "delete",
+        environmentId: threadRef.environmentId,
+        threadId: threadRef.threadId,
+        threadTitle: thread.title,
+        worktreePath: thread.worktreePath,
+      });
+      if (!guardAllowed) return AsyncResult.success(undefined);
+    }
     let orphanedWorktreePath = getOrphanedWorktreePathForThread(
       survivingThreads,
       threadRef.threadId,

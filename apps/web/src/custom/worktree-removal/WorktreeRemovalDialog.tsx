@@ -5,9 +5,10 @@ import {
   AlertTriangleIcon,
   GitBranchIcon,
   InfoIcon,
+  RefreshCwIcon,
   UsersIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import {
   AlertDialog,
@@ -29,6 +30,7 @@ import {
   type WorktreeRemoveExecuteData,
   type WorktreeRemovePreflightData,
 } from "./api";
+import { WorktreeGitSafetyPanel } from "./WorktreeGitSafetyPanel";
 
 export interface WorktreeRemovalTarget {
   readonly repositoryPath: string;
@@ -60,20 +62,71 @@ function WorktreeRemovalDialogBody(props: {
   readonly providerDriver: string | null;
   readonly isSubmitting: boolean;
   readonly onSubmittingChange: (submitting: boolean) => void;
+  readonly onQuickActionBusyChange: (busy: boolean) => void;
   readonly onRetry: () => void;
   readonly onClose: () => void;
   readonly onRemoved: (target: WorktreeRemovalTarget, result: WorktreeRemoveExecuteData) => void;
 }) {
   const [preflightState, setPreflightState] = useState<PreflightState>({ kind: "loading" });
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isQuickActionBusy, setIsQuickActionBusy] = useState(false);
   const [forceConfirmed, setForceConfirmed] = useState(false);
   const [sharedConfirmed, setSharedConfirmed] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const { environmentId, threadId, taskFolderWorktreePath, target } = props;
+
+  const loadPreflight = async (options: {
+    readonly fetchRemote: boolean;
+    readonly inPlace: boolean;
+  }) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const seq = requestSeqRef.current + 1;
+    requestSeqRef.current = seq;
+
+    if (options.inPlace) {
+      setIsRefreshing(true);
+    }
+    try {
+      const data = await preflightWorktreeRemoval({
+        environmentId,
+        threadId,
+        worktreePath: taskFolderWorktreePath,
+        repositoryPath: target.repositoryPath,
+        fetchRemote: options.fetchRemote,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || requestSeqRef.current !== seq) return;
+      setPreflightState({ kind: "ready", data });
+      setSubmitError(null);
+      if (!data.requiresForce) setForceConfirmed(false);
+      if (!data.requiresSharedConfirm) setSharedConfirmed(false);
+    } catch (error: unknown) {
+      if (controller.signal.aborted || requestSeqRef.current !== seq) return;
+      const message = error instanceof Error ? error.message : String(error);
+      if (options.inPlace) {
+        setSubmitError(message);
+      } else {
+        setPreflightState({ kind: "error", message });
+      }
+    } finally {
+      if (requestSeqRef.current === seq) {
+        setIsRefreshing(false);
+      }
+    }
+  };
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches preflight checks from the local sidecar when the dialog mounts
   useEffect(() => {
     const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const seq = requestSeqRef.current + 1;
+    requestSeqRef.current = seq;
+
     void preflightWorktreeRemoval({
       environmentId,
       threadId,
@@ -82,11 +135,11 @@ function WorktreeRemovalDialogBody(props: {
       signal: controller.signal,
     }).then(
       (data) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || requestSeqRef.current !== seq) return;
         setPreflightState({ kind: "ready", data });
       },
       (error: unknown) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || requestSeqRef.current !== seq) return;
         setPreflightState({
           kind: "error",
           message: error instanceof Error ? error.message : String(error),
@@ -98,13 +151,30 @@ function WorktreeRemovalDialogBody(props: {
     };
   }, [environmentId, threadId, taskFolderWorktreePath, target.repositoryPath]);
 
+  const handleQuickActionBusyChange = (busy: boolean) => {
+    setIsQuickActionBusy(busy);
+    props.onQuickActionBusyChange(busy);
+  };
+
   const handleRetry = () => {
-    if (props.isSubmitting) return;
+    if (props.isSubmitting || isQuickActionBusy || isRefreshing) return;
     props.onRetry();
   };
 
+  const handleRefreshRemote = () => {
+    if (props.isSubmitting || isQuickActionBusy || isRefreshing) return;
+    void loadPreflight({ fetchRemote: true, inPlace: preflightState.kind === "ready" });
+  };
+
   const handleConfirm = async () => {
-    if (preflightState.kind !== "ready" || props.isSubmitting) return;
+    if (
+      preflightState.kind !== "ready" ||
+      props.isSubmitting ||
+      isQuickActionBusy ||
+      isRefreshing
+    ) {
+      return;
+    }
     const data = preflightState.data;
     if (!data.canRemove) return;
     if (data.requiresForce && !forceConfirmed) return;
@@ -159,8 +229,9 @@ function WorktreeRemovalDialogBody(props: {
   };
 
   const readyData = preflightState.kind === "ready" ? preflightState.data : null;
+  const interactionLocked = props.isSubmitting || isQuickActionBusy || isRefreshing;
   const confirmDisabled =
-    props.isSubmitting ||
+    interactionLocked ||
     readyData === null ||
     !readyData.canRemove ||
     (readyData.requiresForce && !forceConfirmed) ||
@@ -186,6 +257,17 @@ function WorktreeRemovalDialogBody(props: {
               <GitBranchIcon />
               {readyData.branch}
             </Badge>
+          ) : null}
+          {readyData !== null ? (
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={interactionLocked}
+              onClick={handleRefreshRemote}
+            >
+              {isRefreshing ? <Spinner /> : <RefreshCwIcon />}
+              刷新远端
+            </Button>
           ) : null}
         </div>
 
@@ -245,13 +327,26 @@ function WorktreeRemovalDialogBody(props: {
               <label className="flex cursor-pointer items-start gap-2 pt-0.5 text-xs leading-snug has-disabled:cursor-not-allowed has-disabled:opacity-64">
                 <Checkbox
                   checked={forceConfirmed}
-                  disabled={props.isSubmitting}
+                  disabled={interactionLocked}
                   onCheckedChange={(checked) => setForceConfirmed(checked === true)}
                 />
                 <span>强制移除（丢弃未提交改动）</span>
               </label>
             ) : null}
           </div>
+        ) : null}
+
+        {readyData !== null && readyData.gitSafety !== null && readyData.gitSafety !== undefined ? (
+          <WorktreeGitSafetyPanel
+            environmentId={environmentId}
+            threadId={threadId}
+            repo={readyData.gitSafety}
+            showDirtyFiles={false}
+            showRepoHeader={false}
+            disabled={props.isSubmitting || isRefreshing}
+            onBusyChange={handleQuickActionBusyChange}
+            onActionCompleted={() => loadPreflight({ fetchRemote: false, inPlace: true })}
+          />
         ) : null}
 
         {readyData !== null && readyData.ignoredCount > 0 ? (
@@ -306,7 +401,7 @@ function WorktreeRemovalDialogBody(props: {
               <label className="flex cursor-pointer items-start gap-2 pt-0.5 text-xs leading-snug has-disabled:cursor-not-allowed has-disabled:opacity-64">
                 <Checkbox
                   checked={sharedConfirmed}
-                  disabled={props.isSubmitting}
+                  disabled={interactionLocked}
                   onCheckedChange={(checked) => setSharedConfirmed(checked === true)}
                 />
                 <span>我确认从以上共用的会话中一并移除该子仓库</span>
@@ -344,11 +439,11 @@ function WorktreeRemovalDialogBody(props: {
       </div>
 
       <AlertDialogFooter>
-        <AlertDialogClose render={<Button variant="outline" disabled={props.isSubmitting} />}>
+        <AlertDialogClose render={<Button variant="outline" disabled={interactionLocked} />}>
           取消
         </AlertDialogClose>
         {showRetryButton ? (
-          <Button variant="outline" disabled={props.isSubmitting} onClick={handleRetry}>
+          <Button variant="outline" disabled={interactionLocked} onClick={handleRetry}>
             重新检查
           </Button>
         ) : null}
@@ -375,6 +470,7 @@ function WorktreeRemovalDialogBody(props: {
 
 export function WorktreeRemovalDialog(props: WorktreeRemovalDialogProps) {
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isQuickActionBusy, setIsQuickActionBusy] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
 
   const handleSubmittingChange = (submitting: boolean) => {
@@ -388,7 +484,7 @@ export function WorktreeRemovalDialog(props: WorktreeRemovalDialogProps) {
     <AlertDialog
       open={props.target !== null}
       onOpenChange={(open) => {
-        if (!open && !isSubmitting) {
+        if (!open && !isSubmitting && !isQuickActionBusy) {
           props.onOpenChange(false);
         }
       }}
@@ -404,6 +500,7 @@ export function WorktreeRemovalDialog(props: WorktreeRemovalDialogProps) {
             providerDriver={props.providerDriver ?? null}
             isSubmitting={isSubmitting}
             onSubmittingChange={handleSubmittingChange}
+            onQuickActionBusyChange={setIsQuickActionBusy}
             onRetry={() => setReloadNonce((count) => count + 1)}
             onClose={() => props.onOpenChange(false)}
             onRemoved={props.onRemoved}
