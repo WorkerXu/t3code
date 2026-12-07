@@ -971,6 +971,7 @@ interface ProjectCustomPageFormDialogProps {
   readonly onSaved?: (result?: {
     readonly pageId?: string;
     readonly name?: string;
+    readonly parentId?: string | null;
   }) => void | Promise<void>;
 }
 
@@ -1415,6 +1416,7 @@ export function ProjectCustomPageFormDialog({
       await onSaved?.({
         ...(savedPageId ? { pageId: savedPageId } : {}),
         ...(savedName ? { name: savedName } : {}),
+        parentId: normalizedParentId,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存页面失败。");

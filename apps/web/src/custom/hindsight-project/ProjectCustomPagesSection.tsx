@@ -94,6 +94,19 @@ function collectDefaultPinnedRefs(
   return out;
 }
 
+function collectFolderAncestorPath(
+  nodes: readonly ProjectCustomTreeNodeData[],
+  targetFolderId: string,
+): string[] {
+  for (const node of nodes) {
+    if (node.kind !== "folder") continue;
+    if (node.id === targetFolderId) return [node.id];
+    const nested = collectFolderAncestorPath(node.children, targetFolderId);
+    if (nested.length > 0) return [node.id, ...nested];
+  }
+  return [];
+}
+
 interface FolderModalState {
   readonly mode: "create" | "edit";
   readonly folderId?: string;
@@ -124,7 +137,7 @@ export function ProjectCustomPagesSection({
     readonly pages: readonly ProjectCustomPageSummaryData[];
     readonly error: string | null;
   } | null>(null);
-  const [collapsedFolders, setCollapsedFolders] = useState<Readonly<Record<string, boolean>>>({});
+  const [expandedFolders, setExpandedFolders] = useState<Readonly<Record<string, boolean>>>({});
 
   const [viewingPage, setViewingPage] = useState<{
     readonly id: string;
@@ -250,7 +263,20 @@ export function ProjectCustomPagesSection({
   };
 
   const toggleFolder = (folderId: string) => {
-    setCollapsedFolders((prev) => ({ ...prev, [folderId]: !prev[folderId] }));
+    setExpandedFolders((prev) => ({ ...prev, [folderId]: !prev[folderId] }));
+  };
+
+  const expandFolderPath = (folderId: string | null | undefined) => {
+    if (!folderId) return;
+    const ids = collectFolderAncestorPath(tree, folderId);
+    const toExpand = ids.length > 0 ? ids : [folderId];
+    setExpandedFolders((prev) => {
+      const next = { ...prev };
+      for (const id of toExpand) {
+        next[id] = true;
+      }
+      return next;
+    });
   };
 
   const handleDownloadPage = async (page: ProjectCustomPageSummaryData) => {
@@ -373,7 +399,9 @@ export function ProjectCustomPagesSection({
           globalConsult: effectiveGlobalConsult,
         });
       }
+      const createdParentId = folderModal.mode === "create" ? folderModal.parentId : null;
       setFolderModal(null);
+      expandFolderPath(createdParentId);
       setReloadNonce((n) => n + 1);
       useThreadPinnedPagesStore.getState().notifyBankChanged();
     } catch (err) {
@@ -387,7 +415,7 @@ export function ProjectCustomPagesSection({
       const paddingLeft = depth * 18 + 8;
 
       if (node.kind === "folder") {
-        const isCollapsed = collapsedFolders[node.id] === true;
+        const isExpanded = expandedFolders[node.id] === true;
         const childCount = countSubtreeItems(node);
         const isDeletingThis = pendingDelete?.kind === "folder" && pendingDelete.id === node.id;
         const folderScenario = node.consultScenario?.trim() ?? "";
@@ -401,14 +429,14 @@ export function ProjectCustomPagesSection({
               <div className="flex min-w-0 flex-1 items-center gap-1.5">
                 <button
                   type="button"
-                  aria-expanded={!isCollapsed}
+                  aria-expanded={isExpanded}
                   onClick={() => toggleFolder(node.id)}
                   className="flex min-w-0 items-center gap-1.5 text-left text-sm font-medium text-foreground"
                 >
-                  {isCollapsed ? (
-                    <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                  ) : (
+                  {isExpanded ? (
                     <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  ) : (
+                    <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
                   )}
                   <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
                   <span className="truncate">{node.name}</span>
@@ -579,7 +607,7 @@ export function ProjectCustomPagesSection({
               </div>
             ) : null}
 
-            {!isCollapsed && node.children.length > 0 ? (
+            {isExpanded && node.children.length > 0 ? (
               <div>{renderTreeNodes(node.children, depth + 1)}</div>
             ) : null}
           </div>
@@ -974,8 +1002,11 @@ export function ProjectCustomPagesSection({
           folderOptions={folderOptions}
           initial={{ parentId: createPageParentId }}
           onClose={() => setCreatePageParentId(undefined)}
-          onSaved={() => {
+          onSaved={(saved) => {
+            const targetParentId =
+              saved && "parentId" in saved ? saved.parentId : createPageParentId;
             setCreatePageParentId(undefined);
+            expandFolderPath(targetParentId);
             setReloadNonce((n) => n + 1);
           }}
         />

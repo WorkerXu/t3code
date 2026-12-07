@@ -803,6 +803,16 @@ describe("ProjectHindsightMemorySettings", () => {
 
     await using _screen = await render(<ProjectHindsightMemorySettings members={[makeMember()]} />);
     await expect.element(page.getByText("页面与交互实现规范")).toBeVisible();
+    // Folders default to collapsed on initial load; child pages stay hidden until expanded
+    const feFolderToggle = page.getByRole("button", { name: /^前端/ });
+    await expect.element(feFolderToggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(page.getByText("弹窗焦点约定")).not.toBeInTheDocument();
+    await userEvent.click(feFolderToggle);
+    await expect.element(feFolderToggle).toHaveAttribute("aria-expanded", "true");
+    await expect.element(page.getByText("弹窗焦点约定")).toBeVisible();
+    await userEvent.click(feFolderToggle);
+    await expect.element(feFolderToggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(page.getByText("弹窗焦点约定")).not.toBeInTheDocument();
     // Normal state has zero search result panel noise
     expect(document.querySelector('[data-custom-pages-search-results="true"]')).toBeNull();
 
