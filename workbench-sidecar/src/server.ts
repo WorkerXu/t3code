@@ -50,6 +50,7 @@ import {
 } from "./tools/skillDetails.ts";
 import type { WorktreeAddBranchService } from "./worktree/addBranch.ts";
 import { handleWorktreeRoute } from "./worktree/routes.ts";
+import { WorktreeSafetyService } from "./worktree/safetyService.ts";
 import type { WorktreeRemovalService } from "./worktree/service.ts";
 
 export interface ServerDependencies {
@@ -71,6 +72,7 @@ export interface ServerDependencies {
   readonly projectFolderDelete?: ProjectFolderDeleteService;
   readonly worktree?: WorktreeRemovalService;
   readonly worktreeAddBranch?: WorktreeAddBranchService;
+  readonly worktreeSafety?: WorktreeSafetyService;
   readonly fsPicker?: FsPickerService;
   readonly hostDisk?: HostDiskServiceLike;
   readonly promptPredict?: PromptPredictServiceLike;
@@ -128,6 +130,9 @@ const SAFE_DETAIL_KEYS: ReadonlySet<string> = new Set([
   "sharedThreadCount",
   "sharedThreadIds",
   "blockers",
+  "conflictFiles",
+  "currentBranch",
+  "defaultBranch",
 ]);
 
 function requireString(source: Readonly<Record<string, unknown>>, key: string): string {
@@ -408,6 +413,11 @@ export function createServer(dependencies: ServerDependencies): http.Server {
   const mentionController = new MentionExpandController();
   const projectFolderDelete =
     dependencies.projectFolderDelete ?? new ProjectFolderDeleteService({ homeDir: config.homeDir });
+  const worktreeSafety =
+    dependencies.worktreeSafety ??
+    (dependencies.worktree
+      ? new WorktreeSafetyService({ databasePath: config.t3DatabasePath })
+      : undefined);
   const toolsDeps: ToolsRouteDeps =
     dependencies.tools ??
     (() => {
@@ -925,7 +935,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
     }
 
     if (pathname.startsWith(WORKTREE_PREFIX)) {
-      if (!dependencies.worktree && !dependencies.worktreeAddBranch) {
+      if (!dependencies.worktree && !dependencies.worktreeAddBranch && !worktreeSafety) {
         throw new SidecarError("service_unavailable", "Worktree module is not configured.", 503);
       }
       await handleWorktreeRoute(
@@ -935,6 +945,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         {
           ...(dependencies.worktree ? { removal: dependencies.worktree } : {}),
           ...(dependencies.worktreeAddBranch ? { addBranch: dependencies.worktreeAddBranch } : {}),
+          ...(worktreeSafety ? { safety: worktreeSafety } : {}),
         },
         {
           requireSessionScope,

@@ -44,6 +44,7 @@ import { McpSchemaService } from "./tools/mcpSchemas.ts";
 import { ToolSearchService } from "./tools/search.ts";
 import { LocalSkillDetailService } from "./tools/skillDetails.ts";
 import { WorktreeAddBranchService } from "./worktree/addBranch.ts";
+import { WorktreeSafetyService } from "./worktree/safetyService.ts";
 import { WorktreeRemovalService } from "./worktree/service.ts";
 
 if (process.argv[2] === "--read-thread-launches") {
@@ -256,6 +257,9 @@ const worktreeRemovalService = new WorktreeRemovalService({
 const worktreeAddBranchService = new WorktreeAddBranchService({
   databasePath: config.t3DatabasePath,
 });
+const worktreeSafetyService = new WorktreeSafetyService({
+  databasePath: config.t3DatabasePath,
+});
 const fsPickerService = new FsPickerService({
   homeDir: config.homeDir,
   modelService,
@@ -327,6 +331,7 @@ const server = createServer({
   repos: repositoryService,
   worktree: worktreeRemovalService,
   worktreeAddBranch: worktreeAddBranchService,
+  worktreeSafety: worktreeSafetyService,
   fsPicker: fsPickerService,
   hostDisk: hostDiskService,
   promptPredict: promptPredictService,

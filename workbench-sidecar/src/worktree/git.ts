@@ -45,7 +45,7 @@ export function cleanGitEnv(
   return env;
 }
 
-async function execGit(input: {
+export async function execGit(input: {
   readonly cwd: string;
   readonly args: readonly string[];
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -61,7 +61,7 @@ async function execGit(input: {
   });
 }
 
-function sameFileIdentity(left: string, right: string): boolean {
+export function sameFileIdentity(left: string, right: string): boolean {
   try {
     const leftStat = fs.statSync(left, { bigint: true });
     const rightStat = fs.statSync(right, { bigint: true });

@@ -15,6 +15,7 @@ import {
   recheckThreadsIdle,
 } from "./db.ts";
 import { inspectWorktreeStatus, runGitWorktreeRemove, verifyLinkedWorktree } from "./git.ts";
+import { inspectRepoGitSafety } from "./gitSafety.ts";
 import type {
   TaskFolderRepositoryRecord,
   TaskFolderRowRecord,
@@ -24,6 +25,7 @@ import type {
   WorktreeRemoveRepositoryExecuteResult,
   WorktreeRemoveRepositoryPreflightInput,
   WorktreeRemoveRepositoryPreflightResult,
+  WorktreeRepoGitSafetyReport,
 } from "./types.ts";
 
 export interface WorktreeRemovalServiceOptions {
@@ -331,7 +333,7 @@ export class WorktreeRemovalService {
   async preflight(
     input: WorktreeRemoveRepositoryPreflightInput,
   ): Promise<WorktreeRemoveRepositoryPreflightResult> {
-    const evaluated = await this.#evaluate(input);
+    const evaluated = await this.#evaluate(input, { includeGitSafety: true });
     return evaluated.result;
   }
 
@@ -353,7 +355,7 @@ export class WorktreeRemovalService {
     }
 
     return this.#withRootLock(initialLookup.taskFolder.root, async () => {
-      const evaluated = await this.#evaluate(input);
+      const evaluated = await this.#evaluate(input, { includeGitSafety: false });
       const { result, taskFolder, target, realWorktreePath } = evaluated;
 
       if (result.blockers.length > 0 || !result.canRemove || realWorktreePath === null) {
@@ -583,6 +585,7 @@ export class WorktreeRemovalService {
 
   async #evaluate(
     input: WorktreeRemoveRepositoryPreflightInput,
+    options: { readonly includeGitSafety: boolean },
   ): Promise<InternalPreflightEvaluation> {
     this.#validateInput(input);
 
@@ -661,6 +664,7 @@ export class WorktreeRemovalService {
     let ignoredCount = 0;
     let branch: string | null = null;
     let realWorktreePath: string | null = null;
+    let gitSafety: WorktreeRepoGitSafetyReport | null = null;
 
     if (!verification.ok) {
       blockers.push(verification.blocker);
@@ -681,6 +685,19 @@ export class WorktreeRemovalService {
           code: "git_status_failed",
           message: `检查子仓库工作区状态失败：${error instanceof Error ? error.message : String(error)}`,
         });
+      }
+      if (options.includeGitSafety) {
+        try {
+          gitSafety = await inspectRepoGitSafety({
+            repositoryPath: target.repositoryPath,
+            worktreePath: target.worktreePath,
+            name: target.name,
+            isProjectRoot: false,
+            fetchRemote: input.fetchRemote === true,
+          });
+        } catch {
+          gitSafety = null;
+        }
       }
     }
 
@@ -704,6 +721,7 @@ export class WorktreeRemovalService {
       repositoryPath: target.repositoryPath,
       worktreePath: target.worktreePath,
       branch,
+      gitSafety,
     };
 
     return { result, taskFolder, target, realWorktreePath };

@@ -44,10 +44,47 @@ export interface WorktreeProcessOccupant {
   readonly cwd: string;
 }
 
+export interface WorktreeCommitPreview {
+  readonly sha: string;
+  readonly shortSha: string;
+  readonly subject: string;
+}
+
+export type WorktreeInProgressOperation = "rebase" | "merge" | "cherry-pick" | "revert" | "bisect";
+
+export interface WorktreeRepoGitSafetyReport {
+  readonly repositoryName: string;
+  readonly repositoryPath: string;
+  readonly worktreePath: string;
+  readonly isProjectRoot: boolean;
+  readonly branch: string | null;
+  readonly headSha: string | null;
+  readonly inProgressOperation: WorktreeInProgressOperation | null;
+  readonly dirtyCount: number;
+  readonly dirtyFiles: ReadonlyArray<WorktreeDirtyFile>;
+  readonly remoteName: string | null;
+  readonly hasRemote: boolean;
+  readonly upstreamRef: string | null;
+  readonly noUpstreamBranch: boolean;
+  readonly unpushedCommitCount: number;
+  readonly unpushedCommits: ReadonlyArray<WorktreeCommitPreview>;
+  readonly defaultBranch: string | null;
+  readonly defaultBranchRef: string | null;
+  readonly isOnDefaultBranch: boolean;
+  readonly isMergedIntoDefaultBranch: boolean | null;
+  readonly unmergedCommitCount: number;
+  readonly unmergedCommits: ReadonlyArray<WorktreeCommitPreview>;
+  readonly fetchError: string | null;
+  readonly hasWarnings: boolean;
+  readonly canMergeToDefault: boolean;
+  readonly mergeBlockedReason: string | null;
+}
+
 export interface WorktreeRemoveRepositoryPreflightInput {
   readonly threadId: string;
   readonly worktreePath: string;
   readonly repositoryPath: string;
+  readonly fetchRemote?: boolean;
 }
 
 export interface WorktreeRemoveRepositoryExecuteInput extends WorktreeRemoveRepositoryPreflightInput {
@@ -70,6 +107,41 @@ export interface WorktreeRemoveRepositoryPreflightResult {
   readonly repositoryPath: string;
   readonly worktreePath: string;
   readonly branch: string | null;
+  readonly gitSafety: WorktreeRepoGitSafetyReport | null;
+}
+
+export interface WorktreeInspectThreadInput {
+  readonly threadId: string;
+  readonly worktreePath: string;
+  readonly fetchRemote?: boolean;
+}
+
+export interface WorktreeInspectThreadResult {
+  readonly threadId: string;
+  readonly worktreePath: string;
+  readonly fetchedRemote: boolean;
+  readonly hasWarnings: boolean;
+  readonly repositories: ReadonlyArray<WorktreeRepoGitSafetyReport>;
+}
+
+export interface WorktreeMergeToDefaultInput {
+  readonly threadId: string;
+  readonly worktreePath: string;
+  readonly repositoryPath: string;
+  readonly push?: boolean;
+}
+
+export interface WorktreeMergeToDefaultResult {
+  readonly repositoryName: string;
+  readonly branch: string;
+  readonly defaultBranch: string;
+  readonly remoteName: string | null;
+  readonly merged: boolean;
+  readonly alreadyMerged: boolean;
+  readonly fastForward: boolean;
+  readonly pushed: boolean;
+  readonly pushError: string | null;
+  readonly commitSha: string;
 }
 
 export interface WorktreeRemoveRepositoryExecuteResult {

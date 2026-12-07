@@ -3,11 +3,13 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { SidecarError } from "../errors.ts";
 import { readJsonBody, readString, sendJson } from "../util.ts";
 import type { WorktreeAddBranchService } from "./addBranch.ts";
+import type { WorktreeSafetyService } from "./safetyService.ts";
 import type { WorktreeRemovalService } from "./service.ts";
 
 export interface WorktreeRouteServices {
   readonly removal?: WorktreeRemovalService;
   readonly addBranch?: WorktreeAddBranchService;
+  readonly safety?: WorktreeSafetyService;
 }
 
 export interface WorktreeRouteHelpers {
@@ -73,10 +75,12 @@ export async function handleWorktreeRoute(
     const body = await readJsonBody(request);
     const environmentId = requireField(body, "environmentId");
     await helpers.requireLocalEnv(environmentId);
+    const fetchRemote = readOptionalBoolean(body, "fetchRemote");
     const result = await services.removal.preflight({
       threadId: requireField(body, "threadId"),
       worktreePath: requireField(body, "worktreePath"),
       repositoryPath: requireField(body, "repositoryPath"),
+      ...(fetchRemote === undefined ? {} : { fetchRemote }),
     });
     sendJson(response, 200, result);
     return;
@@ -196,6 +200,59 @@ export async function handleWorktreeRoute(
       repositoryPath: requireField(body, "repositoryPath"),
       threadBranch: requireField(body, "threadBranch"),
       commitSha: requireField(body, "commitSha"),
+    });
+    sendJson(response, 200, result);
+    return;
+  }
+
+  if (action === "inspect-thread") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for worktree inspect-thread.", 405);
+    }
+    if (!services.safety) {
+      throw new SidecarError(
+        "service_unavailable",
+        "Worktree safety service is not configured.",
+        503,
+      );
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const environmentId = requireField(body, "environmentId");
+    await helpers.requireLocalEnv(environmentId);
+    const fetchRemote = readOptionalBoolean(body, "fetchRemote");
+    const result = await services.safety.inspectThread({
+      threadId: requireField(body, "threadId"),
+      worktreePath: requireField(body, "worktreePath"),
+      ...(fetchRemote === undefined ? {} : { fetchRemote }),
+    });
+    sendJson(response, 200, result);
+    return;
+  }
+
+  if (action === "merge-to-default") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for worktree merge-to-default.", 405);
+    }
+    if (!services.safety) {
+      throw new SidecarError(
+        "service_unavailable",
+        "Worktree safety service is not configured.",
+        503,
+      );
+    }
+    await helpers.requireSessionScope("source-control:write");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const environmentId = requireField(body, "environmentId");
+    await helpers.requireLocalEnv(environmentId);
+    const push = readOptionalBoolean(body, "push");
+    const result = await services.safety.mergeToDefault({
+      threadId: requireField(body, "threadId"),
+      worktreePath: requireField(body, "worktreePath"),
+      repositoryPath: requireField(body, "repositoryPath"),
+      ...(push === undefined ? {} : { push }),
     });
     sendJson(response, 200, result);
     return;

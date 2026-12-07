@@ -874,3 +874,86 @@ export function readCurrentTaskFolderRepositories(input: {
     db.close();
   }
 }
+
+export interface ThreadWorktreeOwnership {
+  readonly threadMissing: boolean;
+  readonly threadDeleted: boolean;
+  readonly threadWorktreePath: string | null;
+  readonly taskFolder: TaskFolderRowRecord | null;
+  readonly taskFolderMatchesThread: boolean;
+}
+
+export function readThreadWorktreeOwnership(input: {
+  readonly databasePath: string;
+  readonly threadId: string;
+  readonly worktreePath: string;
+}): ThreadWorktreeOwnership {
+  const db = openReadOnly(input.databasePath);
+  try {
+    if (!tableExists(db, "orchestration_v2_projection_threads")) {
+      throw new SidecarError(
+        "schema_contract_mismatch",
+        "本地 T3 数据库缺少会话投影表，已安全中止。",
+        409,
+      );
+    }
+
+    const targetRow = db
+      .prepare(
+        `SELECT
+           thread_id,
+           deleted_at,
+           CASE WHEN json_valid(payload_json)
+             THEN json_extract(payload_json, '$.worktreePath')
+             ELSE NULL END AS worktree_path
+         FROM orchestration_v2_projection_threads
+         WHERE thread_id = ?
+         LIMIT 1`,
+      )
+      .get(input.threadId) as
+      | {
+          readonly thread_id: string;
+          readonly deleted_at: string | null;
+          readonly worktree_path: unknown;
+        }
+      | undefined;
+
+    if (targetRow === undefined) {
+      return {
+        threadMissing: true,
+        threadDeleted: false,
+        threadWorktreePath: null,
+        taskFolder: null,
+        taskFolderMatchesThread: false,
+      };
+    }
+
+    const threadDeleted = targetRow.deleted_at !== null;
+    const threadWorktreePath =
+      typeof targetRow.worktree_path === "string" && targetRow.worktree_path.trim().length > 0
+        ? targetRow.worktree_path
+        : null;
+
+    let taskFolder: TaskFolderRowRecord | null = null;
+    if (tableExists(db, "task_folders")) {
+      taskFolder = findContainingTaskFolderInDb(db, input.worktreePath);
+    }
+
+    const taskFolderMatchesThread =
+      taskFolder !== null &&
+      threadWorktreePath !== null &&
+      pathBelongsToTaskFolder(threadWorktreePath, taskFolder);
+
+    return {
+      threadMissing: false,
+      threadDeleted,
+      threadWorktreePath,
+      taskFolder,
+      taskFolderMatchesThread,
+    };
+  } catch (error) {
+    throw mapSqliteError(error);
+  } finally {
+    db.close();
+  }
+}
