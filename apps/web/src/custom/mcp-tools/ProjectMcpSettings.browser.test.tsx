@@ -386,4 +386,67 @@ describe("ProjectMcpSettings", () => {
     await expect.element(page.getByText("无法更新 exa")).toBeVisible();
     await expect.element(exaSwitch).toHaveAttribute("aria-checked", "true");
   });
+
+  it("shows only 2 MCP rows by default per member and expands/collapses the rest on demand", async () => {
+    const fourServers = makeSettingsWithMcps({
+      mcpServers: {
+        [McpServerName.make("alpha")]: {
+          enabled: true,
+          transport: { type: "http", url: "https://alpha.example/mcp", headers: [] },
+        },
+        [McpServerName.make("beta")]: {
+          enabled: true,
+          transport: { type: "http", url: "https://beta.example/mcp", headers: [] },
+        },
+        [McpServerName.make("gamma")]: {
+          enabled: false,
+          transport: { type: "http", url: "https://gamma.example/mcp", headers: [] },
+        },
+        [McpServerName.make("zeta")]: {
+          enabled: true,
+          transport: { type: "stdio", command: "npx", args: ["-y", "zeta"], env: [] },
+        },
+      },
+    });
+    using foldCtx = setup([
+      {
+        environmentId: envLocal,
+        label: "本机",
+        settings: fourServers,
+        scopes: [AuthSettingsWriteScope],
+      },
+    ]);
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={foldCtx.registry}>
+        <ToastProvider timeout={0}>
+          <ProjectMcpSettings members={[makeMember(envLocal, projLocal, "本机", "/local/repo")]} />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    expect(
+      [...document.querySelectorAll<HTMLElement>("[data-project-mcp-row]")].map(
+        (el) => el.dataset.projectMcpRow,
+      ),
+    ).toEqual(["alpha", "beta"]);
+    const toggleBtn = page.getByRole("button", { name: "展开其余 2 项" });
+    await expect.element(toggleBtn).toHaveAttribute("aria-expanded", "false");
+
+    await toggleBtn.click();
+    expect(
+      [...document.querySelectorAll<HTMLElement>("[data-project-mcp-row]")].map(
+        (el) => el.dataset.projectMcpRow,
+      ),
+    ).toEqual(["alpha", "beta", "gamma", "zeta"]);
+    const collapseBtn = page.getByRole("button", { name: "收起" });
+    await expect.element(collapseBtn).toHaveAttribute("aria-expanded", "true");
+
+    await collapseBtn.click();
+    expect(
+      [...document.querySelectorAll<HTMLElement>("[data-project-mcp-row]")].map(
+        (el) => el.dataset.projectMcpRow,
+      ),
+    ).toEqual(["alpha", "beta"]);
+  });
 });

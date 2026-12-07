@@ -11,6 +11,7 @@ import {
   type ServerSettings,
 } from "@t3tools/contracts";
 import { useMessages } from "gt-react";
+import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import { useContext, useRef, useState } from "react";
 
 import { ManagedControl, ManagedNotice } from "../../components/ManagedPolicy";
@@ -35,6 +36,8 @@ import {
   deriveGlobalMcpRows,
   type ProjectMcpOverrideAction,
 } from "./mcpOverrides";
+
+const PROJECT_MCP_DEFAULT_VISIBLE = 2;
 
 const memberSettingsListAtom = environmentAtomList(
   "custom-project-mcp-settings",
@@ -141,6 +144,7 @@ function MemberProjectMcpRows({
     reportFailure: false,
   });
 
+  const [expanded, setExpanded] = useState(false);
   const [pendingActions, setPendingActions] = useState<ReadonlyArray<PendingProjectAction>>([]);
   const [acknowledgedState, setAcknowledgedState] = useState<AcknowledgedSettings | null>(null);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
@@ -165,6 +169,10 @@ function MemberProjectMcpRows({
 
   const rows = deriveGlobalMcpRows({ settings: effectiveSettings, projectId });
   if (rows.length === 0) return null;
+
+  const hasOverflow = rows.length > PROJECT_MCP_DEFAULT_VISIBLE;
+  const visibleRows = expanded ? rows : rows.slice(0, PROJECT_MCP_DEFAULT_VISIBLE);
+  const hiddenCount = rows.length - visibleRows.length;
 
   const hasScope = (scope: AuthEnvironmentScope): boolean => {
     switch (scope) {
@@ -253,7 +261,7 @@ function MemberProjectMcpRows({
           ) : null}
         </div>
       ) : null}
-      {rows.map((row) => {
+      {visibleRows.map((row) => {
         const managed = isManagedSettingPath(policy, `mcpServers.${row.name}`);
         const managedReason =
           managed && policy !== undefined ? `由 ${policy.organization} 管理` : undefined;
@@ -347,6 +355,24 @@ function MemberProjectMcpRows({
           />
         );
       })}
+      {hasOverflow ? (
+        <div className="px-2 py-1.5 sm:px-3">
+          <button
+            type="button"
+            aria-expanded={expanded}
+            data-project-mcp-toggle={`${environmentId}:${projectId}`}
+            onClick={() => setExpanded((current) => !current)}
+            className="flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            {expanded ? (
+              <ChevronUpIcon className="size-3.5 shrink-0" aria-hidden />
+            ) : (
+              <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden />
+            )}
+            <span>{expanded ? "收起" : `展开其余 ${String(hiddenCount)} 项`}</span>
+          </button>
+        </div>
+      ) : null}
     </>
   );
 }

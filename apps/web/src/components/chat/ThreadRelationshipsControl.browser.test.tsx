@@ -444,3 +444,67 @@ it("moves Disconnect onto Side chats when Lineage is empty, and keeps Lineage wi
   expect(document.querySelector("[data-thread-relationships-panel]")).not.toBeNull();
   await expect.element(screen.getByRole("button", { name: "More thread actions" })).toBeVisible();
 });
+
+it("keeps Side chats expanded by default and allows collapsing and re-expanding while keeping header visible", async () => {
+  setup();
+  const rootId = ThreadId.make("root-collapsible-side-chats");
+  const sideChat1 = ThreadId.make("side-chat-a");
+  const sideChat2 = ThreadId.make("side-chat-b");
+  const projection = makeThreadProjectionFixture();
+  state.projection = {
+    ...projection,
+    thread: {
+      ...projection.thread,
+      id: rootId,
+      title: "Main",
+      lineage: { rootThreadId: rootId, parentThreadId: null, relationshipToParent: null },
+    },
+    providerSessions: [{ id: "session", status: "ready" }],
+  };
+  state.relatedShells = [
+    {
+      ...launchShell(sideChat1, "First side question"),
+      lineage: {
+        rootThreadId: rootId,
+        parentThreadId: rootId,
+        relationshipToParent: "fork",
+        sideChat: true,
+      },
+    },
+    {
+      ...launchShell(sideChat2, "Second side question"),
+      lineage: {
+        rootThreadId: rootId,
+        parentThreadId: rootId,
+        relationshipToParent: "fork",
+        sideChat: true,
+      },
+    },
+  ];
+
+  await using screen = await render(
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={rootId}
+      showLineage
+      showSideChats
+    />,
+  );
+
+  const toggleBtn = screen.getByRole("button", { name: /Side chats/ });
+  await expect.element(toggleBtn).toHaveAttribute("aria-expanded", "true");
+  await expect.element(screen.getByRole("button", { name: /First side question/ })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: /Second side question/ })).toBeVisible();
+
+  await toggleBtn.click();
+  await expect.element(toggleBtn).toHaveAttribute("aria-expanded", "false");
+  await expect.element(toggleBtn).toBeVisible();
+  expect(document.querySelector("[data-thread-side-chats-count]")?.textContent).toBe("2");
+  expect(document.querySelector("#thread-details-side-chats-list")).toBeNull();
+  await expect.element(screen.getByRole("button", { name: "More thread actions" })).toBeVisible();
+
+  await toggleBtn.click();
+  await expect.element(toggleBtn).toHaveAttribute("aria-expanded", "true");
+  await expect.element(screen.getByRole("button", { name: /First side question/ })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: /Second side question/ })).toBeVisible();
+});

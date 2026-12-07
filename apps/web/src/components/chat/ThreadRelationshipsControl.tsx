@@ -632,8 +632,10 @@ export function useThreadRelationshipsBlocks(props: {
   const detachErrorToastId = useRef<string | null>(null);
   const [stoppingId, setStoppingId] = useState<string | null>(null);
   const [expandedPreviousKey, setExpandedPreviousKey] = useState<string | null>(null);
+  const [collapsedSideChatsKey, setCollapsedSideChatsKey] = useState<string | null>(null);
   const threadScopeKey = scopedThreadKey(ref);
   const previousExpanded = expandedPreviousKey === threadScopeKey;
+  const sideChatsExpanded = collapsedSideChatsKey !== threadScopeKey;
   // Derive graphs after hooks to preserve their compiler cache.
   const providers = providersByEnvironment.get(props.environmentId);
   const derivedProviderEntries = deriveProviderInstanceEntries(providers ?? []);
@@ -1414,24 +1416,68 @@ export function useThreadRelationshipsBlocks(props: {
     </TooltipProvider>
   ) : null;
 
+  const sideChatsTitle =
+    runningSideChats > 0 ? gt`Side chats · ${{ runningSideChats }} running` : gt`Side chats`;
+  const sideChatsListId = "thread-details-side-chats-list";
   const sideChatsBlock = sideChatsVisible ? (
     <TooltipProvider>
       <ThreadDetailsSection
-        headingId="thread-details-side-chats-heading"
-        title={
-          runningSideChats > 0 ? gt`Side chats · ${{ runningSideChats }} running` : gt`Side chats`
-        }
+        headingId="thread-details-side-chats-section-heading"
+        title={sideChatsTitle}
+        showHeading={false}
         data-thread-side-chats-panel
-        actions={detachOnSideChats ? detachMenu : null}
       >
-        <ThreadLineageGroup
-          key={`${scopedThreadKey(ref)}:side-chats`}
-          label={null}
-          rows={sideChats}
-          expanded
+        <div
+          className={cn(
+            "flex min-h-8 min-w-0 items-center justify-between gap-1",
+            sideChatsExpanded && "mb-1",
+          )}
         >
-          {(visibleRows) => visibleRows.map(renderRelationshipRow)}
-        </ThreadLineageGroup>
+          <h3 id="thread-details-side-chats-heading" className="min-w-0 flex-1">
+            <button
+              type="button"
+              aria-expanded={sideChatsExpanded}
+              aria-controls={sideChatsListId}
+              data-thread-side-chats-toggle="true"
+              onClick={() => setCollapsedSideChatsKey(sideChatsExpanded ? threadScopeKey : null)}
+              className="flex min-h-8 w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 text-left text-2xs font-medium text-muted-foreground outline-none transition-colors select-none hover:bg-black/[0.035] hover:text-foreground/85 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring dark:hover:bg-white/[0.08]"
+            >
+              <span className="min-w-0 truncate">{sideChatsTitle}</span>
+              <span className="flex shrink-0 items-center gap-1.5">
+                {sideChatsExpanded ? null : (
+                  <span
+                    data-thread-side-chats-count="true"
+                    className="tabular-nums text-muted-foreground/80"
+                  >
+                    {sideChats.length}
+                  </span>
+                )}
+                <ChevronDownIcon
+                  aria-hidden
+                  className={cn(
+                    "size-3.5 shrink-0 text-muted-foreground transition-transform",
+                    !sideChatsExpanded && "-rotate-90",
+                  )}
+                />
+              </span>
+            </button>
+          </h3>
+          {detachOnSideChats ? (
+            <div className="flex shrink-0 items-center gap-1">{detachMenu}</div>
+          ) : null}
+        </div>
+        {sideChatsExpanded ? (
+          <div id={sideChatsListId}>
+            <ThreadLineageGroup
+              key={`${scopedThreadKey(ref)}:side-chats`}
+              label={null}
+              rows={sideChats}
+              expanded
+            >
+              {(visibleRows) => visibleRows.map(renderRelationshipRow)}
+            </ThreadLineageGroup>
+          </div>
+        ) : null}
       </ThreadDetailsSection>
     </TooltipProvider>
   ) : null;
