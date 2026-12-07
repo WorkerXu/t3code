@@ -13,7 +13,6 @@ import {
   readAntigravityMcpSchemas,
   readConfiguredMcpServers,
 } from "../src/tools/mcpSchemas.ts";
-import { ThreadPinnedSkillsStore } from "../src/tools/pinnedSkills.ts";
 import { scoreToolsLexical, ToolSearchService, type ToolEmbedClient } from "../src/tools/search.ts";
 import {
   isPredominantlyChinese,
@@ -330,112 +329,6 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
       assert.equal(degraded.mode, "lexical");
       assert.equal(degraded.degraded, true);
       assert.equal(degraded.items[0]?.name, "quarkclouddrive");
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("ThreadPinnedSkillsStore", () => {
-  it("enforces optimistic revisions, isolates provider instances, and emits one-shot cleared notice", () => {
-    const root = makeTempDir("t3-pinned-skills-");
-    try {
-      const store = new ThreadPinnedSkillsStore({ dataDir: root });
-      const initial = store.get({
-        environmentId: "env-1",
-        threadId: "thread-1",
-        providerInstanceId: "antigravity",
-      });
-      assert.equal(initial.revision, 0);
-      assert.equal(initial.items.length, 0);
-
-      const saved = store.update({
-        environmentId: "env-1",
-        threadId: "thread-1",
-        providerInstanceId: "antigravity",
-        expectedRevision: 0,
-        items: [{ name: "quarkclouddrive", description: "夸克网盘操作" }],
-      });
-      assert.equal(saved.revision, 1);
-      assert.equal(saved.pendingInjection, true);
-
-      // Stale revision rejected with 409.
-      assert.throws(() => {
-        store.update({
-          environmentId: "env-1",
-          threadId: "thread-1",
-          providerInstanceId: "antigravity",
-          expectedRevision: 0,
-          items: [],
-        });
-      });
-
-      // Another provider instance on the same thread stays isolated.
-      const codexView = store.get({
-        environmentId: "env-1",
-        threadId: "thread-1",
-        providerInstanceId: "codex",
-      });
-      assert.equal(codexView.items.length, 0);
-
-      const prepared1 = store.prepareForSend({
-        environmentId: "env-1",
-        threadId: "thread-1",
-        providerInstanceId: "antigravity",
-        isFirstTurn: true,
-      });
-      assert.equal(prepared1.shouldInject, true);
-      assert.equal(prepared1.reason, "first_turn");
-      assert.ok(prepared1.block?.text.includes("quarkclouddrive"));
-
-      store.markInjected({
-        environmentId: "env-1",
-        threadId: "thread-1",
-        providerInstanceId: "antigravity",
-        signature: prepared1.commitState!.signature,
-        compactionId: null,
-        reason: "first_turn",
-      });
-
-      // Unchanged next turn does not re-inject.
-      const prepared2 = store.prepareForSend({
-        environmentId: "env-1",
-        threadId: "thread-1",
-        providerInstanceId: "antigravity",
-      });
-      assert.equal(prepared2.shouldInject, false);
-
-      // Clearing last item triggers one-shot "cleared" notice, then cleans up after commit.
-      store.update({
-        environmentId: "env-1",
-        threadId: "thread-1",
-        providerInstanceId: "antigravity",
-        expectedRevision: 1,
-        items: [],
-      });
-      const preparedCleared = store.prepareForSend({
-        environmentId: "env-1",
-        threadId: "thread-1",
-        providerInstanceId: "antigravity",
-      });
-      assert.equal(preparedCleared.shouldInject, true);
-      assert.equal(preparedCleared.reason, "cleared");
-      assert.equal(preparedCleared.commitState?.cleared, true);
-
-      store.markInjected({
-        environmentId: "env-1",
-        threadId: "thread-1",
-        providerInstanceId: "antigravity",
-        signature: "",
-        cleared: true,
-      });
-
-      const preparedAfterClear = store.prepareForSend({
-        environmentId: "env-1",
-        threadId: "thread-1",
-        providerInstanceId: "antigravity",
-      });
-      assert.equal(preparedAfterClear.shouldInject, false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

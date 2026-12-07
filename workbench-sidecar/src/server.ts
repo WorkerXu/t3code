@@ -39,7 +39,6 @@ import type { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
 import type { ThreadLaunchRelationReader } from "./state/ThreadLaunchRelations.ts";
 import { isRecord, readCookieHeader, readJsonBody, readString, sendJson } from "./util.ts";
 import { McpSchemaService } from "./tools/mcpSchemas.ts";
-import { ThreadPinnedSkillsStore } from "./tools/pinnedSkills.ts";
 import { handleToolsRoute, type ToolsRouteDeps } from "./tools/routes.ts";
 import { ToolSearchService } from "./tools/search.ts";
 import {
@@ -423,10 +422,6 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         ...(modelService ? { modelService } : {}),
         now,
       });
-      const pinnedSkills = new ThreadPinnedSkillsStore({
-        dataDir: config.workbenchDataDir,
-        now,
-      });
       const skillDetails = new LocalSkillDetailService({
         homeDir: config.homeDir,
         t3StateDir: config.t3StateDir,
@@ -434,7 +429,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         ...(modelService ? { modelService } : {}),
         now,
       });
-      return { mcpSchemas, search, pinnedSkills, skillDetails };
+      return { mcpSchemas, search, skillDetails };
     })();
   const skillTranslations = new Map<
     string,

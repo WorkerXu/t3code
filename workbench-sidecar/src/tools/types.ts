@@ -52,47 +52,6 @@ export interface ToolSearchResponse {
   readonly probingMcpNames: readonly string[];
 }
 
-export interface PinnedSkillItem {
-  readonly name: string;
-  readonly displayName?: string;
-  readonly description?: string;
-}
-
-export type ThreadPinnedSkillsPrepareReason =
-  | "first_turn"
-  | "fresh_session"
-  | "compaction"
-  | "provider_changed"
-  | "changed"
-  | "cleared";
-
-export interface ThreadPinnedSkillsResponse {
-  readonly environmentId: string;
-  readonly threadId: string;
-  readonly providerInstanceId: string;
-  readonly revision: number;
-  readonly items: readonly PinnedSkillItem[];
-  readonly pendingInjection: boolean;
-  readonly lastInjectedAt: string | null;
-  readonly lastInjectedReason: ThreadPinnedSkillsPrepareReason | null;
-}
-
-export interface ThreadPinnedSkillsPrepareResponse {
-  readonly shouldInject: boolean;
-  readonly reason?: ThreadPinnedSkillsPrepareReason;
-  readonly skillCount?: number;
-  readonly block?: {
-    readonly text: string;
-  };
-  readonly commitState?: {
-    readonly signature: string;
-    readonly compactionId: string | null;
-    readonly providerInstanceId: string;
-    readonly reason: ThreadPinnedSkillsPrepareReason;
-    readonly cleared: boolean;
-  };
-}
-
 export interface LocalSkillFrontmatterEntry {
   readonly key: string;
   readonly value: string;

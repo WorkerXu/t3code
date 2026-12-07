@@ -3,20 +3,13 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { SidecarError } from "../errors.ts";
 import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
 import type { McpSchemaService } from "./mcpSchemas.ts";
-import type { ThreadPinnedSkillsStore } from "./pinnedSkills.ts";
 import type { ToolSearchService } from "./search.ts";
 import { sanitizeFrontmatterEntries, type LocalSkillDetailService } from "./skillDetails.ts";
-import type {
-  ThreadPinnedSkillsPrepareReason,
-  ToolDescriptionTranslateItem,
-  ToolKind,
-  ToolSearchCandidate,
-} from "./types.ts";
+import type { ToolDescriptionTranslateItem, ToolKind, ToolSearchCandidate } from "./types.ts";
 
 export interface ToolsRouteDeps {
   readonly mcpSchemas: McpSchemaService;
   readonly search: ToolSearchService;
-  readonly pinnedSkills: ThreadPinnedSkillsStore;
   readonly skillDetails?: LocalSkillDetailService;
 }
 
@@ -210,135 +203,6 @@ export async function handleToolsRoute(
     } finally {
       disconnect.cleanup();
     }
-    return;
-  }
-
-  if (action === "pinned-skills") {
-    if (request.method === "GET") {
-      await helpers.requireSessionScope("orchestration:read");
-      const environmentId = url.searchParams.get("environmentId")?.trim() ?? "";
-      const threadId = url.searchParams.get("threadId")?.trim() ?? "";
-      const providerInstanceId = url.searchParams.get("providerInstanceId")?.trim() ?? "";
-      if (!environmentId || !threadId || !providerInstanceId) {
-        throw new SidecarError(
-          "invalid_request",
-          '"environmentId", "threadId", and "providerInstanceId" are required.',
-          400,
-        );
-      }
-      await helpers.requireLocalEnv(environmentId);
-      const latestCompactionId = url.searchParams.get("latestCompactionId")?.trim() || null;
-      const data = deps.pinnedSkills.get({
-        environmentId,
-        threadId,
-        providerInstanceId,
-        latestCompactionId,
-      });
-      sendJson(response, 200, { ok: true, data });
-      return;
-    }
-
-    if (request.method === "PUT") {
-      await helpers.requireSessionScope("orchestration:operate");
-      helpers.requireJsonContentType(request);
-      const body = await readJsonBody(request);
-      const environmentId = readString(body, "environmentId") ?? "";
-      const threadId = readString(body, "threadId") ?? "";
-      const providerInstanceId = readString(body, "providerInstanceId") ?? "";
-      if (!environmentId || !threadId || !providerInstanceId) {
-        throw new SidecarError(
-          "invalid_request",
-          '"environmentId", "threadId", and "providerInstanceId" are required.',
-          400,
-        );
-      }
-      await helpers.requireLocalEnv(environmentId);
-      const expectedRevision =
-        typeof body.expectedRevision === "number" && Number.isInteger(body.expectedRevision)
-          ? body.expectedRevision
-          : undefined;
-      const latestCompactionId = readString(body, "latestCompactionId");
-      const data = deps.pinnedSkills.update({
-        environmentId,
-        threadId,
-        providerInstanceId,
-        items: body.items,
-        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-        latestCompactionId,
-      });
-      sendJson(response, 200, { ok: true, data });
-      return;
-    }
-
-    throw new SidecarError("method_not_allowed", "Use GET or PUT for pinned skills.", 405);
-  }
-
-  if (action === "pinned-skills/prepare") {
-    if (request.method !== "POST") {
-      throw new SidecarError("method_not_allowed", "Use POST for pinned skills prepare.", 405);
-    }
-    await helpers.requireSessionScope("orchestration:operate");
-    helpers.requireJsonContentType(request);
-    const body = await readJsonBody(request);
-    const environmentId = readString(body, "environmentId") ?? "";
-    const threadId = readString(body, "threadId") ?? "";
-    const providerInstanceId = readString(body, "providerInstanceId") ?? "";
-    if (!environmentId || !threadId || !providerInstanceId) {
-      throw new SidecarError(
-        "invalid_request",
-        '"environmentId", "threadId", and "providerInstanceId" are required.',
-        400,
-      );
-    }
-    await helpers.requireLocalEnv(environmentId);
-    const data = deps.pinnedSkills.prepareForSend({
-      environmentId,
-      threadId,
-      providerInstanceId,
-      latestCompactionId: readString(body, "latestCompactionId"),
-      freshSession: body.freshSession === true,
-      forceCompaction: body.forceCompaction === true,
-      isFirstTurn: body.isFirstTurn === true,
-    });
-    sendJson(response, 200, { ok: true, data });
-    return;
-  }
-
-  if (action === "pinned-skills/mark-injected") {
-    if (request.method !== "POST") {
-      throw new SidecarError(
-        "method_not_allowed",
-        "Use POST for pinned skills mark-injected.",
-        405,
-      );
-    }
-    await helpers.requireSessionScope("orchestration:operate");
-    helpers.requireJsonContentType(request);
-    const body = await readJsonBody(request);
-    const environmentId = readString(body, "environmentId") ?? "";
-    const threadId = readString(body, "threadId") ?? "";
-    const providerInstanceId = readString(body, "providerInstanceId") ?? "";
-    const signature = typeof body.signature === "string" ? body.signature : "";
-    if (!environmentId || !threadId || !providerInstanceId) {
-      throw new SidecarError(
-        "invalid_request",
-        '"environmentId", "threadId", and "providerInstanceId" are required.',
-        400,
-      );
-    }
-    await helpers.requireLocalEnv(environmentId);
-    const rawReason = readString(body, "reason") as ThreadPinnedSkillsPrepareReason | null;
-    const data = deps.pinnedSkills.markInjected({
-      environmentId,
-      threadId,
-      providerInstanceId,
-      signature,
-      compactionId: readString(body, "compactionId"),
-      messageId: readString(body, "messageId"),
-      ...(rawReason ? { reason: rawReason } : {}),
-      cleared: body.cleared === true,
-    });
-    sendJson(response, 200, { ok: true, data });
     return;
   }
 
