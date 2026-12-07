@@ -5,6 +5,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   McpServerName,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   RunId,
   RuntimeRequestId,
@@ -19,11 +20,20 @@ import { describe, expect, it } from "vite-plus/test";
 import { makeThreadProjectionFixture } from "../../test-fixtures";
 import {
   applyProjectMcpOverrideActionToSettings,
+  applyProjectSkillOverrideActionToSettings,
+  applyThreadToolOverridesDelta,
   buildProjectMcpOverridePatch,
+  buildProjectSkillOverridePatch,
   buildThreadMcpToolOverrides,
   deriveGlobalMcpRows,
+  deriveProjectSkillRows,
+  deriveProviderSkillRows,
   getThreadMcpEditability,
+  isHiddenOrBuiltInSkill,
+  isPluginManagedSkill,
+  searchToolsLocalLexical,
 } from "./mcpOverrides";
+import type { ServerProvider } from "@t3tools/contracts";
 
 const projectId = ProjectId.make("project-alpha");
 const otherProjectId = ProjectId.make("project-beta");
@@ -554,14 +564,20 @@ describe("deriveGlobalMcpRows", () => {
       },
     });
 
-    // Sorted alphabetically, project-only excluded.
-    expect(rows.map((row) => row.name)).toEqual([exaName, githubName, hindsightName]);
+    // Sorted alphabetically, including project-only custom transport servers.
+    expect(rows.map((row) => row.name)).toEqual([
+      exaName,
+      githubName,
+      hindsightName,
+      projectOnlyName,
+    ]);
 
     // exa: global true -> project false (sparse) -> thread true
     expect(rows[0]).toEqual({
       name: exaName,
       transportType: "http",
       summary: "https://mcp.exa.ai/mcp",
+      definedBy: "settings",
       globalEnabled: true,
       projectHasOverride: true,
       projectHasTransport: false,
@@ -575,6 +591,7 @@ describe("deriveGlobalMcpRows", () => {
       name: githubName,
       transportType: "http",
       summary: "https://github-project.internal/mcp",
+      definedBy: "project",
       globalEnabled: false,
       projectHasOverride: true,
       projectHasTransport: true,
@@ -588,6 +605,7 @@ describe("deriveGlobalMcpRows", () => {
       name: hindsightName,
       transportType: "stdio",
       summary: "/usr/bin/ssh host hindsight-mcp",
+      definedBy: "settings",
       globalEnabled: true,
       projectHasOverride: false,
       projectHasTransport: false,
@@ -595,5 +613,207 @@ describe("deriveGlobalMcpRows", () => {
       threadHasOverride: true,
       threadEffectiveEnabled: false,
     });
+
+    // project-only server: definedBy project, thread override false
+    expect(rows[3]).toEqual({
+      name: projectOnlyName,
+      transportType: "stdio",
+      summary: "node only.js",
+      definedBy: "project",
+      globalEnabled: true,
+      projectHasOverride: true,
+      projectHasTransport: true,
+      projectEffectiveEnabled: true,
+      threadHasOverride: true,
+      threadEffectiveEnabled: false,
+    });
+  });
+});
+
+describe("skill filtering, overrides, and local lexical search", () => {
+  it("filters built-in, system, synced, hidden, disabled, and magpie-skills shell while keeping userInvocationOnly", () => {
+    expect(
+      isHiddenOrBuiltInSkill(
+        {
+          name: "openai-docs",
+          path: "/u/.codex/skills/.system/openai-docs/SKILL.md",
+          scope: "system",
+          enabled: true,
+        },
+        ProviderDriverKind.make("codex"),
+      ),
+    ).toBe(true);
+    expect(
+      isHiddenOrBuiltInSkill(
+        {
+          name: "pdf",
+          path: "/u/.claude/skills/synced/bucket/pdf/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+        ProviderDriverKind.make("claudeAgent"),
+      ),
+    ).toBe(true);
+    expect(
+      isHiddenOrBuiltInSkill(
+        {
+          name: "swarm_pane",
+          path: "/u/antigravity-acp/builtin/skills/swarm_pane/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+        ProviderDriverKind.make("antigravity"),
+      ),
+    ).toBe(true);
+    expect(
+      isHiddenOrBuiltInSkill(
+        {
+          name: "magpie-skills",
+          path: "/u/.gemini/config/skills/magpie-skills/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+        ProviderDriverKind.make("antigravity"),
+      ),
+    ).toBe(true);
+    expect(
+      isHiddenOrBuiltInSkill(
+        {
+          name: "agent-only",
+          path: "/u/.claude/skills/agent-only/SKILL.md",
+          scope: "user",
+          enabled: true,
+          userInvocable: false,
+        },
+        ProviderDriverKind.make("claudeAgent"),
+      ),
+    ).toBe(true);
+    expect(
+      isHiddenOrBuiltInSkill(
+        {
+          name: "quarkclouddrive",
+          path: "/u/.claude/skills/quarkclouddrive/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+        ProviderDriverKind.make("claudeAgent"),
+      ),
+    ).toBe(false);
+    expect(
+      isPluginManagedSkill(
+        {
+          name: "my-plugin:helper",
+          path: "/u/.claude/plugins/my-plugin/skills/helper/SKILL.md",
+          scope: "user",
+        },
+        ProviderDriverKind.make("claudeAgent"),
+      ),
+    ).toBe(true);
+  });
+
+  it("writes inverted project disabledSkills boolean and preserves sibling project settings", () => {
+    const settings = makeSettings({
+      projectSettingsOverrides: {
+        [projectId]: {
+          defaultAutoPull: true,
+        },
+      },
+    });
+    const disableRes = buildProjectSkillOverridePatch(settings, projectId, {
+      kind: "toggle",
+      name: "quarkclouddrive",
+      enabled: false,
+    });
+    expect(disableRes.changed).toBe(true);
+    expect(disableRes.patch.projectSettingsOverrides?.[projectId]).toEqual({
+      defaultAutoPull: true,
+      disabledSkills: { quarkclouddrive: true },
+    });
+
+    const updated = applyProjectSkillOverrideActionToSettings(settings, projectId, {
+      kind: "toggle",
+      name: "quarkclouddrive",
+      enabled: false,
+    });
+    const resetRes = buildProjectSkillOverridePatch(updated, projectId, {
+      kind: "reset",
+      name: "quarkclouddrive",
+    });
+    expect(resetRes.changed).toBe(true);
+    expect(resetRes.patch.projectSettingsOverrides?.[projectId]).toEqual({
+      defaultAutoPull: true,
+    });
+  });
+
+  it("replays thread tool deltas without clobbering untouched entries and respects case-insensitive skill keys", () => {
+    const next = applyThreadToolOverridesDelta(
+      {
+        mcpServers: { exa: false, other: true },
+        skills: { "Grill-Me": false, hiddenSkill: false },
+      },
+      {
+        mcpServers: { exa: null },
+        skills: { "grill-me": true },
+      },
+    );
+    expect(next).toEqual({
+      mcpServers: { other: true },
+      skills: { "grill-me": true, hiddenSkill: false },
+    });
+  });
+
+  it("derives provider and project skill rows cleanly and searches lexically with short-ASCII boundaries", () => {
+    const claude = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: "claudeAgent",
+      displayName: "Claude",
+      enabled: true,
+      skills: [
+        {
+          name: "grill-me",
+          path: "/u/.claude/skills/grill-me/SKILL.md",
+          description: "Relentless interview",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "plug:tool",
+          path: "/u/.claude/plugins/plug/skills/tool/SKILL.md",
+          description: "Plugin",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const settings = makeSettings({
+      projectSettingsOverrides: {
+        [projectId]: {
+          disabledSkills: { "grill-me": true },
+        },
+      },
+    });
+    const rows = deriveProviderSkillRows({ provider: claude, cwd: null, settings, projectId });
+    expect(rows.find((r) => r.name === "grill-me")?.projectEffectiveEnabled).toBe(false);
+    expect(rows.find((r) => r.name === "plug:tool")?.pluginManaged).toBe(true);
+
+    const projectSkills = deriveProjectSkillRows({
+      providers: [claude],
+      cwd: null,
+      settings,
+      projectId,
+    });
+    expect(projectSkills.map((r) => r.name)).toEqual(["grill-me"]);
+
+    const hits = searchToolsLocalLexical(
+      [
+        { id: "skill:grill-me", kind: "skill", name: "grill-me", description: "Interview" },
+        { id: "skill:memory", kind: "skill", name: "memory", description: "Remember things" },
+      ],
+      "grill-me",
+    );
+    expect(hits.map((h) => h.name)).toEqual(["grill-me"]);
   });
 });

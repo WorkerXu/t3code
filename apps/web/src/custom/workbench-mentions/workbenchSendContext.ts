@@ -13,6 +13,11 @@ import {
   type PreparedThreadPinnedPagesSend,
 } from "../hindsight-project/threadPinnedPagesSend";
 import {
+  commitThreadPinnedSkillsInjection,
+  prepareThreadPinnedSkillsContextForSend,
+} from "../mcp-tools/threadPinnedSkillsSend";
+import type { ThreadPinnedSkillsCommitStateData } from "../mcp-tools/toolsApi";
+import {
   useMemoryAssistStore,
   type MemoryDraftReflectState,
   type SelectedMemoryItem,
@@ -26,12 +31,16 @@ export interface WorkbenchExtrasSnapshot {
   readonly reflectState: MemoryDraftReflectState | undefined;
 }
 
+export type PreparedThreadPinnedSend = PreparedThreadPinnedPagesSend & {
+  readonly pinnedSkillsCommitState?: ThreadPinnedSkillsCommitStateData | null;
+};
+
 export type PreparedWorkbenchSendContext =
   | {
       readonly ok: true;
       readonly attachments: readonly ComposerFileAttachment[];
       readonly contextRecords: readonly ComposerContextRecord[];
-      readonly pinnedPrepared: PreparedThreadPinnedPagesSend;
+      readonly pinnedPrepared: PreparedThreadPinnedSend;
     }
   | {
       readonly ok: false;
@@ -146,27 +155,48 @@ export async function prepareWorkbenchSendContext(input: {
     expandedContextRecords = expanded.contextRecords;
   }
 
-  const pinnedPrepared = await prepareThreadPinnedPagesContextForSend({
-    environmentId: input.environmentId,
-    threadId: input.threadId,
-    draftKey: input.draftKey,
-    promptText: input.promptText,
-    workspaceRoot: input.workspaceRoot,
-    latestCompactionId: input.latestCompactionId,
-    ...(input.providerInstanceId !== undefined
-      ? { providerInstanceId: input.providerInstanceId }
-      : {}),
-    freshSession: input.freshSession,
-    ...(input.forceCompaction === true ? { forceCompaction: true } : {}),
-    ...(input.isFirstTurn === true ? { isFirstTurn: true } : {}),
-    memoryItems: input.extrasSnapshot.memoryItems,
-  });
+  const [pinnedPrepared, pinnedSkillsPrepared] = await Promise.all([
+    prepareThreadPinnedPagesContextForSend({
+      environmentId: input.environmentId,
+      threadId: input.threadId,
+      draftKey: input.draftKey,
+      promptText: input.promptText,
+      workspaceRoot: input.workspaceRoot,
+      latestCompactionId: input.latestCompactionId,
+      ...(input.providerInstanceId !== undefined
+        ? { providerInstanceId: input.providerInstanceId }
+        : {}),
+      freshSession: input.freshSession,
+      ...(input.forceCompaction === true ? { forceCompaction: true } : {}),
+      ...(input.isFirstTurn === true ? { isFirstTurn: true } : {}),
+      memoryItems: input.extrasSnapshot.memoryItems,
+    }),
+    prepareThreadPinnedSkillsContextForSend({
+      environmentId: input.environmentId,
+      threadId: input.threadId,
+      promptText: input.promptText,
+      latestCompactionId: input.latestCompactionId,
+      ...(input.providerInstanceId !== undefined
+        ? { providerInstanceId: input.providerInstanceId }
+        : {}),
+      freshSession: input.freshSession,
+      ...(input.forceCompaction === true ? { forceCompaction: true } : {}),
+      ...(input.isFirstTurn === true ? { isFirstTurn: true } : {}),
+    }),
+  ]);
 
   return {
     ok: true,
     attachments: expandedAttachments,
-    contextRecords: [...expandedContextRecords, ...pinnedPrepared.contextRecords],
-    pinnedPrepared,
+    contextRecords: [
+      ...expandedContextRecords,
+      ...pinnedPrepared.contextRecords,
+      ...pinnedSkillsPrepared.contextRecords,
+    ],
+    pinnedPrepared: {
+      ...pinnedPrepared,
+      pinnedSkillsCommitState: pinnedSkillsPrepared.commitState,
+    },
   };
 }
 
@@ -188,7 +218,7 @@ export function commitWorkbenchSendPostEffects(input: {
   readonly environmentId: EnvironmentId;
   readonly threadId: string;
   readonly draftKey: string;
-  readonly pinnedPrepared: PreparedThreadPinnedPagesSend;
+  readonly pinnedPrepared: PreparedThreadPinnedSend;
   readonly messageId?: string | null;
   readonly providerInstanceId?: string | null;
   readonly commitPinnedPages?: boolean;
@@ -205,6 +235,14 @@ export function commitWorkbenchSendPostEffects(input: {
       ...(input.providerInstanceId !== undefined
         ? { providerInstanceId: input.providerInstanceId }
         : {}),
+    });
+  }
+  if (input.commitPinnedPages !== false && input.pinnedPrepared.pinnedSkillsCommitState) {
+    void commitThreadPinnedSkillsInjection({
+      environmentId: input.environmentId,
+      threadId: input.threadId,
+      commitState: input.pinnedPrepared.pinnedSkillsCommitState,
+      ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
     });
   }
 }

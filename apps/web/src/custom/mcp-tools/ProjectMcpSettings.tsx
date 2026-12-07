@@ -1,4 +1,4 @@
-/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom project MCP override settings */
+/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom project default tools (MCP + Skill) override settings */
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   AuthAccessWriteScope,
@@ -11,7 +11,7 @@ import {
   type ServerSettings,
 } from "@t3tools/contracts";
 import { useMessages } from "gt-react";
-import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronUpIcon, ZapIcon } from "lucide-react";
 import { useContext, useRef, useState } from "react";
 
 import { ManagedControl, ManagedNotice } from "../../components/ManagedPolicy";
@@ -32,23 +32,39 @@ import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
   applyProjectMcpOverrideActionToSettings,
+  applyProjectSkillOverrideActionToSettings,
   buildProjectMcpOverridePatch,
+  buildProjectSkillOverridePatch,
   deriveGlobalMcpRows,
+  deriveProjectSkillRows,
   type ProjectMcpOverrideAction,
+  type ProjectSkillOverrideAction,
 } from "./mcpOverrides";
 
-const PROJECT_MCP_DEFAULT_VISIBLE = 2;
+const PROJECT_TOOLS_DEFAULT_VISIBLE = 3;
 
 const memberSettingsListAtom = environmentAtomList(
   "custom-project-mcp-settings",
   serverEnvironment.settingsValueAtom,
 );
+const memberProvidersListAtom = environmentAtomList(
+  "custom-project-tool-providers",
+  serverEnvironment.providersValueAtom,
+);
 
-interface PendingProjectAction {
-  readonly id: number;
-  readonly memberKey: string;
-  readonly action: ProjectMcpOverrideAction;
-}
+type PendingProjectToolAction =
+  | {
+      readonly id: number;
+      readonly memberKey: string;
+      readonly category: "mcp";
+      readonly action: ProjectMcpOverrideAction;
+    }
+  | {
+      readonly id: number;
+      readonly memberKey: string;
+      readonly category: "skill";
+      readonly action: ProjectSkillOverrideAction;
+    };
 
 interface AcknowledgedSettings {
   readonly environmentId: EnvironmentId;
@@ -83,30 +99,42 @@ export function ProjectMcpSettings({
     uniqueMembers.push(member);
   }
 
-  const settingsList = useAtomValue(
-    memberSettingsListAtom(environmentIdsKey(uniqueMembers.map((member) => member.environmentId))),
-  );
-  const membersWithMcps = uniqueMembers.filter(
-    (_, index) => Object.keys(settingsList[index]?.mcpServers ?? {}).length > 0,
-  );
-  if (membersWithMcps.length === 0) return null;
+  const envKey = environmentIdsKey(uniqueMembers.map((member) => member.environmentId));
+  const settingsList = useAtomValue(memberSettingsListAtom(envKey));
+  const providersList = useAtomValue(memberProvidersListAtom(envKey));
+
+  const membersWithTools = uniqueMembers.filter((member, index) => {
+    const settings = settingsList[index];
+    if (!settings) return false;
+    const mcpRows = deriveGlobalMcpRows({ settings, projectId: member.id });
+    if (mcpRows.length > 0) return true;
+    const providers = providersList[index] ?? [];
+    const skillRows = deriveProjectSkillRows({
+      providers,
+      cwd: member.workspaceRoot,
+      settings,
+      projectId: member.id,
+    });
+    return skillRows.length > 0;
+  });
+  if (membersWithTools.length === 0) return null;
 
   const envCounts = new Map<EnvironmentId, number>();
-  for (const member of membersWithMcps) {
+  for (const member of membersWithTools) {
     envCounts.set(member.environmentId, (envCounts.get(member.environmentId) ?? 0) + 1);
   }
 
   return (
     <SettingsSection
       id="project-mcp-tools"
-      title="MCP 工具"
-      description="按项目覆盖全局 MCP，新会话生效"
+      title="默认工具"
+      description="按项目覆盖默认 MCP 与 Skill（同名 Skill 跨智能体共享），下次建立会话生效"
     >
-      {membersWithMcps.map((member) => (
-        <MemberProjectMcpRows
+      {membersWithTools.map((member) => (
+        <MemberProjectToolRows
           key={`${member.environmentId}:${member.id}`}
           member={member}
-          showMemberHeading={membersWithMcps.length > 1}
+          showMemberHeading={membersWithTools.length > 1}
           showWorkspaceRoot={(envCounts.get(member.environmentId) ?? 0) > 1}
         />
       ))}
@@ -114,7 +142,7 @@ export function ProjectMcpSettings({
   );
 }
 
-function MemberProjectMcpRows({
+function MemberProjectToolRows({
   member,
   showMemberHeading,
   showWorkspaceRoot,
@@ -130,6 +158,7 @@ function MemberProjectMcpRows({
   const memberKey = `${environmentId}\0${projectId}`;
 
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
+  const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? [];
   const policy = useManagedPolicy(environmentId);
   const { environments } = useEnvironments();
   const environment = environments.find((entry) => entry.environmentId === environmentId);
@@ -144,8 +173,9 @@ function MemberProjectMcpRows({
     reportFailure: false,
   });
 
-  const [expanded, setExpanded] = useState(false);
-  const [pendingActions, setPendingActions] = useState<ReadonlyArray<PendingProjectAction>>([]);
+  const [mcpExpanded, setMcpExpanded] = useState(false);
+  const [skillExpanded, setSkillExpanded] = useState(false);
+  const [pendingActions, setPendingActions] = useState<ReadonlyArray<PendingProjectToolAction>>([]);
   const [acknowledgedState, setAcknowledgedState] = useState<AcknowledgedSettings | null>(null);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const acknowledgedRef = useRef<AcknowledgedSettings | null>(null);
@@ -163,16 +193,32 @@ function MemberProjectMcpRows({
   const effectiveSettings = pendingActions
     .filter((item) => item.memberKey === memberKey)
     .reduce(
-      (current, item) => applyProjectMcpOverrideActionToSettings(current, projectId, item.action),
+      (current, item) =>
+        item.category === "mcp"
+          ? applyProjectMcpOverrideActionToSettings(current, projectId, item.action)
+          : applyProjectSkillOverrideActionToSettings(current, projectId, item.action),
       confirmedSettings,
     );
 
-  const rows = deriveGlobalMcpRows({ settings: effectiveSettings, projectId });
-  if (rows.length === 0) return null;
+  const mcpRows = deriveGlobalMcpRows({ settings: effectiveSettings, projectId });
+  const skillRows = deriveProjectSkillRows({
+    providers,
+    cwd: member.workspaceRoot,
+    settings: effectiveSettings,
+    projectId,
+  });
 
-  const hasOverflow = rows.length > PROJECT_MCP_DEFAULT_VISIBLE;
-  const visibleRows = expanded ? rows : rows.slice(0, PROJECT_MCP_DEFAULT_VISIBLE);
-  const hiddenCount = rows.length - visibleRows.length;
+  if (mcpRows.length === 0 && skillRows.length === 0) return null;
+
+  const mcpHasOverflow = mcpRows.length > PROJECT_TOOLS_DEFAULT_VISIBLE;
+  const visibleMcpRows = mcpExpanded ? mcpRows : mcpRows.slice(0, PROJECT_TOOLS_DEFAULT_VISIBLE);
+  const hiddenMcpCount = mcpRows.length - visibleMcpRows.length;
+
+  const skillHasOverflow = skillRows.length > PROJECT_TOOLS_DEFAULT_VISIBLE;
+  const visibleSkillRows = skillExpanded
+    ? skillRows
+    : skillRows.slice(0, PROJECT_TOOLS_DEFAULT_VISIBLE);
+  const hiddenSkillCount = skillRows.length - visibleSkillRows.length;
 
   const hasScope = (scope: AuthEnvironmentScope): boolean => {
     switch (scope) {
@@ -193,13 +239,21 @@ function MemberProjectMcpRows({
     ? settingsScopeEnvironmentLabel(environment, environments)
     : (member.environmentLabel ?? environmentId);
 
-  const enqueueAction = (action: ProjectMcpOverrideAction) => {
+  const enqueueAction = (
+    payload:
+      | { readonly category: "mcp"; readonly action: ProjectMcpOverrideAction }
+      | { readonly category: "skill"; readonly action: ProjectSkillOverrideAction },
+  ) => {
     const id = ++nextActionIdRef.current;
     const settingsAtEnqueue = settings;
-    setPendingActions((current) => [...current, { id, memberKey, action }]);
+    const item: PendingProjectToolAction =
+      payload.category === "mcp"
+        ? { id, memberKey, category: "mcp", action: payload.action }
+        : { id, memberKey, category: "skill", action: payload.action };
+    setPendingActions((current) => [...current, item]);
 
     const clearPending = () => {
-      setPendingActions((current) => current.filter((item) => item.id !== id));
+      setPendingActions((current) => current.filter((entry) => entry.id !== id));
     };
 
     const runAction = async () => {
@@ -211,7 +265,10 @@ function MemberProjectMcpRows({
           : (streamed ?? settingsAtEnqueue);
       if (liveSettings === null) return;
 
-      const built = buildProjectMcpOverridePatch(liveSettings, projectId, action);
+      const built =
+        payload.category === "mcp"
+          ? buildProjectMcpOverridePatch(liveSettings, projectId, payload.action)
+          : buildProjectSkillOverridePatch(liveSettings, projectId, payload.action);
       if (!built.changed) return;
 
       const result = await updateSettings({
@@ -231,7 +288,7 @@ function MemberProjectMcpRows({
       }
       toastManager.add({
         type: "error",
-        title: `无法更新 ${action.name}`,
+        title: `无法更新 ${payload.action.name}`,
         description: formatEnvironmentQueryError(result.cause, m),
       });
     };
@@ -240,11 +297,14 @@ function MemberProjectMcpRows({
       clearPending();
       toastManager.add({
         type: "error",
-        title: `无法更新 ${action.name}`,
+        title: `无法更新 ${payload.action.name}`,
         description: error instanceof Error ? error.message : String(error),
       });
     });
   };
+
+  const labelSuffix = showMemberHeading ? ` (${environmentLabel})` : "";
+  const showSubheadings = mcpRows.length > 0 && skillRows.length > 0;
 
   return (
     <>
@@ -261,7 +321,14 @@ function MemberProjectMcpRows({
           ) : null}
         </div>
       ) : null}
-      {visibleRows.map((row) => {
+
+      {showSubheadings ? (
+        <div className="bg-muted/20 px-3 py-1 text-2xs font-medium text-muted-foreground sm:px-4">
+          MCP（{mcpRows.length}）
+        </div>
+      ) : null}
+
+      {visibleMcpRows.map((row) => {
         const managed = isManagedSettingPath(policy, `mcpServers.${row.name}`);
         const managedReason =
           managed && policy !== undefined ? `由 ${policy.organization} 管理` : undefined;
@@ -287,7 +354,6 @@ function MemberProjectMcpRows({
         const resetDisabled = managed || isDisconnected || missingResetScopes.length > 0;
         const scopeDenial =
           missingToggleScopes.length > 0 ? formatMissingScopeReason(missingToggleScopes) : null;
-        const labelSuffix = showMemberHeading ? ` (${environmentLabel})` : "";
 
         const status =
           managedReason !== undefined ? (
@@ -300,14 +366,14 @@ function MemberProjectMcpRows({
 
         return (
           <SettingsRow
-            key={row.name}
+            key={`mcp:${row.name}`}
             data-project-mcp-member={`${environmentId}:${projectId}`}
             data-project-mcp-row={row.name}
             title={
               <span className="flex min-w-0 flex-wrap items-center gap-1.5">
                 <McpServerIcon icon={undefined} command={row.transportType === "stdio"} />
                 <span className="min-w-0 truncate">{row.name}</span>
-                {!row.globalEnabled ? (
+                {!row.globalEnabled && row.definedBy === "settings" ? (
                   <Badge size="sm" variant="outline" data-project-mcp-global-off="true">
                     全局关闭
                   </Badge>
@@ -336,7 +402,12 @@ function MemberProjectMcpRows({
                       disabled={resetDisabled}
                       aria-label={`恢复 ${row.name}${labelSuffix} 为默认`}
                       data-project-mcp-reset={row.name}
-                      onClick={() => enqueueAction({ kind: "reset", name: row.name })}
+                      onClick={() =>
+                        enqueueAction({
+                          category: "mcp",
+                          action: { kind: "reset", name: row.name },
+                        })
+                      }
                     >
                       恢复默认
                     </Button>
@@ -346,7 +417,10 @@ function MemberProjectMcpRows({
                     disabled={toggleDisabled}
                     aria-label={`切换 ${row.name}${labelSuffix}`}
                     onCheckedChange={(checked) =>
-                      enqueueAction({ kind: "toggle", name: row.name, enabled: checked })
+                      enqueueAction({
+                        category: "mcp",
+                        action: { kind: "toggle", name: row.name, enabled: checked },
+                      })
                     }
                   />
                 </div>
@@ -355,23 +429,156 @@ function MemberProjectMcpRows({
           />
         );
       })}
-      {hasOverflow ? (
+
+      {mcpHasOverflow ? (
         <div className="px-2 py-1.5 sm:px-3">
           <button
             type="button"
-            aria-expanded={expanded}
+            aria-expanded={mcpExpanded}
             data-project-mcp-toggle={`${environmentId}:${projectId}`}
-            onClick={() => setExpanded((current) => !current)}
+            onClick={() => setMcpExpanded((current) => !current)}
             className="flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            {expanded ? (
+            {mcpExpanded ? (
               <ChevronUpIcon className="size-3.5 shrink-0" aria-hidden />
             ) : (
               <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden />
             )}
-            <span>{expanded ? "收起" : `展开其余 ${String(hiddenCount)} 项`}</span>
+            <span>{mcpExpanded ? "收起" : `展开其余 ${String(hiddenMcpCount)} 项 MCP`}</span>
           </button>
         </div>
+      ) : null}
+
+      {skillRows.length > 0 ? (
+        <>
+          {showSubheadings ? (
+            <div className="bg-muted/20 px-3 py-1 text-2xs font-medium text-muted-foreground sm:px-4">
+              Skill（{skillRows.length} · Claude / Codex 默认开关）
+            </div>
+          ) : null}
+
+          {visibleSkillRows.map((row) => {
+            const managed = isManagedSettingPath(policy, "disabledSkills");
+            const managedReason =
+              managed && policy !== undefined ? `由 ${policy.organization} 管理` : undefined;
+
+            const togglePlan = buildProjectSkillOverridePatch(effectiveSettings, projectId, {
+              kind: "toggle",
+              name: row.name,
+              enabled: !row.projectEffectiveEnabled,
+            });
+            const missingToggleScopes = togglePlan.requiredScopes.filter(
+              (scope) => !hasScope(scope),
+            );
+
+            const resetPlan = row.projectHasOverride
+              ? buildProjectSkillOverridePatch(effectiveSettings, projectId, {
+                  kind: "reset",
+                  name: row.name,
+                })
+              : null;
+            const missingResetScopes =
+              resetPlan !== null
+                ? resetPlan.requiredScopes.filter((scope) => !hasScope(scope))
+                : [];
+
+            const toggleDisabled = managed || isDisconnected || missingToggleScopes.length > 0;
+            const resetDisabled = managed || isDisconnected || missingResetScopes.length > 0;
+            const scopeDenial =
+              missingToggleScopes.length > 0 ? formatMissingScopeReason(missingToggleScopes) : null;
+
+            const status =
+              managedReason !== undefined ? (
+                <ManagedNotice>{managedReason}</ManagedNotice>
+              ) : isDisconnected ? (
+                "环境未连接"
+              ) : scopeDenial !== null ? (
+                scopeDenial
+              ) : undefined;
+
+            return (
+              <SettingsRow
+                key={`skill:${row.name}`}
+                data-project-skill-member={`${environmentId}:${projectId}`}
+                data-project-skill-row={row.name}
+                title={
+                  <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <ZapIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                    <span className="min-w-0 truncate">{row.displayName}</span>
+                    {row.globalDisabled ? (
+                      <Badge size="sm" variant="outline" data-project-skill-global-off="true">
+                        全局关闭
+                      </Badge>
+                    ) : null}
+                    {row.projectHasOverride ? (
+                      <Badge size="sm" variant="secondary" data-project-skill-override="true">
+                        项目覆盖
+                      </Badge>
+                    ) : null}
+                  </span>
+                }
+                description={row.description || row.providerLabels.join(" / ")}
+                status={status}
+                control={
+                  <ManagedControl reason={managedReason}>
+                    <div className="flex items-center gap-2">
+                      {row.projectHasOverride ? (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          disabled={resetDisabled}
+                          aria-label={`恢复 Skill ${row.displayName}${labelSuffix} 为默认`}
+                          data-project-skill-reset={row.name}
+                          onClick={() =>
+                            enqueueAction({
+                              category: "skill",
+                              action: { kind: "reset", name: row.name },
+                            })
+                          }
+                        >
+                          恢复默认
+                        </Button>
+                      ) : null}
+                      <Switch
+                        checked={row.projectEffectiveEnabled}
+                        disabled={toggleDisabled}
+                        aria-label={`切换 Skill ${row.displayName}${labelSuffix}`}
+                        onCheckedChange={(checked) =>
+                          enqueueAction({
+                            category: "skill",
+                            action: { kind: "toggle", name: row.name, enabled: checked },
+                          })
+                        }
+                      />
+                    </div>
+                  </ManagedControl>
+                }
+              />
+            );
+          })}
+
+          {skillHasOverflow ? (
+            <div className="px-2 py-1.5 sm:px-3">
+              <button
+                type="button"
+                aria-expanded={skillExpanded}
+                data-project-skill-toggle={`${environmentId}:${projectId}`}
+                onClick={() => setSkillExpanded((current) => !current)}
+                className="flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              >
+                {skillExpanded ? (
+                  <ChevronUpIcon className="size-3.5 shrink-0" aria-hidden />
+                ) : (
+                  <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden />
+                )}
+                <span>
+                  {skillExpanded ? "收起" : `展开其余 ${String(hiddenSkillCount)} 项 Skill`}
+                </span>
+              </button>
+            </div>
+          ) : null}
+        </>
       ) : null}
     </>
   );

@@ -1,0 +1,866 @@
+/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom thread tools (MCP + Skill) picker dialog with vector hybrid search */
+import {
+  AlertCircleIcon,
+  CheckIcon,
+  PencilIcon,
+  PlugIcon,
+  RefreshCwIcon,
+  SearchIcon,
+  XIcon,
+  ZapIcon,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+
+import { Badge } from "../../components/ui/badge";
+import { Button } from "../../components/ui/button";
+import { CheckboxMark } from "../../components/ui/checkbox";
+import { Input } from "../../components/ui/input";
+import { Spinner } from "../../components/ui/spinner";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../../components/ui/tooltip";
+import {
+  searchToolsLocalLexical,
+  type EffectiveSkillRow,
+  type GlobalMcpRow,
+  type LocalToolSearchCandidate,
+} from "./mcpOverrides";
+import {
+  saveMcpNote,
+  searchWorkbenchTools,
+  syncMcpTools,
+  type McpServerMetadataData,
+  type ToolSearchCandidatePayload,
+  type ToolSearchResultItemData,
+} from "./toolsApi";
+
+const SEARCH_DEBOUNCE_MS = 250;
+
+type KindFilter = "all" | "mcp" | "skill";
+
+export interface ThreadToolsPickerSavePayload {
+  readonly selectedMcpNames: ReadonlySet<string>;
+  readonly selectedSkillNames: ReadonlySet<string>;
+}
+
+interface ThreadToolsPickerDialogProps {
+  readonly environmentId: string;
+  readonly projectId: string | null;
+  readonly cwd: string | null;
+  readonly providerInstanceId: string | null;
+  readonly isLocalWorkbench: boolean;
+  readonly isAntigravityPriorityMode: boolean;
+  readonly skillsScanning: boolean;
+  readonly mcpRows: ReadonlyArray<GlobalMcpRow>;
+  readonly skillRows: ReadonlyArray<EffectiveSkillRow>;
+  readonly mcpMetadata: Readonly<Record<string, McpServerMetadataData>>;
+  readonly initialSelectedMcpNames: ReadonlySet<string>;
+  readonly initialSelectedSkillNames: ReadonlySet<string>;
+  readonly saving: boolean;
+  readonly saveError: string | null;
+  readonly onMetadataUpdated: (servers: Readonly<Record<string, McpServerMetadataData>>) => void;
+  readonly onClose: () => void;
+  readonly onSave: (payload: ThreadToolsPickerSavePayload) => Promise<void>;
+}
+
+function mcpRowSummary(row: GlobalMcpRow, meta: McpServerMetadataData | undefined): string {
+  if (meta?.note) return meta.note;
+  if (meta && meta.tools.length > 0) {
+    const first = meta.tools[0]!;
+    if (first.description) return `${first.name} · ${first.description}`;
+    return meta.tools
+      .slice(0, 3)
+      .map((t) => t.name)
+      .join("、");
+  }
+  return row.transportType === "http" ? "HTTP MCP" : "stdio MCP";
+}
+
+function mcpTooltipBody(row: GlobalMcpRow, meta: McpServerMetadataData | undefined): string {
+  const parts: string[] = [];
+  if (meta?.note) parts.push(`备注：${meta.note}`);
+  if (meta && meta.tools.length > 0) {
+    const preview = meta.tools
+      .slice(0, 6)
+      .map((t) => (t.description ? `${t.name}：${t.description.slice(0, 60)}` : t.name))
+      .join("\n");
+    const extra = meta.tools.length > 6 ? `\n… 共 ${String(meta.tools.length)} 个工具` : "";
+    parts.push(`${preview}${extra}`);
+  } else {
+    parts.push(row.summary);
+  }
+  return parts.join("\n");
+}
+
+function matchKindBadge(hit: ToolSearchResultItemData): string {
+  switch (hit.matchKind) {
+    case "exact":
+      return "精确";
+    case "hybrid":
+      return hit.similarity !== null ? `相关 ${String(Math.round(hit.similarity * 100))}%` : "混合";
+    case "semantic":
+      return hit.similarity !== null ? `语义 ${String(Math.round(hit.similarity * 100))}%` : "语义";
+    default:
+      return "匹配";
+  }
+}
+
+export function ThreadToolsPickerDialog({
+  environmentId,
+  projectId,
+  cwd,
+  providerInstanceId,
+  isLocalWorkbench,
+  isAntigravityPriorityMode,
+  skillsScanning,
+  mcpRows,
+  skillRows,
+  mcpMetadata,
+  initialSelectedMcpNames,
+  initialSelectedSkillNames,
+  saving,
+  saveError,
+  onMetadataUpdated,
+  onClose,
+  onSave,
+}: ThreadToolsPickerDialogProps) {
+  const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [kindFilter, setKindFilter] = useState<KindFilter>("all");
+  const [searchNonce, setSearchNonce] = useState(0);
+  const [syncingMcp, setSyncingMcp] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [editingNoteServer, setEditingNoteServer] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [savingNote, setSavingNote] = useState(false);
+
+  const [selectedMcpNames, setSelectedMcpNames] = useState<ReadonlySet<string>>(
+    () => new Set(initialSelectedMcpNames),
+  );
+  const [selectedSkillNames, setSelectedSkillNames] = useState<ReadonlySet<string>>(
+    () => new Set(initialSelectedSkillNames),
+  );
+
+  const [searchState, setSearchState] = useState<{
+    readonly key: string;
+    readonly items: readonly ToolSearchResultItemData[];
+    readonly mode: "hybrid" | "lexical";
+    readonly degraded: boolean;
+    readonly error: string | null;
+  } | null>(null);
+
+  const debounceTimerRef = useRef<number | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounces non-empty tool search queries by 250ms to match knowledge page search without pre-filter list jumping
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (trimmed.length === 0) {
+      return;
+    }
+    if (trimmed === debouncedQuery) return;
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      setDebouncedQuery(trimmed);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, [query, debouncedQuery]);
+
+  const catalogSignature = [
+    ...mcpRows.map((row) => {
+      const meta = mcpMetadata[row.name];
+      return `m:${row.name}:${meta?.note ?? ""}:${String(meta?.tools.length ?? 0)}:${meta?.updatedAt ?? ""}`;
+    }),
+    ...skillRows.map((row) => `s:${row.name}:${row.description.length}`),
+  ].join("|");
+
+  const activeQuery = debouncedQuery.trim();
+  const searchRequestKey =
+    activeQuery.length > 0
+      ? `${environmentId}\0${projectId ?? ""}\0${cwd ?? ""}\0${providerInstanceId ?? ""}\0${kindFilter}\0${activeQuery}\0${catalogSignature}\0${String(searchNonce)}`
+      : "";
+
+  const searchLoading = Boolean(searchRequestKey) && searchState?.key !== searchRequestKey;
+  const searchResults =
+    searchRequestKey && searchState?.key === searchRequestKey ? searchState.items : [];
+  const searchError =
+    searchRequestKey && searchState?.key === searchRequestKey ? searchState.error : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- executes a single debounced backend vector+BM25 search (or client lexical fallback on remote environments)
+  useEffect(() => {
+    if (!searchRequestKey || !activeQuery) return;
+
+    const candidates: ToolSearchCandidatePayload[] = [
+      ...mcpRows.map((row): ToolSearchCandidatePayload => ({
+        id: `mcp:${row.name}`,
+        kind: "mcp",
+        name: row.name,
+        transportType: row.transportType,
+      })),
+      ...skillRows.map((row): ToolSearchCandidatePayload => ({
+        id: `skill:${row.name}`,
+        kind: "skill",
+        name: row.name,
+        ...(row.displayName !== row.name ? { displayName: row.displayName } : {}),
+        ...(row.description ? { description: row.description } : {}),
+        sourceLabel: row.sourceLabel,
+      })),
+    ];
+
+    const runLocalFallback = () => {
+      const filtered: LocalToolSearchCandidate[] = [];
+      if (kindFilter === "all" || kindFilter === "mcp") {
+        for (const row of mcpRows) {
+          const meta = mcpMetadata[row.name];
+          filtered.push({
+            id: `mcp:${row.name}`,
+            kind: "mcp",
+            name: row.name,
+            description: mcpRowSummary(row, meta),
+            extraText: [
+              meta?.note ?? "",
+              meta?.instructions ?? "",
+              ...(meta?.tools.map((t) => `${t.name} ${t.description}`) ?? []),
+            ].join(" "),
+          });
+        }
+      }
+      if (kindFilter === "all" || kindFilter === "skill") {
+        for (const row of skillRows) {
+          filtered.push({
+            id: `skill:${row.name}`,
+            kind: "skill",
+            name: row.name,
+            displayName: row.displayName,
+            description: row.description,
+          });
+        }
+      }
+      const hits = searchToolsLocalLexical(filtered, activeQuery);
+      setSearchState({
+        key: searchRequestKey,
+        items: hits,
+        mode: "lexical",
+        degraded: true,
+        error: null,
+      });
+    };
+
+    if (!isLocalWorkbench) {
+      runLocalFallback();
+      return;
+    }
+
+    const controller = new AbortController();
+    void searchWorkbenchTools({
+      environmentId,
+      projectId,
+      query: activeQuery,
+      kindFilter,
+      candidates,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setSearchState({
+          key: searchRequestKey,
+          items: res.items,
+          mode: res.mode,
+          degraded: res.degraded,
+          error: null,
+        });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        runLocalFallback();
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    searchRequestKey,
+    activeQuery,
+    environmentId,
+    projectId,
+    isLocalWorkbench,
+    kindFilter,
+    mcpRows,
+    skillRows,
+    mcpMetadata,
+  ]);
+
+  const triggerImmediateSearch = () => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const trimmed = query.trim();
+    if (trimmed === debouncedQuery) {
+      if (trimmed.length > 0) setSearchNonce((n) => n + 1);
+    } else {
+      setDebouncedQuery(trimmed);
+    }
+  };
+
+  const toggleMcp = (name: string) => {
+    if (saving) return;
+    setSelectedMcpNames((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const toggleSkill = (row: EffectiveSkillRow) => {
+    if (saving || row.pluginManaged) return;
+    setSelectedSkillNames((prev) => {
+      const next = new Set(prev);
+      const existing = [...next].find((entry) => entry.toLowerCase() === row.name.toLowerCase());
+      if (existing !== undefined) {
+        next.delete(existing);
+      } else {
+        next.add(row.name);
+      }
+      return next;
+    });
+  };
+
+  const isSkillChecked = (name: string): boolean => {
+    const lower = name.toLowerCase();
+    for (const selected of selectedSkillNames) {
+      if (selected.toLowerCase() === lower) return true;
+    }
+    return false;
+  };
+
+  const handleSyncMcp = async () => {
+    if (!isLocalWorkbench || syncingMcp) return;
+    setSyncingMcp(true);
+    setSyncError(null);
+    try {
+      const res = await syncMcpTools({ environmentId, projectId });
+      onMetadataUpdated(res.servers);
+      if (activeQuery.length > 0) {
+        setSearchNonce((n) => n + 1);
+      }
+    } catch (error) {
+      setSyncError(error instanceof Error ? error.message : "同步 MCP 工具定义失败");
+    }
+    setSyncingMcp(false);
+  };
+
+  const handleSaveNote = async (serverName: string) => {
+    if (!isLocalWorkbench || savingNote) return;
+    setSavingNote(true);
+    setSyncError(null);
+    try {
+      const saved = await saveMcpNote({
+        environmentId,
+        name: serverName,
+        note: noteDraft,
+      });
+      const existing = mcpMetadata[serverName];
+      onMetadataUpdated({
+        ...mcpMetadata,
+        [serverName]: existing
+          ? { ...existing, note: saved.note }
+          : {
+              name: serverName,
+              source: "none",
+              tools: [],
+              instructions: null,
+              note: saved.note,
+              probing: false,
+              lastError: null,
+              updatedAt: null,
+            },
+      });
+      setEditingNoteServer(null);
+      if (activeQuery.length > 0) {
+        setSearchNonce((n) => n + 1);
+      }
+    } catch (error) {
+      setSyncError(error instanceof Error ? error.message : "保存备注失败");
+    }
+    setSavingNote(false);
+  };
+
+  const mcpByName = new Map<string, GlobalMcpRow>(mcpRows.map((row) => [row.name, row]));
+  const skillByLowerName = new Map<string, EffectiveSkillRow>(
+    skillRows.map((row) => [row.name.toLowerCase(), row]),
+  );
+
+  const visibleMcpGroup = kindFilter === "all" || kindFilter === "mcp" ? mcpRows : [];
+  const visibleSkillGroup = kindFilter === "all" || kindFilter === "skill" ? skillRows : [];
+  const totalCandidates = mcpRows.length + skillRows.length;
+  const totalSelected = selectedMcpNames.size + selectedSkillNames.size;
+  const anyProbing = Object.values(mcpMetadata).some((meta) => meta.probing);
+
+  const renderMcpRow = (row: GlobalMcpRow, searchHit?: ToolSearchResultItemData) => {
+    const checked = selectedMcpNames.has(row.name);
+    const meta = mcpMetadata[row.name];
+    const summaryText = searchHit?.snippet || mcpRowSummary(row, meta);
+    const isEditingNote = editingNoteServer === row.name;
+
+    return (
+      <div key={`mcp:${row.name}`} data-tools-picker-item={`mcp:${row.name}`}>
+        <div className="group/picker-row flex items-center gap-1 rounded-md pr-1.5 transition-colors hover:bg-accent/50">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={checked}
+            data-tools-picker-checkbox={`mcp:${row.name}`}
+            disabled={saving}
+            onClick={() => toggleMcp(row.name)}
+            className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2.5 pr-1 text-left disabled:opacity-60"
+          >
+            <CheckboxMark checked={checked} />
+            <PlugIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+            <span className="min-w-0 flex-1 truncate text-sm text-foreground">{row.name}</span>
+            {searchHit ? (
+              <Badge variant="outline" size="sm" className="shrink-0">
+                <span className="tabular-nums">{matchKindBadge(searchHit)}</span>
+              </Badge>
+            ) : null}
+            {summaryText ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span className="max-w-44 shrink-0 truncate rounded bg-secondary/80 px-1.5 py-0.5 text-xs text-muted-foreground">
+                      {summaryText}
+                    </span>
+                  }
+                />
+                <TooltipPopup side="top">
+                  <span className="block whitespace-pre-wrap">{mcpTooltipBody(row, meta)}</span>
+                </TooltipPopup>
+              </Tooltip>
+            ) : null}
+          </button>
+          {isLocalWorkbench ? (
+            <span className="inline-flex shrink-0 opacity-40 transition-opacity group-hover/picker-row:opacity-100 group-focus-within/picker-row:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100">
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      aria-label={`编辑 ${row.name} 备注`}
+                      data-tools-picker-edit-note={row.name}
+                      disabled={saving}
+                      onClick={() => {
+                        if (isEditingNote) {
+                          setEditingNoteServer(null);
+                        } else {
+                          setEditingNoteServer(row.name);
+                          setNoteDraft(meta?.note ?? "");
+                        }
+                      }}
+                    >
+                      <PencilIcon className="size-3 text-muted-foreground" aria-hidden />
+                    </Button>
+                  }
+                />
+                <TooltipPopup side="top">编辑用途备注</TooltipPopup>
+              </Tooltip>
+            </span>
+          ) : null}
+        </div>
+        {isEditingNote ? (
+          <div className="mx-2.5 mb-1.5 flex items-center gap-1.5 rounded-md border border-border bg-background/80 px-2 py-1.5">
+            <Input
+              size="sm"
+              autoFocus
+              aria-label={`${row.name} 用途备注`}
+              value={noteDraft}
+              disabled={savingNote}
+              placeholder="输入简短用途说明，例如知乎站内搜索"
+              onChange={(event) => setNoteDraft(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  void handleSaveNote(row.name);
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setEditingNoteServer(null);
+                }
+              }}
+              className="min-w-0 flex-1"
+            />
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              disabled={savingNote}
+              aria-label="保存备注"
+              onClick={() => void handleSaveNote(row.name)}
+            >
+              {savingNote ? <Spinner className="size-3" /> : <CheckIcon className="size-3.5" />}
+            </Button>
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              disabled={savingNote}
+              aria-label="取消编辑备注"
+              onClick={() => setEditingNoteServer(null)}
+            >
+              <XIcon className="size-3.5" />
+            </Button>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  const renderSkillRow = (row: EffectiveSkillRow, searchHit?: ToolSearchResultItemData) => {
+    const checked = row.pluginManaged ? true : isSkillChecked(row.name);
+    const descText = searchHit?.snippet || row.description;
+
+    return (
+      <div key={`skill:${row.name}`} data-tools-picker-item={`skill:${row.name}`}>
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={checked}
+          data-tools-picker-checkbox={`skill:${row.name}`}
+          disabled={saving || row.pluginManaged}
+          onClick={() => toggleSkill(row)}
+          className="flex w-full items-center gap-2 rounded-md py-1.5 pl-2.5 pr-2.5 text-left transition-colors hover:bg-accent/50 disabled:opacity-60"
+        >
+          <CheckboxMark checked={checked} />
+          <ZapIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="min-w-0 flex-1 truncate text-sm text-foreground">{row.displayName}</span>
+          {row.pluginManaged ? (
+            <Badge variant="outline" size="sm" className="shrink-0">
+              由插件管理
+            </Badge>
+          ) : null}
+          {searchHit ? (
+            <Badge variant="outline" size="sm" className="shrink-0">
+              <span className="tabular-nums">{matchKindBadge(searchHit)}</span>
+            </Badge>
+          ) : null}
+          {descText ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <span className="max-w-44 shrink-0 truncate rounded bg-secondary/80 px-1.5 py-0.5 text-xs text-muted-foreground">
+                    {descText}
+                  </span>
+                }
+              />
+              <TooltipPopup side="top">
+                <span className="block font-medium">{row.name}</span>
+                <span className="block whitespace-pre-wrap text-muted-foreground">
+                  {row.description || descText}
+                </span>
+              </TooltipPopup>
+            </Tooltip>
+          ) : null}
+        </button>
+      </div>
+    );
+  };
+
+  return createPortal(
+    <div
+      data-thread-tools-picker-dialog="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !saving) {
+          onClose();
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !saving && editingNoteServer === null) {
+          event.preventDefault();
+          onClose();
+        }
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="添加工具"
+        className="flex max-h-[80vh] w-full max-w-lg animate-step-in flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+      >
+        <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
+          <h2 className="text-sm font-semibold">添加工具</h2>
+          <div className="flex items-center gap-1">
+            {isLocalWorkbench && mcpRows.length > 0 ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      disabled={saving || syncingMcp}
+                      aria-label="同步 MCP 工具定义"
+                      data-tools-picker-sync-mcp="true"
+                      onClick={() => void handleSyncMcp()}
+                    >
+                      {syncingMcp || anyProbing ? (
+                        <Spinner className="size-3.5" />
+                      ) : (
+                        <RefreshCwIcon className="size-3.5" />
+                      )}
+                    </Button>
+                  }
+                />
+                <TooltipPopup side="top">同步 MCP 工具定义</TooltipPopup>
+              </Tooltip>
+            ) : null}
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              disabled={saving}
+              onClick={onClose}
+              aria-label="关闭"
+            >
+              <XIcon className="size-4" />
+            </Button>
+          </div>
+        </div>
+
+        <div className="space-y-2 border-b border-border/70 px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            {searchLoading ? (
+              <Spinner className="size-3.5 shrink-0" />
+            ) : (
+              <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+            )}
+            <div className="min-w-0 flex-1">
+              <Input
+                size="sm"
+                autoFocus
+                aria-label="搜索 MCP 或 Skill"
+                value={query}
+                disabled={saving}
+                onChange={(event) => {
+                  const next = event.currentTarget.value;
+                  setQuery(next);
+                  if (next.trim().length === 0) {
+                    setDebouncedQuery("");
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "Enter" &&
+                    !event.metaKey &&
+                    !event.ctrlKey &&
+                    !event.nativeEvent.isComposing
+                  ) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    triggerImmediateSearch();
+                  }
+                }}
+                placeholder="搜索工具名称、功能或使用场景…"
+              />
+            </div>
+            {query.length > 0 ? (
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                aria-label="清空搜索"
+                onClick={() => {
+                  setQuery("");
+                  setDebouncedQuery("");
+                }}
+              >
+                <XIcon className="size-3.5" />
+              </Button>
+            ) : null}
+          </div>
+
+          <div className="flex items-center gap-1" role="tablist" aria-label="工具类型筛选">
+            {(
+              [
+                { id: "all", label: "全部" },
+                { id: "mcp", label: "MCP" },
+                { id: "skill", label: "Skill" },
+              ] as const
+            ).map((tab) => {
+              const active = kindFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-tools-picker-filter={tab.id}
+                  onClick={() => setKindFilter(tab.id)}
+                  className={
+                    active
+                      ? "rounded-md bg-secondary px-2 py-0.5 text-xs font-medium text-foreground"
+                      : "rounded-md px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+                  }
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {syncError ? (
+            <div
+              role="alert"
+              className="flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+            >
+              <AlertCircleIcon className="size-3.5 shrink-0" />
+              <span className="min-w-0 flex-1 truncate">{syncError}</span>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="min-h-48 flex-1 overflow-y-auto px-2 py-2">
+          {activeQuery.length > 0 ? (
+            searchLoading && searchResults.length === 0 ? (
+              <div className="flex items-center justify-center py-10">
+                <Spinner className="size-4" />
+              </div>
+            ) : searchError ? (
+              <div
+                role="alert"
+                className="mx-2 flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              >
+                <span className="truncate">{searchError}</span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => setSearchNonce((n) => n + 1)}
+                >
+                  重试
+                </Button>
+              </div>
+            ) : searchResults.length === 0 ? (
+              <div
+                data-tools-picker-empty="true"
+                className="py-10 text-center text-xs text-muted-foreground"
+              >
+                无匹配工具
+              </div>
+            ) : (
+              <div className="space-y-0.5" data-tools-picker-search-results="true">
+                {searchResults.map((hit) => {
+                  if (hit.kind === "mcp") {
+                    const row = mcpByName.get(hit.name);
+                    return row ? renderMcpRow(row, hit) : null;
+                  }
+                  const row = skillByLowerName.get(hit.name.toLowerCase());
+                  return row ? renderSkillRow(row, hit) : null;
+                })}
+              </div>
+            )
+          ) : totalCandidates === 0 ? (
+            <div
+              data-tools-picker-empty="true"
+              className="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground"
+            >
+              {skillsScanning ? (
+                <>
+                  <Spinner className="size-3.5" />
+                  <span>正在扫描工具…</span>
+                </>
+              ) : (
+                <span>暂无可管理工具</span>
+              )}
+            </div>
+          ) : visibleMcpGroup.length === 0 && visibleSkillGroup.length === 0 ? (
+            <div
+              data-tools-picker-empty="true"
+              className="py-10 text-center text-xs text-muted-foreground"
+            >
+              暂无该类型工具
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {visibleMcpGroup.length > 0 ? (
+                <div data-tools-picker-group="mcp">
+                  <div className="flex items-center justify-between px-2.5 py-1 text-2xs font-medium text-muted-foreground select-none">
+                    <span>MCP</span>
+                    <span className="tabular-nums">{visibleMcpGroup.length}</span>
+                  </div>
+                  <div className="space-y-0.5">
+                    {visibleMcpGroup.map((row) => renderMcpRow(row))}
+                  </div>
+                </div>
+              ) : null}
+
+              {visibleSkillGroup.length > 0 ? (
+                <div data-tools-picker-group="skill">
+                  <div className="flex items-center justify-between px-2.5 py-1 text-2xs font-medium text-muted-foreground select-none">
+                    <span className="flex items-center gap-1.5">
+                      <span>Skill</span>
+                      {isAntigravityPriorityMode ? (
+                        <Badge variant="outline" size="sm">
+                          优先启用
+                        </Badge>
+                      ) : null}
+                    </span>
+                    <span className="tabular-nums">{visibleSkillGroup.length}</span>
+                  </div>
+                  <div className="space-y-0.5">
+                    {visibleSkillGroup.map((row) => renderSkillRow(row))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
+
+        {saveError ? (
+          <div
+            role="alert"
+            className="mx-4 mb-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {saveError}
+          </div>
+        ) : null}
+
+        <div className="flex items-center justify-between gap-2 border-t border-border px-4 py-2.5">
+          <span
+            data-tools-picker-selected-count="true"
+            className="text-xs tabular-nums text-muted-foreground"
+          >
+            已选 {totalSelected} 项
+          </span>
+          <div className="flex items-center gap-2">
+            <Button type="button" size="xs" variant="ghost" disabled={saving} onClick={onClose}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              disabled={saving}
+              data-tools-picker-save="true"
+              onClick={() => void onSave({ selectedMcpNames, selectedSkillNames })}
+            >
+              {saving ? <Spinner className="size-3" /> : null}
+              保存
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}

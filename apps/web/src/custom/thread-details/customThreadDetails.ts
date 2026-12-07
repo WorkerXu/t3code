@@ -17,7 +17,7 @@ export const CUSTOM_THREAD_DETAILS_ITEMS = [
   },
   {
     id: "custom:mcpTools",
-    label: { customLabel: "MCP 工具" } as const,
+    label: { customLabel: "工具" } as const,
     defaultVisible: true,
   },
 ] as const;
@@ -31,7 +31,7 @@ export const CUSTOM_THREAD_DETAILS_BLOCKS = [
   {
     id: "custom:mcpTools",
     group: null,
-    label: { customLabel: "MCP 工具" } as const,
+    label: { customLabel: "工具" } as const,
   },
 ] as const;
 

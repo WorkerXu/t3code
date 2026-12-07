@@ -174,8 +174,8 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
     using _reset = setupThreadDetailsSettings();
     await using _screen = await render(<Harness />);
 
-    // Keyboard drag: pick up MCP 工具 with Space, move up above 常驻知识页, drop with Space.
-    const mcpGrip = page.getByRole("button", { name: "Move MCP 工具" });
+    // Keyboard drag: pick up 工具 with Space, move up above 常驻知识页, drop with Space.
+    const mcpGrip = page.getByRole("button", { name: "Move 工具" });
     (mcpGrip.element() as HTMLElement).focus();
     await userEvent.keyboard(" ");
     await userEvent.keyboard("{ArrowUp}");
@@ -244,7 +244,7 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
     // Reset to default via menu restores default order.
     await page.getByRole("button", { name: "Open menu" }).click();
     await expect.element(page.getByRole("menuitemcheckbox", { name: "常驻知识页" })).toBeVisible();
-    await expect.element(page.getByRole("menuitemcheckbox", { name: "MCP 工具" })).toBeVisible();
+    await expect.element(page.getByRole("menuitemcheckbox", { name: "工具" })).toBeVisible();
     await page.getByRole("menuitem", { name: "Reset to default" }).click();
 
     await expect

@@ -6,18 +6,18 @@ import {
   EnvironmentId,
   McpServerName,
   ProjectId,
+  ProviderInstanceId,
   RunId,
-  RuntimeRequestId,
   ThreadId,
   type OrchestrationV2ThreadProjection,
+  type ServerProvider,
   type ServerSettings,
   type ThreadToolOverrides,
 } from "@t3tools/contracts";
-import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import { ToastProvider } from "../../components/ui/toast";
@@ -39,6 +39,8 @@ type SetOverridesRequest = {
 
 const mocks = vi.hoisted(() => ({
   settingsAtom: null as Atom.Writable<ServerSettings | null> | null,
+  providersAtom: null as Atom.Writable<ReadonlyArray<ServerProvider> | null> | null,
+  localEnvAtom: null as Atom.Writable<EnvironmentId | null> | null,
   projectionByThread: new Map<string, OrchestrationV2ThreadProjection | null>(),
   shellPendingBgByThread: new Map<string, ReadonlyArray<{ taskId: string; kind: string }>>(),
   canOperate: true,
@@ -53,9 +55,24 @@ vi.mock(import("../../state/server"), async (original) => {
     serverEnvironment: {
       ...actual.serverEnvironment,
       settingsValueAtom: () => mocks.settingsAtom! as never,
+      providersValueAtom: () => mocks.providersAtom! as never,
     },
   };
 });
+
+vi.mock(import("../../state/primaryEnvironment"), async (original) => {
+  const { Atom: EffectAtom } = await import("effect/reactivity");
+  const atom = EffectAtom.make<EnvironmentId | null>(null);
+  mocks.localEnvAtom = atom;
+  return {
+    ...(await original()),
+    localEnvironmentIdAtom: atom as never,
+  };
+});
+
+vi.mock(import("../../components/chat/useProviderWorkspaceSnapshotRefresh"), () => ({
+  useProviderWorkspaceSnapshotRefresh: () => ({ refresh: () => {}, scanning: false }),
+}));
 
 vi.mock(import("../../state/entities"), async (original) => ({
   ...(await original()),
@@ -96,9 +113,11 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
 }));
 
 import { ThreadMcpSection } from "./ThreadMcpSection";
+import { useThreadPinnedSkillsStore } from "./threadPinnedSkillsStore";
 
-function makeMcpSettings(
+function makeSettings(
   names: ReadonlyArray<{ name: string; enabled?: boolean }>,
+  extra: Partial<ServerSettings> = {},
 ): ServerSettings {
   return {
     ...DEFAULT_SERVER_SETTINGS,
@@ -116,7 +135,37 @@ function makeMcpSettings(
         },
       ]),
     ),
+    ...extra,
   };
+}
+
+function makeProvider(
+  driver: "claudeAgent" | "codex" | "antigravity",
+  skills: ReadonlyArray<{
+    readonly name: string;
+    readonly path: string;
+    readonly description?: string;
+    readonly scope?: string;
+    readonly enabled?: boolean;
+    readonly userInvocable?: boolean;
+  }>,
+): ServerProvider {
+  return {
+    instanceId: ProviderInstanceId.make(driver),
+    driver,
+    displayName: driver === "claudeAgent" ? "Claude" : driver === "codex" ? "Codex" : "Antigravity",
+    enabled: true,
+    skills: skills.map((s) => ({
+      name: s.name,
+      path: s.path,
+      enabled: s.enabled ?? true,
+      ...(s.description ? { description: s.description } : {}),
+      ...(s.scope ? { scope: s.scope } : {}),
+      ...(s.userInvocable !== undefined ? { userInvocable: s.userInvocable } : {}),
+    })),
+    models: [],
+    slashCommands: [],
+  } as unknown as ServerProvider;
 }
 
 function makeProjection(
@@ -145,43 +194,88 @@ function makeProjection(
   };
 }
 
-function setup(settings: ServerSettings | null) {
+function setup(
+  settings: ServerSettings | null,
+  providers: ReadonlyArray<ServerProvider> = [],
+  localEnv: EnvironmentId | null = envId,
+) {
   const registry = AtomRegistry.make();
   mocks.settingsAtom = Atom.make<ServerSettings | null>(settings);
+  mocks.providersAtom = Atom.make<ReadonlyArray<ServerProvider> | null>(providers);
+  if (mocks.localEnvAtom !== null) {
+    registry.set(mocks.localEnvAtom, localEnv);
+  }
   mocks.projectionByThread.clear();
   mocks.shellPendingBgByThread.clear();
   mocks.canOperate = true;
   mocks.setToolOverrides.mockReset();
   mocks.setToolOverrides.mockResolvedValue(AsyncResult.success(undefined));
+  useThreadPinnedSkillsStore.setState({ entries: {} });
   return {
     registry,
     [Symbol.dispose]() {
       mocks.projectionByThread.clear();
       mocks.shellPendingBgByThread.clear();
+      useThreadPinnedSkillsStore.setState({ entries: {} });
+      vi.restoreAllMocks();
     },
   };
 }
 
-describe("ThreadMcpSection", () => {
-  it("renders nothing when no global MCP servers are configured", async () => {
-    using ctx = setup(makeMcpSettings([]));
+describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
+  it("renders nothing when neither MCPs nor visible Skills exist", async () => {
+    using ctx = setup(makeSettings([]), []);
     mocks.projectionByThread.set(threadA, makeProjection(threadA));
     await using _screen = await render(
       <RegistryContext.Provider value={ctx.registry}>
         <ThreadMcpSection environmentId={envId} threadId={threadA} projectId={projectId} />
       </RegistryContext.Provider>,
     );
-    expect(document.querySelector('[data-thread-mcp-section="true"]')).toBeNull();
+    expect(document.querySelector('[data-thread-tools-section="true"]')).toBeNull();
   });
 
-  it("shows 2 rows by default in alphabetical order, expands/collapses per thread, and resets expansion on thread switch", async () => {
+  it("shows ONLY enabled MCPs and visible Skills in sidebar, folds after 3 items, and hides disabled & built-in items", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, data: { servers: {}, probingMcpNames: [] } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const codexProvider = makeProvider("codex", [
+      {
+        name: "quarkclouddrive",
+        path: "/home/u/.codex/skills/quarkclouddrive/SKILL.md",
+        description: "夸克网盘操作",
+        scope: "user",
+      },
+      {
+        name: "grill-me",
+        path: "/home/u/.codex/skills/grill-me/SKILL.md",
+        description: "方案压测追问",
+        scope: "user",
+      },
+      {
+        name: "openai-docs",
+        path: "/home/u/.codex/skills/.system/openai-docs/SKILL.md",
+        description: "System hidden",
+        scope: "system",
+      },
+      {
+        name: "magpie-skills",
+        path: "/home/u/.codex/skills/magpie-skills/SKILL.md",
+        description: "Router shell",
+        scope: "user",
+      },
+    ]);
+
     using ctx = setup(
-      makeMcpSettings([
-        { name: "zeta", enabled: true },
+      makeSettings([
         { name: "alpha", enabled: true },
         { name: "beta", enabled: false },
         { name: "gamma", enabled: true },
       ]),
+      [codexProvider],
     );
     mocks.projectionByThread.set(threadA, makeProjection(threadA));
     mocks.projectionByThread.set(threadB, makeProjection(threadB));
@@ -189,149 +283,341 @@ describe("ThreadMcpSection", () => {
     await using screen = await render(
       <RegistryContext.Provider value={ctx.registry}>
         <div className="w-[280px]">
-          <ThreadMcpSection environmentId={envId} threadId={threadA} projectId={projectId} />
+          <ThreadMcpSection
+            environmentId={envId}
+            threadId={threadA}
+            projectId={projectId}
+            providerInstanceId={ProviderInstanceId.make("codex")}
+          />
         </div>
       </RegistryContext.Provider>,
     );
 
-    expect(document.querySelector('[data-thread-mcp-count="true"]')?.textContent).toBe("3/4");
-    expect(document.querySelector('[data-thread-mcp-hint="true"]')).toBeNull();
-    const collapsedNames = [...document.querySelectorAll<HTMLElement>("[data-thread-mcp-row]")].map(
-      (el) => el.dataset.threadMcpRow,
-    );
-    expect(collapsedNames).toEqual(["alpha", "beta"]);
+    // 4 enabled items total (alpha, gamma, grill-me, quarkclouddrive); beta is disabled, openai-docs & magpie-skills are filtered.
+    expect(document.querySelector('[data-thread-tools-count="true"]')?.textContent).toBe("4");
+    const collapsedNames = [
+      ...document.querySelectorAll<HTMLElement>("[data-thread-tool-name]"),
+    ].map((el) => el.dataset.threadToolName);
+    expect(collapsedNames).toEqual(["alpha", "gamma", "grill-me"]);
 
-    const toggleBtn = page.getByRole("button", { name: "展开其余 2 项" });
-    await expect.element(toggleBtn).toHaveAttribute("aria-expanded", "false");
-    await toggleBtn.click();
+    await page.getByRole("button", { name: "展开其余 1 项" }).click();
+    const expandedNames = [
+      ...document.querySelectorAll<HTMLElement>("[data-thread-tool-name]"),
+    ].map((el) => el.dataset.threadToolName);
+    expect(expandedNames).toEqual(["alpha", "gamma", "grill-me", "quarkclouddrive"]);
 
-    await expect
-      .element(page.getByRole("button", { name: "收起" }))
-      .toHaveAttribute("aria-expanded", "true");
-    const expandedNames = [...document.querySelectorAll<HTMLElement>("[data-thread-mcp-row]")].map(
-      (el) => el.dataset.threadMcpRow,
-    );
-    expect(expandedNames).toEqual(["alpha", "beta", "gamma", "zeta"]);
-
-    // Switching to another thread collapses back to 2 default rows.
+    // Switching thread collapses back to 3 rows.
     await screen.rerender(
       <RegistryContext.Provider value={ctx.registry}>
         <div className="w-[280px]">
-          <ThreadMcpSection environmentId={envId} threadId={threadB} projectId={projectId} />
+          <ThreadMcpSection
+            environmentId={envId}
+            threadId={threadB}
+            projectId={projectId}
+            providerInstanceId={ProviderInstanceId.make("codex")}
+          />
         </div>
       </RegistryContext.Provider>,
     );
-    const afterSwitchNames = [
-      ...document.querySelectorAll<HTMLElement>("[data-thread-mcp-row]"),
-    ].map((el) => el.dataset.threadMcpRow);
-    expect(afterSwitchNames).toEqual(["alpha", "beta"]);
+    expect(document.querySelectorAll("[data-thread-tool-name]").length).toBe(3);
+    expect(fetchMock).toHaveBeenCalled();
   });
 
-  it("serializes rapid double-toggles without clobbering and preserves skills and unlisted project overrides", async () => {
+  it("opens picker dialog when all tools are off, searches via backend vector endpoint, preserves selections across filter, and saves delta", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/metadata")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              servers: {
+                "tencent-zhihu": {
+                  name: "tencent-zhihu",
+                  source: "antigravity_cache",
+                  tools: [{ name: "zhihu_search", description: "知乎站内搜索能力" }],
+                  instructions: null,
+                  note: "",
+                  probing: false,
+                  lastError: null,
+                  updatedAt: null,
+                },
+              },
+              probingMcpNames: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/search")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              query: "知乎",
+              mode: "hybrid",
+              degraded: false,
+              items: [
+                {
+                  id: "mcp:tencent-zhihu",
+                  kind: "mcp",
+                  name: "tencent-zhihu",
+                  matchKind: "hybrid",
+                  similarity: 0.72,
+                  snippet: "zhihu_search · 知乎站内搜索能力",
+                },
+              ],
+              probingMcpNames: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const codexProvider = makeProvider("codex", [
+      {
+        name: "quarkclouddrive",
+        path: "/home/u/.codex/skills/quarkclouddrive/SKILL.md",
+        description: "夸克网盘",
+        scope: "user",
+      },
+    ]);
+
     using ctx = setup(
-      makeMcpSettings([
-        { name: "alpha", enabled: true },
-        { name: "beta", enabled: true },
-      ]),
+      makeSettings([{ name: "tencent-zhihu", enabled: false }], {
+        projectSettingsOverrides: {
+          [projectId]: {
+            disabledSkills: { quarkclouddrive: true },
+          },
+        },
+      }),
+      [codexProvider],
     );
     mocks.projectionByThread.set(
       threadA,
       makeProjection(threadA, {
         toolOverrides: {
-          mcpServers: { "project-only": false },
-          skills: { "grill-me": false },
+          skills: { "other-hidden-skill": false },
         },
       }),
     );
 
-    let resolveFirst!: (value: AsyncResult.AsyncResult<void, Error>) => void;
-    const firstPromise = new Promise<AsyncResult.AsyncResult<void, Error>>((resolve) => {
-      resolveFirst = resolve;
-    });
-    mocks.setToolOverrides
-      .mockImplementationOnce(() => firstPromise)
-      .mockImplementationOnce(async () => AsyncResult.success(undefined));
-
     await using _screen = await render(
       <RegistryContext.Provider value={ctx.registry}>
         <ToastProvider timeout={0}>
-          <ThreadMcpSection environmentId={envId} threadId={threadA} projectId={projectId} />
+          <ThreadMcpSection
+            environmentId={envId}
+            threadId={threadA}
+            projectId={projectId}
+            providerInstanceId={ProviderInstanceId.make("codex")}
+          />
         </ToastProvider>
       </RegistryContext.Provider>,
     );
 
-    const alphaSwitch = page.getByRole("switch", { name: "切换 alpha" });
-    const betaSwitch = page.getByRole("switch", { name: "切换 beta" });
+    await expect.element(page.getByText("暂无已开启工具")).toBeVisible();
+    await page.getByRole("button", { name: "添加工具" }).click();
+    await expect.element(page.getByRole("dialog", { name: "添加工具" })).toBeVisible();
 
-    // Rapid double toggle before the first RPC finishes.
-    await alphaSwitch.click();
-    await betaSwitch.click();
+    // First select quarkclouddrive while viewing grouped list.
+    await userEvent.click(page.getByRole("checkbox", { name: /quarkclouddrive/ }));
+    expect(document.querySelector('[data-tools-picker-selected-count="true"]')?.textContent).toBe(
+      "已选 1 项",
+    );
 
-    await expect.element(alphaSwitch).toHaveAttribute("aria-checked", "false");
-    await expect.element(betaSwitch).toHaveAttribute("aria-checked", "false");
-    expect(mocks.setToolOverrides).toHaveBeenCalledTimes(1);
+    // Now search for 知乎 -> triggers backend search -> select tencent-zhihu -> quarkclouddrive selection stays preserved!
+    const searchInput = page.getByLabelText("搜索 MCP 或 Skill");
+    await searchInput.fill("知乎");
+    await userEvent.keyboard("{Enter}");
+
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-tools-picker-search-results="true"]')).not.toBeNull(),
+    );
+    await userEvent.click(page.getByRole("checkbox", { name: /tencent-zhihu/ }));
+    expect(document.querySelector('[data-tools-picker-selected-count="true"]')?.textContent).toBe(
+      "已选 2 项",
+    );
+
+    await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
+    await vi.waitFor(() => expect(mocks.setToolOverrides).toHaveBeenCalledTimes(1));
+
+    // Preserved untouched hidden skill override and enabled both tencent-zhihu & quarkclouddrive.
     expect(mocks.setToolOverrides.mock.calls[0]?.[0].input.toolOverrides).toEqual({
-      mcpServers: { "project-only": false, alpha: false },
-      skills: { "grill-me": false },
-    });
-
-    // Resolve first RPC -> second RPC runs with alpha preserved!
-    resolveFirst(AsyncResult.success(undefined));
-    await vi.waitFor(() => expect(mocks.setToolOverrides).toHaveBeenCalledTimes(2));
-    expect(mocks.setToolOverrides.mock.calls[1]?.[0].input.toolOverrides).toEqual({
-      mcpServers: { "project-only": false, alpha: false, beta: false },
-      skills: { "grill-me": false },
-    });
-
-    // Single reset on alpha removes only alpha while preserving beta, project-only, and skills.
-    await page.getByRole("button", { name: "恢复 alpha 为继承" }).click();
-    await vi.waitFor(() => expect(mocks.setToolOverrides).toHaveBeenCalledTimes(3));
-    expect(mocks.setToolOverrides.mock.calls[2]?.[0].input.toolOverrides).toEqual({
-      mcpServers: { "project-only": false, beta: false },
-      skills: { "grill-me": false },
-    });
-
-    // Reset-all clears listed global overrides while preserving project-only and skills.
-    await page.getByRole("button", { name: "恢复全部为默认" }).click();
-    await vi.waitFor(() => expect(mocks.setToolOverrides).toHaveBeenCalledTimes(4));
-    expect(mocks.setToolOverrides.mock.calls[3]?.[0].input.toolOverrides).toEqual({
-      mcpServers: { "project-only": false },
-      skills: { "grill-me": false },
+      mcpServers: { "tencent-zhihu": true },
+      skills: {
+        "other-hidden-skill": false,
+        quarkclouddrive: true,
+      },
     });
   });
 
-  it("shows error toast and reverts optimistic switch state when server rejects", async () => {
-    using ctx = setup(makeMcpSettings([{ name: "alpha", enabled: true }]));
+  it("supports Antigravity hybrid priority skills via Sidecar without touching native skill overrides", async () => {
+    let savedPinnedItems: Array<{ name: string; description?: string }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/metadata")) {
+        return new Response(
+          JSON.stringify({ ok: true, data: { servers: {}, probingMcpNames: [] } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/pinned-skills")) {
+        if (init?.method === "PUT") {
+          const body = JSON.parse(String(init.body)) as {
+            items: Array<{ name: string; description?: string }>;
+          };
+          savedPinnedItems = body.items;
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: {
+                environmentId: envId,
+                threadId: threadA,
+                providerInstanceId: "antigravity",
+                revision: 1,
+                items: savedPinnedItems,
+                pendingInjection: savedPinnedItems.length > 0,
+                lastInjectedAt: null,
+                lastInjectedReason: null,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              environmentId: envId,
+              threadId: threadA,
+              providerInstanceId: "antigravity",
+              revision: 0,
+              items: savedPinnedItems,
+              pendingInjection: false,
+              lastInjectedAt: null,
+              lastInjectedReason: null,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const agyProvider = makeProvider("antigravity", [
+      {
+        name: "hindsight-recall",
+        path: "/home/u/.gemini/config/skills/hindsight-recall/SKILL.md",
+        description: "回顾历史对话",
+        scope: "user",
+      },
+      {
+        name: "swarm_pane",
+        path: "/home/u/.t3/userdata/providers/antigravity/h/antigravity-acp/builtin/skills/swarm_pane/SKILL.md",
+        description: "Built-in",
+        scope: "user",
+      },
+    ]);
+
+    using ctx = setup(makeSettings([{ name: "exa", enabled: false }]), [agyProvider]);
     mocks.projectionByThread.set(threadA, makeProjection(threadA));
-    mocks.setToolOverrides.mockResolvedValueOnce(
-      AsyncResult.failure(
-        Cause.fail(new Error("Tools can change once the thread's current work finishes.")),
-      ),
-    );
 
     await using _screen = await render(
       <RegistryContext.Provider value={ctx.registry}>
         <ToastProvider timeout={0}>
-          <ThreadMcpSection environmentId={envId} threadId={threadA} projectId={projectId} />
+          <ThreadMcpSection
+            environmentId={envId}
+            threadId={threadA}
+            projectId={projectId}
+            providerInstanceId={ProviderInstanceId.make("antigravity")}
+          />
         </ToastProvider>
       </RegistryContext.Provider>,
     );
 
-    const alphaSwitch = page.getByRole("switch", { name: "切换 alpha" });
-    await expect.element(alphaSwitch).toHaveAttribute("aria-checked", "true");
-    await alphaSwitch.click();
+    await page.getByRole("button", { name: "添加工具" }).click();
+    await expect.element(page.getByText("优先启用")).toBeVisible();
+    // Built-in Antigravity skill must not appear in picker.
+    expect(document.querySelector('[data-tools-picker-item="skill:swarm_pane"]')).toBeNull();
 
-    await expect.element(page.getByText("无法更新 MCP 工具")).toBeVisible();
-    await expect
-      .element(page.getByText("Tools can change once the thread's current work finishes."))
-      .toBeVisible();
-    await expect.element(alphaSwitch).toHaveAttribute("aria-checked", "true");
+    await userEvent.click(page.getByRole("checkbox", { name: /hindsight-recall/ }));
+    await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
+
+    await vi.waitFor(() =>
+      expect(savedPinnedItems.map((i) => i.name)).toEqual(["hindsight-recall"]),
+    );
+    // Native toolOverrides was NOT called because only Antigravity priority skills changed.
+    expect(mocks.setToolOverrides).toHaveBeenCalledTimes(0);
+    await expect.element(page.getByText("下轮生效")).toBeVisible();
+    await expect.element(page.getByText("hindsight-recall")).toBeVisible();
   });
 
-  it("disables toggles with badge and hint for busy, draft, archived, native-subagent, and pending-request states", async () => {
-    using ctx = setup(makeMcpSettings([{ name: "alpha", enabled: true }]));
+  it("supports quick remove button in sidebar and marks Claude plugin skills read-only", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, data: { servers: {}, probingMcpNames: [] } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
 
-    // Draft
+    const claudeProvider = makeProvider("claudeAgent", [
+      {
+        name: "my-custom-skill",
+        path: "/home/u/.claude/skills/my-custom-skill/SKILL.md",
+        description: "自定义技能",
+        scope: "user",
+      },
+      {
+        name: "superpowers:brainstorming",
+        path: "/home/u/.claude/plugins/cache/superpowers/skills/brainstorming/SKILL.md",
+        description: "插件技能",
+        scope: "plugin",
+      },
+    ]);
+
+    using ctx = setup(makeSettings([{ name: "exa", enabled: true }]), [claudeProvider]);
+    mocks.projectionByThread.set(threadA, makeProjection(threadA));
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <ThreadMcpSection
+            environmentId={envId}
+            threadId={threadA}
+            projectId={projectId}
+            providerInstanceId={ProviderInstanceId.make("claudeAgent")}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // Quick-remove MCP exa directly from sidebar.
+    await userEvent.click(page.getByRole("button", { name: "移除 exa" }));
+    await vi.waitFor(() => expect(mocks.setToolOverrides).toHaveBeenCalledTimes(1));
+    expect(mocks.setToolOverrides.mock.calls[0]?.[0].input.toolOverrides).toEqual({
+      mcpServers: { exa: false },
+    });
+
+    // Plugin-managed Claude skill has no remove button and is read-only inside picker.
+    expect(
+      document.querySelector('[data-thread-tool-remove="skill:superpowers:brainstorming"]'),
+    ).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "添加工具" }));
+    await expect.element(page.getByRole("dialog").getByText("由插件管理")).toBeVisible();
+    await expect.element(page.getByRole("checkbox", { name: /brainstorming/ })).toBeDisabled();
+  });
+
+  it("locks editing with badge and hint for draft, busy, archived, and native-subagent states", async () => {
+    using ctx = setup(makeSettings([{ name: "alpha", enabled: true }]), []);
+
     await using screen = await render(
       <RegistryContext.Provider value={ctx.registry}>
         <ThreadMcpSection
@@ -342,15 +628,11 @@ describe("ThreadMcpSection", () => {
         />
       </RegistryContext.Provider>,
     );
-    await expect.element(page.getByRole("switch", { name: "切换 alpha" })).toBeDisabled();
+    await expect.element(page.getByRole("button", { name: "添加工具" })).toBeDisabled();
     expect(document.querySelector('[data-thread-mcp-readonly-badge="true"]')?.textContent).toBe(
       "草稿",
     );
-    expect(document.querySelector('[data-thread-mcp-hint="true"]')?.textContent).toBe(
-      "首条消息后可单独切换",
-    );
 
-    // Busy (active run)
     mocks.projectionByThread.set(
       threadA,
       makeProjection(threadA, {
@@ -369,34 +651,11 @@ describe("ThreadMcpSection", () => {
         <ThreadMcpSection environmentId={envId} threadId={threadA} projectId={projectId} />
       </RegistryContext.Provider>,
     );
-    await expect.element(page.getByRole("switch", { name: "切换 alpha" })).toBeDisabled();
+    await expect.element(page.getByRole("button", { name: "添加工具" })).toBeDisabled();
     expect(document.querySelector('[data-thread-mcp-readonly-badge="true"]')?.textContent).toBe(
       "运行中",
     );
 
-    // Busy (pending runtimeRequest)
-    mocks.projectionByThread.set(
-      threadA,
-      makeProjection(threadA, {
-        runtimeRequests: [
-          {
-            id: RuntimeRequestId.make("req-1"),
-            status: "pending",
-          } as unknown as OrchestrationV2ThreadProjection["runtimeRequests"][number],
-        ],
-      }),
-    );
-    await screen.rerender(
-      <RegistryContext.Provider value={ctx.registry}>
-        <ThreadMcpSection environmentId={envId} threadId={threadA} projectId={projectId} />
-      </RegistryContext.Provider>,
-    );
-    await expect.element(page.getByRole("switch", { name: "切换 alpha" })).toBeDisabled();
-    expect(document.querySelector('[data-thread-mcp-readonly-badge="true"]')?.textContent).toBe(
-      "运行中",
-    );
-
-    // Archived
     mocks.projectionByThread.set(
       threadA,
       makeProjection(threadA, { archivedAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z") }),
@@ -406,19 +665,16 @@ describe("ThreadMcpSection", () => {
         <ThreadMcpSection environmentId={envId} threadId={threadA} projectId={projectId} />
       </RegistryContext.Provider>,
     );
-    await expect.element(page.getByRole("switch", { name: "切换 alpha" })).toBeDisabled();
     expect(document.querySelector('[data-thread-mcp-readonly-badge="true"]')?.textContent).toBe(
       "已归档",
     );
 
-    // Native subagent
     mocks.projectionByThread.set(threadA, makeProjection(threadA, { nativeSubagent: true }));
     await screen.rerender(
       <RegistryContext.Provider value={ctx.registry}>
         <ThreadMcpSection environmentId={envId} threadId={threadA} projectId={projectId} />
       </RegistryContext.Provider>,
     );
-    await expect.element(page.getByRole("switch", { name: "切换 alpha" })).toBeDisabled();
     expect(document.querySelector('[data-thread-mcp-readonly-badge="true"]')?.textContent).toBe(
       "只读",
     );

@@ -1,4 +1,4 @@
-/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom MCP override logic and status copy */
+/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom MCP and Skill override logic and status copy */
 import {
   isProviderNativeSubagentThread,
   mcpServerTransportSummary,
@@ -10,11 +10,15 @@ import {
   type OrchestrationV2ThreadShell,
   type ProjectId,
   type ProjectSettingsOverrides,
+  type ProviderDriverKind,
+  type ServerProvider,
+  type ServerProviderSkill,
   type ServerSettings,
   type ServerSettingsPatch,
   type ThreadToolOverrides,
 } from "@t3tools/contracts";
-import { applyThreadToolOverrides } from "@t3tools/shared/agentTools";
+import { resolveProviderSkillsForCwd } from "@t3tools/client-runtime/providerSkills";
+import { applyThreadToolOverrides, isSkillDisabled } from "@t3tools/shared/agentTools";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 
 const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
@@ -25,9 +29,40 @@ const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
   "rolled_back",
 ]);
 
+const RESERVED_MCP_NAMES: ReadonlySet<string> = new Set(["t3-code", "t3-code-direct"]);
+
+const CJK_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter("zh-CN", { granularity: "word" })
+    : null;
+
+const CJK_FILLER_TOKENS: ReadonlySet<string> = new Set([
+  "的",
+  "了",
+  "是",
+  "在",
+  "和",
+  "与",
+  "一个",
+  "一下",
+  "可以",
+  "用于",
+  "用来",
+  "工具",
+  "帮我",
+  "帮忙",
+  "我要",
+  "我想",
+  "需要",
+]);
+
 export type ProjectMcpOverrideAction =
   | { readonly kind: "toggle"; readonly name: McpServerName; readonly enabled: boolean }
   | { readonly kind: "reset"; readonly name: McpServerName };
+
+export type ProjectSkillOverrideAction =
+  | { readonly kind: "toggle"; readonly name: string; readonly enabled: boolean }
+  | { readonly kind: "reset"; readonly name: string };
 
 export interface ProjectMcpOverridePatchResult {
   readonly changed: boolean;
@@ -112,6 +147,103 @@ export function applyProjectMcpOverrideActionToSettings(
   };
 }
 
+function findCaseInsensitiveKey(
+  record: Readonly<Record<string, boolean>> | undefined,
+  name: string,
+): string | undefined {
+  if (!record) return undefined;
+  if (Object.hasOwn(record, name)) return name;
+  const lowered = name.toLowerCase();
+  return Object.keys(record).find((key) => key.toLowerCase() === lowered);
+}
+
+/**
+ * Builds a project-level `disabledSkills` override patch preserving all sibling project settings.
+ * Note: In `projectSettingsOverrides[projectId].disabledSkills`, `true` disables the skill and
+ * `false` re-enables an environment-disabled skill. Deleting the key restores inheritance.
+ */
+export function buildProjectSkillOverridePatch(
+  settings: ServerSettings,
+  projectId: ProjectId,
+  action: ProjectSkillOverrideAction,
+): ProjectMcpOverridePatchResult {
+  const rawEntry = Object.hasOwn(settings.projectSettingsOverrides, projectId)
+    ? settings.projectSettingsOverrides[projectId]
+    : undefined;
+  const rawDisabledSkills = rawEntry?.disabledSkills;
+  const existingKey = findCaseInsensitiveKey(rawDisabledSkills, action.name);
+  const existingDisabledValue =
+    existingKey !== undefined && rawDisabledSkills !== undefined
+      ? rawDisabledSkills[existingKey]
+      : undefined;
+
+  const nextDisabledSkills: Record<string, boolean> =
+    rawDisabledSkills !== undefined ? { ...rawDisabledSkills } : {};
+  let changed = false;
+
+  if (action.kind === "toggle") {
+    const targetDisabled = !action.enabled;
+    const globalDisabled = isSkillDisabled(settings.disabledSkills, action.name);
+    if (existingKey !== undefined && existingKey !== action.name) {
+      delete nextDisabledSkills[existingKey];
+    }
+    if (targetDisabled === globalDisabled) {
+      if (existingKey !== undefined) {
+        delete nextDisabledSkills[action.name];
+        changed = true;
+      }
+    } else {
+      nextDisabledSkills[action.name] = targetDisabled;
+      changed = existingDisabledValue !== targetDisabled;
+    }
+  } else {
+    if (existingKey === undefined) {
+      return { changed: false, patch: {}, requiredScopes: [] };
+    }
+    delete nextDisabledSkills[existingKey];
+    changed = true;
+  }
+
+  if (!changed) {
+    return { changed: false, patch: {}, requiredScopes: [] };
+  }
+
+  const nextEntry: Record<string, unknown> = rawEntry !== undefined ? { ...rawEntry } : {};
+  if (Object.keys(nextDisabledSkills).length > 0) {
+    nextEntry.disabledSkills = nextDisabledSkills;
+  } else {
+    delete nextEntry.disabledSkills;
+  }
+
+  const patch: ServerSettingsPatch = {
+    projectSettingsOverrides: {
+      [projectId]: nextEntry as ProjectSettingsOverrides,
+    },
+  };
+  return {
+    changed: true,
+    patch,
+    requiredScopes: requiredScopesForServerSettingsPatch(patch),
+  };
+}
+
+export function applyProjectSkillOverrideActionToSettings(
+  settings: ServerSettings,
+  projectId: ProjectId,
+  action: ProjectSkillOverrideAction,
+): ServerSettings {
+  const result = buildProjectSkillOverridePatch(settings, projectId, action);
+  const nextEntry = result.patch.projectSettingsOverrides?.[projectId];
+  if (!result.changed || nextEntry == null) return settings;
+  return {
+    ...settings,
+    projectSettingsOverrides: {
+      ...settings.projectSettingsOverrides,
+      [projectId]: nextEntry as ProjectSettingsOverrides,
+    },
+  };
+}
+
 export type ThreadMcpOverrideAction =
   | { readonly kind: "toggle"; readonly name: string; readonly enabled: boolean }
   | { readonly kind: "reset"; readonly name: string }
@@ -145,6 +277,54 @@ export function buildThreadMcpToolOverrides(
   return {
     ...(Object.keys(nextMcpServers).length > 0 ? { mcpServers: nextMcpServers } : {}),
     ...(hasSkills ? { skills: { ...currentOverrides.skills } } : {}),
+  };
+}
+
+export interface ThreadToolOverridesDelta {
+  /** `boolean` sets explicit thread override; `null` deletes override to inherit project default. */
+  readonly mcpServers?: Readonly<Record<string, boolean | null>>;
+  /** `boolean` sets explicit thread override (`true` enables, `false` disables); `null` deletes override. */
+  readonly skills?: Readonly<Record<string, boolean | null>>;
+}
+
+/**
+ * Replays ONLY user-modified MCP and Skill keys onto the latest `ThreadToolOverrides` snapshot,
+ * preserving sibling entries, hidden items, and other providers' skill switches.
+ */
+export function applyThreadToolOverridesDelta(
+  currentOverrides: ThreadToolOverrides | undefined,
+  delta: ThreadToolOverridesDelta,
+): ThreadToolOverrides {
+  const nextMcpServers: Record<string, boolean> = { ...currentOverrides?.mcpServers };
+  const nextSkills: Record<string, boolean> = { ...currentOverrides?.skills };
+
+  if (delta.mcpServers) {
+    for (const [name, value] of Object.entries(delta.mcpServers)) {
+      if (value === null) {
+        delete nextMcpServers[name];
+      } else {
+        nextMcpServers[name] = value;
+      }
+    }
+  }
+
+  if (delta.skills) {
+    for (const [name, value] of Object.entries(delta.skills)) {
+      const existingKey = findCaseInsensitiveKey(nextSkills, name);
+      if (existingKey !== undefined && existingKey !== name) {
+        delete nextSkills[existingKey];
+      }
+      if (value === null) {
+        delete nextSkills[name];
+      } else {
+        nextSkills[name] = value;
+      }
+    }
+  }
+
+  return {
+    ...(Object.keys(nextMcpServers).length > 0 ? { mcpServers: nextMcpServers } : {}),
+    ...(Object.keys(nextSkills).length > 0 ? { skills: nextSkills } : {}),
   };
 }
 
@@ -267,6 +447,7 @@ export interface GlobalMcpRow {
   readonly name: McpServerName;
   readonly transportType: "stdio" | "http";
   readonly summary: string;
+  readonly definedBy: "settings" | "project";
   readonly globalEnabled: boolean;
   readonly projectHasOverride: boolean;
   readonly projectHasTransport: boolean;
@@ -282,15 +463,10 @@ export interface DeriveGlobalMcpRowsInput {
 }
 
 /**
- * Derives stably sorted global MCP rows with 3-layer effective state (global -> project -> thread).
- * Lists globally configured servers regardless of `mcpGatewayEnabled` or global `enabled` flag.
+ * Derives stably sorted MCP rows (both globally configured and project-only servers)
+ * with 3-layer effective state (global -> project -> thread).
  */
 export function deriveGlobalMcpRows(input: DeriveGlobalMcpRowsInput): ReadonlyArray<GlobalMcpRow> {
-  const globalNames = Object.keys(input.settings.mcpServers).sort((left, right) =>
-    left.localeCompare(right),
-  );
-  if (globalNames.length === 0) return [];
-
   const projectResolved = resolveProjectSettings(input.settings, input.projectId).settings;
   const threadResolved = applyThreadToolOverrides(projectResolved, input.threadToolOverrides);
   const rawProjectMcp =
@@ -300,26 +476,416 @@ export function deriveGlobalMcpRows(input: DeriveGlobalMcpRowsInput): ReadonlyAr
       : undefined;
   const rawThreadMcp = input.threadToolOverrides?.mcpServers;
 
-  return globalNames.map((rawName) => {
+  const allNames = new Set<string>(Object.keys(input.settings.mcpServers));
+  if (rawProjectMcp) {
+    for (const [name, override] of Object.entries(rawProjectMcp)) {
+      if (override.transport !== undefined) {
+        allNames.add(name);
+      }
+    }
+  }
+  for (const reserved of RESERVED_MCP_NAMES) {
+    allNames.delete(reserved);
+  }
+
+  const sortedNames = [...allNames].sort((left, right) => left.localeCompare(right));
+  if (sortedNames.length === 0) return [];
+
+  const rows: GlobalMcpRow[] = [];
+  for (const rawName of sortedNames) {
     const name = rawName as McpServerName;
-    const globalConfig = input.settings.mcpServers[name]!;
+    const globalConfig = Object.hasOwn(input.settings.mcpServers, name)
+      ? input.settings.mcpServers[name]
+      : undefined;
     const projectOverride =
       rawProjectMcp !== undefined && Object.hasOwn(rawProjectMcp, name)
         ? rawProjectMcp[name]
         : undefined;
     const projectServer = projectResolved.mcpServers[name] ?? globalConfig;
+    if (!projectServer) continue;
     const threadServer = threadResolved.mcpServers[name] ?? projectServer;
 
-    return {
+    rows.push({
       name,
       transportType: projectServer.transport.type,
       summary: mcpServerTransportSummary(projectServer.transport),
-      globalEnabled: globalConfig.enabled,
+      definedBy:
+        globalConfig === undefined || projectOverride?.transport !== undefined
+          ? "project"
+          : "settings",
+      globalEnabled: globalConfig?.enabled ?? projectServer.enabled,
       projectHasOverride: projectOverride !== undefined,
       projectHasTransport: projectOverride?.transport !== undefined,
       projectEffectiveEnabled: projectServer.enabled,
       threadHasOverride: rawThreadMcp !== undefined && Object.hasOwn(rawThreadMcp, name),
       threadEffectiveEnabled: threadServer.enabled,
-    };
-  });
+    });
+  }
+  return rows;
+}
+
+function normalizePath(value: string): string {
+  return value.replaceAll("\\", "/");
+}
+
+/**
+ * Excludes provider-disabled, hidden (`userInvocable === false`), built-in/system skills,
+ * Claude synced packs, and the Magpie router wrapper shell.
+ * Keeps `userInvocationOnly: true` (user-invocable skills) and personal/project skills.
+ */
+export function isHiddenOrBuiltInSkill(
+  skill: Pick<ServerProviderSkill, "name" | "path" | "scope" | "enabled" | "userInvocable">,
+  driver: ProviderDriverKind | null,
+): boolean {
+  if (!skill.enabled) return true;
+  if (skill.userInvocable === false) return true;
+  const lowerName = skill.name.trim().toLowerCase();
+  if (!lowerName || lowerName === "magpie-skills") return true;
+
+  const lowerScope = skill.scope?.trim().toLowerCase() ?? "";
+  if (lowerScope === "system") return true;
+
+  const normPath = normalizePath(skill.path).toLowerCase();
+  if (normPath.includes("/.codex/skills/.system/")) return true;
+  if (normPath.includes("/antigravity-acp/builtin/skills/")) return true;
+  if (normPath.includes("/.claude/skills/synced/") || lowerName.startsWith("anthropic-skills:")) {
+    return true;
+  }
+  if (driver === "antigravity" && normPath.includes("/builtin/skills/")) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Claude regular plugin skills ignore `skillOverrides` (`ClaudeSkills.ts:1011`).
+ * Detect them so UI marks them read-only rather than pretending they can be switched off.
+ */
+export function isPluginManagedSkill(
+  skill: Pick<ServerProviderSkill, "name" | "path" | "scope">,
+  driver: ProviderDriverKind | null,
+): boolean {
+  if (driver !== "claudeAgent") return false;
+  const normPath = normalizePath(skill.path).toLowerCase();
+  if (normPath.includes("/.claude/plugins/")) return true;
+  const lowerScope = skill.scope?.trim().toLowerCase() ?? "";
+  if (lowerScope === "plugin") return true;
+  return false;
+}
+
+function skillSourceLabel(skill: Pick<ServerProviderSkill, "path" | "scope">): string {
+  const lowerScope = skill.scope?.trim().toLowerCase() ?? "";
+  if (
+    lowerScope === "project" ||
+    lowerScope === "workspace" ||
+    lowerScope === "local" ||
+    lowerScope === "repo" ||
+    lowerScope === "repository"
+  ) {
+    return "项目";
+  }
+  if (lowerScope === "user" || lowerScope === "personal") {
+    return "个人";
+  }
+  const normPath = normalizePath(skill.path).toLowerCase();
+  if (normPath.includes("/.agents/skills/") || normPath.includes("/.claude/skills/")) {
+    return "个人";
+  }
+  return "Skill";
+}
+
+export interface EffectiveSkillRow {
+  readonly name: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly sourceLabel: string;
+  readonly path: string;
+  readonly pluginManaged: boolean;
+  readonly globalDisabled: boolean;
+  readonly projectHasOverride: boolean;
+  readonly projectEffectiveEnabled: boolean;
+  readonly threadHasOverride: boolean;
+  readonly threadEffectiveEnabled: boolean;
+}
+
+export function deriveProviderSkillRows(input: {
+  readonly provider: ServerProvider | null | undefined;
+  readonly cwd: string | null | undefined;
+  readonly settings: ServerSettings;
+  readonly projectId: ProjectId | null;
+  readonly threadToolOverrides?: ThreadToolOverrides | undefined;
+}): ReadonlyArray<EffectiveSkillRow> {
+  if (!input.provider) return [];
+  const driver = input.provider.driver;
+  const rawSkills = resolveProviderSkillsForCwd(input.provider, input.cwd);
+  if (rawSkills.length === 0) return [];
+
+  const projectResolved = resolveProjectSettings(input.settings, input.projectId).settings;
+  const threadResolved = applyThreadToolOverrides(projectResolved, input.threadToolOverrides);
+  const rawProjectDisabled =
+    input.projectId !== null &&
+    Object.hasOwn(input.settings.projectSettingsOverrides, input.projectId)
+      ? input.settings.projectSettingsOverrides[input.projectId]?.disabledSkills
+      : undefined;
+  const rawThreadSkills = input.threadToolOverrides?.skills;
+
+  const seen = new Set<string>();
+  const rows: EffectiveSkillRow[] = [];
+
+  for (const skill of rawSkills) {
+    if (isHiddenOrBuiltInSkill(skill, driver)) continue;
+    const lowerKey = skill.name.trim().toLowerCase();
+    if (seen.has(lowerKey)) continue;
+    seen.add(lowerKey);
+
+    const pluginManaged = isPluginManagedSkill(skill, driver);
+    const projectOverrideKey = findCaseInsensitiveKey(rawProjectDisabled, skill.name);
+    const threadOverrideKey = findCaseInsensitiveKey(rawThreadSkills, skill.name);
+    const projectEffectiveEnabled = pluginManaged
+      ? true
+      : !isSkillDisabled(projectResolved.disabledSkills, skill.name);
+    const threadEffectiveEnabled = pluginManaged
+      ? true
+      : !isSkillDisabled(threadResolved.disabledSkills, skill.name);
+
+    rows.push({
+      name: skill.name,
+      displayName: skill.displayName?.trim() || skill.name,
+      description: skill.shortDescription?.trim() || skill.description?.trim() || "",
+      sourceLabel: skillSourceLabel(skill),
+      path: skill.path,
+      pluginManaged,
+      globalDisabled: isSkillDisabled(input.settings.disabledSkills, skill.name),
+      projectHasOverride: projectOverrideKey !== undefined,
+      projectEffectiveEnabled,
+      threadHasOverride: threadOverrideKey !== undefined,
+      threadEffectiveEnabled,
+    });
+  }
+
+  rows.sort((left, right) => left.name.localeCompare(right.name));
+  return rows;
+}
+
+export interface ProjectSkillRow {
+  readonly name: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly providerLabels: ReadonlyArray<string>;
+  readonly globalDisabled: boolean;
+  readonly projectHasOverride: boolean;
+  readonly projectEffectiveEnabled: boolean;
+}
+
+/**
+ * Aggregates visible, natively toggleable skills (Claude & Codex) for project-level default settings.
+ */
+export function deriveProjectSkillRows(input: {
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly cwd: string | null | undefined;
+  readonly settings: ServerSettings;
+  readonly projectId: ProjectId;
+}): ReadonlyArray<ProjectSkillRow> {
+  const projectResolved = resolveProjectSettings(input.settings, input.projectId).settings;
+  const rawProjectDisabled = Object.hasOwn(input.settings.projectSettingsOverrides, input.projectId)
+    ? input.settings.projectSettingsOverrides[input.projectId]?.disabledSkills
+    : undefined;
+
+  const map = new Map<
+    string,
+    {
+      name: string;
+      displayName: string;
+      description: string;
+      providerLabels: string[];
+    }
+  >();
+
+  for (const provider of input.providers) {
+    if (!provider.enabled) continue;
+    // Project disabledSkills only take effect on providers that honor tools.disabledSkills.
+    if (provider.driver !== "claudeAgent" && provider.driver !== "codex") continue;
+    const skills = resolveProviderSkillsForCwd(provider, input.cwd);
+    const providerLabel = provider.displayName || provider.instanceId;
+    for (const skill of skills) {
+      if (isHiddenOrBuiltInSkill(skill, provider.driver)) continue;
+      if (isPluginManagedSkill(skill, provider.driver)) continue;
+      const key = skill.name.trim().toLowerCase();
+      const existing = map.get(key);
+      const description = skill.shortDescription?.trim() || skill.description?.trim() || "";
+      if (!existing) {
+        map.set(key, {
+          name: skill.name,
+          displayName: skill.displayName?.trim() || skill.name,
+          description,
+          providerLabels: [providerLabel],
+        });
+      } else {
+        if (!existing.description && description) {
+          existing.description = description;
+        }
+        if (!existing.providerLabels.includes(providerLabel)) {
+          existing.providerLabels.push(providerLabel);
+        }
+      }
+    }
+  }
+
+  return [...map.values()]
+    .map((entry): ProjectSkillRow => ({
+      name: entry.name,
+      displayName: entry.displayName,
+      description: entry.description,
+      providerLabels: entry.providerLabels,
+      globalDisabled: isSkillDisabled(input.settings.disabledSkills, entry.name),
+      projectHasOverride: findCaseInsensitiveKey(rawProjectDisabled, entry.name) !== undefined,
+      projectEffectiveEnabled: !isSkillDisabled(projectResolved.disabledSkills, entry.name),
+    }))
+    .sort((left, right) => left.name.localeCompare(right.name));
+}
+
+export interface LocalToolSearchCandidate {
+  readonly id: string;
+  readonly kind: "mcp" | "skill";
+  readonly name: string;
+  readonly displayName?: string;
+  readonly description?: string;
+  readonly extraText?: string;
+}
+
+export interface LocalToolSearchHit {
+  readonly id: string;
+  readonly kind: "mcp" | "skill";
+  readonly name: string;
+  readonly matchKind: "exact" | "lexical";
+  readonly similarity: null;
+  readonly snippet: string;
+}
+
+function tokenizeLocal(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string) => {
+    const norm = value.trim().toLowerCase();
+    if (!norm || CJK_FILLER_TOKENS.has(norm) || /^[a-z0-9]$/u.test(norm) || seen.has(norm)) return;
+    seen.add(norm);
+    tokens.push(norm);
+  };
+  for (const part of trimmed.split(/[\s,，。、；;:：/\\|()（）[\]{}]+/u).filter(Boolean)) {
+    add(part);
+    for (const sub of part.split(/[-_.:/]+/u).filter(Boolean)) {
+      add(sub);
+      for (const cp of sub.replace(/([a-z0-9])([A-Z])/gu, "$1 $2").split(/\s+/u)) {
+        add(cp);
+      }
+    }
+    const cjkRuns = part.match(/[\p{Script=Han}]+/gu) ?? [];
+    for (const run of cjkRuns) {
+      if (CJK_SEGMENTER) {
+        for (const seg of CJK_SEGMENTER.segment(run)) {
+          if (seg.isWordLike && seg.segment.length >= 2) add(seg.segment);
+        }
+      }
+      if (run.length >= 2) {
+        for (let i = 0; i <= run.length - 2 && tokens.length < 32; i += 1) {
+          add(run.slice(i, i + 2));
+        }
+      } else if (run.length === 1) {
+        add(run);
+      }
+    }
+  }
+  return tokens.slice(0, 32);
+}
+
+const SHORT_ASCII_RE = /^[a-z0-9]{1,3}$/u;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function fieldContainsTokenLocal(lowerField: string, token: string): boolean {
+  if (!lowerField || !token) return false;
+  if (SHORT_ASCII_RE.test(token)) {
+    return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(token)}(?:$|[^a-z0-9])`, "u").test(lowerField);
+  }
+  return lowerField.includes(token);
+}
+
+/**
+ * Fallback client-side lexical search used on remote environments or when Sidecar is unavailable.
+ */
+export function searchToolsLocalLexical(
+  candidates: readonly LocalToolSearchCandidate[],
+  query: string,
+): readonly LocalToolSearchHit[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  const lowerQuery = trimmed.toLowerCase();
+  const tokens = tokenizeLocal(trimmed);
+
+  const scored: Array<{
+    readonly hit: LocalToolSearchHit;
+    readonly exact: boolean;
+    readonly score: number;
+  }> = [];
+  for (const candidate of candidates) {
+    const lowerName = candidate.name.toLowerCase();
+    const lowerDisplay = (candidate.displayName ?? "").toLowerCase();
+    const lowerDesc = (candidate.description ?? "").toLowerCase();
+    const lowerExtra = (candidate.extraText ?? "").toLowerCase();
+
+    const exact =
+      lowerName === lowerQuery || (lowerDisplay.length > 0 && lowerDisplay === lowerQuery);
+    let score = 0;
+    if (exact) score += 1000;
+    else if (
+      lowerName.startsWith(lowerQuery) ||
+      (lowerDisplay && lowerDisplay.startsWith(lowerQuery))
+    ) {
+      score += 400;
+    } else if (
+      lowerName.includes(lowerQuery) ||
+      (lowerDisplay && lowerDisplay.includes(lowerQuery))
+    ) {
+      score += 240;
+    }
+    if (lowerDesc.includes(lowerQuery)) score += 120;
+    if (lowerExtra.includes(lowerQuery)) score += 100;
+
+    for (const token of tokens) {
+      if (
+        fieldContainsTokenLocal(lowerName, token) ||
+        (lowerDisplay && fieldContainsTokenLocal(lowerDisplay, token))
+      ) {
+        score += 40;
+      }
+      if (fieldContainsTokenLocal(lowerDesc, token)) score += 20;
+      if (fieldContainsTokenLocal(lowerExtra, token)) score += 16;
+    }
+    if (score <= 0) continue;
+
+    scored.push({
+      exact,
+      score,
+      hit: {
+        id: candidate.id,
+        kind: candidate.kind,
+        name: candidate.name,
+        matchKind: exact ? "exact" : "lexical",
+        similarity: null,
+        snippet: (candidate.description ?? "").slice(0, 120),
+      },
+    });
+  }
+
+  scored.sort(
+    (a, b) =>
+      Number(b.exact) - Number(a.exact) ||
+      b.score - a.score ||
+      a.hit.name.localeCompare(b.hit.name),
+  );
+  return scored.map((entry) => entry.hit);
 }

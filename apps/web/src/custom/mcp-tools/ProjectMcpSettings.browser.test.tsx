@@ -9,8 +9,10 @@ import {
   EnvironmentId,
   McpServerName,
   ProjectId,
+  ProviderInstanceId,
   type AuthEnvironmentScope,
   type ManagedPolicySummary,
+  type ServerProvider,
   type ServerSettings,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
@@ -37,6 +39,7 @@ type UpdateSettingsReq = {
 
 const mocks = vi.hoisted(() => ({
   settingsAtoms: new Map<EnvironmentId, Atom.Writable<ServerSettings | null>>(),
+  providersAtoms: new Map<EnvironmentId, Atom.Writable<ReadonlyArray<ServerProvider> | null>>(),
   scopesByEnv: new Map<EnvironmentId, ReadonlySet<AuthEnvironmentScope>>(),
   policyByEnv: new Map<EnvironmentId, ManagedPolicySummary | undefined>(),
   environments: [] as Array<{
@@ -57,6 +60,8 @@ vi.mock(import("../../state/server"), async (original) => {
       ...actual.serverEnvironment,
       settingsValueAtom: (environmentId: EnvironmentId) =>
         mocks.settingsAtoms.get(environmentId)! as never,
+      providersValueAtom: (environmentId: EnvironmentId) =>
+        mocks.providersAtoms.get(environmentId)! as never,
     },
   };
 });
@@ -120,11 +125,39 @@ function makeSettingsWithMcps(overrides: Partial<ServerSettings> = {}): ServerSe
   };
 }
 
+function makeProvider(
+  driver: "claudeAgent" | "codex" | "antigravity",
+  skills: ReadonlyArray<{
+    readonly name: string;
+    readonly path: string;
+    readonly description?: string;
+    readonly scope?: string;
+    readonly enabled?: boolean;
+  }>,
+): ServerProvider {
+  return {
+    instanceId: ProviderInstanceId.make(driver),
+    driver,
+    displayName: driver === "claudeAgent" ? "Claude" : driver === "codex" ? "Codex" : "Antigravity",
+    enabled: true,
+    skills: skills.map((s) => ({
+      name: s.name,
+      path: s.path,
+      enabled: s.enabled ?? true,
+      ...(s.description ? { description: s.description } : {}),
+      ...(s.scope ? { scope: s.scope } : {}),
+    })),
+    models: [],
+    slashCommands: [],
+  } as unknown as ServerProvider;
+}
+
 function setup(
   entries: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly label: string;
     readonly settings: ServerSettings | null;
+    readonly providers?: ReadonlyArray<ServerProvider>;
     readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
     readonly policy?: ManagedPolicySummary;
     readonly phase?: "connected" | "disconnected";
@@ -132,6 +165,7 @@ function setup(
 ) {
   const registry = AtomRegistry.make();
   mocks.settingsAtoms.clear();
+  mocks.providersAtoms.clear();
   mocks.scopesByEnv.clear();
   mocks.policyByEnv.clear();
   mocks.environments = [];
@@ -139,6 +173,10 @@ function setup(
 
   for (const entry of entries) {
     mocks.settingsAtoms.set(entry.environmentId, Atom.make<ServerSettings | null>(entry.settings));
+    mocks.providersAtoms.set(
+      entry.environmentId,
+      Atom.make<ReadonlyArray<ServerProvider> | null>(entry.providers ?? []),
+    );
     mocks.scopesByEnv.set(
       entry.environmentId,
       new Set(
@@ -161,6 +199,7 @@ function setup(
     registry,
     [Symbol.dispose]() {
       mocks.settingsAtoms.clear();
+      mocks.providersAtoms.clear();
       mocks.scopesByEnv.clear();
       mocks.policyByEnv.clear();
       mocks.environments = [];
@@ -169,7 +208,7 @@ function setup(
 }
 
 describe("ProjectMcpSettings", () => {
-  it("returns null when no member has global MCP servers, and renders multi-environment headings while skipping empty environments", async () => {
+  it("returns null when no member has MCPs or skills, and renders multi-environment headings while skipping empty environments", async () => {
     {
       using emptyCtx = setup([
         { environmentId: envEmpty, label: "Empty", settings: DEFAULT_SERVER_SETTINGS },
@@ -199,7 +238,7 @@ describe("ProjectMcpSettings", () => {
       </RegistryContext.Provider>,
     );
 
-    await expect.element(page.getByRole("heading", { name: "MCP 工具" })).toBeVisible();
+    await expect.element(page.getByRole("heading", { name: "默认工具" })).toBeVisible();
     await expect.element(page.getByText("本机", { exact: true })).toBeVisible();
     await expect.element(page.getByText("开发机", { exact: true })).toBeVisible();
     expect(
@@ -260,11 +299,9 @@ describe("ProjectMcpSettings", () => {
       </RegistryContext.Provider>,
     );
 
-    // Custom transport row shows 项目自定义 badge and NEVER shows 恢复默认.
     await expect.element(page.getByText("项目自定义")).toBeVisible();
     expect(document.querySelector('[data-project-mcp-reset="github"]')).toBeNull();
 
-    // Rapidly toggle exa (sparse) and github (custom transport).
     await page.getByRole("switch", { name: "切换 exa" }).click();
     await page.getByRole("switch", { name: "切换 github" }).click();
 
@@ -279,7 +316,6 @@ describe("ProjectMcpSettings", () => {
       },
     });
 
-    // Resolve first call -> second call builds on top of first saved result, preserving exa AND customTransport secrets.
     resolveFirst(
       AsyncResult.success({
         ...initial,
@@ -300,7 +336,6 @@ describe("ProjectMcpSettings", () => {
       },
     });
 
-    // Reset button is shown on sparse exa row and removes only exa.
     await page.getByRole("button", { name: "恢复 exa 为默认" }).click();
     await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(3));
     expect(
@@ -310,6 +345,86 @@ describe("ProjectMcpSettings", () => {
       mcpServers: {
         github: { ...customTransport, enabled: false },
       },
+    });
+  });
+
+  it("renders project-level Skills (filtering built-ins), writes inverted disabledSkills boolean, and preserves sibling settings", async () => {
+    const initial: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpGatewayEnabled: false,
+      projectSettingsOverrides: {
+        [projLocal]: {
+          defaultAutoPull: true,
+        },
+      },
+    };
+    const codexProvider = makeProvider("codex", [
+      {
+        name: "quarkclouddrive",
+        path: "/home/u/.codex/skills/quarkclouddrive/SKILL.md",
+        description: "夸克网盘操作",
+        scope: "user",
+      },
+      {
+        name: "openai-docs",
+        path: "/home/u/.codex/skills/.system/openai-docs/SKILL.md",
+        description: "System built-in",
+        scope: "system",
+      },
+    ]);
+
+    using ctx = setup([
+      {
+        environmentId: envLocal,
+        label: "本机",
+        settings: initial,
+        providers: [codexProvider],
+        scopes: [AuthSettingsWriteScope],
+      },
+    ]);
+    let saved = initial;
+    mocks.updateSettings.mockImplementation(async (req) => {
+      saved = {
+        ...saved,
+        projectSettingsOverrides: {
+          ...saved.projectSettingsOverrides,
+          ...(req.input.patch
+            .projectSettingsOverrides as ServerSettings["projectSettingsOverrides"]),
+        },
+      };
+      return AsyncResult.success(saved);
+    });
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <ProjectMcpSettings members={[makeMember(envLocal, projLocal, "本机", "/local/repo")]} />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // Built-in .system skill is filtered out; user skill is shown.
+    expect(document.querySelector('[data-project-skill-row="openai-docs"]')).toBeNull();
+    const skillSwitch = page.getByRole("switch", { name: "切换 Skill quarkclouddrive" });
+    await expect.element(skillSwitch).toHaveAttribute("aria-checked", "true");
+
+    // Toggling off writes disabledSkills: { quarkclouddrive: true } while preserving defaultAutoPull.
+    await skillSwitch.click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(1));
+    expect(
+      mocks.updateSettings.mock.calls[0]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
+    ).toEqual({
+      defaultAutoPull: true,
+      disabledSkills: { quarkclouddrive: true },
+    });
+
+    // Resetting removes disabledSkills while keeping defaultAutoPull.
+    await page.getByRole("button", { name: "恢复 Skill quarkclouddrive 为默认" }).click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(2));
+    expect(
+      mocks.updateSettings.mock.calls[1]?.[0].input.patch.projectSettingsOverrides?.[projLocal],
+    ).toEqual({
+      defaultAutoPull: true,
     });
   });
 
@@ -330,7 +445,6 @@ describe("ProjectMcpSettings", () => {
       {
         environmentId: envLocal,
         label: "本机",
-        // Has settings:write, but lacks providers:manage -> writing an entry with transport must be disabled!
         settings: withTransport,
         scopes: [AuthSettingsWriteScope],
         policy: {
@@ -348,10 +462,8 @@ describe("ProjectMcpSettings", () => {
       </RegistryContext.Provider>,
     );
 
-    // exa is locked by managed policy.
     await expect.element(page.getByText("由 Acme Corp 管理")).toBeVisible();
     await expect.element(page.getByRole("switch", { name: "切换 exa" })).toBeDisabled();
-    // github (and any write to this project entry) requires providers:manage.
     await expect
       .element(page.getByText("缺少提供方管理权限，无法修改含自定义配置的 MCP"))
       .toBeVisible();
@@ -387,7 +499,7 @@ describe("ProjectMcpSettings", () => {
     await expect.element(exaSwitch).toHaveAttribute("aria-checked", "true");
   });
 
-  it("shows only 2 MCP rows by default per member and expands/collapses the rest on demand", async () => {
+  it("shows only 3 MCP rows by default per member and expands/collapses the rest on demand", async () => {
     const fourServers = makeSettingsWithMcps({
       mcpServers: {
         [McpServerName.make("alpha")]: {
@@ -429,8 +541,8 @@ describe("ProjectMcpSettings", () => {
       [...document.querySelectorAll<HTMLElement>("[data-project-mcp-row]")].map(
         (el) => el.dataset.projectMcpRow,
       ),
-    ).toEqual(["alpha", "beta"]);
-    const toggleBtn = page.getByRole("button", { name: "展开其余 2 项" });
+    ).toEqual(["alpha", "beta", "gamma"]);
+    const toggleBtn = page.getByRole("button", { name: "展开其余 1 项 MCP" });
     await expect.element(toggleBtn).toHaveAttribute("aria-expanded", "false");
 
     await toggleBtn.click();
@@ -447,6 +559,6 @@ describe("ProjectMcpSettings", () => {
       [...document.querySelectorAll<HTMLElement>("[data-project-mcp-row]")].map(
         (el) => el.dataset.projectMcpRow,
       ),
-    ).toEqual(["alpha", "beta"]);
+    ).toEqual(["alpha", "beta", "gamma"]);
   });
 });

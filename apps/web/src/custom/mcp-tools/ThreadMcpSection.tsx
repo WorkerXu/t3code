@@ -1,44 +1,60 @@
-/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom thread MCP toggle section in right details panel */
+/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom thread unified Tools (MCP + Skill) section in right details panel */
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
   type ProjectId,
+  type ProviderInstanceId,
   type ThreadId,
   type ThreadToolOverrides,
 } from "@t3tools/contracts";
 import { useMessages } from "gt-react";
-import { ChevronDownIcon, ChevronUpIcon, RotateCcwIcon } from "lucide-react";
-import { useContext, useId, useRef, useState } from "react";
+import { ChevronDownIcon, ChevronUpIcon, PlugIcon, PlusIcon, XIcon, ZapIcon } from "lucide-react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 
 import { deriveThreadPendingBackgroundTasks } from "../../components/ChatView.logic";
 import { ThreadDetailsControl } from "../../components/chat/ThreadDetailsControl";
+import { useProviderWorkspaceSnapshotRefresh } from "../../components/chat/useProviderWorkspaceSnapshotRefresh";
 import { Badge } from "../../components/ui/badge";
-import { Switch } from "../../components/ui/switch";
 import { toastManager } from "../../components/ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../components/ui/tooltip";
 import type { DraftId } from "../../composerDraftStore";
-import { cn } from "../../lib/utils";
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { formatEnvironmentQueryError } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
-  buildThreadMcpToolOverrides,
+  applyThreadToolOverridesDelta,
   deriveGlobalMcpRows,
+  deriveProviderSkillRows,
   getThreadMcpEditability,
-  type ThreadMcpOverrideAction,
+  type EffectiveSkillRow,
+  type GlobalMcpRow,
+  type ThreadToolOverridesDelta,
 } from "./mcpOverrides";
+import { threadPinnedSkillsKey, useThreadPinnedSkillsStore } from "./threadPinnedSkillsStore";
+import {
+  ThreadToolsPickerDialog,
+  type ThreadToolsPickerSavePayload,
+} from "./ThreadToolsPickerDialog";
+import {
+  fetchThreadPinnedSkills,
+  fetchToolsMetadata,
+  updateThreadPinnedSkills,
+  type McpServerMetadataData,
+  type PinnedSkillItemData,
+} from "./toolsApi";
 
-const THREAD_MCP_DEFAULT_VISIBLE = 2;
+const THREAD_TOOLS_DEFAULT_VISIBLE = 3;
 
-interface PendingThreadAction {
+interface PendingNativeDelta {
   readonly id: number;
   readonly threadKey: string;
-  readonly action: ThreadMcpOverrideAction;
+  readonly delta: ThreadToolOverridesDelta;
 }
 
 interface AcknowledgedThreadOverrides {
@@ -47,11 +63,53 @@ interface AcknowledgedThreadOverrides {
   readonly overrides: ThreadToolOverrides;
 }
 
+type EnabledSidebarToolRow =
+  | {
+      readonly kind: "mcp";
+      readonly key: string;
+      readonly name: string;
+      readonly displayName: string;
+      readonly tooltip: string;
+      readonly removable: boolean;
+      readonly badge: string | null;
+      readonly mcpRow: GlobalMcpRow;
+    }
+  | {
+      readonly kind: "skill";
+      readonly key: string;
+      readonly name: string;
+      readonly displayName: string;
+      readonly tooltip: string;
+      readonly removable: boolean;
+      readonly badge: string | null;
+      readonly skillRow: EffectiveSkillRow | null;
+    };
+
 interface ThreadMcpSectionProps {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly projectId: ProjectId;
   readonly draftId?: DraftId | undefined;
+  readonly gitCwd?: string | null | undefined;
+  readonly workspaceRoot?: string | null | undefined;
+  readonly latestCompactionId?: string | null | undefined;
+  readonly providerInstanceId?: ProviderInstanceId | null | undefined;
+}
+
+function mcpSidebarTooltip(row: GlobalMcpRow, meta: McpServerMetadataData | undefined): string {
+  const lines: string[] = [];
+  if (meta?.note) lines.push(meta.note);
+  if (meta && meta.tools.length > 0) {
+    lines.push(
+      meta.tools
+        .slice(0, 5)
+        .map((t) => (t.description ? `${t.name}：${t.description.slice(0, 50)}` : t.name))
+        .join("\n"),
+    );
+  } else {
+    lines.push(row.summary);
+  }
+  return lines.join("\n");
 }
 
 export function ThreadMcpSection({
@@ -59,6 +117,10 @@ export function ThreadMcpSection({
   threadId,
   projectId,
   draftId,
+  gitCwd = null,
+  workspaceRoot = null,
+  latestCompactionId = null,
+  providerInstanceId = null,
 }: ThreadMcpSectionProps) {
   const headingId = useId();
   const listId = `${headingId}-list`;
@@ -70,6 +132,8 @@ export function ThreadMcpSection({
   const detailRef = draftId ? null : ref;
 
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
+  const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
+  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const projection = useQuietThreadProjection(detailRef)?.projection ?? null;
   const threadShell = useQuietThreadShell(detailRef);
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
@@ -77,16 +141,122 @@ export function ThreadMcpSection({
     reportFailure: false,
   });
 
+  const effectiveCwd = gitCwd ?? workspaceRoot ?? null;
+  const resolvedProviderInstanceId: ProviderInstanceId | null =
+    providerInstanceId ?? providers?.find((provider) => provider.enabled)?.instanceId ?? null;
+  const activeProvider =
+    resolvedProviderInstanceId !== null
+      ? (providers?.find((provider) => provider.instanceId === resolvedProviderInstanceId) ?? null)
+      : null;
+
+  const snapshotRefresh = useProviderWorkspaceSnapshotRefresh({
+    environmentId,
+    gitCwd: effectiveCwd,
+    instanceId: activeProvider?.instanceId,
+  });
+
+  const isLocalWorkbench = localEnvironmentId !== null && localEnvironmentId === environmentId;
+  const isAntigravityPriorityMode = activeProvider?.driver === "antigravity";
+
+  const contextKey = `${environmentId}\0${threadId}\0${projectId}\0${effectiveCwd ?? ""}\0${resolvedProviderInstanceId ?? ""}`;
+  const pinnedSkillsStoreKey =
+    resolvedProviderInstanceId !== null
+      ? threadPinnedSkillsKey(environmentId, threadId, resolvedProviderInstanceId)
+      : "";
+  const pinnedSkillsEntry = useThreadPinnedSkillsStore((state) =>
+    pinnedSkillsStoreKey ? state.entries[pinnedSkillsStoreKey] : undefined,
+  );
+  const pinnedSkillsRequestKey =
+    isLocalWorkbench && isAntigravityPriorityMode && !draftId && resolvedProviderInstanceId !== null
+      ? `${pinnedSkillsStoreKey}\0${latestCompactionId ?? ""}`
+      : null;
+
   const [expandedThreadKey, setExpandedThreadKey] = useState<string | null>(null);
-  const [pendingActions, setPendingActions] = useState<ReadonlyArray<PendingThreadAction>>([]);
+  const [pickerContextKey, setPickerContextKey] = useState<string | null>(null);
+  const [savingPicker, setSavingPicker] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [metadataState, setMetadataState] = useState<{
+    readonly key: string;
+    readonly servers: Readonly<Record<string, McpServerMetadataData>>;
+  } | null>(null);
+  const [pendingDeltas, setPendingDeltas] = useState<ReadonlyArray<PendingNativeDelta>>([]);
   const [acknowledgedState, setAcknowledgedState] = useState<AcknowledgedThreadOverrides | null>(
     null,
   );
+
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const acknowledgedRef = useRef<AcknowledgedThreadOverrides | null>(null);
-  const nextActionIdRef = useRef(0);
+  const nextDeltaIdRef = useRef(0);
+  const openerButtonRef = useRef<HTMLButtonElement | null>(null);
 
-  if (settings === null || Object.keys(settings.mcpServers).length === 0) {
+  const pickerOpen = pickerContextKey === contextKey;
+  const metadataKey = isLocalWorkbench ? `${environmentId}\0${projectId}` : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads Antigravity per-thread priority skills from local Sidecar whenever thread, instance, or compaction changes
+  useEffect(() => {
+    if (!pinnedSkillsRequestKey || !resolvedProviderInstanceId || !pinnedSkillsStoreKey) return;
+    const controller = new AbortController();
+    void fetchThreadPinnedSkills({
+      environmentId,
+      threadId,
+      providerInstanceId: resolvedProviderInstanceId,
+      latestCompactionId,
+      signal: controller.signal,
+    })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        useThreadPinnedSkillsStore.getState().setEntry(pinnedSkillsStoreKey, {
+          requestKey: pinnedSkillsRequestKey,
+          data,
+          error: null,
+        });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        const prev = useThreadPinnedSkillsStore.getState().entries[pinnedSkillsStoreKey];
+        useThreadPinnedSkillsStore.getState().setEntry(pinnedSkillsStoreKey, {
+          requestKey: pinnedSkillsRequestKey,
+          data: prev?.requestKey === pinnedSkillsRequestKey ? prev.data : null,
+          error: error instanceof Error ? error.message : "读取优先 Skill 失败。",
+        });
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [
+    pinnedSkillsRequestKey,
+    pinnedSkillsStoreKey,
+    environmentId,
+    threadId,
+    resolvedProviderInstanceId,
+    latestCompactionId,
+  ]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads cached MCP tool metadata and triggers background auto-probe when local workbench metadata is needed
+  useEffect(() => {
+    if (!metadataKey) return;
+    if (!pickerOpen && metadataState?.key === metadataKey) return;
+    const controller = new AbortController();
+    void fetchToolsMetadata({
+      environmentId,
+      projectId,
+      autoProbe: true,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setMetadataState({ key: metadataKey, servers: res.servers });
+      })
+      .catch(() => {
+        // Non-blocking: tool list works without Sidecar metadata.
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [metadataKey, environmentId, projectId, pickerOpen, metadataState?.key]);
+
+  if (settings === null) {
     return null;
   }
 
@@ -110,40 +280,122 @@ export function ThreadMcpSection({
       ? acknowledgedState.overrides
       : streamedOverrides;
 
-  const effectiveOverrides = pendingActions
+  const effectiveOverrides = pendingDeltas
     .filter((item) => item.threadKey === threadKey)
     .reduce<ThreadToolOverrides | undefined>(
-      (current, item) => buildThreadMcpToolOverrides(current, item.action),
+      (current, item) => applyThreadToolOverridesDelta(current, item.delta),
       confirmedOverrides,
     );
 
-  const rows = deriveGlobalMcpRows({
+  const mcpRows = deriveGlobalMcpRows({
     settings,
     projectId,
     threadToolOverrides: effectiveOverrides,
   });
-  if (rows.length === 0) return null;
+  const skillRows = deriveProviderSkillRows({
+    provider: activeProvider,
+    cwd: effectiveCwd,
+    settings,
+    projectId,
+    threadToolOverrides: effectiveOverrides,
+  });
 
-  const enabledCount = rows.filter((row) => row.threadEffectiveEnabled).length;
-  const hasAnyThreadOverride = rows.some((row) => row.threadHasOverride);
+  const hasAnyTools = mcpRows.length > 0 || skillRows.length > 0 || snapshotRefresh.scanning;
+  if (!hasAnyTools) {
+    return null;
+  }
+
+  const mcpMetadata: Readonly<Record<string, McpServerMetadataData>> =
+    metadataKey && metadataState?.key === metadataKey ? metadataState.servers : {};
+
+  const matchedPinnedSkills =
+    pinnedSkillsRequestKey !== null && pinnedSkillsEntry?.requestKey === pinnedSkillsRequestKey
+      ? pinnedSkillsEntry.data
+      : null;
+
+  const antigravityPinnedItems = matchedPinnedSkills?.items ?? [];
+  const antigravityPinnedByLower = new Map<string, PinnedSkillItemData>(
+    antigravityPinnedItems.map((item) => [item.name.toLowerCase(), item]),
+  );
+
+  // Build enabled-only sidebar rows: MCPs first, then Skills.
+  const enabledRows: EnabledSidebarToolRow[] = [];
+  for (const row of mcpRows) {
+    if (!row.threadEffectiveEnabled) continue;
+    enabledRows.push({
+      kind: "mcp",
+      key: `mcp:${row.name}`,
+      name: row.name,
+      displayName: row.name,
+      tooltip: mcpSidebarTooltip(row, mcpMetadata[row.name]),
+      removable: editability.editable,
+      badge: null,
+      mcpRow: row,
+    });
+  }
+
+  if (isAntigravityPriorityMode) {
+    const skillByLower = new Map<string, EffectiveSkillRow>(
+      skillRows.map((row) => [row.name.toLowerCase(), row]),
+    );
+    for (const pinned of antigravityPinnedItems) {
+      const liveSkill = skillByLower.get(pinned.name.toLowerCase()) ?? null;
+      enabledRows.push({
+        kind: "skill",
+        key: `skill:${pinned.name}`,
+        name: liveSkill?.name ?? pinned.name,
+        displayName: liveSkill?.displayName ?? pinned.displayName ?? pinned.name,
+        tooltip: liveSkill?.description || pinned.description || pinned.name,
+        removable: editability.editable && isLocalWorkbench,
+        badge: "优先",
+        skillRow: liveSkill,
+      });
+    }
+  } else {
+    for (const row of skillRows) {
+      if (!row.threadEffectiveEnabled) continue;
+      enabledRows.push({
+        kind: "skill",
+        key: `skill:${row.name}`,
+        name: row.name,
+        displayName: row.displayName,
+        tooltip: row.description || row.name,
+        removable: editability.editable && !row.pluginManaged,
+        badge: row.pluginManaged ? "由插件管理" : null,
+        skillRow: row,
+      });
+    }
+  }
+
   const showAll = expandedThreadKey === threadKey;
-  const hasOverflow = rows.length > THREAD_MCP_DEFAULT_VISIBLE;
-  const visibleRows = showAll ? rows : rows.slice(0, THREAD_MCP_DEFAULT_VISIBLE);
-  const hiddenCount = rows.length - visibleRows.length;
+  const hasOverflow = enabledRows.length > THREAD_TOOLS_DEFAULT_VISIBLE;
+  const visibleRows = showAll ? enabledRows : enabledRows.slice(0, THREAD_TOOLS_DEFAULT_VISIBLE);
+  const hiddenCount = enabledRows.length - visibleRows.length;
 
-  const enqueueAction = (action: ThreadMcpOverrideAction) => {
-    if (!editability.editable) return;
-    const id = ++nextActionIdRef.current;
+  const initialSelectedMcpNames = new Set(
+    mcpRows.filter((row) => row.threadEffectiveEnabled).map((row) => row.name),
+  );
+  const initialSelectedSkillNames = new Set(
+    isAntigravityPriorityMode
+      ? antigravityPinnedItems.map((item) => item.name)
+      : skillRows
+          .filter((row) => row.threadEffectiveEnabled && !row.pluginManaged)
+          .map((row) => row.name),
+  );
+
+  const commitNativeDelta = async (delta: ThreadToolOverridesDelta): Promise<string | null> => {
+    const id = ++nextDeltaIdRef.current;
     const targetRef = ref;
     const targetKey = threadKey;
     const streamedAtEnqueue = streamedOverrides;
-    setPendingActions((current) => [...current, { id, threadKey: targetKey, action }]);
+    setPendingDeltas((current) => [...current, { id, threadKey: targetKey, delta }]);
 
     const clearPending = () => {
-      setPendingActions((current) => current.filter((item) => item.id !== id));
+      setPendingDeltas((current) => current.filter((item) => item.id !== id));
     };
 
-    const runAction = async () => {
+    let failureMessage: string | null = null;
+    const runTask = async () => {
       const liveProjection = registry.get(
         environmentThreadDetails.quietThreadAtom(targetRef),
       )?.projection;
@@ -155,7 +407,7 @@ export function ThreadMcpSection({
           ? saved.overrides
           : liveStreamed;
 
-      const nextOverrides = buildThreadMcpToolOverrides(baseOverrides, action);
+      const nextOverrides = applyThreadToolOverridesDelta(baseOverrides, delta);
       const result = await setToolOverrides({
         environmentId: targetRef.environmentId,
         input: {
@@ -179,185 +431,395 @@ export function ThreadMcpSection({
         setAcknowledgedState(nextAck);
         return;
       }
-
-      toastManager.add({
-        type: "error",
-        title: "无法更新 MCP 工具",
-        description: formatEnvironmentQueryError(result.cause, m),
-      });
+      failureMessage = formatEnvironmentQueryError(result.cause, m);
     };
 
-    queueRef.current = queueRef.current.then(runAction).then(clearPending, (error: unknown) => {
+    const chained = queueRef.current.then(runTask).then(clearPending, (error: unknown) => {
       clearPending();
-      toastManager.add({
-        type: "error",
-        title: "无法更新 MCP 工具",
-        description: error instanceof Error ? error.message : String(error),
-      });
+      failureMessage = error instanceof Error ? error.message : String(error);
     });
+    queueRef.current = chained;
+    await chained;
+    return failureMessage;
   };
 
+  const commitAntigravitySkills = async (
+    nextItems: readonly PinnedSkillItemData[],
+  ): Promise<string | null> => {
+    if (!isLocalWorkbench || !resolvedProviderInstanceId || !pinnedSkillsRequestKey) {
+      return "仅本机工作台支持保存优先 Skill。";
+    }
+    try {
+      const updated = await updateThreadPinnedSkills({
+        environmentId,
+        threadId,
+        providerInstanceId: resolvedProviderInstanceId,
+        items: nextItems,
+        ...(matchedPinnedSkills !== null ? { expectedRevision: matchedPinnedSkills.revision } : {}),
+        latestCompactionId,
+      });
+      useThreadPinnedSkillsStore.getState().setEntry(pinnedSkillsStoreKey, {
+        requestKey: pinnedSkillsRequestKey,
+        data: updated,
+        error: null,
+      });
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : "保存优先 Skill 失败。";
+    }
+  };
+
+  const handleQuickRemove = async (row: EnabledSidebarToolRow) => {
+    if (!row.removable) return;
+    if (row.kind === "mcp") {
+      const targetValue: boolean | null =
+        row.mcpRow.projectEffectiveEnabled === false ? null : false;
+      const err = await commitNativeDelta({ mcpServers: { [row.name]: targetValue } });
+      if (err) {
+        toastManager.add({ type: "error", title: `无法关闭 ${row.name}`, description: err });
+      }
+      return;
+    }
+    if (isAntigravityPriorityMode) {
+      const remaining = antigravityPinnedItems.filter(
+        (item) => item.name.toLowerCase() !== row.name.toLowerCase(),
+      );
+      const err = await commitAntigravitySkills(remaining);
+      if (err) {
+        toastManager.add({ type: "error", title: `无法移除 ${row.displayName}`, description: err });
+      }
+      return;
+    }
+    const targetValue: boolean | null =
+      row.skillRow && row.skillRow.projectEffectiveEnabled === false ? null : false;
+    const err = await commitNativeDelta({ skills: { [row.name]: targetValue } });
+    if (err) {
+      toastManager.add({ type: "error", title: `无法关闭 ${row.displayName}`, description: err });
+    }
+  };
+
+  const handleSaveFromPicker = async (payload: ThreadToolsPickerSavePayload) => {
+    if (!editability.editable || savingPicker) return;
+    setSavingPicker(true);
+    setSaveError(null);
+
+    const mcpChanges: Record<string, boolean | null> = {};
+    for (const row of mcpRows) {
+      const wasSelected = initialSelectedMcpNames.has(row.name);
+      const isSelected = payload.selectedMcpNames.has(row.name);
+      if (wasSelected === isSelected) continue;
+      mcpChanges[row.name] = isSelected === row.projectEffectiveEnabled ? null : isSelected;
+    }
+
+    const nativeSkillChanges: Record<string, boolean | null> = {};
+    let antigravitySkillsChanged = false;
+    let nextAntigravityItems: PinnedSkillItemData[] = [];
+
+    if (isAntigravityPriorityMode) {
+      const selectedLower = new Set(
+        [...payload.selectedSkillNames].map((name) => name.toLowerCase()),
+      );
+      const initialLower = new Set(
+        [...initialSelectedSkillNames].map((name) => name.toLowerCase()),
+      );
+      if (selectedLower.size !== initialLower.size) {
+        antigravitySkillsChanged = true;
+      } else {
+        for (const name of selectedLower) {
+          if (!initialLower.has(name)) {
+            antigravitySkillsChanged = true;
+            break;
+          }
+        }
+      }
+      if (antigravitySkillsChanged) {
+        const skillByLower = new Map(skillRows.map((row) => [row.name.toLowerCase(), row]));
+        nextAntigravityItems = [...payload.selectedSkillNames]
+          .map((rawName): PinnedSkillItemData => {
+            const lower = rawName.toLowerCase();
+            const live = skillByLower.get(lower);
+            const prev = antigravityPinnedByLower.get(lower);
+            const name = live?.name ?? prev?.name ?? rawName;
+            const displayName = live?.displayName ?? prev?.displayName;
+            const description = live?.description || prev?.description;
+            return {
+              name,
+              ...(displayName && displayName !== name ? { displayName } : {}),
+              ...(description ? { description } : {}),
+            };
+          })
+          .sort((a, b) => a.name.localeCompare(b.name));
+      }
+    } else {
+      const selectedLower = new Set(
+        [...payload.selectedSkillNames].map((name) => name.toLowerCase()),
+      );
+      for (const row of skillRows) {
+        if (row.pluginManaged) continue;
+        const wasSelected = row.threadEffectiveEnabled;
+        const isSelected = selectedLower.has(row.name.toLowerCase());
+        if (wasSelected === isSelected) continue;
+        nativeSkillChanges[row.name] =
+          isSelected === row.projectEffectiveEnabled ? null : isSelected;
+      }
+    }
+
+    const hasNativeChanges =
+      Object.keys(mcpChanges).length > 0 || Object.keys(nativeSkillChanges).length > 0;
+
+    let nativeErr: string | null = null;
+    let antigravityErr: string | null = null;
+
+    if (hasNativeChanges) {
+      nativeErr = await commitNativeDelta({
+        ...(Object.keys(mcpChanges).length > 0 ? { mcpServers: mcpChanges } : {}),
+        ...(Object.keys(nativeSkillChanges).length > 0 ? { skills: nativeSkillChanges } : {}),
+      });
+    }
+
+    if (antigravitySkillsChanged) {
+      antigravityErr = await commitAntigravitySkills(nextAntigravityItems);
+    }
+
+    setSavingPicker(false);
+
+    if (nativeErr && antigravityErr) {
+      setSaveError(`MCP 保存失败（${nativeErr}）；优先 Skill 保存失败（${antigravityErr}）`);
+      return;
+    }
+    if (nativeErr) {
+      setSaveError(
+        antigravitySkillsChanged
+          ? `优先 Skill 已保存，但工具开关保存失败：${nativeErr}`
+          : `保存失败：${nativeErr}`,
+      );
+      return;
+    }
+    if (antigravityErr) {
+      setSaveError(
+        hasNativeChanges
+          ? `MCP 开关已保存，但优先 Skill 保存失败：${antigravityErr}`
+          : `优先 Skill 保存失败：${antigravityErr}`,
+      );
+      return;
+    }
+
+    setPickerContextKey(null);
+    window.setTimeout(() => {
+      openerButtonRef.current?.focus();
+    }, 0);
+  };
+
+  const pendingPriorityInjection =
+    isAntigravityPriorityMode && matchedPinnedSkills?.pendingInjection === true;
+
   return (
-    <section
-      data-thread-mcp-section="true"
-      aria-labelledby={headingId}
-      className="px-2 pt-2 pb-2.5"
-    >
-      <div className="mb-1 flex min-h-8 min-w-0 items-center justify-between gap-2 px-2.5">
-        <h3
-          id={headingId}
-          className="flex min-w-0 items-center gap-1.5 text-2xs font-medium text-muted-foreground select-none"
-        >
-          <span className="truncate">MCP 工具</span>
-          <span
-            data-thread-mcp-count="true"
-            className="shrink-0 tabular-nums text-muted-foreground/80"
+    <div data-thread-mcp-section="true" data-thread-tools-section="true">
+      <section aria-labelledby={headingId} className="px-2 pt-2 pb-2.5">
+        <div className="mb-1 flex min-h-8 min-w-0 items-center justify-between gap-2 px-2.5">
+          <h3
+            id={headingId}
+            className="flex min-w-0 items-center gap-1.5 text-2xs font-medium text-muted-foreground select-none"
           >
-            {enabledCount}/{rows.length}
-          </span>
-        </h3>
-        <div className="flex shrink-0 items-center gap-1">
-          {!editability.editable ? (
-            <Badge
-              data-thread-mcp-readonly-badge="true"
-              variant={editability.reason === "busy" ? "warning" : "outline"}
-              size="sm"
-            >
-              {editability.badge}
-            </Badge>
-          ) : hasAnyThreadOverride ? (
+            <span className="truncate">工具</span>
+            {enabledRows.length > 0 ? (
+              <span
+                data-thread-mcp-count="true"
+                data-thread-tools-count="true"
+                className="shrink-0 tabular-nums text-muted-foreground/80"
+              >
+                {enabledRows.length}
+              </span>
+            ) : null}
+          </h3>
+          <div className="flex shrink-0 items-center gap-1">
+            {!editability.editable ? (
+              <Badge
+                data-thread-mcp-readonly-badge="true"
+                variant={editability.reason === "busy" ? "warning" : "outline"}
+                size="sm"
+              >
+                {editability.badge}
+              </Badge>
+            ) : pendingPriorityInjection ? (
+              <Badge data-thread-tools-pending="true" variant="warning" size="sm">
+                下轮生效
+              </Badge>
+            ) : null}
             <Tooltip>
               <TooltipTrigger
                 render={
                   <ThreadDetailsControl
+                    ref={openerButtonRef}
                     part="icon"
                     variant="ghost"
                     size="icon-xs"
-                    aria-label="恢复全部为默认"
-                    data-thread-mcp-reset-all="true"
-                    onClick={() =>
-                      enqueueAction({
-                        kind: "resetAll",
-                        names: rows.map((row) => row.name),
-                      })
-                    }
+                    aria-label="添加工具"
+                    data-thread-tools-add="true"
+                    disabled={!editability.editable}
+                    onClick={() => {
+                      setSaveError(null);
+                      snapshotRefresh.refresh();
+                      setPickerContextKey(contextKey);
+                    }}
                   >
-                    <RotateCcwIcon className="size-3.5 text-muted-foreground" aria-hidden />
+                    <PlusIcon className="size-3.5 text-muted-foreground" aria-hidden />
                   </ThreadDetailsControl>
                 }
               />
-              <TooltipPopup side="top">恢复全部为默认</TooltipPopup>
+              <TooltipPopup side="top">添加工具</TooltipPopup>
             </Tooltip>
-          ) : null}
+          </div>
         </div>
-      </div>
 
-      {!editability.editable ? (
-        <p data-thread-mcp-hint="true" className="mb-1 px-2.5 text-2xs text-muted-foreground">
-          {editability.hint}
-        </p>
-      ) : null}
+        {!editability.editable ? (
+          <p data-thread-mcp-hint="true" className="mb-1 px-2.5 text-2xs text-muted-foreground">
+            {editability.hint}
+          </p>
+        ) : null}
 
-      <div
-        id={listId}
-        data-thread-details-mcp-list="true"
-        className="flex max-h-56 flex-col overflow-y-auto"
-      >
-        {visibleRows.map((row) => (
-          <div
-            key={row.name}
-            data-thread-mcp-row={row.name}
-            data-thread-mcp-enabled={row.threadEffectiveEnabled ? "true" : "false"}
-            data-thread-mcp-overridden={row.threadHasOverride ? "true" : "false"}
-            className="group/mcp flex min-h-8 items-center gap-1.5 rounded-lg px-2.5 py-1 transition-colors hover:bg-black/[0.035] dark:hover:bg-white/[0.08]"
-          >
-            <Tooltip>
-              <TooltipTrigger
-                delay={250}
-                render={
-                  <div className="flex min-w-0 flex-1 items-center gap-1">
-                    <span
-                      className={cn(
-                        "min-w-0 truncate text-xs font-medium",
-                        row.threadEffectiveEnabled ? "text-foreground/85" : "text-muted-foreground",
-                      )}
-                    >
-                      {row.name}
-                    </span>
-                    {!row.globalEnabled ? (
-                      <Badge variant="outline" size="sm" data-thread-mcp-global-off="true">
-                        全局关闭
-                      </Badge>
-                    ) : null}
-                    {row.threadHasOverride ? (
-                      <Badge variant="secondary" size="sm" data-thread-mcp-override-badge="true">
-                        已覆盖
-                      </Badge>
-                    ) : null}
-                  </div>
-                }
-              />
-              <TooltipPopup side="left">
-                <span className="block font-medium">{row.name}</span>
-                <span className="block text-muted-foreground">{row.summary}</span>
-              </TooltipPopup>
-            </Tooltip>
-            <div className="flex shrink-0 items-center gap-1">
-              {row.threadHasOverride && editability.editable ? (
-                <span className="flex opacity-0 transition-opacity group-hover/mcp:opacity-100 group-focus-within/mcp:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100">
+        {enabledRows.length === 0 ? (
+          <div data-thread-tools-empty="true" className="px-2.5 py-1 text-xs text-muted-foreground">
+            暂无已开启工具
+          </div>
+        ) : (
+          <>
+            <div
+              id={listId}
+              data-thread-details-mcp-list="true"
+              data-thread-details-tools-list="true"
+              className="flex max-h-56 flex-col overflow-y-auto"
+            >
+              {visibleRows.map((row) => (
+                <div
+                  key={row.key}
+                  data-thread-tool-kind={row.kind}
+                  data-thread-tool-name={row.name}
+                  data-thread-mcp-row={row.kind === "mcp" ? row.name : undefined}
+                  className="group/tool flex min-h-8 items-center gap-1.5 rounded-lg px-2 py-1 transition-colors hover:bg-black/[0.035] dark:hover:bg-white/[0.08]"
+                >
                   <Tooltip>
                     <TooltipTrigger
+                      delay={250}
                       render={
-                        <ThreadDetailsControl
-                          part="icon"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={`恢复 ${row.name} 为继承`}
-                          data-thread-mcp-reset={row.name}
-                          onClick={() => enqueueAction({ kind: "reset", name: row.name })}
-                        >
-                          <RotateCcwIcon className="size-3 text-muted-foreground" aria-hidden />
-                        </ThreadDetailsControl>
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          {row.kind === "mcp" ? (
+                            <PlugIcon
+                              className="size-3.5 shrink-0 text-muted-foreground"
+                              aria-hidden
+                            />
+                          ) : (
+                            <ZapIcon
+                              className="size-3.5 shrink-0 text-muted-foreground"
+                              aria-hidden
+                            />
+                          )}
+                          <span className="min-w-0 truncate text-xs font-medium text-foreground/85">
+                            {row.displayName}
+                          </span>
+                          {row.badge ? (
+                            <Badge variant="outline" size="sm" className="shrink-0">
+                              {row.badge}
+                            </Badge>
+                          ) : null}
+                        </div>
                       }
                     />
-                    <TooltipPopup side="top">恢复继承</TooltipPopup>
+                    <TooltipPopup side="left">
+                      <span className="block font-medium">
+                        {row.kind === "mcp" ? `MCP · ${row.name}` : `Skill · ${row.name}`}
+                      </span>
+                      <span className="block whitespace-pre-wrap text-muted-foreground">
+                        {row.tooltip}
+                      </span>
+                    </TooltipPopup>
                   </Tooltip>
-                </span>
-              ) : null}
-              <Switch
-                size="sm"
-                checked={row.threadEffectiveEnabled}
-                disabled={!editability.editable}
-                aria-label={`切换 ${row.name}`}
-                onCheckedChange={(checked) =>
-                  enqueueAction({ kind: "toggle", name: row.name, enabled: checked })
-                }
-              />
-            </div>
-          </div>
-        ))}
-      </div>
 
-      {hasOverflow ? (
-        <ThreadDetailsControl
-          size="sm"
-          variant="ghost"
-          part="row"
-          tone="muted"
-          aria-expanded={showAll}
-          aria-controls={listId}
-          data-thread-mcp-toggle="true"
-          className="mt-0.5 active:scale-100"
-          onClick={() => setExpandedThreadKey(showAll ? null : threadKey)}
-        >
-          {showAll ? (
-            <ChevronUpIcon className="size-3.5 shrink-0" aria-hidden />
-          ) : (
-            <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden />
-          )}
-          <span className="text-xs">{showAll ? "收起" : `展开其余 ${String(hiddenCount)} 项`}</span>
-        </ThreadDetailsControl>
+                  {row.removable ? (
+                    <span className="flex shrink-0 opacity-0 transition-opacity group-hover/tool:opacity-100 group-focus-within/tool:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100">
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <ThreadDetailsControl
+                              part="icon"
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label={`移除 ${row.displayName}`}
+                              data-thread-tool-remove={row.key}
+                              onClick={() => void handleQuickRemove(row)}
+                            >
+                              <XIcon className="size-3.5 text-muted-foreground" aria-hidden />
+                            </ThreadDetailsControl>
+                          }
+                        />
+                        <TooltipPopup side="top">
+                          {row.kind === "skill" && isAntigravityPriorityMode ? "取消优先" : "关闭"}
+                        </TooltipPopup>
+                      </Tooltip>
+                    </span>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+
+            {hasOverflow ? (
+              <ThreadDetailsControl
+                size="sm"
+                variant="ghost"
+                part="row"
+                tone="muted"
+                aria-expanded={showAll}
+                aria-controls={listId}
+                data-thread-mcp-toggle="true"
+                data-thread-tools-toggle="true"
+                className="mt-0.5 active:scale-100"
+                onClick={() => setExpandedThreadKey(showAll ? null : threadKey)}
+              >
+                {showAll ? (
+                  <ChevronUpIcon className="size-3.5 shrink-0" aria-hidden />
+                ) : (
+                  <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden />
+                )}
+                <span className="text-xs">
+                  {showAll ? "收起" : `展开其余 ${String(hiddenCount)} 项`}
+                </span>
+              </ThreadDetailsControl>
+            ) : null}
+          </>
+        )}
+      </section>
+
+      {pickerOpen ? (
+        <ThreadToolsPickerDialog
+          key={contextKey}
+          environmentId={environmentId}
+          projectId={projectId}
+          cwd={effectiveCwd}
+          providerInstanceId={resolvedProviderInstanceId}
+          isLocalWorkbench={isLocalWorkbench}
+          isAntigravityPriorityMode={isAntigravityPriorityMode}
+          skillsScanning={snapshotRefresh.scanning}
+          mcpRows={mcpRows}
+          skillRows={skillRows}
+          mcpMetadata={mcpMetadata}
+          initialSelectedMcpNames={initialSelectedMcpNames}
+          initialSelectedSkillNames={initialSelectedSkillNames}
+          saving={savingPicker}
+          saveError={saveError}
+          onMetadataUpdated={(servers) => {
+            if (metadataKey) {
+              setMetadataState({ key: metadataKey, servers });
+            }
+          }}
+          onClose={() => {
+            setPickerContextKey(null);
+            window.setTimeout(() => {
+              openerButtonRef.current?.focus();
+            }, 0);
+          }}
+          onSave={handleSaveFromPicker}
+        />
       ) : null}
-    </section>
+    </div>
   );
 }

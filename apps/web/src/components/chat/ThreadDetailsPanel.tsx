@@ -1,4 +1,3 @@
-import { useAtomValue } from "@effect/atom-react";
 import type {
   EditorId,
   EnvironmentId,
@@ -46,7 +45,6 @@ import { useClientSettings } from "../../hooks/useSettings";
 import { useProject, useServerConfigs } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { useEnvironmentQuery } from "../../state/query";
-import { serverEnvironment } from "../../state/server";
 import { ThreadDetailsThreadPrRows } from "./ThreadDetailsPrRows";
 import { cn } from "../../lib/utils";
 import { SlidersHorizontalIcon } from "lucide-react";
@@ -111,8 +109,6 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const visible = useClientSettings(resolveThreadDetailsVisibility);
   const order = useClientSettings(resolveThreadDetailsOrder);
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);
-  const settings = useAtomValue(serverEnvironment.settingsValueAtom(props.environmentId));
-  const hasGlobalMcpServers = Object.keys(settings?.mcpServers ?? {}).length > 0;
   const t3File = useT3ProjectFileState(
     props.environmentId,
     props.activeProjectScripts && visible.scripts ? props.gitCwd : null,
@@ -178,7 +174,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       handle={props.handle}
       contentKey={`${order.join()}:${THREAD_DETAILS_ITEMS.filter((item) => visible[item.id])
         .map((item) => item.id)
-        .join()}:${hasGlobalMcpServers ? "mcp" : "no-mcp"}`}
+        .join()}`}
       onContextMenu={(event) => {
         // Popups the card opens bubble here through React; they, fields, links, and selected text
         // keep their own menus.
@@ -204,7 +200,6 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           density={density}
           visible={visible}
           order={order}
-          hasGlobalMcpServers={hasGlobalMcpServers}
           t3File={t3File}
           activeThreadRef={activeThreadRef}
           project={project}
@@ -228,7 +223,6 @@ function ThreadDetailsPanelBody({
   density,
   visible,
   order,
-  hasGlobalMcpServers,
   t3File,
   activeThreadRef,
   project,
@@ -246,7 +240,6 @@ function ThreadDetailsPanelBody({
   readonly density: "full" | "compact" | "essential";
   readonly visible: ThreadDetailsVisibility;
   readonly order: ReadonlyArray<ThreadDetailsBlockId>;
-  readonly hasGlobalMcpServers: boolean;
   readonly t3File: ReturnType<typeof useT3ProjectFileState>;
   readonly activeThreadRef: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
   readonly project: ReturnType<typeof useProject>;
@@ -387,15 +380,18 @@ function ThreadDetailsPanelBody({
         providerInstanceId={props.usage.providerInstanceId ?? null}
       />
     ) : null,
-    "custom:mcpTools":
-      visible["custom:mcpTools"] && hasGlobalMcpServers ? (
-        <ThreadMcpSection
-          environmentId={props.environmentId}
-          threadId={props.threadId}
-          projectId={props.projectId}
-          draftId={props.draftId}
-        />
-      ) : null,
+    "custom:mcpTools": visible["custom:mcpTools"] ? (
+      <ThreadMcpSection
+        environmentId={props.environmentId}
+        threadId={props.threadId}
+        projectId={props.projectId}
+        draftId={props.draftId}
+        gitCwd={props.gitCwd}
+        workspaceRoot={props.workspaceRoot ?? null}
+        latestCompactionId={props.latestCompactionId ?? null}
+        providerInstanceId={props.usage.providerInstanceId ?? null}
+      />
+    ) : null,
     servers:
       density === "full" && !props.draftId && visible.servers ? (
         <ThreadServersPanel environmentId={props.environmentId} threadId={props.threadId} />
