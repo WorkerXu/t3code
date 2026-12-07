@@ -1096,7 +1096,7 @@ describe("ProjectMcpSettings", () => {
     // Antigravity capability notice is shown when Antigravity is enabled.
     const antigravityNote = document.querySelector('[data-project-tools-antigravity-note="true"]');
     expect(antigravityNote?.textContent).toBe(
-      "Skill 开关仅对 Claude / Codex 生效；Antigravity 请在对话右侧栏标记优先使用",
+      "Skill 开关仅对 Claude / Codex 生效，Antigravity 暂仅支持 MCP",
     );
 
     // Claude binary-bundled `simplify` (ignoring `compact`) appears immediately on default Claude pill;

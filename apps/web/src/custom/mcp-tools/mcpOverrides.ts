@@ -589,15 +589,6 @@ const CLAUDE_BUNDLED_SKILL_NAMES: ReadonlySet<string> = new Set([
   "whiteboard",
 ]);
 
-const ANTIGRAVITY_BUNDLED_SKILL_NAMES: ReadonlySet<string> = new Set([
-  "agy-customizations",
-  "antigravity-guide",
-  "conversations",
-  "run-workflow",
-  "swarm_monitor",
-  "swarm_pane",
-]);
-
 function normalizePath(value: string): string {
   return value.replaceAll("\\", "/");
 }
@@ -651,7 +642,6 @@ export function isBuiltInSkill(
 ): boolean {
   if (isBuiltInToggleableSkill(skill, driver)) return true;
   if (isAlwaysHiddenSkill(skill)) return false;
-  const lowerName = skill.name.trim().toLowerCase();
   const lowerScope = skill.scope?.trim().toLowerCase() ?? "";
   const normPath = normalizePath(skill.path).toLowerCase();
 
@@ -659,10 +649,7 @@ export function isBuiltInSkill(
   if (normPath.includes("/.codex/skills/.system/")) return true;
   if (normPath.includes("/antigravity-acp/builtin/skills/")) return true;
   if (driver === "antigravity") {
-    return (
-      normPath.includes("/builtin/skills/") ||
-      (!normPath && ANTIGRAVITY_BUNDLED_SKILL_NAMES.has(lowerName))
-    );
+    return normPath.includes("/builtin/skills/");
   }
   return false;
 }
@@ -682,7 +669,7 @@ export function isHiddenOrBuiltInSkill(
 
 /**
  * Unions Codex machine built-in/plugin skills into workspace snapshots and synthesizes
- * Claude/Antigravity bundled skills from `slashCommands`.
+ * Claude bundled skills from `slashCommands`.
  */
 export function resolveEffectiveProviderSkillsForCwd(
   provider: ServerProvider,
@@ -710,16 +697,12 @@ export function resolveEffectiveProviderSkillsForCwd(
     }
   }
 
-  if (provider.driver === "claudeAgent" || provider.driver === "antigravity") {
-    const allowlist =
-      provider.driver === "claudeAgent"
-        ? CLAUDE_BUNDLED_SKILL_NAMES
-        : ANTIGRAVITY_BUNDLED_SKILL_NAMES;
+  if (provider.driver === "claudeAgent") {
     const slashCommands = resolveProviderSlashCommandsForCwd(provider, cwd);
     for (const command of slashCommands) {
       const trimmedName = command.name.trim();
       const lowerName = trimmedName.toLowerCase();
-      if (!allowlist.has(lowerName) || seen.has(lowerName)) continue;
+      if (!CLAUDE_BUNDLED_SKILL_NAMES.has(lowerName) || seen.has(lowerName)) continue;
       append({
         name: trimmedName,
         path: "",
@@ -797,6 +780,7 @@ export function deriveProviderSkillRows(input: {
 }): ReadonlyArray<EffectiveSkillRow> {
   if (!input.provider) return [];
   const driver = input.provider.driver;
+  if (driver !== "claudeAgent" && driver !== "codex") return [];
   const rawSkills = resolveEffectiveProviderSkillsForCwd(input.provider, input.cwd);
   if (rawSkills.length === 0) return [];
 
@@ -851,10 +835,7 @@ export function deriveProviderSkillRows(input: {
       builtIn,
       userInvocationOnly: skill.userInvocationOnly === true,
       syncedAliasCollision:
-        (driver === "codex" || driver === "claudeAgent") &&
-        !pluginManaged &&
-        !skill.name.includes(":") &&
-        syncedAliasNames.has(lowerKey),
+        !pluginManaged && !skill.name.includes(":") && syncedAliasNames.has(lowerKey),
       pluginManaged,
       globalDisabled: isSkillDisabled(input.settings.disabledSkills, skill.name),
       projectHasOverride: projectOverrideKey !== undefined,

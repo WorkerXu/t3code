@@ -55,7 +55,6 @@ interface ThreadToolsPickerDialogProps {
   readonly cwd: string | null;
   readonly providerInstanceId: string | null;
   readonly isLocalWorkbench: boolean;
-  readonly isAntigravityPriorityMode: boolean;
   readonly skillsScanning: boolean;
   readonly mcpRows: ReadonlyArray<GlobalMcpRow>;
   readonly skillRows: ReadonlyArray<EffectiveSkillRow>;
@@ -117,7 +116,6 @@ export function ThreadToolsPickerDialog({
   cwd,
   providerInstanceId,
   isLocalWorkbench,
-  isAntigravityPriorityMode,
   skillsScanning,
   mcpRows,
   skillRows,
@@ -872,7 +870,7 @@ export function ThreadToolsPickerDialog({
               <Input
                 size="sm"
                 autoFocus
-                aria-label="搜索 MCP 或 Skill"
+                aria-label={skillRows.length > 0 ? "搜索 MCP 或 Skill" : "搜索 MCP"}
                 value={query}
                 disabled={saving}
                 onChange={(event) => {
@@ -894,7 +892,11 @@ export function ThreadToolsPickerDialog({
                     triggerImmediateSearch();
                   }
                 }}
-                placeholder="搜索工具名称、功能或使用场景…"
+                placeholder={
+                  skillRows.length > 0
+                    ? "搜索工具名称、功能或使用场景…"
+                    : "搜索 MCP 名称、功能或使用场景…"
+                }
               />
             </div>
             {query.length > 0 ? (
@@ -913,7 +915,7 @@ export function ThreadToolsPickerDialog({
             ) : null}
           </div>
 
-          {filterTabs.length > 1 ? (
+          {filterTabs.length > 2 ? (
             <div className="flex items-center gap-1" role="tablist" aria-label="工具类型筛选">
               {filterTabs.map((tab) => {
                 const active = effectiveFilter === tab.id;
@@ -1011,14 +1013,7 @@ export function ThreadToolsPickerDialog({
               {visibleSkillGroup.length > 0 ? (
                 <div data-tools-picker-group="skill">
                   <div className="flex items-center justify-between px-2.5 py-1 text-2xs font-medium text-muted-foreground select-none">
-                    <span className="flex items-center gap-1.5">
-                      <span>Skill</span>
-                      {isAntigravityPriorityMode ? (
-                        <Badge variant="outline" size="sm">
-                          优先启用
-                        </Badge>
-                      ) : null}
-                    </span>
+                    <span>Skill</span>
                     <span className="tabular-nums">{visibleSkillGroup.length}</span>
                   </div>
                   <div className="space-y-0.5">
@@ -1030,14 +1025,7 @@ export function ThreadToolsPickerDialog({
               {visibleBuiltInSkillGroup.length > 0 ? (
                 <div data-tools-picker-group="builtin">
                   <div className="flex items-center justify-between gap-2 px-2.5 py-1 text-2xs font-medium text-muted-foreground select-none">
-                    <span className="flex items-center gap-1.5">
-                      <span>内置 Skill</span>
-                      {isAntigravityPriorityMode && visibleSkillGroup.length === 0 ? (
-                        <Badge variant="outline" size="sm">
-                          优先启用
-                        </Badge>
-                      ) : null}
-                    </span>
+                    <span>内置 Skill</span>
                     <div className="flex items-center gap-1.5">
                       {toggleableBuiltInRows.length > 0 ? (
                         <Button
@@ -1047,23 +1035,11 @@ export function ThreadToolsPickerDialog({
                           disabled={saving}
                           data-tools-picker-builtin-toggle-all={anyBuiltInSelected ? "off" : "on"}
                           aria-label={
-                            isAntigravityPriorityMode
-                              ? anyBuiltInSelected
-                                ? "取消全选内置 Skill"
-                                : "全选内置 Skill"
-                              : anyBuiltInSelected
-                                ? "全部关闭内置 Skill"
-                                : "全部开启内置 Skill"
+                            anyBuiltInSelected ? "全部关闭内置 Skill" : "全部开启内置 Skill"
                           }
                           onClick={toggleAllBuiltInSkills}
                         >
-                          {isAntigravityPriorityMode
-                            ? anyBuiltInSelected
-                              ? "取消全选"
-                              : "全选"
-                            : anyBuiltInSelected
-                              ? "全部关闭"
-                              : "全部开启"}
+                          {anyBuiltInSelected ? "全部关闭" : "全部开启"}
                         </Button>
                       ) : null}
                       <span className="tabular-nums">{visibleBuiltInSkillGroup.length}</span>

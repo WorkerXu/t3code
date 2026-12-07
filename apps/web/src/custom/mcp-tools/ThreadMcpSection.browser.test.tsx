@@ -44,6 +44,7 @@ const mocks = vi.hoisted(() => ({
   projectionByThread: new Map<string, OrchestrationV2ThreadProjection | null>(),
   shellPendingBgByThread: new Map<string, ReadonlyArray<{ taskId: string; kind: string }>>(),
   canOperate: true,
+  snapshotRefreshArgs: [] as Array<{ readonly instanceId?: ProviderInstanceId | undefined }>,
   setToolOverrides:
     vi.fn<(req: SetOverridesRequest) => Promise<AsyncResult.AsyncResult<void, Error>>>(),
 }));
@@ -71,7 +72,12 @@ vi.mock(import("../../state/primaryEnvironment"), async (original) => {
 });
 
 vi.mock(import("../../components/chat/useProviderWorkspaceSnapshotRefresh"), () => ({
-  useProviderWorkspaceSnapshotRefresh: () => ({ refresh: () => {}, scanning: false }),
+  useProviderWorkspaceSnapshotRefresh: (args: {
+    readonly instanceId?: ProviderInstanceId | undefined;
+  }) => {
+    mocks.snapshotRefreshArgs.push(args);
+    return { refresh: () => {}, scanning: false };
+  },
 }));
 
 vi.mock(import("../../state/entities"), async (original) => ({
@@ -113,7 +119,6 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
 }));
 
 import { ThreadMcpSection } from "./ThreadMcpSection";
-import { useThreadPinnedSkillsStore } from "./threadPinnedSkillsStore";
 
 function makeSettings(
   names: ReadonlyArray<{ name: string; enabled?: boolean }>,
@@ -215,16 +220,16 @@ function setup(
   }
   mocks.projectionByThread.clear();
   mocks.shellPendingBgByThread.clear();
+  mocks.snapshotRefreshArgs.length = 0;
   mocks.canOperate = true;
   mocks.setToolOverrides.mockReset();
   mocks.setToolOverrides.mockResolvedValue(AsyncResult.success(undefined));
-  useThreadPinnedSkillsStore.setState({ entries: {} });
   return {
     registry,
     [Symbol.dispose]() {
       mocks.projectionByThread.clear();
       mocks.shellPendingBgByThread.clear();
-      useThreadPinnedSkillsStore.setState({ entries: {} });
+      mocks.snapshotRefreshArgs.length = 0;
       vi.restoreAllMocks();
     },
   };
@@ -467,53 +472,14 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
     });
   });
 
-  it("supports Antigravity hybrid priority skills via Sidecar without touching native skill overrides", async () => {
-    let savedPinnedItems: Array<{ name: string; description?: string }> = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+  it("keeps Antigravity threads MCP-only in right sidebar and picker dialog without calling pinned-skills", async () => {
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
       if (url.includes("/api/workbench/tools/metadata")) {
         return new Response(
           JSON.stringify({ ok: true, data: { servers: {}, probingMcpNames: [] } }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (url.includes("/api/workbench/tools/pinned-skills")) {
-        if (init?.method === "PUT") {
-          const body = JSON.parse(String(init.body)) as {
-            items: Array<{ name: string; description?: string }>;
-          };
-          savedPinnedItems = body.items;
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              data: {
-                environmentId: envId,
-                threadId: threadA,
-                providerInstanceId: "antigravity",
-                revision: 1,
-                items: savedPinnedItems,
-                pendingInjection: savedPinnedItems.length > 0,
-                lastInjectedAt: null,
-                lastInjectedReason: null,
-              },
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            data: {
-              environmentId: envId,
-              threadId: threadA,
-              providerInstanceId: "antigravity",
-              revision: 0,
-              items: savedPinnedItems,
-              pendingInjection: false,
-              lastInjectedAt: null,
-              lastInjectedReason: null,
-            },
-          }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
@@ -523,66 +489,94 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
       });
     });
 
-    const agyProvider = makeProvider("antigravity", [
+    const agyProvider = makeProvider(
+      "antigravity",
+      [
+        {
+          name: "hindsight-recall",
+          path: "/home/u/.gemini/config/skills/hindsight-recall/SKILL.md",
+          description: "回顾历史对话",
+          scope: "user",
+        },
+        {
+          name: "swarm_pane",
+          path: "/home/u/.t3/userdata/providers/antigravity/h/antigravity-acp/builtin/skills/swarm_pane/SKILL.md",
+          description: "Built-in",
+          scope: "user",
+        },
+      ],
       {
-        name: "hindsight-recall",
-        path: "/home/u/.gemini/config/skills/hindsight-recall/SKILL.md",
-        description: "回顾历史对话",
-        scope: "user",
+        slashCommands: [{ name: "antigravity-guide", description: "Guide for Antigravity" }],
       },
-      {
-        name: "swarm_pane",
-        path: "/home/u/.t3/userdata/providers/antigravity/h/antigravity-acp/builtin/skills/swarm_pane/SKILL.md",
-        description: "Built-in",
-        scope: "user",
-      },
-    ]);
+    );
 
-    using ctx = setup(makeSettings([{ name: "exa", enabled: false }]), [agyProvider]);
+    using ctx = setup(
+      makeSettings([
+        { name: "exa", enabled: true },
+        { name: "github", enabled: false },
+      ]),
+      [agyProvider],
+    );
     mocks.projectionByThread.set(threadA, makeProjection(threadA));
 
     await using _screen = await render(
       <RegistryContext.Provider value={ctx.registry}>
         <ToastProvider timeout={0}>
-          <ThreadMcpSection
-            environmentId={envId}
-            threadId={threadA}
-            projectId={projectId}
-            providerInstanceId={ProviderInstanceId.make("antigravity")}
-          />
+          <div className="w-[280px]">
+            <ThreadMcpSection
+              environmentId={envId}
+              threadId={threadA}
+              projectId={projectId}
+              providerInstanceId={ProviderInstanceId.make("antigravity")}
+            />
+          </div>
         </ToastProvider>
       </RegistryContext.Provider>,
     );
 
-    await page.getByRole("button", { name: "添加工具" }).click();
-    await expect.element(page.getByText("优先启用")).toBeVisible();
-    // Built-in Antigravity skill now appears in the 内置 Skill group with 全选 / 取消全选 batch toggle.
+    // No wasted skill workspace scan for Antigravity threads.
+    expect(mocks.snapshotRefreshArgs.every((call) => call.instanceId === undefined)).toBe(true);
+
+    // Sidebar shows ONLY enabled MCP servers (no skills, no priority/pending badges).
+    expect(document.querySelector('[data-thread-tools-count="true"]')?.textContent).toBe("1");
     expect(
-      document.querySelector(
-        '[data-tools-picker-group="builtin"] [data-tools-picker-item="skill:swarm_pane"]',
+      [...document.querySelectorAll<HTMLElement>("[data-thread-tool-name]")].map(
+        (el) => el.dataset.threadToolName,
       ),
-    ).not.toBeNull();
-    expect(document.querySelector('[data-tools-picker-builtin-toggle-all="on"]')?.textContent).toBe(
-      "全选",
-    );
+    ).toEqual(["exa"]);
+    expect(document.querySelector('[data-thread-tool-kind="skill"]')).toBeNull();
+    expect(document.querySelector('[data-thread-tools-pending="true"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("优先");
+    expect(document.body.textContent).not.toContain("hindsight-recall");
+    expect(document.body.textContent).not.toContain("swarm_pane");
 
-    await userEvent.click(page.getByRole("checkbox", { name: /hindsight-recall/ }));
-    await userEvent.click(page.getByRole("button", { name: "全选内置 Skill" }));
+    // Picker dialog shows ONLY MCP servers, hides the tab bar, and uses MCP-only search copy.
+    await page.getByRole("button", { name: "添加工具" }).click();
+    await expect.element(page.getByRole("dialog", { name: "添加工具" })).toBeVisible();
+    expect(document.querySelector('[role="tablist"]')).toBeNull();
+    expect(document.querySelector('[data-tools-picker-group="skill"]')).toBeNull();
+    expect(document.querySelector('[data-tools-picker-group="builtin"]')).toBeNull();
     expect(
-      document.querySelector('[data-tools-picker-builtin-toggle-all="off"]')?.textContent,
-    ).toBe("取消全选");
-    await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
+      [...document.querySelectorAll<HTMLElement>("[data-tools-picker-item]")].map(
+        (el) => el.dataset.toolsPickerItem,
+      ),
+    ).toEqual(["mcp:exa", "mcp:github"]);
 
-    await vi.waitFor(() =>
-      expect(savedPinnedItems.map((i) => i.name)).toEqual(["hindsight-recall", "swarm_pane"]),
-    );
-    // Native toolOverrides was NOT called because only Antigravity priority skills changed.
-    expect(mocks.setToolOverrides).toHaveBeenCalledTimes(0);
-    await expect.element(page.getByText("下轮生效")).toBeVisible();
-    await expect.element(page.getByText("hindsight-recall")).toBeVisible();
-    expect(document.querySelector('[data-thread-tool-name="swarm_pane"]')?.textContent).toContain(
-      "优先 · 内置",
-    );
+    const searchInput = page.getByLabelText("搜索 MCP");
+    await expect.element(searchInput).toBeVisible();
+    await expect
+      .element(searchInput)
+      .toHaveAttribute("placeholder", "搜索 MCP 名称、功能或使用场景…");
+
+    await userEvent.click(page.getByRole("checkbox", { name: /github/ }));
+    await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
+    await vi.waitFor(() => expect(mocks.setToolOverrides).toHaveBeenCalledTimes(1));
+    expect(mocks.setToolOverrides.mock.calls[0]?.[0].input.toolOverrides).toEqual({
+      mcpServers: { github: true },
+    });
+
+    // Zero /pinned-skills requests across initial load and save.
+    expect(requestedUrls.some((url) => url.includes("/pinned-skills"))).toBe(false);
   });
 
   it("supports quick remove button in sidebar and marks Claude plugin skills read-only", async () => {

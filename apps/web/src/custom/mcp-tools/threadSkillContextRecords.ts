@@ -1,76 +1,14 @@
-import type { ComposerContextRecord, UnknownContextRecord } from "@t3tools/contracts";
-import {
-  sanitizeComposerContextLabel,
-  toKindScopedComposerContextId,
-} from "@t3tools/shared/composerContextReferences";
-
-import type { ThreadPinnedSkillsPrepareReasonData } from "./toolsApi";
+import type { ComposerContextRecord } from "@t3tools/contracts";
 
 const THREAD_SKILLS_CONTEXT_KIND = "t3-thread-skills";
-const CLOSING_TAG_RE = /<\/t3_thread_skills\b/giu;
 const ESCAPED_CLOSING_TAG_RE = /<\\\/t3_thread_skills\b/giu;
 
-export interface ThreadSkillsContextPayload {
+interface ThreadSkillsContextPayload {
   readonly v: 1;
   readonly category: "pinned" | "cleared";
   readonly title: string;
   readonly subtitle?: string;
   readonly content: string;
-}
-
-function reasonSubtitle(
-  reason: ThreadPinnedSkillsPrepareReasonData | undefined,
-): string | undefined {
-  switch (reason) {
-    case "first_turn":
-      return "首轮注入";
-    case "fresh_session":
-      return "新会话重注";
-    case "compaction":
-      return "压缩后重注";
-    case "provider_changed":
-      return "切换驱动重注";
-    case "changed":
-      return "清单变更重注";
-    case "cleared":
-      return "已清空优先清单";
-    default:
-      return undefined;
-  }
-}
-
-export function buildThreadSkillsContextRecord(input: {
-  readonly producerId: string;
-  readonly reason: ThreadPinnedSkillsPrepareReasonData | undefined;
-  readonly skillCount?: number | undefined;
-  readonly text: string;
-}): UnknownContextRecord {
-  const count = Math.max(0, input.skillCount ?? 0);
-  const category = input.reason === "cleared" ? "cleared" : "pinned";
-  const title =
-    category === "cleared"
-      ? "优先 Skill 已清空"
-      : count > 0
-        ? `优先 Skill · ${String(count)}`
-        : "优先 Skill";
-  const subtitle = reasonSubtitle(input.reason);
-  const label = sanitizeComposerContextLabel(title, THREAD_SKILLS_CONTEXT_KIND);
-  const safeInner = input.text.trim().replace(CLOSING_TAG_RE, "<\\/t3_thread_skills");
-  const payload: ThreadSkillsContextPayload = {
-    v: 1,
-    category,
-    title: label,
-    ...(subtitle ? { subtitle } : {}),
-    content: `<t3_thread_skills>\n${safeInner}\n</t3_thread_skills>`,
-  };
-
-  return {
-    version: 1,
-    kind: THREAD_SKILLS_CONTEXT_KIND,
-    contextId: toKindScopedComposerContextId(THREAD_SKILLS_CONTEXT_KIND, input.producerId),
-    label,
-    payload,
-  };
 }
 
 export function parseThreadSkillsContextRecord(

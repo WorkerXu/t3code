@@ -1163,7 +1163,7 @@ function ProjectToolsManagerDialog({
               data-project-tools-antigravity-note="true"
               className="text-2xs text-muted-foreground"
             >
-              Skill 开关仅对 Claude / Codex 生效；Antigravity 请在对话右侧栏标记优先使用
+              Skill 开关仅对 Claude / Codex 生效，Antigravity 暂仅支持 MCP
             </p>
           ) : null}
         </div>

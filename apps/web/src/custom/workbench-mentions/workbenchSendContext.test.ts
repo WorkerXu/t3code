@@ -127,8 +127,10 @@ describe("workbenchSendContext", () => {
     );
 
     const markCalls: Array<Record<string, unknown>> = [];
+    const requestedUrls: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
       if (url.includes("/api/workbench/mentions/expand")) {
         return new Response(
           JSON.stringify({
@@ -206,5 +208,6 @@ describe("workbenchSendContext", () => {
     });
     expect(useThreadPinnedPagesStore.getState().autoSearchEnabledByDraft[draftKey]).toBeUndefined();
     expect(markCalls).toHaveLength(0);
+    expect(requestedUrls.some((url) => url.includes("/pinned-skills"))).toBe(false);
   });
 });

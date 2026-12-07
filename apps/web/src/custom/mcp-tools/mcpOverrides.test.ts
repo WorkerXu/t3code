@@ -972,6 +972,13 @@ describe("skill filtering, overrides, and local lexical search", () => {
       enabled: true,
       skills: [
         {
+          name: "hindsight-recall",
+          path: "/u/.gemini/config/skills/hindsight-recall/SKILL.md",
+          description: "Recall memories",
+          scope: "user",
+          enabled: true,
+        },
+        {
           name: "antigravity-guide",
           path: "/u/antigravity-acp/builtin/skills/antigravity-guide/SKILL.md",
           description: "AGY guide",
@@ -1021,6 +1028,10 @@ describe("skill filtering, overrides, and local lexical search", () => {
       },
       { name: "plug:tool", builtIn: false, pluginManaged: true, sourceLabel: "插件" },
     ]);
+    // Antigravity threads stay MCP-only in the right sidebar until upstream supports Skill toggles.
+    expect(
+      deriveProviderSkillRows({ provider: antigravity, cwd: null, settings, projectId }),
+    ).toEqual([]);
 
     // Project default tools includes Codex .system, Codex plugin skills, and Claude synced built-ins, excluding Antigravity & Claude plugins.
     const projectSkills = deriveProjectSkillRows({
@@ -1091,7 +1102,7 @@ describe("skill filtering, overrides, and local lexical search", () => {
     });
   });
 
-  it("unions Codex machine built-in/plugin skills into workspace snapshots and synthesizes Claude & Antigravity bundled skills from slashCommands", () => {
+  it("unions Codex machine built-in/plugin skills into workspace snapshots, synthesizes Claude bundled skills from slashCommands, and keeps Antigravity MCP-only", () => {
     const cwd = "/home/ubuntu/agent/t3code";
 
     const codex = {
@@ -1214,9 +1225,16 @@ describe("skill filtering, overrides, and local lexical search", () => {
           scope: "user",
           enabled: true,
         },
+        {
+          name: "antigravity-guide",
+          path: "/u/antigravity-acp/builtin/skills/antigravity-guide/SKILL.md",
+          description: "Guide for Antigravity",
+          scope: "system",
+          enabled: true,
+        },
       ],
       slashCommands: [
-        { name: "antigravity-guide", description: "Guide for Antigravity" },
+        { name: "swarm_pane", description: "Swarm pane guide" },
         { name: "compact", description: "Compact conversation" },
       ],
       models: [],
@@ -1236,6 +1254,14 @@ describe("skill filtering, overrides, and local lexical search", () => {
         ProviderDriverKind.make("antigravity"),
       ),
     ).toBe(false);
+    expect(
+      deriveProviderSkillRows({
+        provider: antigravity,
+        cwd: null,
+        settings: makeSettings(),
+        projectId,
+      }),
+    ).toEqual([]);
   });
 
   it("derives builtIn, userInvocationOnly, and syncedAliasCollision across provider and project rows while still excluding disabled, non-user-invocable, and magpie-skills", () => {

@@ -36,19 +36,12 @@ import {
   type GlobalMcpRow,
   type ThreadToolOverridesDelta,
 } from "./mcpOverrides";
-import { threadPinnedSkillsKey, useThreadPinnedSkillsStore } from "./threadPinnedSkillsStore";
 import {
   ThreadToolsPickerDialog,
   type ThreadToolsPickerSavePayload,
 } from "./ThreadToolsPickerDialog";
 import { LocalSkillDetailDialog, type LocalSkillDetailTarget } from "./LocalSkillDetailDialog";
-import {
-  fetchThreadPinnedSkills,
-  fetchToolsMetadata,
-  updateThreadPinnedSkills,
-  type McpServerMetadataData,
-  type PinnedSkillItemData,
-} from "./toolsApi";
+import { fetchToolsMetadata, type McpServerMetadataData } from "./toolsApi";
 
 const THREAD_TOOLS_DEFAULT_VISIBLE = 3;
 
@@ -83,7 +76,7 @@ type EnabledSidebarToolRow =
       readonly tooltip: string;
       readonly removable: boolean;
       readonly badge: string | null;
-      readonly skillRow: EffectiveSkillRow | null;
+      readonly skillRow: EffectiveSkillRow;
     };
 
 interface ThreadMcpSectionProps {
@@ -120,7 +113,6 @@ export function ThreadMcpSection({
   draftId,
   gitCwd = null,
   workspaceRoot = null,
-  latestCompactionId = null,
   providerInstanceId = null,
 }: ThreadMcpSectionProps) {
   const headingId = useId();
@@ -150,27 +142,18 @@ export function ThreadMcpSection({
       ? (providers?.find((provider) => provider.instanceId === resolvedProviderInstanceId) ?? null)
       : null;
 
+  const supportsNativeSkillControl =
+    activeProvider?.driver === "claudeAgent" || activeProvider?.driver === "codex";
+
   const snapshotRefresh = useProviderWorkspaceSnapshotRefresh({
     environmentId,
     gitCwd: effectiveCwd,
-    instanceId: activeProvider?.instanceId,
+    instanceId: supportsNativeSkillControl ? activeProvider?.instanceId : undefined,
   });
 
   const isLocalWorkbench = localEnvironmentId !== null && localEnvironmentId === environmentId;
-  const isAntigravityPriorityMode = activeProvider?.driver === "antigravity";
 
   const contextKey = `${environmentId}\0${threadId}\0${projectId}\0${effectiveCwd ?? ""}\0${resolvedProviderInstanceId ?? ""}`;
-  const pinnedSkillsStoreKey =
-    resolvedProviderInstanceId !== null
-      ? threadPinnedSkillsKey(environmentId, threadId, resolvedProviderInstanceId)
-      : "";
-  const pinnedSkillsEntry = useThreadPinnedSkillsStore((state) =>
-    pinnedSkillsStoreKey ? state.entries[pinnedSkillsStoreKey] : undefined,
-  );
-  const pinnedSkillsRequestKey =
-    isLocalWorkbench && isAntigravityPriorityMode && !draftId && resolvedProviderInstanceId !== null
-      ? `${pinnedSkillsStoreKey}\0${latestCompactionId ?? ""}`
-      : null;
 
   const [expandedThreadKey, setExpandedThreadKey] = useState<string | null>(null);
   const [pickerContextKey, setPickerContextKey] = useState<string | null>(null);
@@ -193,47 +176,6 @@ export function ThreadMcpSection({
 
   const pickerOpen = pickerContextKey === contextKey;
   const metadataKey = isLocalWorkbench ? `${environmentId}\0${projectId}` : null;
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads Antigravity per-thread priority skills from local Sidecar whenever thread, instance, or compaction changes
-  useEffect(() => {
-    if (!pinnedSkillsRequestKey || !resolvedProviderInstanceId || !pinnedSkillsStoreKey) return;
-    const controller = new AbortController();
-    void fetchThreadPinnedSkills({
-      environmentId,
-      threadId,
-      providerInstanceId: resolvedProviderInstanceId,
-      latestCompactionId,
-      signal: controller.signal,
-    })
-      .then((data) => {
-        if (controller.signal.aborted) return;
-        useThreadPinnedSkillsStore.getState().setEntry(pinnedSkillsStoreKey, {
-          requestKey: pinnedSkillsRequestKey,
-          data,
-          error: null,
-        });
-      })
-      .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
-        if (error instanceof DOMException && error.name === "AbortError") return;
-        const prev = useThreadPinnedSkillsStore.getState().entries[pinnedSkillsStoreKey];
-        useThreadPinnedSkillsStore.getState().setEntry(pinnedSkillsStoreKey, {
-          requestKey: pinnedSkillsRequestKey,
-          data: prev?.requestKey === pinnedSkillsRequestKey ? prev.data : null,
-          error: error instanceof Error ? error.message : "读取优先 Skill 失败。",
-        });
-      });
-    return () => {
-      controller.abort();
-    };
-  }, [
-    pinnedSkillsRequestKey,
-    pinnedSkillsStoreKey,
-    environmentId,
-    threadId,
-    resolvedProviderInstanceId,
-    latestCompactionId,
-  ]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads cached MCP tool metadata and triggers background auto-probe when local workbench metadata is needed
   useEffect(() => {
@@ -311,16 +253,6 @@ export function ThreadMcpSection({
   const mcpMetadata: Readonly<Record<string, McpServerMetadataData>> =
     metadataKey && metadataState?.key === metadataKey ? metadataState.servers : {};
 
-  const matchedPinnedSkills =
-    pinnedSkillsRequestKey !== null && pinnedSkillsEntry?.requestKey === pinnedSkillsRequestKey
-      ? pinnedSkillsEntry.data
-      : null;
-
-  const antigravityPinnedItems = matchedPinnedSkills?.items ?? [];
-  const antigravityPinnedByLower = new Map<string, PinnedSkillItemData>(
-    antigravityPinnedItems.map((item) => [item.name.toLowerCase(), item]),
-  );
-
   // Build enabled-only sidebar rows: MCPs first, then regular Skills, then built-in Skills.
   const enabledRows: EnabledSidebarToolRow[] = [];
   for (const row of mcpRows) {
@@ -337,55 +269,27 @@ export function ThreadMcpSection({
     });
   }
 
-  if (isAntigravityPriorityMode) {
-    const skillByLower = new Map<string, EffectiveSkillRow>(
-      skillRows.map((row) => [row.name.toLowerCase(), row]),
-    );
-    const regularPinnedRows: EnabledSidebarToolRow[] = [];
-    const builtInPinnedRows: EnabledSidebarToolRow[] = [];
-    for (const pinned of antigravityPinnedItems) {
-      const liveSkill = skillByLower.get(pinned.name.toLowerCase()) ?? null;
-      const isBuiltIn = liveSkill?.builtIn === true;
-      const entry: EnabledSidebarToolRow = {
-        kind: "skill",
-        key: `skill:${pinned.name}`,
-        name: liveSkill?.name ?? pinned.name,
-        displayName: liveSkill?.displayName ?? pinned.displayName ?? pinned.name,
-        tooltip: liveSkill?.description || pinned.description || pinned.name,
-        removable: editability.editable && isLocalWorkbench,
-        badge: isBuiltIn ? "优先 · 内置" : "优先",
-        skillRow: liveSkill,
-      };
-      if (isBuiltIn) {
-        builtInPinnedRows.push(entry);
-      } else {
-        regularPinnedRows.push(entry);
-      }
+  const regularSkillRows: EnabledSidebarToolRow[] = [];
+  const builtInSkillRows: EnabledSidebarToolRow[] = [];
+  for (const row of skillRows) {
+    if (!row.threadEffectiveEnabled) continue;
+    const entry: EnabledSidebarToolRow = {
+      kind: "skill",
+      key: `skill:${row.name}`,
+      name: row.name,
+      displayName: row.displayName,
+      tooltip: row.description || row.name,
+      removable: editability.editable && !row.pluginManaged,
+      badge: row.pluginManaged ? "由插件管理" : row.builtIn ? "内置" : null,
+      skillRow: row,
+    };
+    if (row.builtIn) {
+      builtInSkillRows.push(entry);
+    } else {
+      regularSkillRows.push(entry);
     }
-    enabledRows.push(...regularPinnedRows, ...builtInPinnedRows);
-  } else {
-    const regularSkillRows: EnabledSidebarToolRow[] = [];
-    const builtInSkillRows: EnabledSidebarToolRow[] = [];
-    for (const row of skillRows) {
-      if (!row.threadEffectiveEnabled) continue;
-      const entry: EnabledSidebarToolRow = {
-        kind: "skill",
-        key: `skill:${row.name}`,
-        name: row.name,
-        displayName: row.displayName,
-        tooltip: row.description || row.name,
-        removable: editability.editable && !row.pluginManaged,
-        badge: row.pluginManaged ? "由插件管理" : row.builtIn ? "内置" : null,
-        skillRow: row,
-      };
-      if (row.builtIn) {
-        builtInSkillRows.push(entry);
-      } else {
-        regularSkillRows.push(entry);
-      }
-    }
-    enabledRows.push(...regularSkillRows, ...builtInSkillRows);
   }
+  enabledRows.push(...regularSkillRows, ...builtInSkillRows);
 
   const showAll = expandedThreadKey === threadKey;
   const hasOverflow = enabledRows.length > THREAD_TOOLS_DEFAULT_VISIBLE;
@@ -396,11 +300,9 @@ export function ThreadMcpSection({
     mcpRows.filter((row) => row.threadEffectiveEnabled).map((row) => row.name),
   );
   const initialSelectedSkillNames = new Set(
-    isAntigravityPriorityMode
-      ? antigravityPinnedItems.map((item) => item.name)
-      : skillRows
-          .filter((row) => row.threadEffectiveEnabled && !row.pluginManaged)
-          .map((row) => row.name),
+    skillRows
+      .filter((row) => row.threadEffectiveEnabled && !row.pluginManaged)
+      .map((row) => row.name),
   );
 
   const commitNativeDelta = async (delta: ThreadToolOverridesDelta): Promise<string | null> => {
@@ -463,32 +365,6 @@ export function ThreadMcpSection({
     return failureMessage;
   };
 
-  const commitAntigravitySkills = async (
-    nextItems: readonly PinnedSkillItemData[],
-  ): Promise<string | null> => {
-    if (!isLocalWorkbench || !resolvedProviderInstanceId || !pinnedSkillsRequestKey) {
-      return "仅本机工作台支持保存优先 Skill。";
-    }
-    try {
-      const updated = await updateThreadPinnedSkills({
-        environmentId,
-        threadId,
-        providerInstanceId: resolvedProviderInstanceId,
-        items: nextItems,
-        ...(matchedPinnedSkills !== null ? { expectedRevision: matchedPinnedSkills.revision } : {}),
-        latestCompactionId,
-      });
-      useThreadPinnedSkillsStore.getState().setEntry(pinnedSkillsStoreKey, {
-        requestKey: pinnedSkillsRequestKey,
-        data: updated,
-        error: null,
-      });
-      return null;
-    } catch (error) {
-      return error instanceof Error ? error.message : "保存优先 Skill 失败。";
-    }
-  };
-
   const handleQuickRemove = async (row: EnabledSidebarToolRow) => {
     if (!row.removable) return;
     if (row.kind === "mcp") {
@@ -500,18 +376,8 @@ export function ThreadMcpSection({
       }
       return;
     }
-    if (isAntigravityPriorityMode) {
-      const remaining = antigravityPinnedItems.filter(
-        (item) => item.name.toLowerCase() !== row.name.toLowerCase(),
-      );
-      const err = await commitAntigravitySkills(remaining);
-      if (err) {
-        toastManager.add({ type: "error", title: `无法移除 ${row.displayName}`, description: err });
-      }
-      return;
-    }
     const targetValue: boolean | null =
-      row.skillRow && row.skillRow.projectEffectiveEnabled === false ? null : false;
+      row.skillRow.projectEffectiveEnabled === false ? null : false;
     const err = await commitNativeDelta({ skills: { [row.name]: targetValue } });
     if (err) {
       toastManager.add({ type: "error", title: `无法关闭 ${row.displayName}`, description: err });
@@ -532,63 +398,21 @@ export function ThreadMcpSection({
     }
 
     const nativeSkillChanges: Record<string, boolean | null> = {};
-    let antigravitySkillsChanged = false;
-    let nextAntigravityItems: PinnedSkillItemData[] = [];
-
-    if (isAntigravityPriorityMode) {
-      const selectedLower = new Set(
-        [...payload.selectedSkillNames].map((name) => name.toLowerCase()),
-      );
-      const initialLower = new Set(
-        [...initialSelectedSkillNames].map((name) => name.toLowerCase()),
-      );
-      if (selectedLower.size !== initialLower.size) {
-        antigravitySkillsChanged = true;
-      } else {
-        for (const name of selectedLower) {
-          if (!initialLower.has(name)) {
-            antigravitySkillsChanged = true;
-            break;
-          }
-        }
-      }
-      if (antigravitySkillsChanged) {
-        const skillByLower = new Map(skillRows.map((row) => [row.name.toLowerCase(), row]));
-        nextAntigravityItems = [...payload.selectedSkillNames]
-          .map((rawName): PinnedSkillItemData => {
-            const lower = rawName.toLowerCase();
-            const live = skillByLower.get(lower);
-            const prev = antigravityPinnedByLower.get(lower);
-            const name = live?.name ?? prev?.name ?? rawName;
-            const displayName = live?.displayName ?? prev?.displayName;
-            const description = live?.description || prev?.description;
-            return {
-              name,
-              ...(displayName && displayName !== name ? { displayName } : {}),
-              ...(description ? { description } : {}),
-            };
-          })
-          .sort((a, b) => a.name.localeCompare(b.name));
-      }
-    } else {
-      const selectedLower = new Set(
-        [...payload.selectedSkillNames].map((name) => name.toLowerCase()),
-      );
-      for (const row of skillRows) {
-        if (row.pluginManaged) continue;
-        const wasSelected = row.threadEffectiveEnabled;
-        const isSelected = selectedLower.has(row.name.toLowerCase());
-        if (wasSelected === isSelected) continue;
-        nativeSkillChanges[row.name] =
-          isSelected === row.projectEffectiveEnabled ? null : isSelected;
-      }
+    const selectedLower = new Set(
+      [...payload.selectedSkillNames].map((name) => name.toLowerCase()),
+    );
+    for (const row of skillRows) {
+      if (row.pluginManaged) continue;
+      const wasSelected = row.threadEffectiveEnabled;
+      const isSelected = selectedLower.has(row.name.toLowerCase());
+      if (wasSelected === isSelected) continue;
+      nativeSkillChanges[row.name] = isSelected === row.projectEffectiveEnabled ? null : isSelected;
     }
 
     const hasNativeChanges =
       Object.keys(mcpChanges).length > 0 || Object.keys(nativeSkillChanges).length > 0;
 
     let nativeErr: string | null = null;
-    let antigravityErr: string | null = null;
 
     if (hasNativeChanges) {
       nativeErr = await commitNativeDelta({
@@ -597,30 +421,10 @@ export function ThreadMcpSection({
       });
     }
 
-    if (antigravitySkillsChanged) {
-      antigravityErr = await commitAntigravitySkills(nextAntigravityItems);
-    }
-
     setSavingPicker(false);
 
-    if (nativeErr && antigravityErr) {
-      setSaveError(`MCP 保存失败（${nativeErr}）；优先 Skill 保存失败（${antigravityErr}）`);
-      return;
-    }
     if (nativeErr) {
-      setSaveError(
-        antigravitySkillsChanged
-          ? `优先 Skill 已保存，但工具开关保存失败：${nativeErr}`
-          : `保存失败：${nativeErr}`,
-      );
-      return;
-    }
-    if (antigravityErr) {
-      setSaveError(
-        hasNativeChanges
-          ? `MCP 开关已保存，但优先 Skill 保存失败：${antigravityErr}`
-          : `优先 Skill 保存失败：${antigravityErr}`,
-      );
+      setSaveError(`保存失败：${nativeErr}`);
       return;
     }
 
@@ -629,9 +433,6 @@ export function ThreadMcpSection({
       openerButtonRef.current?.focus();
     }, 0);
   };
-
-  const pendingPriorityInjection =
-    isAntigravityPriorityMode && matchedPinnedSkills?.pendingInjection === true;
 
   return (
     <div data-thread-mcp-section="true" data-thread-tools-section="true">
@@ -660,10 +461,6 @@ export function ThreadMcpSection({
                 size="sm"
               >
                 {editability.badge}
-              </Badge>
-            ) : pendingPriorityInjection ? (
-              <Badge data-thread-tools-pending="true" variant="warning" size="sm">
-                下轮生效
               </Badge>
             ) : null}
             <Tooltip>
@@ -730,13 +527,9 @@ export function ThreadMcpSection({
                               setDetailSkill({
                                 name: row.name,
                                 displayName: row.displayName,
-                                path: row.skillRow?.path || undefined,
-                                description: row.skillRow
-                                  ? row.skillRow.description || undefined
-                                  : row.tooltip !== row.name
-                                    ? row.tooltip
-                                    : undefined,
-                                sourceLabel: row.skillRow?.sourceLabel,
+                                path: row.skillRow.path || undefined,
+                                description: row.skillRow.description || undefined,
+                                sourceLabel: row.skillRow.sourceLabel,
                               })
                             }
                             className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left outline-none focus-visible:underline"
@@ -799,9 +592,7 @@ export function ThreadMcpSection({
                             </ThreadDetailsControl>
                           }
                         />
-                        <TooltipPopup side="top">
-                          {row.kind === "skill" && isAntigravityPriorityMode ? "取消优先" : "关闭"}
-                        </TooltipPopup>
+                        <TooltipPopup side="top">关闭</TooltipPopup>
                       </Tooltip>
                     </span>
                   ) : null}
@@ -844,7 +635,6 @@ export function ThreadMcpSection({
           cwd={effectiveCwd}
           providerInstanceId={resolvedProviderInstanceId}
           isLocalWorkbench={isLocalWorkbench}
-          isAntigravityPriorityMode={isAntigravityPriorityMode}
           skillsScanning={snapshotRefresh.scanning}
           mcpRows={mcpRows}
           skillRows={skillRows}
