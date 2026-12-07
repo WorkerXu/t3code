@@ -538,7 +538,7 @@ describe("DingTalkPage", () => {
     await vi.waitFor(() =>
       expect(document.body.textContent).toContain("已同步清除该会话未读红点。"),
     );
-    expect(document.body.textContent).not.toContain("测试通知群");
+    await vi.waitFor(() => expect(document.body.textContent).not.toContain("测试通知群"));
 
     // 5. Manual "全部已读" in sidebar header (two-step inline confirmation)
     const markAllBtn = [...document.querySelectorAll("button")].find(

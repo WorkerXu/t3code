@@ -470,7 +470,7 @@ export function SkillSearchDialog(props: {
     } catch (error) {
       if (!controller.signal.aborted) {
         if (error instanceof WorkbenchRequestError && error.code === "missing_key") {
-          setTranslateError(gt("未配置 Gemini API Key，请先在工作台设置中填写。"));
+          setTranslateError(gt`未配置 Gemini API Key，请先在工作台设置中填写。`);
         } else {
           setTranslateError(describeError(error));
         }
@@ -492,7 +492,7 @@ export function SkillSearchDialog(props: {
     ) {
       setConflict(null);
       setPendingInstall(null);
-      setInstallError(gt("当前智能体实例已切换，请重新选择 Skill 并安装。"));
+      setInstallError(gt`当前智能体实例已切换，请重新选择 Skill 并安装。`);
       return;
     }
     setInstallError(null);
@@ -617,7 +617,7 @@ export function SkillSearchDialog(props: {
     // oxlint-disable-next-line react/set-state-in-effect -- a new active instance invalidates the open confirmation
     setConflict(null);
     setPendingInstall(null);
-    setInstallError(gt("当前智能体实例已切换，请重新选择 Skill 并安装。"));
+    setInstallError(gt`当前智能体实例已切换，请重新选择 Skill 并安装。`);
   }, [cwd, environmentId, instanceId, pendingInstall, gt]);
 
   return (
@@ -630,45 +630,43 @@ export function SkillSearchDialog(props: {
       >
         <DialogPopup className="max-w-3xl">
           <DialogHeader>
-            <DialogTitle>{gt("搜索并安装 Skill")}</DialogTitle>
+            <DialogTitle>{gt`搜索并安装 Skill`}</DialogTitle>
           </DialogHeader>
           <DialogPanel>
             <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder={gt("搜索 Skill，例如 pdf、release-notes")}
+              placeholder={gt`搜索 Skill，例如 pdf、release-notes`}
               autoFocus
             />
 
             <div className="space-y-1.5 rounded-lg border border-border bg-muted/40 p-3 text-xs leading-relaxed">
               <p className="flex items-center gap-2">
-                <span className="text-muted-foreground">{gt("安装目录")}</span>
+                <span className="text-muted-foreground">{gt`安装目录`}</span>
                 <span className="truncate font-mono text-foreground">
                   {instanceId === null
-                    ? gt("当前没有可用的本机智能体")
+                    ? gt`当前没有可用的本机智能体`
                     : targetsError !== null
-                      ? gt("读取失败")
-                      : (targetDirectory ?? gt("正在读取…"))}
+                      ? gt`读取失败`
+                      : (targetDirectory ?? gt`正在读取…`)}
                 </span>
               </p>
               {targetsError === null ? null : <p className="text-destructive">{targetsError}</p>}
               {magpie?.available === true ? (
                 <label className="flex items-center justify-between gap-3 pt-1">
                   <span className="flex min-w-0 flex-col">
-                    <span className="text-foreground">{gt("安装到 Magpie 资源库")}</span>
+                    <span className="text-foreground">{gt`安装到 Magpie 资源库`}</span>
                     <span className="text-muted-foreground">
                       {magpie.sharedMode === true
-                        ? gt("共享目录模式，暂不支持单独分发")
-                        : gt("仅同步至 {agent}", {
-                            agent: magpie.agentId ?? "unknown",
-                          })}
+                        ? gt`共享目录模式，暂不支持单独分发`
+                        : gt`仅同步至 ${{ agent: magpie.agentId ?? "unknown" }}`}
                     </span>
                   </span>
                   <Switch
                     checked={useMagpie && canUseMagpie}
                     disabled={!canUseMagpie}
                     onCheckedChange={(checked) => setUseMagpie(checked)}
-                    aria-label={gt("安装到 Magpie Skill 资源库")}
+                    aria-label={gt`安装到 Magpie Skill 资源库`}
                   />
                 </label>
               ) : null}
@@ -682,7 +680,7 @@ export function SkillSearchDialog(props: {
                 {searching ? (
                   <div className="flex items-center gap-2 p-4 text-sm text-muted-foreground">
                     <Spinner size="sm" aria-hidden="true" />
-                    {gt("正在搜索 skills.sh…")}
+                    {gt`正在搜索 skills.sh…`}
                   </div>
                 ) : searchError !== null ? (
                   <div className="flex items-center justify-between gap-3 p-4 text-sm text-destructive">
@@ -693,11 +691,11 @@ export function SkillSearchDialog(props: {
                       variant="outline"
                       onClick={() => setSearchAttempt((n) => n + 1)}
                     >
-                      {gt("重试")}
+                      {gt`重试`}
                     </Button>
                   </div>
                 ) : results.length === 0 && !hasMore && !loadingMore ? (
-                  <p className="p-4 text-sm text-muted-foreground">{gt("没有匹配的 Skill。")}</p>
+                  <p className="p-4 text-sm text-muted-foreground">{gt`没有匹配的 Skill。`}</p>
                 ) : (
                   <>
                     <ul className="divide-y divide-border">
@@ -719,7 +717,7 @@ export function SkillSearchDialog(props: {
                               </span>
                             </span>
                             <span className="shrink-0 text-xs text-muted-foreground">
-                              {gt("{count} 次安装", { count: item.installs.toLocaleString() })}
+                              {gt`${{ count: item.installs.toLocaleString() }} 次安装`}
                             </span>
                           </button>
                         </li>
@@ -728,7 +726,7 @@ export function SkillSearchDialog(props: {
                     {loadingMore ? (
                       <div className="flex items-center justify-center gap-2 border-t border-border px-4 py-2.5 text-xs text-muted-foreground">
                         <Spinner size="xs" aria-hidden="true" />
-                        {gt("正在加载更多…")}
+                        {gt`正在加载更多…`}
                       </div>
                     ) : loadMoreError !== null ? (
                       <div className="flex items-center justify-between gap-3 border-t border-border px-4 py-2 text-xs text-destructive">
@@ -746,7 +744,7 @@ export function SkillSearchDialog(props: {
                             setLoadMoreAttempt((n) => n + 1);
                           }}
                         >
-                          {gt("重试")}
+                          {gt`重试`}
                         </Button>
                       </div>
                     ) : hasMore ? (
@@ -755,13 +753,11 @@ export function SkillSearchDialog(props: {
                         className="flex w-full items-center justify-center border-t border-border px-4 py-2 text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
                         onClick={loadNextPage}
                       >
-                        {gt("下滑或点击加载更多（已显示 {count} 条）", {
-                          count: results.length,
-                        })}
+                        {gt`下滑或点击加载更多（已显示 ${{ count: results.length }} 条）`}
                       </button>
                     ) : (
                       <p className="border-t border-border px-4 py-2 text-center text-xs text-muted-foreground">
-                        {gt("已加载全部 {count} 条结果", { count: results.length })}
+                        {gt`已加载全部 ${{ count: results.length }} 条结果`}
                       </p>
                     )}
                   </>
@@ -774,7 +770,7 @@ export function SkillSearchDialog(props: {
                 {previewing ? (
                   <p className="flex items-center gap-2 p-4 text-sm text-muted-foreground">
                     <Spinner size="sm" aria-hidden="true" />
-                    {gt("正在读取 SKILL.md…")}
+                    {gt`正在读取 SKILL.md…`}
                   </p>
                 ) : preview === null ? null : (
                   <>
@@ -788,7 +784,7 @@ export function SkillSearchDialog(props: {
                         </span>
                         {preview.files && preview.files.length > 1 ? (
                           <select
-                            aria-label={gt("切换预览文件")}
+                            aria-label={gt`切换预览文件`}
                             className="max-w-52 rounded-md border border-border bg-background px-2 py-0.5 font-mono text-xs text-foreground"
                             value={activeFile}
                             onChange={(event) => void selectPreviewFile(event.target.value)}
@@ -820,10 +816,10 @@ export function SkillSearchDialog(props: {
                               <LanguagesIcon className="size-3.5" />
                             )}
                             {translating
-                              ? gt("翻译中…")
+                              ? gt`翻译中…`
                               : showTranslated
-                                ? gt("查看原文")
-                                : gt("译为中文")}
+                                ? gt`查看原文`
+                                : gt`译为中文`}
                           </Button>
                         ) : null}
                         <span className="font-mono text-xs text-muted-foreground">
@@ -873,7 +869,7 @@ export function SkillSearchDialog(props: {
                       ) : fileLoading ? (
                         <p className="flex items-center gap-2 text-sm text-muted-foreground">
                           <Spinner size="sm" aria-hidden="true" />
-                          {gt("正在读取文件…")}
+                          {gt`正在读取文件…`}
                         </p>
                       ) : fileError !== null ? (
                         <p className="text-sm text-destructive">{fileError}</p>
@@ -904,7 +900,7 @@ export function SkillSearchDialog(props: {
           </DialogPanel>
           <DialogFooter>
             <Button variant="ghost" size="sm" disabled={busy} onClick={props.onClose}>
-              {gt("关闭")}
+              {gt`关闭`}
             </Button>
             <Button
               size="sm"
@@ -918,7 +914,7 @@ export function SkillSearchDialog(props: {
               ) : (
                 <DownloadIcon className="size-4" />
               )}
-              {gt("安装")}
+              {gt`安装`}
             </Button>
           </DialogFooter>
         </DialogPopup>

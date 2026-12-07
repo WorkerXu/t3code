@@ -76,10 +76,8 @@ function PromptAutocompleteHarness({
   const cursorRef = useRef(0);
   const editorRef = useRef<ComposerPromptEditorHandle | null>(null);
   const draftTarget = DraftId.make("draft-autocomplete-test");
+  const pendingPromptHistoryRef = useRef<{ targetKey: string } | null>(null);
   const promptHistoryPositionRef = useRef<null>(null);
-  const composerImagesRef = useRef<never[]>([]);
-  const composerFilesRef = useRef<never[]>([]);
-  const composerTerminalContextsRef = useRef<never[]>([]);
   const composerMenuItemsRef = useRef<never[]>([]);
   const activeComposerMenuItemRef = useRef<null>(null);
 
@@ -194,16 +192,12 @@ function PromptAutocompleteHarness({
       isSoftwareKeyboardOpen: false,
       planModeUiEnabled: false,
       isLiteralPendingAnswer: false,
-      pendingUserInputs: [],
-      promptHistoryEntries: [],
+      readPromptHistory: () => ({ entries: [], earlier: null }),
+      canRecallPromptHistory: () => false,
+      pendingPromptHistoryRef,
       promptHistoryPositionRef,
       composerDraftTarget: draftTarget,
       promptRef,
-      composerImagesRef,
-      composerFilesRef,
-      composerTerminalContextsRef,
-      composerPreviewAnnotations: [],
-      composerReviewComments: [],
       composerEditorRef: editorRef,
       composerMenuItemsRef,
       activeComposerMenuItemRef,

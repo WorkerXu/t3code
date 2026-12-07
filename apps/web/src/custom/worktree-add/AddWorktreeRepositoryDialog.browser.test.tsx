@@ -27,6 +27,7 @@ vi.mock(import("../../state/queries"), async (original) => ({
       refs: filtered,
       error: null,
       isPending: false,
+      isLoadingFirstPage: false,
       isFetchingNextPage: false,
       refresh: () => {},
       loadNext: () => {},

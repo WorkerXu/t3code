@@ -226,6 +226,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
     query: localQuery,
     listedDirectoryPath: browseQuery.data?.parentPath ?? null,
     exactEntryPath: exactEntry?.fullPath ?? null,
+    platform: props.platform,
   });
   const parentPath = browsePath.canBrowseUp ? browsePath.parentPath : null;
   const hiddenCount = Math.max(0, visibleEntries.length - BROWSE_SUGGESTION_LIMIT);
@@ -302,7 +303,11 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
 
   const effectiveDestination = destinationEdited ? destinationPath : computedDefaultDest;
   const resolvedDestination = effectiveDestination.trim()
-    ? resolveProjectPathForDispatch(effectiveDestination.trim(), props.workspaceRoot)
+    ? resolveProjectPathForDispatch(
+        effectiveDestination.trim(),
+        props.workspaceRoot,
+        props.platform,
+      )
     : "";
 
   const destInsideWorkspace =
@@ -378,7 +383,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
       setCloneError("请输入绝对路径作为目标目录。");
       return;
     }
-    const targetPath = resolveProjectPathForDispatch(rawDest, props.workspaceRoot);
+    const targetPath = resolveProjectPathForDispatch(rawDest, props.workspaceRoot, props.platform);
     if (targetPath.length === 0) {
       setCloneError("目标目录路径无效。");
       return;

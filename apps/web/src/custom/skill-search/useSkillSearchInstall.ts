@@ -192,9 +192,7 @@ export function useSkillSearchInstall(options: {
       setStatus({
         kind: "failed",
         message: m(
-          msg("技能已安装，但刷新后清单里仍没有可调用的「{name}」。", {
-            name: pending.skillName,
-          }),
+          msg`技能已安装，但刷新后清单里仍没有可调用的「${{ name: pending.skillName }}」。`,
         ),
         retryable: true,
       });
@@ -210,7 +208,7 @@ export function useSkillSearchInstall(options: {
         ? { kind: "idle" }
         : {
             kind: "failed",
-            message: m(msg("草稿内容已经改变，没能插入 Skill 芯片。")),
+            message: m(msg`草稿内容已经改变，没能插入 Skill 芯片。`),
             retryable: false,
           },
     );
@@ -237,9 +235,7 @@ export function useSkillSearchInstall(options: {
       setStatus({
         kind: "failed",
         message: m(
-          msg("技能已安装，但刷新后清单里仍没有可调用的「{name}」。", {
-            name: pendingSkillName ?? "",
-          }),
+          msg`技能已安装，但刷新后清单里仍没有可调用的「${{ name: pendingSkillName ?? "" }}」。`,
         ),
         retryable: true,
       });

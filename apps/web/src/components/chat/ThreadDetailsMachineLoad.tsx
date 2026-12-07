@@ -4,13 +4,12 @@ import {
   type HostPressureLevel,
   worstHostPressureLevel,
 } from "@t3tools/contracts";
-import { useGT } from "gt-react";
+import { useGT, plural, part } from "gt-react";
 import { useState } from "react";
 
 import { useWorkbenchHostDisk } from "../../custom/host-disk/useWorkbenchHostDisk";
 import { formatBytes } from "../../lib/formatBytes";
-import { useServerConfigs } from "../../state/entities";
-import { environmentPresentations } from "../../state/presentation";
+import { environmentHostPressureAtom, environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { UsageRow, type UsageTone } from "./ThreadDetailsUsage";
@@ -28,7 +27,9 @@ export function ThreadDetailsMachineLoad({
 }) {
   const gt = useGT();
   const result = useAtomValue(serverEnvironment.liveHostResources({ environmentId, input: {} }));
-  const pressure = useServerConfigs().get(environmentId)?.hostPressure;
+  const pressure = useAtomValue(environmentHostPressureAtom, (pressures) =>
+    pressures.get(environmentId),
+  );
   const connected = useAtomValue(
     environmentPresentations.presentationsAtom,
     (presentations) => presentations.get(environmentId)?.connection.phase === "connected",
@@ -65,32 +66,37 @@ export function ThreadDetailsMachineLoad({
   return (
     <ThreadDetailsSection
       headingId="thread-details-machine-load-heading"
-      title={gt("Machine load")}
+      title={gt`Machine load`}
       showHeading={false}
+      data-thread-details-compact-rows
     >
       <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
         <UsageRow
-          label={gt("CPU", { $context: "machine load row label" })}
+          label={gt({ context: "machine load row label" })`CPU`}
           fill={snapshot.cpuUtilization === null ? null : percent(snapshot.cpuUtilization)}
           tone={cpuTone}
           muted
           value={
             snapshot.cpuUtilization === null
-              ? gt("Unavailable")
+              ? gt`Unavailable`
               : `${percent(snapshot.cpuUtilization)}%`
           }
           tooltip={
             <span className="text-foreground">
               {cpuTone === null
-                ? gt("{count, plural, one {{count} CPU} other {{count} CPUs}}", {
-                    count: snapshot.cpuCount,
-                  })
-                : gt("Work waits for a free CPU or for the disk, so agents run slowly.")}
+                ? gt`${plural(
+                    { count: snapshot.cpuCount },
+                    {
+                      one: part`${{ count: snapshot.cpuCount }} CPU`,
+                      other: part`${{ count: snapshot.cpuCount }} CPUs`,
+                    },
+                  )}`
+                : gt`Work waits for a free CPU or for the disk, so agents run slowly.`}
             </span>
           }
         />
         <UsageRow
-          label={gt("Memory", { $context: "machine load row label" })}
+          label={gt({ context: "machine load row label" })`Memory`}
           fill={
             snapshot.totalMemoryBytes > 0 ? percent(usedMemory / snapshot.totalMemoryBytes) : null
           }
@@ -100,24 +106,22 @@ export function ThreadDetailsMachineLoad({
           tooltip={
             <span className="text-foreground">
               {pressure?.memory === undefined || pressure.memory === "none"
-                ? gt("{available} available", {
-                    available: formatBytes(snapshot.availableMemoryBytes),
-                  })
-                : gt("Agents keep waiting while the system frees up memory.")}
+                ? gt`${{ available: formatBytes(snapshot.availableMemoryBytes) }} available`
+                : gt`Agents keep waiting while the system frees up memory.`}
             </span>
           }
         />
         {diskFree !== null && diskTotal !== null && usedDisk !== null && diskTotal > 0 ? (
           <UsageRow
-            label={gt("Disk", { $context: "machine load row label" })}
+            label={gt({ context: "machine load row label" })`Disk`}
             fill={percent(usedDisk / diskTotal)}
             tone={toneOf(pressure?.disk)}
             muted
             value={`${formatBytes(usedDisk)} / ${formatBytes(diskTotal)}`}
             tooltip={
               <span className="text-foreground">
-                {gt("{free} free", { free: formatBytes(diskFree) })} ·{" "}
-                {gt("Where T3 Code keeps its data and worktrees")}
+                {gt`${{ free: formatBytes(diskFree) }} free`} ·{" "}
+                {gt`Where T3 Code keeps its data and worktrees`}
               </span>
             }
           />
