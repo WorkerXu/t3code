@@ -304,23 +304,25 @@ export function ThreadMcpSection({
             </Tooltip>
             <div className="flex shrink-0 items-center gap-1">
               {row.threadHasOverride && editability.editable ? (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <ThreadDetailsControl
-                        part="icon"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={`恢复 ${row.name} 为继承`}
-                        data-thread-mcp-reset={row.name}
-                        onClick={() => enqueueAction({ kind: "reset", name: row.name })}
-                      >
-                        <RotateCcwIcon className="size-3 text-muted-foreground" aria-hidden />
-                      </ThreadDetailsControl>
-                    }
-                  />
-                  <TooltipPopup side="top">恢复继承</TooltipPopup>
-                </Tooltip>
+                <span className="flex opacity-0 transition-opacity group-hover/mcp:opacity-100 group-focus-within/mcp:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100">
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <ThreadDetailsControl
+                          part="icon"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`恢复 ${row.name} 为继承`}
+                          data-thread-mcp-reset={row.name}
+                          onClick={() => enqueueAction({ kind: "reset", name: row.name })}
+                        >
+                          <RotateCcwIcon className="size-3 text-muted-foreground" aria-hidden />
+                        </ThreadDetailsControl>
+                      }
+                    />
+                    <TooltipPopup side="top">恢复继承</TooltipPopup>
+                  </Tooltip>
+                </span>
               ) : null}
               <Switch
                 size="sm"
