@@ -14,6 +14,7 @@ import {
   setThreadDetailsItem,
   THREAD_DETAILS_ITEMS,
 } from "./threadDetailsItems";
+import { resolveThreadDetailsLabel } from "../../custom/thread-details/customThreadDetails";
 
 /** Menu body that shows and hides thread details items. The card's context menu and Settings share it. */
 export function ThreadDetailsItemsMenuItems() {
@@ -36,7 +37,7 @@ export function ThreadDetailsItemsMenuItems() {
               })
             }
           >
-            {m(item.label)}
+            {resolveThreadDetailsLabel(item.label, m)}
           </MenuCheckboxItem>
         ))}
       </MenuGroup>

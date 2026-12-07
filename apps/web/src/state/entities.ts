@@ -544,10 +544,17 @@ const relationshipShellsAtomFamily = Atom.family((key: string) => {
   }).pipe(Atom.withLabel(`web-thread-relationship-shells:${key}`));
 });
 
+const EMPTY_REOPENED_REMOTE_TASKS: ReadonlySet<NodeId> = new Set();
+const EMPTY_REOPENED_REMOTE_TASKS_ATOM = Atom.make(EMPTY_REOPENED_REMOTE_TASKS).pipe(
+  Atom.withLabel("web-reopened-remote-tasks:empty"),
+);
+
 export function useThreadRelationshipShells(
-  ref: ScopedThreadRef,
+  ref: ScopedThreadRef | null,
 ): ReadonlyArray<OrchestrationV2ThreadShell> {
-  return useAtomValue(relationshipShellsAtomFamily(threadKey(ref)));
+  return useAtomValue(
+    ref === null ? EMPTY_V2_THREAD_SHELLS_ATOM : relationshipShellsAtomFamily(threadKey(ref)),
+  );
 }
 
 const reopenedRemoteTasksAtomFamily = Atom.family((key: string) => {
@@ -575,8 +582,10 @@ const reopenedRemoteTasksAtomFamily = Atom.family((key: string) => {
 });
 
 /** Remote tasks that finished but whose thread on a connected environment is at work again. */
-export function useReopenedRemoteTasks(ref: ScopedThreadRef): ReadonlySet<NodeId> {
-  return useAtomValue(reopenedRemoteTasksAtomFamily(threadKey(ref)));
+export function useReopenedRemoteTasks(ref: ScopedThreadRef | null): ReadonlySet<NodeId> {
+  return useAtomValue(
+    ref === null ? EMPTY_REOPENED_REMOTE_TASKS_ATOM : reopenedRemoteTasksAtomFamily(threadKey(ref)),
+  );
 }
 
 interface SubagentChild {

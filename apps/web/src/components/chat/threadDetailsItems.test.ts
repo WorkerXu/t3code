@@ -18,6 +18,8 @@ describe("thread details items", () => {
     expect(visibility.usage).toBe(row.usage);
     expect(visibility.context).toBe(row.context);
     expect(visibility.servers).toBe(true);
+    expect(visibility["custom:pinnedPages"]).toBe(true);
+    expect(visibility["custom:mcpTools"]).toBe(true);
   });
 
   it("orders blocks from the saved list, keeping unknown ids out and missing ones near their default neighbor", () => {
@@ -27,6 +29,7 @@ describe("thread details items", () => {
       }),
     ).toEqual([
       "relationships",
+      "sideChats",
       "tasks",
       "usage",
       "context",
@@ -37,8 +40,31 @@ describe("thread details items", () => {
       "branch",
       "git",
       "repositories",
+      "custom:pinnedPages",
+      "custom:mcpTools",
       "servers",
       "automations",
+    ]);
+  });
+
+  it("places custom blocks after repositories and sideChats after relationships in default order", () => {
+    expect(resolveThreadDetailsOrder({ threadDetailsOrder: [] })).toEqual([
+      "environment",
+      "openIn",
+      "scripts",
+      "branch",
+      "git",
+      "repositories",
+      "custom:pinnedPages",
+      "custom:mcpTools",
+      "servers",
+      "automations",
+      "relationships",
+      "sideChats",
+      "tasks",
+      "usage",
+      "context",
+      "machineLoad",
     ]);
   });
 

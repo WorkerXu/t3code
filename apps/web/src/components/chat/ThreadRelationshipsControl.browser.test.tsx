@@ -386,3 +386,61 @@ it("opens an idle child beside the thread, and in its place with the modifier", 
   );
   expect(panel().surfaces).toHaveLength(1);
 });
+
+it("moves Disconnect onto Side chats when Lineage is empty, and keeps Lineage with Disconnect if Side chats are hidden", async () => {
+  setup();
+  const rootId = ThreadId.make("root-only-side-chats");
+  const sideChatId = ThreadId.make("side-chat-1");
+  const projection = makeThreadProjectionFixture();
+  state.projection = {
+    ...projection,
+    thread: {
+      ...projection.thread,
+      id: rootId,
+      title: "Root",
+      lineage: { rootThreadId: rootId, parentThreadId: null, relationshipToParent: null },
+    },
+    providerSessions: [{ id: "session", status: "ready" }],
+  };
+  state.relatedShells = [
+    {
+      ...launchShell(sideChatId, "Quick side question"),
+      lineage: {
+        rootThreadId: rootId,
+        parentThreadId: rootId,
+        relationshipToParent: "fork",
+        sideChat: true,
+      },
+    },
+  ];
+
+  await using screen = await render(
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={rootId}
+      showLineage
+      showSideChats
+    />,
+  );
+
+  expect(document.querySelector("[data-thread-relationships-panel]")).toBeNull();
+  expect(document.querySelector("[data-thread-side-chats-panel]")).not.toBeNull();
+  const moreBtn = screen.getByRole("button", { name: "More thread actions" });
+  await expect.element(moreBtn).toBeVisible();
+  expect(
+    document.querySelector("[data-thread-side-chats-panel]")?.contains(moreBtn.element()),
+  ).toBe(true);
+
+  await screen.rerender(
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={rootId}
+      showLineage
+      showSideChats={false}
+    />,
+  );
+
+  expect(document.querySelector("[data-thread-side-chats-panel]")).toBeNull();
+  expect(document.querySelector("[data-thread-relationships-panel]")).not.toBeNull();
+  await expect.element(screen.getByRole("button", { name: "More thread actions" })).toBeVisible();
+});

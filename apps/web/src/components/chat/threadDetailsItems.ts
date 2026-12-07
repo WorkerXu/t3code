@@ -2,6 +2,11 @@ import type { ClientSettings } from "@t3tools/contracts";
 import { arrayMove } from "@dnd-kit/sortable";
 import { msg } from "gt-react";
 
+import {
+  CUSTOM_THREAD_DETAILS_BLOCKS,
+  CUSTOM_THREAD_DETAILS_ITEMS,
+} from "../../custom/thread-details/customThreadDetails";
+
 // Ids are stored in client settings, so never rename one.
 export const THREAD_DETAILS_ITEMS = [
   { id: "environment", label: msg("Environment and worktree"), defaultVisible: true },
@@ -14,6 +19,7 @@ export const THREAD_DETAILS_ITEMS = [
     label: msg({ context: "thread details item: version control changes" })`Changes`,
     defaultVisible: true,
   },
+  ...CUSTOM_THREAD_DETAILS_ITEMS,
   {
     id: "servers",
     label: msg({ context: "thread details item: running dev servers" })`Servers`,
@@ -86,13 +92,19 @@ export const THREAD_DETAILS_BLOCKS = [
   { id: "branch", group: "versionControl", label: msg("Branch and pull request") },
   { id: "git", group: "versionControl", label: msg("Git actions") },
   { id: "repositories", group: "versionControl", label: msg("Repositories") },
+  ...CUSTOM_THREAD_DETAILS_BLOCKS,
   {
     id: "servers",
     group: null,
     label: msg({ context: "thread details item: running dev servers" })`Servers`,
   },
   { id: "automations", group: null, label: msg("Automations") },
-  { id: "relationships", group: null, label: msg("Lineage and side chats") },
+  {
+    id: "relationships",
+    group: null,
+    label: msg({ context: "thread details item: parent and child agents" })`Lineage`,
+  },
+  { id: "sideChats", group: null, label: msg("Side chats") },
   { id: "tasks", group: null, label: msg("Agent tasks") },
   { id: "usage", group: null, label: msg("Usage limits") },
   { id: "context", group: null, label: msg("Context window") },

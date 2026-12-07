@@ -243,10 +243,7 @@ export function ThreadPinnedPagesSection({
   };
 
   return (
-    <div
-      data-thread-pinned-pages-section="true"
-      className="border-border/65 [[data-thread-details-unit]:has([data-thread-details-block]:not(:empty))~&]:border-t"
-    >
+    <div data-thread-pinned-pages-section="true">
       <section aria-labelledby={headingId} className="px-2 pt-2 pb-2.5">
         <div className="mb-1 flex min-h-8 min-w-0 items-center justify-between gap-2 px-2.5">
           <h3
