@@ -30,6 +30,14 @@ describe("cronUtils", () => {
       nextRunText: "2026-12-07 03:00 UTC",
     });
 
+    const sunday0 = inspectUtcCron("0 3 * * 0", BASE_DATE);
+    expect(sunday0).toEqual({
+      valid: true,
+      normalized: "0 3 * * 0",
+      description: "每周日 03:00（UTC）",
+      nextRunText: "2026-12-06 03:00 UTC",
+    });
+
     const sunday7 = inspectUtcCron("0 3 * * 7", BASE_DATE);
     expect(sunday7).toEqual({
       valid: true,

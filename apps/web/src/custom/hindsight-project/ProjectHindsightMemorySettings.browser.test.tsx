@@ -7,6 +7,7 @@ import { render } from "../../../test/render";
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { clearMemoryBankOptionsCache } from "../memory-assist/useMemoryBankOptions";
+import type { HindsightPageTriggerData } from "../workbench/api";
 import type {
   ProjectCustomFolderNodeData,
   ProjectCustomPageDetailData,
@@ -95,6 +96,7 @@ interface MockPageRecord {
   lastRefreshedAt: string | null;
   lastRefreshFailedAt: string | null;
   refreshCron: string | null;
+  trigger?: HindsightPageTriggerData | null;
   documentTokens?: number | null;
   maxTokens: number | null;
   capacityRatio?: number | null;
@@ -876,13 +878,16 @@ describe("ProjectHindsightMemorySettings", () => {
     await userEvent.click(page.getByRole("button", { name: /按计划/ }));
     await userEvent.click(page.getByRole("button", { name: "每天 03:00" }));
     await expect.element(page.getByText(/每天 03:00（UTC）/)).toBeVisible();
-    await expect.element(page.getByText(/下次：/)).toBeVisible();
+    await expect.element(page.getByText(/下次：/).first()).toBeVisible();
 
     // Rewrite mode: 完全重写
     await userEvent.click(page.getByRole("button", { name: /完全重写/ }));
-    // Enable scheduled full refresh
-    await userEvent.click(page.getByRole("switch", { name: "定时完整刷新" }));
-    await userEvent.click(page.getByRole("button", { name: "每周日 03:00" }));
+    // Scheduled full refresh is enabled by default in create mode with Sunday 03:00 UTC
+    await expect
+      .element(page.getByRole("switch", { name: "定时完整刷新" }))
+      .toHaveAttribute("aria-checked", "true");
+    await expect.element(page.getByLabelText("定时完整刷新 Cron 表达式")).toHaveValue("0 3 * * 0");
+    await expect.element(page.getByText("每周日 03:00（UTC）")).toBeVisible();
 
     // Tags SearchableMultiSelect: pick existing tag "ops" and add custom tag "release"
     const tagInput = page.getByLabelText("页面标签");
@@ -1006,5 +1011,153 @@ describe("ProjectHindsightMemorySettings", () => {
       const clearedRow = document.querySelector('[data-custom-folder-id="kf-11"]');
       expect(clearedRow?.querySelector('[data-folder-consult-scenario="true"]')).toBeNull();
     });
+  });
+
+  it("defaults scheduled full refresh ON (0 3 * * 0) in create mode, supports opt-out, and keeps edit mode faithful to existing trigger", async () => {
+    using env = stubHindsightFetch(makeStatus({ bound: true, bankId: "主工作区" }), {
+      pages: [
+        {
+          id: "kp-disabled-full",
+          mentalModelId: "mm-disabled-full",
+          name: "关闭完整刷新旧页",
+          parentId: null,
+          folderPath: "",
+          sourceQuery: "已有页面查询",
+          consultScenario: "",
+          tags: [],
+          isStale: false,
+          lastRefreshedAt: "2026-12-04T10:00:00Z",
+          lastRefreshFailedAt: null,
+          refreshCron: "15 * * * *",
+          trigger: {
+            mode: "delta",
+            refreshAfterConsolidation: false,
+            refreshCron: "15 * * * *",
+            fullRefreshCron: null,
+            factTypes: ["world", "experience", "observation"],
+            tagsMatch: "all",
+          },
+          maxTokens: 4096,
+          body: "# 旧页正文",
+          markdown: "# 旧页正文",
+        },
+        {
+          id: "kp-enabled-full",
+          mentalModelId: "mm-enabled-full",
+          name: "开启完整刷新旧页",
+          parentId: null,
+          folderPath: "",
+          sourceQuery: "已开启完整刷新页面查询",
+          consultScenario: "",
+          tags: [],
+          isStale: false,
+          lastRefreshedAt: "2026-12-04T10:00:00Z",
+          lastRefreshFailedAt: null,
+          refreshCron: "20 * * * *",
+          trigger: {
+            mode: "delta",
+            refreshAfterConsolidation: false,
+            refreshCron: "20 * * * *",
+            fullRefreshCron: "0 3 * * 0",
+            factTypes: ["world", "experience", "observation"],
+            tagsMatch: "all",
+          },
+          maxTokens: 4096,
+          body: "# 开启页正文",
+          markdown: "# 开启页正文",
+        },
+      ],
+    });
+
+    await using _screen = await render(<ProjectHindsightMemorySettings members={[makeMember()]} />);
+    await expect.element(page.getByText("关闭完整刷新旧页")).toBeVisible();
+
+    // 1. Create without visiting Options tab -> omits trigger so Sidecar applies default full_refresh_cron
+    await userEvent.click(page.getByRole("button", { name: "新建页面" }).first());
+    await expect.element(page.getByRole("dialog", { name: "新建自定义知识页" })).toBeVisible();
+    await userEvent.fill(page.getByLabelText("页面名称"), "直创默认页");
+    await userEvent.fill(page.getByLabelText("源查询"), "整理默认刷新行为");
+    await userEvent.click(page.getByRole("button", { name: "创建", exact: true }));
+    await vi.waitFor(() => expect(env.createdPages).toHaveLength(1));
+    expect(env.createdPages[0]?.trigger).toBeUndefined();
+
+    // 2. Create opening Options tab -> Switch is ON with "0 3 * * 0" + UTC preview; changing another option submits fullRefreshCron: "0 3 * * 0"
+    await userEvent.click(page.getByRole("button", { name: "新建页面" }).first());
+    await expect.element(page.getByRole("dialog", { name: "新建自定义知识页" })).toBeVisible();
+    await userEvent.fill(page.getByLabelText("页面名称"), "改其他选项页");
+    await userEvent.fill(page.getByLabelText("源查询"), "验证保留默认完整刷新");
+    await userEvent.click(page.getByRole("tab", { name: "选项" }));
+    await expect
+      .element(page.getByRole("switch", { name: "定时完整刷新" }))
+      .toHaveAttribute("aria-checked", "true");
+    await expect.element(page.getByLabelText("定时完整刷新 Cron 表达式")).toHaveValue("0 3 * * 0");
+    await expect.element(page.getByText("每周日 03:00（UTC）")).toBeVisible();
+    await expect.element(page.getByText(/下次：/)).toBeVisible();
+
+    await userEvent.selectOptions(page.getByLabelText("标签匹配"), "any");
+    await userEvent.click(page.getByRole("button", { name: "创建", exact: true }));
+    await vi.waitFor(() => expect(env.createdPages).toHaveLength(2));
+    expect(env.createdPages[1]).toMatchObject({
+      name: "改其他选项页",
+      trigger: {
+        fullRefreshCron: "0 3 * * 0",
+        tagsMatch: "any",
+      },
+    });
+
+    // 3. Create toggling "定时完整刷新" OFF -> submits fullRefreshCron: null
+    await userEvent.click(page.getByRole("button", { name: "新建页面" }).first());
+    await expect.element(page.getByRole("dialog", { name: "新建自定义知识页" })).toBeVisible();
+    await userEvent.fill(page.getByLabelText("页面名称"), "手动关闭完整刷新页");
+    await userEvent.fill(page.getByLabelText("源查询"), "验证可主动关闭");
+    await userEvent.click(page.getByRole("tab", { name: "选项" }));
+    await userEvent.click(page.getByRole("switch", { name: "定时完整刷新" }));
+    await expect
+      .element(page.getByRole("switch", { name: "定时完整刷新" }))
+      .toHaveAttribute("aria-checked", "false");
+    expect(document.querySelector("#custom-page-full-refresh-cron")).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "创建", exact: true }));
+    await vi.waitFor(() => expect(env.createdPages).toHaveLength(3));
+    expect(env.createdPages[2]).toMatchObject({
+      name: "手动关闭完整刷新页",
+      trigger: {
+        fullRefreshCron: null,
+      },
+    });
+
+    // 4. Edit existing page with fullRefreshCron: null -> Switch stays OFF and saving another option keeps null
+    await userEvent.click(page.getByRole("button", { name: "查看 关闭完整刷新旧页" }));
+    await userEvent.click(page.getByRole("button", { name: "编辑", exact: true }));
+    await expect.element(page.getByRole("dialog", { name: "编辑自定义知识页" })).toBeVisible();
+    await userEvent.click(page.getByRole("tab", { name: "选项" }));
+    await expect
+      .element(page.getByRole("switch", { name: "定时完整刷新" }))
+      .toHaveAttribute("aria-checked", "false");
+    expect(document.querySelector("#custom-page-full-refresh-cron")).toBeNull();
+    await userEvent.selectOptions(page.getByLabelText("标签匹配"), "any");
+    await userEvent.click(
+      page
+        .getByRole("dialog", { name: "编辑自定义知识页" })
+        .getByRole("button", { name: "保存", exact: true }),
+    );
+    await vi.waitFor(() => expect(env.updatedPages).toHaveLength(1));
+    expect(env.updatedPages[0]).toMatchObject({
+      pageId: "kp-disabled-full",
+      trigger: {
+        fullRefreshCron: null,
+        tagsMatch: "any",
+      },
+    });
+    await userEvent.click(page.getByRole("button", { name: "关闭" }));
+
+    // 5. Edit existing page with fullRefreshCron: "0 3 * * 0" -> Switch is ON with "0 3 * * 0"
+    await userEvent.click(page.getByRole("button", { name: "查看 开启完整刷新旧页" }));
+    await userEvent.click(page.getByRole("button", { name: "编辑", exact: true }));
+    await expect.element(page.getByRole("dialog", { name: "编辑自定义知识页" })).toBeVisible();
+    await userEvent.click(page.getByRole("tab", { name: "选项" }));
+    await expect
+      .element(page.getByRole("switch", { name: "定时完整刷新" }))
+      .toHaveAttribute("aria-checked", "true");
+    await expect.element(page.getByLabelText("定时完整刷新 Cron 表达式")).toHaveValue("0 3 * * 0");
   });
 });

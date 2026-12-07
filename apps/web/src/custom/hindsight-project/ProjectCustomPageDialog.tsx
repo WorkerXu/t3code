@@ -67,8 +67,9 @@ const SCHEDULE_CRON_PRESETS = [
   { label: "每天 03:00", cron: "0 3 * * *" },
   { label: "每周一 03:00", cron: "0 3 * * 1" },
 ] as const;
+const DEFAULT_FULL_REFRESH_CRON = "0 3 * * 0";
 const FULL_REFRESH_CRON_PRESETS = [
-  { label: "每周日 03:00", cron: "0 3 * * 0" },
+  { label: "每周日 03:00", cron: DEFAULT_FULL_REFRESH_CRON },
   { label: "每月 1 日 03:00", cron: "0 3 1 * *" },
 ] as const;
 
@@ -1029,10 +1030,14 @@ export function ProjectCustomPageFormDialog({
     initialTrigger?.mode === "full" ? "full" : "delta",
   );
   const [fullRefreshEnabled, setFullRefreshEnabled] = useState(
-    Boolean(initialTrigger?.fullRefreshCron),
+    mode === "create"
+      ? initialTrigger?.fullRefreshCron !== null && initialTrigger?.fullRefreshCron !== ""
+      : Boolean(initialTrigger?.fullRefreshCron),
   );
   const [fullRefreshCron, setFullRefreshCron] = useState(
-    initialTrigger?.fullRefreshCron ?? "0 3 * * 0",
+    initialTrigger?.fullRefreshCron && initialTrigger.fullRefreshCron.trim().length > 0
+      ? initialTrigger.fullRefreshCron
+      : DEFAULT_FULL_REFRESH_CRON,
   );
   const [tags, setTags] = useState<string[]>(() => [...(initial?.tags ?? [])]);
   const [factTypes, setFactTypes] = useState<HindsightFactType[]>(() =>

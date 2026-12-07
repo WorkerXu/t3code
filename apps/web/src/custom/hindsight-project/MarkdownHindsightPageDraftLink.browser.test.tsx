@@ -544,4 +544,170 @@ describe("MarkdownHindsightPageDraftLink", () => {
       spy.mockRestore();
     }
   });
+
+  it("honors explicit fullRefreshCron: null and defaults missing fullRefreshCron to 0 3 * * 0 in create drafts", async () => {
+    const createdPages: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const urlStr =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(urlStr, "http://127.0.0.1");
+      const method = init?.method ?? "GET";
+      const payload =
+        typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+
+      if (url.pathname === "/api/workbench/memory/bank-options" && method === "GET") {
+        return jsonResponse({ bankId: "主工作区", tags: [], mentalModels: [] });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/page-draft" && method === "GET") {
+        const draftId = url.searchParams.get("draftId");
+        if (draftId === "draft-create-disable-full") {
+          return jsonResponse({
+            bankId: "主工作区",
+            workspaceRoot: "/work/suite",
+            folderOptions: [],
+            currentPage: null,
+            draft: {
+              id: "draft-create-disable-full",
+              mode: "create",
+              bankId: "主工作区",
+              workspaceRoot: "/work/suite",
+              pageId: null,
+              mentalModelId: null,
+              name: "草稿显式关闭完整刷新",
+              parentId: null,
+              newFolderName: null,
+              sourceQuery: "验证草稿可显式关闭定时完整刷新",
+              consultScenario: "",
+              tags: [],
+              maxTokens: 4096,
+              trigger: { fullRefreshCron: null },
+              preview: null,
+              createdAt: "2026-12-07T06:00:00Z",
+              appliedAt: null,
+              appliedPageId: null,
+              summary: null,
+            },
+          });
+        }
+        if (draftId === "draft-create-partial-trigger") {
+          return jsonResponse({
+            bankId: "主工作区",
+            workspaceRoot: "/work/suite",
+            folderOptions: [],
+            currentPage: null,
+            draft: {
+              id: "draft-create-partial-trigger",
+              mode: "create",
+              bankId: "主工作区",
+              workspaceRoot: "/work/suite",
+              pageId: null,
+              mentalModelId: null,
+              name: "草稿默认开启完整刷新",
+              parentId: null,
+              newFolderName: null,
+              sourceQuery: "验证部分 trigger 草稿默认开启完整刷新",
+              consultScenario: "",
+              tags: [],
+              maxTokens: 4096,
+              trigger: { tagsMatch: "all_strict" },
+              preview: null,
+              createdAt: "2026-12-07T06:05:00Z",
+              appliedAt: null,
+              appliedPageId: null,
+              summary: null,
+            },
+          });
+        }
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/pages" && method === "POST") {
+        createdPages.push(payload);
+        return jsonResponse({
+          page: {
+            id: `kp-draft-${createdPages.length}`,
+            mentalModelId: `mm-draft-${createdPages.length}`,
+            name: String(payload.name ?? ""),
+            parentId: null,
+            folderPath: "",
+            sourceQuery: String(payload.sourceQuery ?? ""),
+            consultScenario: "",
+            tags: [],
+            isStale: false,
+            lastRefreshedAt: null,
+            lastRefreshFailedAt: null,
+            refreshCron: "15 * * * *",
+            maxTokens: 4096,
+          },
+          operationId: `op-${createdPages.length}`,
+        });
+      }
+
+      if (
+        url.pathname === "/api/workbench/hindsight/project/page-draft/apply" &&
+        method === "POST"
+      ) {
+        return jsonResponse({
+          draft: {
+            id: String(payload.draftId ?? ""),
+            appliedAt: "2026-12-07T06:10:00Z",
+            appliedPageId: typeof payload.pageId === "string" ? payload.pageId : null,
+          },
+        });
+      }
+
+      return jsonResponse({ error: { code: "not_found", message: "Not found" } }, 404);
+    });
+
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+    try {
+      const markdown = [
+        "- [关闭完整刷新草稿](t3-hindsight-draft://draft-create-disable-full)",
+        "- [部分选项新建草稿](t3-hindsight-draft://draft-create-partial-trigger)",
+      ].join("\n");
+
+      await using _screen = await render(
+        <ChatMarkdown text={markdown} cwd="/work/suite" environmentId={LOCAL_ENV_ID} />,
+      );
+
+      // 1. Explicit fullRefreshCron: null in create draft -> Switch OFF, submits null
+      await userEvent.click(page.getByRole("button", { name: "关闭完整刷新草稿" }));
+      await expect.element(page.getByRole("dialog", { name: "新建自定义知识页" })).toBeVisible();
+      await userEvent.click(page.getByRole("tab", { name: "选项" }));
+      await expect
+        .element(page.getByRole("switch", { name: "定时完整刷新" }))
+        .toHaveAttribute("aria-checked", "false");
+      await userEvent.click(page.getByRole("button", { name: "创建", exact: true }));
+      await vi.waitFor(() => expect(createdPages).toHaveLength(1));
+      expect(createdPages[0]).toMatchObject({
+        name: "草稿显式关闭完整刷新",
+        trigger: {
+          fullRefreshCron: null,
+        },
+      });
+
+      // 2. Partial trigger omitting fullRefreshCron in create draft -> Switch ON with "0 3 * * 0", submits "0 3 * * 0"
+      await userEvent.click(page.getByRole("button", { name: "部分选项新建草稿" }));
+      await expect.element(page.getByRole("dialog", { name: "新建自定义知识页" })).toBeVisible();
+      await userEvent.click(page.getByRole("tab", { name: "选项" }));
+      await expect
+        .element(page.getByRole("switch", { name: "定时完整刷新" }))
+        .toHaveAttribute("aria-checked", "true");
+      await expect
+        .element(page.getByLabelText("定时完整刷新 Cron 表达式"))
+        .toHaveValue("0 3 * * 0");
+      await userEvent.click(page.getByRole("button", { name: "创建", exact: true }));
+      await vi.waitFor(() => expect(createdPages).toHaveLength(2));
+      expect(createdPages[1]).toMatchObject({
+        name: "草稿默认开启完整刷新",
+        trigger: {
+          tagsMatch: "all_strict",
+          fullRefreshCron: "0 3 * * 0",
+        },
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
