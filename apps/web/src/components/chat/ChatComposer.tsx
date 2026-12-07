@@ -2872,14 +2872,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isChoiceOnlyPendingQuestion ||
     activePendingIsResponding ||
     speechInput.freezesEditor;
-  const promptAutocompleteContextVersion = [
-    activeThread?.latestRun?.runId ?? "",
-    activeThread?.latestRun?.status ?? "",
-    activeThreadRuns.length,
-    activeThreadRuns.at(-1)?.id ?? "",
-    activeThreadRuns.at(-1)?.status ?? "",
-    activeThread?.updatedAt ?? "",
-  ].join(":");
+  const lastSettledAutocompleteRun = activeThreadRuns.findLast(
+    (run) =>
+      run.status === "completed" ||
+      run.status === "interrupted" ||
+      run.status === "failed" ||
+      run.status === "cancelled" ||
+      run.status === "rolled_back",
+  );
+  const promptAutocompleteContextVersion = `${lastSettledAutocompleteRun?.id ?? ""}:${lastSettledAutocompleteRun?.status ?? ""}`;
   const resolveAutocompleteModelLabel = useStableCallback(
     (instanceId: string, model: string): string | null => {
       const options = modelOptionsByInstance.get(instanceId as ProviderInstanceId);

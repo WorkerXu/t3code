@@ -41,16 +41,51 @@ export function readInitialPromptAutocompleteEnabled(storage?: Storage): boolean
   }
 }
 
+type PromptAutocompleteStatus =
+  | "idle"
+  | "ok"
+  | "empty"
+  | "missing_key"
+  | "rate_limited"
+  | "timeout"
+  | "provider_failed";
+
+interface PromptAutocompleteRuntimeStatus {
+  readonly model: string | null;
+  readonly latencyMs: number | null;
+  readonly status: PromptAutocompleteStatus;
+  readonly manualError: string | null;
+}
+
 interface PromptAutocompleteState {
   readonly enabled: boolean;
+  readonly runtimeStatus: PromptAutocompleteRuntimeStatus;
   setEnabled: (enabled: boolean) => void;
+  recordPredictionOutcome: (patch: Partial<PromptAutocompleteRuntimeStatus>) => void;
 }
+
+const INITIAL_RUNTIME_STATUS: PromptAutocompleteRuntimeStatus = {
+  model: null,
+  latencyMs: null,
+  status: "idle",
+  manualError: null,
+};
 
 export const usePromptAutocompleteStore = create<PromptAutocompleteState>((set) => ({
   enabled: readInitialPromptAutocompleteEnabled(),
+  runtimeStatus: INITIAL_RUNTIME_STATUS,
 
   setEnabled: (enabled) => {
     writeStoredBoolean(PROMPT_AUTOCOMPLETE_ENABLED_STORAGE_KEY, enabled);
     set({ enabled });
+  },
+
+  recordPredictionOutcome: (patch) => {
+    set((state) => ({
+      runtimeStatus: {
+        ...state.runtimeStatus,
+        ...patch,
+      },
+    }));
   },
 }));

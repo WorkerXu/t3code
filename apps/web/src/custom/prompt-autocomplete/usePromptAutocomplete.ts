@@ -10,12 +10,13 @@ import {
   expandCollapsedComposerCursor,
 } from "../../composer-logic";
 import { useStableCallback } from "../../hooks/useStableCallback";
-import { predictPromptCompletion } from "../workbench/api";
+import { predictPromptCompletion, reportPromptAutocompleteFeedback } from "../workbench/api";
 import {
   AI_PREDICTION_DEFAULT_DEBOUNCE_MS,
   formatInlineAutocompleteDisplay,
   lookupClientPredictionCache,
   shouldAutoTriggerAiPrediction,
+  shouldContinueAfterAccept,
   sliceBoundedPredictWirePayload,
   storeClientPredictionCache,
   takeNextCompletionChunk,
@@ -72,6 +73,7 @@ interface AiGhostState {
 
 interface InflightPredictionState {
   readonly seq: number;
+  readonly startedAt: number;
   readonly scopeKey: string;
   readonly prompt: string;
   readonly cursor: number;
@@ -87,7 +89,23 @@ const TRANSIENT_FAILURE_BACKOFF_MS = 8_000;
 const TRANSIENT_FAILURE_THRESHOLD = 2;
 const AUTO_CLIENT_TIMEOUT_MS = 2_500;
 const MANUAL_CLIENT_TIMEOUT_MS = 4_500;
-const MAX_INFLIGHT_APPEND_DELTA = 16;
+const MAX_INFLIGHT_APPEND_DELTA = 24;
+const INFLIGHT_REUSE_GRACE_MS = 900;
+
+function formatDegradedErrorLabel(
+  degraded: "missing_key" | "rate_limited" | "timeout" | "provider_failed",
+): string {
+  switch (degraded) {
+    case "missing_key":
+      return "未配置模型密钥";
+    case "rate_limited":
+      return "触发频率受限";
+    case "timeout":
+      return "补全请求超时";
+    case "provider_failed":
+      return "服务暂时不可用";
+  }
+}
 
 export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   const {
@@ -132,6 +150,8 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   const consecutiveFailuresRef = useRef(0);
   const aiCacheRef = useRef<Map<string, ClientPredictionCacheEntry>>(new Map());
   const liveGhostRef = useRef<AiGhostState | null>(null);
+  const candidateGhostRef = useRef<AiGhostState | null>(null);
+  const lastShownSignatureRef = useRef<string | null>(null);
 
   const expandedCursor = expandCollapsedComposerCursor(prompt, cursor, isLiteralPendingAnswer);
   const scopeKey = [
@@ -243,10 +263,32 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     liveGhostRef.current = activeGhost;
   });
 
+  const publishGhost = useStableCallback(
+    (nextGhost: AiGhostState | null, shownLatencyMs?: number) => {
+      candidateGhostRef.current = nextGhost;
+      liveGhostRef.current = nextGhost;
+      setAiGhost(nextGhost);
+      if (nextGhost !== null && nextGhost.completion.length > 0 && !composingRef.current) {
+        const signature = `${nextGhost.scopeKey}\0${nextGhost.prompt}\0${nextGhost.completion}`;
+        if (lastShownSignatureRef.current !== signature) {
+          lastShownSignatureRef.current = signature;
+          reportPromptAutocompleteFeedback({
+            environmentId,
+            event: "shown",
+            ...(shownLatencyMs !== undefined
+              ? { latencyMs: Math.max(0, Math.round(shownLatencyMs)) }
+              : {}),
+          });
+        }
+      } else if (nextGhost === null) {
+        lastShownSignatureRef.current = null;
+      }
+    },
+  );
+
   const clearAiGhost = useStableCallback(() => {
     cancelPendingAiPrediction();
-    liveGhostRef.current = null;
-    setAiGhost(null);
+    publishGhost(null);
   });
 
   const isCurrentlyEligibleToPredict = useStableCallback(
@@ -281,274 +323,334 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     },
   );
 
-  const scheduleAiPrediction = useStableCallback(
-    (nextPrompt: string, nextCursor: number, options: { readonly manual: boolean }) => {
-      clearTimerOnly();
+  const scheduleAiPrediction = useStableCallback(function schedulePrediction(
+    nextPrompt: string,
+    nextCursor: number,
+    options: { readonly manual: boolean; readonly delayOverrideMs?: number },
+  ) {
+    clearTimerOnly();
 
-      const store = usePromptAutocompleteStore.getState();
-      if (!store.enabled || !isLocalWorkbenchEnv || environmentUnavailable) {
+    const store = usePromptAutocompleteStore.getState();
+    if (!store.enabled || !isLocalWorkbenchEnv || environmentUnavailable) {
+      abortInflight();
+      aiRequestSeqRef.current += 1;
+      publishGhost(null);
+      return;
+    }
+
+    if (!options.manual && !shouldAutoTriggerAiPrediction(nextPrompt, nextCursor)) {
+      abortInflight();
+      aiRequestSeqRef.current += 1;
+      publishGhost(null);
+      return;
+    }
+
+    // Local ghost consumption: uses candidateGhostRef (which survives Chinese IME composition)
+    // so committing matching Chinese characters consumes the ghost in 0ms without hitting the network.
+    const prevGhost = candidateGhostRef.current;
+    if (
+      !options.manual &&
+      prevGhost !== null &&
+      prevGhost.replaceChars === 0 &&
+      prevGhost.scopeKey === scopeKey &&
+      nextCursor === nextPrompt.length &&
+      nextPrompt.length > prevGhost.prompt.length &&
+      nextPrompt.startsWith(prevGhost.prompt)
+    ) {
+      const typedDelta = nextPrompt.slice(prevGhost.prompt.length);
+      if (prevGhost.completion.startsWith(typedDelta)) {
+        const remainder = prevGhost.completion.slice(typedDelta.length);
+        const nextGhost: AiGhostState | null =
+          remainder.length > 0
+            ? {
+                scopeKey,
+                prompt: nextPrompt,
+                cursor: nextCursor,
+                completion: remainder,
+                replaceChars: 0,
+              }
+            : null;
+        publishGhost(nextGhost, 0);
+        if (nextGhost !== null) {
+          return;
+        }
+      }
+    }
+
+    const wire = sliceBoundedPredictWirePayload(nextPrompt, nextCursor);
+    const cacheScope = `${scopeKey}\u0000${wire.suffix}`;
+
+    if (!options.manual) {
+      const cached = lookupClientPredictionCache(
+        aiCacheRef.current,
+        cacheScope,
+        wire.prefix,
+        Date.now(),
+      );
+      if (cached !== null) {
         abortInflight();
         aiRequestSeqRef.current += 1;
-        liveGhostRef.current = null;
-        setAiGhost(null);
+        const nextGhost: AiGhostState | null =
+          cached.completion.length > 0
+            ? {
+                scopeKey,
+                prompt: nextPrompt,
+                cursor: nextCursor,
+                completion: cached.completion,
+                replaceChars: cached.replaceChars,
+              }
+            : null;
+        publishGhost(nextGhost, 0);
+        return;
+      }
+    }
+
+    publishGhost(null);
+
+    // Keep an existing in-flight prediction alive when the user is simply appending more
+    // characters at the end of the same prompt; give it a grace window to finish and align
+    // instead of aborting it on every word pause (which caused high client-disconnect rates).
+    const existingInflight = inflightRef.current;
+    const canReuseInflight =
+      !options.manual &&
+      existingInflight !== null &&
+      existingInflight.scopeKey === scopeKey &&
+      existingInflight.wireSuffix === wire.suffix &&
+      nextCursor === nextPrompt.length &&
+      existingInflight.cursor === existingInflight.prompt.length &&
+      nextPrompt.length > existingInflight.prompt.length &&
+      nextPrompt.length - existingInflight.prompt.length <= MAX_INFLIGHT_APPEND_DELTA &&
+      nextPrompt.startsWith(existingInflight.prompt);
+
+    if (!canReuseInflight) {
+      abortInflight();
+    }
+
+    if (options.manual) {
+      aiBackoffUntilRef.current = 0;
+      consecutiveFailuresRef.current = 0;
+    } else if (Date.now() < aiBackoffUntilRef.current) {
+      return;
+    }
+
+    const triggerStartedAt = Date.now();
+    const seq = aiRequestSeqRef.current + 1;
+    aiRequestSeqRef.current = seq;
+    const baseDelayMs = options.manual ? 0 : Math.max(0, options.delayOverrideMs ?? aiDebounceMs);
+    const delayMs =
+      canReuseInflight && existingInflight !== null
+        ? Math.max(
+            baseDelayMs,
+            INFLIGHT_REUSE_GRACE_MS - (triggerStartedAt - existingInflight.startedAt),
+          )
+        : baseDelayMs;
+    const requestScopeKey = scopeKey;
+
+    const runFetch = () => {
+      aiTimerRef.current = null;
+      if (seq !== aiRequestSeqRef.current) return;
+      const snapshot = readLatestSnapshot();
+      if (snapshot.value !== nextPrompt || snapshot.expandedCursor !== nextCursor) return;
+      if (liveEnvRef.current.scopeKey !== requestScopeKey) return;
+      if (!isCurrentlyEligibleToPredict(snapshot.value, snapshot.expandedCursor, options.manual)) {
         return;
       }
 
-      if (!options.manual && !shouldAutoTriggerAiPrediction(nextPrompt, nextCursor)) {
-        abortInflight();
-        aiRequestSeqRef.current += 1;
-        liveGhostRef.current = null;
-        setAiGhost(null);
-        return;
-      }
+      // Supersede any older kept-alive in-flight request once our own grace/debounce fires.
+      abortInflight();
 
-      // Local ghost consumption: if user typed matching characters of current append ghost text,
-      // advance immediately without hitting the network.
-      const prevGhost = liveGhostRef.current;
-      if (
-        !options.manual &&
-        prevGhost !== null &&
-        prevGhost.replaceChars === 0 &&
-        prevGhost.scopeKey === scopeKey &&
-        nextCursor === nextPrompt.length &&
-        nextPrompt.length > prevGhost.prompt.length &&
-        nextPrompt.startsWith(prevGhost.prompt)
-      ) {
-        const typedDelta = nextPrompt.slice(prevGhost.prompt.length);
-        if (prevGhost.completion.startsWith(typedDelta)) {
-          const remainder = prevGhost.completion.slice(typedDelta.length);
-          const nextGhost: AiGhostState | null =
-            remainder.length > 0
-              ? {
-                  scopeKey,
-                  prompt: nextPrompt,
-                  cursor: nextCursor,
-                  completion: remainder,
-                  replaceChars: 0,
-                }
-              : null;
-          liveGhostRef.current = nextGhost;
-          setAiGhost(nextGhost);
-          if (nextGhost !== null) {
+      const controller = new AbortController();
+      const timeoutMs = options.manual ? MANUAL_CLIENT_TIMEOUT_MS : AUTO_CLIENT_TIMEOUT_MS;
+      let timedOut = false;
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        reportPromptAutocompleteFeedback({ environmentId, event: "client_timeout" });
+        usePromptAutocompleteStore.getState().recordPredictionOutcome({
+          status: "timeout",
+          ...(options.manual ? { manualError: "补全请求超时" } : {}),
+        });
+      }, timeoutMs);
+
+      const fetchStartedAt = Date.now();
+      const inflight: InflightPredictionState = {
+        seq,
+        startedAt: fetchStartedAt,
+        scopeKey: requestScopeKey,
+        prompt: nextPrompt,
+        cursor: nextCursor,
+        wirePrefix: wire.prefix,
+        wireSuffix: wire.suffix,
+        controller,
+        timeoutId,
+      };
+      inflightRef.current = inflight;
+
+      void predictPromptCompletion(
+        {
+          environmentId,
+          prefix: wire.prefix,
+          ...(wire.suffix.length > 0 ? { suffix: wire.suffix } : {}),
+          threadId,
+          projectId: currentProjectId,
+          ...(liveEnvRef.current.freshSessionArmed ? { freshSession: true } : {}),
+          ...(options.manual ? { manual: true } : {}),
+        },
+        controller.signal,
+      )
+        .then((result) => {
+          clearTimeout(timeoutId);
+          if (inflightRef.current === inflight) {
+            inflightRef.current = null;
+          }
+          if (controller.signal.aborted) return;
+
+          const latencyMs = Math.max(0, Date.now() - fetchStartedAt);
+          const e2eLatencyMs = Math.max(0, Date.now() - triggerStartedAt);
+
+          if (result.degraded === "missing_key") {
+            aiBackoffUntilRef.current = Date.now() + MISSING_KEY_BACKOFF_MS;
+            usePromptAutocompleteStore.getState().recordPredictionOutcome({
+              model: result.model,
+              status: "missing_key",
+              manualError: formatDegradedErrorLabel("missing_key"),
+            });
             return;
           }
-        }
-      }
-
-      const wire = sliceBoundedPredictWirePayload(nextPrompt, nextCursor);
-      const cacheScope = `${scopeKey}\u0000${wire.suffix}`;
-
-      if (!options.manual) {
-        const cached = lookupClientPredictionCache(
-          aiCacheRef.current,
-          cacheScope,
-          wire.prefix,
-          Date.now(),
-        );
-        if (cached !== null) {
-          abortInflight();
-          aiRequestSeqRef.current += 1;
-          const nextGhost: AiGhostState | null =
-            cached.completion.length > 0
-              ? {
-                  scopeKey,
-                  prompt: nextPrompt,
-                  cursor: nextCursor,
-                  completion: cached.completion,
-                  replaceChars: cached.replaceChars,
-                }
-              : null;
-          liveGhostRef.current = nextGhost;
-          setAiGhost(nextGhost);
-          return;
-        }
-      }
-
-      liveGhostRef.current = null;
-      setAiGhost(null);
-
-      // Keep an existing in-flight prediction alive when the user is simply appending a few more
-      // characters at the end of the same prompt; if it lands first and matches, we reuse it.
-      const existingInflight = inflightRef.current;
-      const canReuseInflight =
-        !options.manual &&
-        existingInflight !== null &&
-        existingInflight.scopeKey === scopeKey &&
-        existingInflight.wireSuffix === wire.suffix &&
-        nextCursor === nextPrompt.length &&
-        existingInflight.cursor === existingInflight.prompt.length &&
-        nextPrompt.length > existingInflight.prompt.length &&
-        nextPrompt.length - existingInflight.prompt.length <= MAX_INFLIGHT_APPEND_DELTA &&
-        nextPrompt.startsWith(existingInflight.prompt);
-
-      if (!canReuseInflight) {
-        abortInflight();
-      }
-
-      if (options.manual) {
-        aiBackoffUntilRef.current = 0;
-        consecutiveFailuresRef.current = 0;
-      } else if (Date.now() < aiBackoffUntilRef.current) {
-        return;
-      }
-
-      const seq = aiRequestSeqRef.current + 1;
-      aiRequestSeqRef.current = seq;
-      const delayMs = options.manual ? 0 : Math.max(0, aiDebounceMs);
-      const requestScopeKey = scopeKey;
-
-      const runFetch = () => {
-        aiTimerRef.current = null;
-        if (seq !== aiRequestSeqRef.current) return;
-        const snapshot = readLatestSnapshot();
-        if (snapshot.value !== nextPrompt || snapshot.expandedCursor !== nextCursor) return;
-        if (liveEnvRef.current.scopeKey !== requestScopeKey) return;
-        if (
-          !isCurrentlyEligibleToPredict(snapshot.value, snapshot.expandedCursor, options.manual)
-        ) {
-          return;
-        }
-
-        // Supersede any older kept-alive in-flight request once our own debounce fires.
-        abortInflight();
-
-        const controller = new AbortController();
-        const timeoutMs = options.manual ? MANUAL_CLIENT_TIMEOUT_MS : AUTO_CLIENT_TIMEOUT_MS;
-        const timeoutId = setTimeout(() => {
-          controller.abort();
-        }, timeoutMs);
-
-        const inflight: InflightPredictionState = {
-          seq,
-          scopeKey: requestScopeKey,
-          prompt: nextPrompt,
-          cursor: nextCursor,
-          wirePrefix: wire.prefix,
-          wireSuffix: wire.suffix,
-          controller,
-          timeoutId,
-        };
-        inflightRef.current = inflight;
-
-        void predictPromptCompletion(
-          {
-            environmentId,
-            prefix: wire.prefix,
-            ...(wire.suffix.length > 0 ? { suffix: wire.suffix } : {}),
-            threadId,
-            projectId: currentProjectId,
-            ...(liveEnvRef.current.freshSessionArmed ? { freshSession: true } : {}),
-            ...(options.manual ? { manual: true } : {}),
-          },
-          controller.signal,
-        )
-          .then((result) => {
-            clearTimeout(timeoutId);
-            if (inflightRef.current === inflight) {
-              inflightRef.current = null;
+          if (result.degraded === "rate_limited") {
+            aiBackoffUntilRef.current = Date.now() + RATE_LIMIT_BACKOFF_MS;
+            usePromptAutocompleteStore.getState().recordPredictionOutcome({
+              model: result.model,
+              status: "rate_limited",
+              ...(options.manual ? { manualError: formatDegradedErrorLabel("rate_limited") } : {}),
+            });
+            return;
+          }
+          if (result.degraded === "timeout" || result.degraded === "provider_failed") {
+            consecutiveFailuresRef.current += 1;
+            if (consecutiveFailuresRef.current >= TRANSIENT_FAILURE_THRESHOLD) {
+              aiBackoffUntilRef.current = Date.now() + TRANSIENT_FAILURE_BACKOFF_MS;
             }
-            if (controller.signal.aborted) return;
+            usePromptAutocompleteStore.getState().recordPredictionOutcome({
+              model: result.model,
+              status: result.degraded,
+              ...(options.manual ? { manualError: formatDegradedErrorLabel(result.degraded) } : {}),
+            });
+            return;
+          }
 
-            if (result.degraded === "missing_key") {
-              aiBackoffUntilRef.current = Date.now() + MISSING_KEY_BACKOFF_MS;
-              return;
-            }
-            if (result.degraded === "rate_limited") {
-              aiBackoffUntilRef.current = Date.now() + RATE_LIMIT_BACKOFF_MS;
-              return;
-            }
-            if (result.degraded === "timeout" || result.degraded === "provider_failed") {
-              consecutiveFailuresRef.current += 1;
-              if (consecutiveFailuresRef.current >= TRANSIENT_FAILURE_THRESHOLD) {
-                aiBackoffUntilRef.current = Date.now() + TRANSIENT_FAILURE_BACKOFF_MS;
-              }
-              return;
-            }
+          consecutiveFailuresRef.current = 0;
+          usePromptAutocompleteStore.getState().recordPredictionOutcome({
+            model: result.model,
+            latencyMs,
+            status: result.completion.length > 0 ? "ok" : "empty",
+            manualError: null,
+          });
 
-            consecutiveFailuresRef.current = 0;
-            const replaceChars =
-              typeof result.replaceChars === "number" &&
-              Number.isInteger(result.replaceChars) &&
-              result.replaceChars > 0
-                ? result.replaceChars
-                : 0;
+          const replaceChars =
+            typeof result.replaceChars === "number" &&
+            Number.isInteger(result.replaceChars) &&
+            result.replaceChars > 0
+              ? result.replaceChars
+              : 0;
 
-            storeClientPredictionCache(
-              aiCacheRef.current,
-              cacheScope,
-              wire.prefix,
-              result.completion,
-              replaceChars,
-              Date.now(),
-            );
+          storeClientPredictionCache(
+            aiCacheRef.current,
+            cacheScope,
+            wire.prefix,
+            result.completion,
+            replaceChars,
+            Date.now(),
+          );
 
-            if (liveEnvRef.current.scopeKey !== requestScopeKey) return;
-            const latest = readLatestSnapshot();
-            if (
-              !isCurrentlyEligibleToPredict(latest.value, latest.expandedCursor, options.manual)
-            ) {
-              return;
-            }
-            if (result.completion.length === 0) return;
+          if (liveEnvRef.current.scopeKey !== requestScopeKey) return;
+          const latest = readLatestSnapshot();
+          if (!isCurrentlyEligibleToPredict(latest.value, latest.expandedCursor, options.manual)) {
+            return;
+          }
 
-            // Exact match against the prompt that originated this request.
-            if (latest.value === nextPrompt && latest.expandedCursor === nextCursor) {
-              if (replaceChars > nextCursor) return;
-              clearTimerOnly();
-              const nextGhost: AiGhostState = {
+          // Exact match against the prompt that originated this request.
+          if (latest.value === nextPrompt && latest.expandedCursor === nextCursor) {
+            if (result.completion.length === 0 || replaceChars > nextCursor) return;
+            clearTimerOnly();
+            publishGhost(
+              {
                 scopeKey: requestScopeKey,
                 prompt: latest.value,
                 cursor: latest.expandedCursor,
                 completion: result.completion,
                 replaceChars,
-              };
-              liveGhostRef.current = nextGhost;
-              setAiGhost(nextGhost);
-              return;
-            }
+              },
+              e2eLatencyMs,
+            );
+            return;
+          }
 
-            // Append-alignment reuse: user kept typing at the end while this request was in flight.
+          // Append-alignment reuse: user kept typing at the end while this request was in flight.
+          if (
+            result.completion.length > 0 &&
+            replaceChars === 0 &&
+            nextCursor === nextPrompt.length &&
+            latest.expandedCursor === latest.value.length &&
+            latest.value.length > nextPrompt.length &&
+            latest.value.startsWith(nextPrompt)
+          ) {
+            const typedDelta = latest.value.slice(nextPrompt.length);
             if (
-              replaceChars === 0 &&
-              nextCursor === nextPrompt.length &&
-              latest.expandedCursor === latest.value.length &&
-              latest.value.length > nextPrompt.length &&
-              latest.value.startsWith(nextPrompt)
+              result.completion.startsWith(typedDelta) &&
+              result.completion.length > typedDelta.length
             ) {
-              const typedDelta = latest.value.slice(nextPrompt.length);
-              if (
-                result.completion.startsWith(typedDelta) &&
-                result.completion.length > typedDelta.length
-              ) {
-                clearTimerOnly();
-                const remainder = result.completion.slice(typedDelta.length);
-                const nextGhost: AiGhostState = {
+              clearTimerOnly();
+              const remainder = result.completion.slice(typedDelta.length);
+              publishGhost(
+                {
                   scopeKey: requestScopeKey,
                   prompt: latest.value,
                   cursor: latest.expandedCursor,
                   completion: remainder,
                   replaceChars: 0,
-                };
-                liveGhostRef.current = nextGhost;
-                setAiGhost(nextGhost);
-              }
+                },
+                e2eLatencyMs,
+              );
+              return;
             }
-          })
-          .catch(() => {
-            clearTimeout(timeoutId);
-            if (inflightRef.current === inflight) {
-              inflightRef.current = null;
-            }
-          });
-      };
+          }
 
-      if (delayMs === 0) {
-        runFetch();
-      } else {
-        aiTimerRef.current = setTimeout(runFetch, delayMs);
-      }
-    },
-  );
+          // Kept-alive request finished without matching what the user appended: trigger immediately
+          // for the latest prompt instead of waiting out the remaining grace window.
+          if (
+            !options.manual &&
+            inflightRef.current === null &&
+            latest.value !== nextPrompt &&
+            latest.expandedCursor === latest.value.length &&
+            isCurrentlyEligibleToPredict(latest.value, latest.expandedCursor, false)
+          ) {
+            schedulePrediction(latest.value, latest.expandedCursor, {
+              manual: false,
+              delayOverrideMs: 0,
+            });
+          }
+        })
+        .catch(() => {
+          clearTimeout(timeoutId);
+          if (inflightRef.current === inflight) {
+            inflightRef.current = null;
+          }
+          if (!timedOut && options.manual && !controller.signal.aborted) {
+            usePromptAutocompleteStore.getState().recordPredictionOutcome({
+              status: "provider_failed",
+              manualError: formatDegradedErrorLabel("provider_failed"),
+            });
+          }
+        });
+    };
+
+    if (delayMs === 0) {
+      runFetch();
+    } else {
+      aiTimerRef.current = setTimeout(runFetch, delayMs);
+    }
+  });
 
   const syncEditorCursorState = useStableCallback(() => {
     const editor = composerEditorRef.current;
@@ -559,6 +661,9 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
   });
 
   const dismiss = useStableCallback(() => {
+    if (liveGhostRef.current !== null) {
+      reportPromptAutocompleteFeedback({ environmentId, event: "dismissed" });
+    }
     const snapshot = readLatestSnapshot();
     suppressedPromptRef.current = snapshot.value;
     pendingAutoAfterCompositionRef.current = false;
@@ -643,8 +748,10 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       suppressedPromptRef.current = null;
 
       if (composingRef.current) {
+        // Keep candidate ghost and in-flight request alive across IME composition;
+        // ProseMirror hides the decoration visually while composing.
         pendingAutoAfterCompositionRef.current = true;
-        clearAiGhost();
+        clearTimerOnly();
         return;
       }
 
@@ -672,8 +779,10 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
     composingRef.current = composing;
     setIsEditorComposing(composing);
     if (composing) {
+      // Only pause pending debounce timers during IME composition; preserve candidateGhostRef
+      // and any matching in-flight request so committed Chinese words consume ghost text in 0ms.
       preCompositionPromptRef.current = readLatestSnapshot().value;
-      clearAiGhost();
+      clearTimerOnly();
       return;
     }
     const snapshot = readLatestSnapshot();
@@ -690,6 +799,35 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
       suppressedPromptRef.current = null;
       if (canAutoPredictForSnapshot(snapshot.value, snapshot.expandedCursor)) {
         scheduleAiPrediction(snapshot.value, snapshot.expandedCursor, { manual: false });
+      } else {
+        clearAiGhost();
+      }
+      return;
+    }
+    // Composition cancelled without changing text: surface any prediction cached while composing.
+    if (
+      candidateGhostRef.current === null &&
+      canAutoPredictForSnapshot(snapshot.value, snapshot.expandedCursor)
+    ) {
+      const wire = sliceBoundedPredictWirePayload(snapshot.value, snapshot.expandedCursor);
+      const cacheScope = `${scopeKey}\u0000${wire.suffix}`;
+      const cached = lookupClientPredictionCache(
+        aiCacheRef.current,
+        cacheScope,
+        wire.prefix,
+        Date.now(),
+      );
+      if (cached && cached.completion.length > 0) {
+        publishGhost(
+          {
+            scopeKey,
+            prompt: snapshot.value,
+            cursor: snapshot.expandedCursor,
+            completion: cached.completion,
+            replaceChars: cached.replaceChars,
+          },
+          0,
+        );
       }
     }
   });
@@ -758,8 +896,23 @@ export function usePromptAutocomplete(input: UsePromptAutocompleteInput) {
           Date.now(),
         );
       }
-      liveGhostRef.current = nextGhost;
-      setAiGhost(nextGhost);
+      reportPromptAutocompleteFeedback({
+        environmentId,
+        event: mode === "chunk" ? "accepted_chunk" : "accepted_full",
+      });
+      publishGhost(nextGhost);
+      // Chain next completion automatically after full accept when the accepted text is not a finished sentence.
+      if (
+        mode === "full" &&
+        nextGhost === null &&
+        shouldContinueAfterAccept(expectedPrompt, inserted) &&
+        canAutoPredictForSnapshot(expectedPrompt, expectedCursor)
+      ) {
+        scheduleAiPrediction(expectedPrompt, expectedCursor, {
+          manual: false,
+          delayOverrideMs: Math.max(220, aiDebounceMs),
+        });
+      }
     } else {
       suppressedPromptRef.current = null;
     }

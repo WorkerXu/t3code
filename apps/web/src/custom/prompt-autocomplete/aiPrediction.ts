@@ -11,15 +11,39 @@ const CONTEXT_LINK_PATTERN =
 export const AI_PREDICTION_DEFAULT_DEBOUNCE_MS = 160;
 const AI_PREDICTION_CACHE_TTL_MS = 60_000;
 const AI_PREDICTION_MAX_CACHE_ENTRIES = 24;
-const MIN_AUTO_CJK_CHARS = 3;
+const MIN_AUTO_CJK_CHARS = 2;
 const MIN_AUTO_NON_SPACE_CHARS = 6;
 const MIN_AUTO_MEANINGFUL_CHARS = 2;
 const MAX_WIRE_PREFIX_CHARS = 1_200;
 const MAX_WIRE_SUFFIX_CHARS = 240;
 
+const STANDALONE_SHORT_CJK_REPLIES: ReadonlySet<string> = new Set([
+  "好的",
+  "可以",
+  "收到",
+  "谢谢",
+  "不用",
+  "没有",
+  "是的",
+  "不是",
+  "行吧",
+  "好吧",
+  "对的",
+  "嗯嗯",
+  "辛苦",
+  "搞定",
+]);
+
+const TERMINAL_SENTENCE_END_PATTERN = /[。！？.!?吗呢吧][ \t]*$/u;
+
 const GRAPHEME_SEGMENTER =
   typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
     ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+const CJK_WORD_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter("zh-CN", { granularity: "word" })
     : null;
 
 export interface ClientPredictionCacheEntry {
@@ -73,10 +97,23 @@ export function shouldAutoTriggerAiPrediction(prompt: string, expandedCursor: nu
 
   const cjkMatches = prose.match(CJK_CHAR_PATTERN);
   if (cjkMatches && cjkMatches.length >= MIN_AUTO_CJK_CHARS) {
+    if (cjkMatches.length === 2 && STANDALONE_SHORT_CJK_REPLIES.has(prose.trim())) {
+      return false;
+    }
     return true;
   }
   const nonSpaceChars = prose.replace(/\s+/gu, "").length;
   return nonSpaceChars >= MIN_AUTO_NON_SPACE_CHARS;
+}
+
+export function shouldContinueAfterAccept(
+  promptAfterAccept: string,
+  acceptedCompletion: string,
+): boolean {
+  if (promptAfterAccept.trim().length < 4 || acceptedCompletion.trim().length === 0) {
+    return false;
+  }
+  return !TERMINAL_SENTENCE_END_PATTERN.test(acceptedCompletion);
 }
 
 export function sliceBoundedPredictWirePayload(
@@ -212,12 +249,31 @@ export function takeNextCompletionChunk(suffix: string): string {
     }
   }
 
-  // Otherwise take a comfortable 4-grapheme chunk (avoiding a 1-2 grapheme stub or splitting a model token).
-  const candidate = graphemes.slice(0, 4).join("");
-  if (firstMention && leadingSpaces.length + firstMention.start < candidate.length) {
-    return suffix.slice(0, leadingSpaces.length + firstMention.start);
+  // Otherwise take a natural Chinese word-aligned chunk (~4+ graphemes) without splitting words or model tokens.
+  const modelBoundaryOffset = firstMention ? leadingSpaces.length + firstMention.start : -1;
+  let candidate = "";
+  if (CJK_WORD_SEGMENTER) {
+    let acc = "";
+    let accGraphemes = 0;
+    for (const seg of CJK_WORD_SEGMENTER.segment(suffix)) {
+      const nextAcc = acc + seg.segment;
+      if (modelBoundaryOffset > 0 && nextAcc.length > modelBoundaryOffset) {
+        break;
+      }
+      acc = nextAcc;
+      accGraphemes += splitGraphemes(seg.segment).length;
+      if (accGraphemes >= 4) break;
+    }
+    candidate = acc;
   }
-  return candidate;
+  if (candidate.length === 0) {
+    candidate = graphemes.slice(0, 4).join("");
+  }
+  if (modelBoundaryOffset > 0 && modelBoundaryOffset < candidate.length) {
+    return suffix.slice(0, modelBoundaryOffset);
+  }
+  const remainingGraphemes = graphemes.length - splitGraphemes(candidate).length;
+  return remainingGraphemes <= 2 ? suffix : candidate;
 }
 
 export function lookupClientPredictionCache(
@@ -269,6 +325,8 @@ export function storeClientPredictionCache(
   replaceChars: number,
   nowMs: number,
 ): void {
+  // Never cache empty predictions so transient abstains do not block retries.
+  if (completion.length === 0) return;
   const key = `${scopeKey}\0${prefix}`;
   cache.delete(key);
   cache.set(key, {

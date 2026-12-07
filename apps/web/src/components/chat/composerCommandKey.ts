@@ -310,13 +310,13 @@ export function composerCommandKeyHandler(input: {
     }
     if (
       !menuIsActive &&
-      event.ctrlKey &&
+      event.altKey &&
+      !event.ctrlKey &&
       !event.shiftKey &&
-      !event.altKey &&
       !event.metaKey &&
       !event.isComposing &&
       event.keyCode !== 229 &&
-      (key === " " || event.code === "Space") &&
+      (event.code === "Backslash" || key === "\\") &&
       !(composerEditorRef.current?.isInCodeBlock?.() ?? false) &&
       !promptRef.current.trimStart().startsWith("/") &&
       promptAutocomplete?.triggerManual()

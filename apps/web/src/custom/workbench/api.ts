@@ -1404,3 +1404,15 @@ export async function predictPromptCompletion(
   );
   return response.data;
 }
+
+export function reportPromptAutocompleteFeedback(input: {
+  readonly environmentId: string;
+  readonly event: "shown" | "accepted_full" | "accepted_chunk" | "dismissed" | "client_timeout";
+  readonly latencyMs?: number;
+}): void {
+  void requestJson<{ readonly ok: true }>("/prompt-history/feedback", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  }).catch(() => undefined);
+}

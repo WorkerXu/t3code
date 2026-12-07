@@ -41,11 +41,17 @@ function clearAutocompleteStorage() {
 
 function resetStore(enabled = true) {
   clearAutocompleteStorage();
-  usePromptAutocompleteStore.setState({ enabled });
+  usePromptAutocompleteStore.setState({
+    enabled,
+    runtimeStatus: { model: null, latencyMs: null, status: "idle", manualError: null },
+  });
   return {
     [Symbol.dispose]() {
       clearAutocompleteStorage();
-      usePromptAutocompleteStore.setState({ enabled: true });
+      usePromptAutocompleteStore.setState({
+        enabled: true,
+        runtimeStatus: { model: null, latencyMs: null, status: "idle", manualError: null },
+      });
     },
   };
 }
@@ -365,11 +371,11 @@ describe("PromptAutocomplete contextual inline ghost text", () => {
         expect(ghost?.textContent).toBe("可以也默认折叠吗");
       });
 
-      // Alt+ArrowRight also accepts one 4-char chunk ("可以也默"), leaving "认折叠吗"
+      // Alt+ArrowRight accepts one Chinese word-aligned chunk ("可以也默认"), leaving "折叠吗"
       await userEvent.keyboard("{Alt>}{ArrowRight}{/Alt}");
       await vi.waitFor(() => {
         const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
-        expect(ghost?.textContent).toBe("认折叠吗");
+        expect(ghost?.textContent).toBe("折叠吗");
       });
 
       // Tab accepts remaining ghost text without submitting
@@ -440,7 +446,7 @@ describe("PromptAutocomplete contextual inline ghost text", () => {
     }
   });
 
-  it("requires tap-up within threshold on touch (ignores scroll drag, pointercancel, and mouse click on ghost text), supports IME & Esc & Ctrl+Space & freshSession", async () => {
+  it("requires tap-up within threshold on touch (ignores scroll drag, pointercancel, and mouse click on ghost text), supports IME & Esc & Alt+\\ & freshSession", async () => {
     using _store = resetStore(true);
     const predictRequests: Array<Record<string, unknown>> = [];
     vi.stubGlobal("fetch", mockPredictFetch("直接改成纯文本输出吧", predictRequests));
@@ -597,11 +603,11 @@ describe("PromptAutocomplete contextual inline ghost text", () => {
         expect(document.querySelector('[data-composer-inline-autocomplete="true"]')).toBeNull();
       });
 
-      // Esc dismisses and Ctrl+Space manually triggers even on 2 chars
+      // Esc dismisses and Alt+\ manually triggers even on a 1-char or standalone reply
       await userEvent.keyboard("{Control>}a{/Control}{Backspace}");
-      await userEvent.type(editor, "改下");
+      await userEvent.type(editor, "好的");
       expect(document.querySelector('[data-composer-inline-autocomplete="true"]')).toBeNull();
-      await userEvent.keyboard("{Control>} {/Control}");
+      await userEvent.keyboard("{Alt>}\\{/Alt}");
       await vi.waitFor(() => {
         const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
         expect(ghost?.textContent).toBe("直接改成纯文本输出吧");
@@ -659,17 +665,116 @@ describe("PromptAutocomplete contextual inline ghost text", () => {
     }
   });
 
-  it("renders single 提示词补全 switch in settings", async () => {
+  it("preserves ghost text and in-flight requests across Chinese IME composition and chains Tab continuation on mid-sentence accepts", async () => {
     using _store = resetStore(true);
+    const predictRequests: Array<Record<string, unknown>> = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      mockPredictFetch(async (body) => {
+        if (body.prefix === "项目设置里") {
+          await firstGate;
+          return { completion: "的文件夹多了也不好看，", replaceChars: 0 };
+        }
+        if (body.prefix === "项目设置里的文件夹多了也不好看，") {
+          return { completion: "默认折叠吧", replaceChars: 0 };
+        }
+        return { completion: "", replaceChars: 0 };
+      }, predictRequests),
+    );
+
+    try {
+      let harnessApi: {
+        readonly triggerCompositionStart: () => void;
+        readonly triggerCompositionEnd: () => void;
+        readonly insertText: (text: string) => void;
+        readonly readPrompt: () => string;
+      } | null = null;
+      await using _screen = await render(
+        <PromptAutocompleteHarness
+          aiDebounceMs={30}
+          onReady={(api) => {
+            harnessApi = api;
+          }}
+        />,
+      );
+
+      const editor = page.getByRole("textbox", { name: "测试提示词输入" });
+      await userEvent.click(editor);
+      await userEvent.type(editor, "项目设置里");
+
+      await vi.waitFor(() => {
+        expect(predictRequests).toHaveLength(1);
+      });
+
+      // User starts Chinese IME composition while request #1 is still in flight;
+      // request #1 must NOT be aborted, and once it lands it aligns cleanly with committed text.
+      harnessApi!.triggerCompositionStart();
+      harnessApi!.insertText("的文件");
+      harnessApi!.triggerCompositionEnd();
+      releaseFirst();
+
+      await vi.waitFor(() => {
+        const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
+        expect(ghost?.textContent).toBe("夹多了也不好看，");
+      });
+      expect(predictRequests).toHaveLength(1);
+
+      // Next IME composition hides ghost visually during composition, then consumes matching
+      // Chinese chars ("夹多了") locally in 0ms without triggering another network call!
+      harnessApi!.triggerCompositionStart();
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-composer-inline-autocomplete="true"]')).toBeNull();
+      });
+      harnessApi!.insertText("夹多了");
+      harnessApi!.triggerCompositionEnd();
+
+      await vi.waitFor(() => {
+        const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
+        expect(ghost?.textContent).toBe("也不好看，");
+      });
+      expect(predictRequests).toHaveLength(1);
+
+      // Tab accepts mid-sentence clause ("也不好看，") and automatically prefetches next clause ("默认折叠吧")
+      await userEvent.keyboard("{Tab}");
+      await vi.waitFor(() => {
+        expect(harnessApi!.readPrompt()).toBe("项目设置里的文件夹多了也不好看，");
+      });
+      await vi.waitFor(() => {
+        const ghost = document.querySelector('[data-composer-inline-autocomplete-text="true"]');
+        expect(ghost?.textContent).toBe("默认折叠吧");
+      });
+      expect(predictRequests).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("renders single 提示词补全 switch in settings with shortcut and live status when enabled", async () => {
+    using _store = resetStore(true);
+    usePromptAutocompleteStore.getState().recordPredictionOutcome({
+      model: "gemini-3.5-flash-lite",
+      latencyMs: 520,
+      status: "ok",
+      manualError: null,
+    });
     await using _screen = await render(<PromptAutocompleteSettingsRow />);
 
     const mainSwitch = page.getByRole("switch", { name: "提示词补全" });
     await expect.element(mainSwitch).toBeChecked();
-    await expect.element(page.getByText(/灰字续写与纠偏 · Tab \/ 点按采纳/)).toBeVisible();
+    await expect
+      .element(page.getByText(/Tab 采纳 · .*逐段 · .*手动 · gemini-3\.5-flash-lite · 520ms/))
+      .toBeVisible();
     expect(document.querySelectorAll('[role="switch"]')).toHaveLength(1);
 
+    // Turning off hides live status suffix per UI guidelines
     await userEvent.click(mainSwitch);
     await expect.element(mainSwitch).not.toBeChecked();
     expect(usePromptAutocompleteStore.getState().enabled).toBe(false);
+    await expect.element(page.getByText(/gemini-3\.5-flash-lite/)).not.toBeInTheDocument();
   });
 });

@@ -8,16 +8,46 @@ function isApplePlatform(): boolean {
   return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 }
 
+function formatStatusSuffix(
+  status: string,
+  model: string | null,
+  latencyMs: number | null,
+  manualError: string | null,
+): string | null {
+  if (manualError) return manualError;
+  if (status === "missing_key") return "未配置模型密钥";
+  if (status === "rate_limited") return "触发频率受限";
+  if (status === "timeout") return "最近一次超时";
+  if (status === "provider_failed") return "服务暂时不可用";
+  if (model) {
+    return latencyMs !== null ? `${model} · ${String(latencyMs)}ms` : model;
+  }
+  return null;
+}
+
 export function PromptAutocompleteSettingsRow() {
   const enabled = usePromptAutocompleteStore((state) => state.enabled);
+  const runtimeStatus = usePromptAutocompleteStore((state) => state.runtimeStatus);
   const setEnabled = usePromptAutocompleteStore((state) => state.setEnabled);
-  const chunkShortcut = isApplePlatform() ? "⌥→" : "Ctrl+→";
+  const apple = isApplePlatform();
+  const chunkShortcut = apple ? "⌥→" : "Ctrl+→";
+  const manualShortcut = apple ? "⌥\\" : "Alt+\\";
+  const baseDescription = `Tab 采纳 · ${chunkShortcut} 逐段 · ${manualShortcut} 手动`;
+  const statusSuffix = enabled
+    ? formatStatusSuffix(
+        runtimeStatus.status,
+        runtimeStatus.model,
+        runtimeStatus.latencyMs,
+        runtimeStatus.manualError,
+      )
+    : null;
+  const description = statusSuffix ? `${baseDescription} · ${statusSuffix}` : baseDescription;
 
   return (
     <SettingsRow
       id="prompt-autocomplete"
       title="提示词补全"
-      description={`灰字续写与纠偏 · Tab / 点按采纳 · ${chunkShortcut} 逐段`}
+      description={description}
       devicePreference
       control={
         <Switch
