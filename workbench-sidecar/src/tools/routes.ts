@@ -51,6 +51,10 @@ function parseSearchCandidates(raw: unknown): ToolSearchCandidate[] {
       typeof entry.description === "string" && entry.description.trim()
         ? entry.description.trim().slice(0, 800)
         : undefined;
+    const shortDescription =
+      typeof entry.shortDescription === "string" && entry.shortDescription.trim()
+        ? entry.shortDescription.trim().slice(0, 320)
+        : undefined;
     const transportType =
       entry.transportType === "stdio" || entry.transportType === "http"
         ? entry.transportType
@@ -65,6 +69,7 @@ function parseSearchCandidates(raw: unknown): ToolSearchCandidate[] {
       name: name.slice(0, 160),
       ...(displayName ? { displayName } : {}),
       ...(description ? { description } : {}),
+      ...(shortDescription ? { shortDescription } : {}),
       ...(transportType ? { transportType } : {}),
       ...(sourceLabel ? { sourceLabel } : {}),
     });

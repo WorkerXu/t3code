@@ -778,8 +778,8 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
     }
   });
 
-  it("prevents large built-in skill catalogs from crowding out user skills in Stage-1 caps and Stage-2 rerank pool", async () => {
-    const root = makeTempDir("t3-tools-builtin-partition-");
+  it("deduplicates alias displayNames, preserves shortDescription, blocks prose-only/stopword false positives, and avoids Stage-2 pool starvation", async () => {
+    const root = makeTempDir("t3-tools-generalization-");
     try {
       const t3Dir = path.join(root, "t3");
       const dataDir = path.join(root, "wb");
@@ -791,48 +791,99 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
         workbenchDataDir: dataDir,
       });
 
-      const mixedCandidates: ToolSearchCandidate[] = [];
-      for (let i = 1; i <= 18; i += 1) {
-        mixedCandidates.push({
-          id: `skill:builtin-design-${String(i)}`,
-          kind: "skill",
-          name: `builtin-design-${String(i)}`,
-          description: `Built-in design helper ${String(i)}`,
-          sourceLabel: "Claude 内置",
-        });
-      }
-      mixedCandidates.push(
-        {
-          id: "skill:brainstorming",
-          kind: "skill",
-          name: "brainstorming",
-          description: "Creative planning before work",
-          sourceLabel: "Claude / Codex",
-        },
+      // 1. English stopwords ("for", "me") must not falsely trigger hyphenated skill names like "grill-me",
+      //    while explicit name/displayName lookup still exact-matches.
+      const enCandidates: readonly ToolSearchCandidate[] = [
         {
           id: "skill:grill-me",
           kind: "skill",
           name: "grill-me",
+          displayName: "Grill Me",
           description: "A relentless interview to sharpen a plan or design.",
+          shortDescription: "Sharpen a plan through interview",
+        },
+      ];
+      assert.equal(
+        scoreToolsLexical(enCandidates, "illustrate a watercolor postcard for me").length,
+        0,
+      );
+      assert.equal(scoreToolsLexical(enCandidates, "grill-me")[0]?.exact, true);
+      assert.equal(scoreToolsLexical(enCandidates, "Grill Me")[0]?.exact, true);
+
+      // 2. Prose-only coincidental multi-term overlap ("合并" + "页码" inside long description) must NOT
+      //    override both BGE-M3 (<0.50) and BGE-Reranker (<0.05) once the cross-encoder evaluates the pool.
+      const proseCandidate: ToolSearchCandidate = {
+        id: "mcp:gh-reader",
+        kind: "mcp",
+        name: "gh-reader",
+        description: "支持批量合并站点标签，并按页码分页返回列表",
+      };
+      const proseLex = scoreToolsLexical([proseCandidate], "把两个 PDF 合并后加页码");
+      assert.equal(proseLex[0]?.identityMatch, false);
+      assert.equal(proseLex[0]?.strongMatch, true);
+
+      // 3. Expanded 32-item Stage-2 pool admits a global #13 hit without 8+8 starvation,
+      //    deduplicates alias displayName ("Grill Me" === "grill-me"), and preserves distinct shortDescription.
+      const embeddedDocs: string[] = [];
+      const seenRerankDocsByQuery = new Map<string, readonly string[]>();
+      const stressCandidates: ToolSearchCandidate[] = [];
+      for (let i = 1; i <= 12; i += 1) {
+        stressCandidates.push({
+          id: `skill:builtin-item-${String(i)}`,
+          kind: "skill",
+          name: `builtin-item-${String(i)}`,
+          description: `Built-in helper ${String(i)}`,
+          sourceLabel: "Claude 内置",
+        });
+      }
+      for (let i = 1; i <= 10; i += 1) {
+        stressCandidates.push({
+          id: `skill:user-item-${String(i)}`,
+          kind: "skill",
+          name: `user-item-${String(i)}`,
+          description: `User helper ${String(i)}`,
+          sourceLabel: "Claude / Codex",
+        });
+      }
+      stressCandidates.push(
+        {
+          id: "skill:grill-me",
+          kind: "skill",
+          name: "grill-me",
+          displayName: "Grill Me",
+          description: "A relentless interview to sharpen a plan or design.",
+          shortDescription: "Stress-test assumptions round by round",
           sourceLabel: "Claude / Codex",
         },
+        proseCandidate,
       );
 
-      let seenRerankDocs: readonly string[] = [];
       const mockSf: ToolSiliconFlowClient = {
         isConfigured: () => true,
-        getEmbeddingSpec: () => ({ model: "BAAI/bge-m3", dims: 2 }),
+        getEmbeddingSpec: () => ({ model: "BAAI/bge-m3", dims: 4 }),
         getRerankModel: () => "BAAI/bge-reranker-v2-m3",
-        embedContent: async () => [1, 0],
-        batchEmbedContents: async ({ items }) =>
-          items.map((item) => {
-            if (item.text.startsWith("builtin-design-")) return [0.57, 0.82];
-            if (item.text.startsWith("brainstorming")) return [0.56, 0.83];
-            return [0.54, 0.84];
-          }),
-        rerank: async ({ documents }) => {
-          seenRerankDocs = documents;
-          // Uncertain cross-encoder -> falls back to Stage-1 dense where user & built-in caps are partitioned.
+        embedContent: async ({ text }) => {
+          if (text === "把两个 PDF 合并后加页码") return [0, 0, 0.45, 0.89];
+          return [1, 0, 0, 0];
+        },
+        batchEmbedContents: async ({ items }) => {
+          for (const item of items) embeddedDocs.push(item.text);
+          return items.map((item) => {
+            if (item.text.startsWith("gh-reader")) return [0, 0, 1, 0];
+            if (item.text.startsWith("builtin-item-")) return [0.57, 0.82, 0, 0];
+            if (item.text.startsWith("user-item-")) return [0.46, 0.89, 0, 0];
+            return [0.54, 0.84, 0, 0];
+          });
+        },
+        rerank: async ({ query, documents }) => {
+          seenRerankDocsByQuery.set(query, documents);
+          if (query === "把两个 PDF 合并后加页码") {
+            return documents.map((_, index) => ({ index, score: 0.01 }));
+          }
+          if (query === "逐轮追问我") {
+            const idx = documents.findIndex((doc) => doc.startsWith("grill-me"));
+            return idx >= 0 ? [{ index: idx, score: 0.82 }] : [];
+          }
           return documents.map((_, index) => ({ index, score: 0.01 }));
         },
       };
@@ -841,18 +892,38 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
         workbenchDataDir: dataDir,
         mcpSchemas,
         siliconflow: mockSf,
-        embeddingDims: 2,
+        embeddingDims: 4,
       });
 
-      const res = await service.search({ query: "设计需求", candidates: mixedCandidates });
-      // Both user skills must enter Stage-2 rerank pool despite 18 higher-scoring built-in skills.
-      assert.ok(seenRerankDocs.some((doc) => doc.startsWith("grill-me")));
-      assert.ok(seenRerankDocs.some((doc) => doc.startsWith("brainstorming")));
-      // Stage-1 fallback keeps up to 6 user skills + up to 6 built-in skills independently.
-      const names = res.items.map((item) => item.name);
-      assert.ok(names.includes("brainstorming"));
-      assert.ok(names.includes("grill-me"));
-      assert.equal(res.items.filter((item) => item.name.startsWith("builtin-design-")).length, 6);
+      // A. Alias displayName "Grill Me" is not duplicated, while distinct shortDescription is included.
+      const rerankWin = await service.search({ query: "逐轮追问我", candidates: stressCandidates });
+      assert.deepEqual(
+        rerankWin.items.map((item) => item.name),
+        ["grill-me"],
+      );
+      const grillDoc = embeddedDocs.find((doc) => doc.startsWith("grill-me")) ?? "";
+      assert.equal(grillDoc.includes("Grill Me"), false);
+      assert.equal(grillDoc.includes("Stress-test assumptions round by round"), true);
+
+      // B. Stage-1 fallback partitions user & built-in display caps cleanly (6 built-in + grill-me).
+      const denseRes = await service.search({ query: "设计需求", candidates: stressCandidates });
+      assert.ok(denseRes.items.some((item) => item.name === "grill-me"));
+      assert.equal(
+        denseRes.items.filter((item) => item.name.startsWith("builtin-item-")).length,
+        6,
+      );
+
+      // C. Prose-only lexical coincidence ("合并" + "页码") does not override BGE-M3 + BGE-Reranker.
+      const pdfNeg = await service.search({
+        query: "把两个 PDF 合并后加页码",
+        candidates: stressCandidates,
+      });
+      assert.equal(pdfNeg.items.length, 0);
+      assert.ok(
+        seenRerankDocsByQuery
+          .get("把两个 PDF 合并后加页码")
+          ?.some((d) => d.startsWith("gh-reader")),
+      );
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

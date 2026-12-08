@@ -30,7 +30,7 @@ import type {
 } from "./types.ts";
 
 const VECTOR_CACHE_FILENAME = "tool-vector-index.json";
-const EXTRACTOR_VERSION = "v3";
+const EXTRACTOR_VERSION = "v4";
 const EMBED_BATCH_SIZE = 24;
 const MAX_CACHED_VECTORS = 500;
 const QUERY_VECTOR_CACHE_TTL_MS = 5 * 60_000;
@@ -59,9 +59,9 @@ const GEMINI_STAGE1_RELATIVE_TRIGGER = 0.66;
 const GEMINI_EARLY_EXIT_TOP_SIM = 0.56;
 const GEMINI_RERANK_POOL_MIN_SIM = 0.54;
 
-const SILICONFLOW_RERANK_MAX_VECTOR = 16;
+const SILICONFLOW_RERANK_MAX_VECTOR = 30;
 const SILICONFLOW_RERANK_MAX_LEXICAL = 6;
-const SILICONFLOW_RERANK_MAX_POOL = 20;
+const SILICONFLOW_RERANK_MAX_POOL = 32;
 const CROSS_ENCODER_CONFIDENT_FLOOR = 0.05;
 const CROSS_ENCODER_RELATIVE_RATIO = 0.12;
 
@@ -136,6 +136,86 @@ const CJK_FILLER_TOKENS: ReadonlySet<string> = new Set([
   "关于",
   "相关",
   "支持",
+]);
+
+/**
+ * Pure English grammatical stopwords (articles, pronouns, prepositions, auxiliaries) so casual
+ * phrases like "for me" do not falsely match hyphenated tool identifiers like "grill-me".
+ */
+const ENGLISH_STOPWORDS: ReadonlySet<string> = new Set([
+  "a",
+  "an",
+  "the",
+  "to",
+  "of",
+  "in",
+  "on",
+  "at",
+  "by",
+  "for",
+  "with",
+  "from",
+  "as",
+  "is",
+  "am",
+  "are",
+  "was",
+  "were",
+  "be",
+  "been",
+  "do",
+  "does",
+  "did",
+  "me",
+  "my",
+  "we",
+  "us",
+  "our",
+  "you",
+  "your",
+  "he",
+  "him",
+  "his",
+  "she",
+  "her",
+  "it",
+  "its",
+  "they",
+  "them",
+  "or",
+  "and",
+  "but",
+  "if",
+  "so",
+  "no",
+  "not",
+  "can",
+  "will",
+  "this",
+  "that",
+  "these",
+  "those",
+  "how",
+  "what",
+  "why",
+  "when",
+  "where",
+  "who",
+  "all",
+  "any",
+  "into",
+  "onto",
+  "out",
+  "up",
+  "about",
+  "just",
+  "get",
+  "use",
+  "make",
+  "help",
+  "please",
+  "want",
+  "need",
 ]);
 
 interface CachedVectorEntry {
@@ -231,6 +311,7 @@ interface EnrichedCandidate {
 export interface LexicalScoredCandidate {
   readonly candidate: ToolSearchCandidate;
   readonly exact: boolean;
+  readonly identityMatch: boolean;
   readonly strongMatch: boolean;
   readonly score: number;
   readonly snippet: string;
@@ -287,7 +368,7 @@ function extractQueryTokens(raw: string): ExtractedQueryTokens {
   const addPrimary = (value: string) => {
     const normalized = value.trim().toLowerCase();
     if (!normalized) return;
-    if (CJK_FILLER_TOKENS.has(normalized)) return;
+    if (CJK_FILLER_TOKENS.has(normalized) || ENGLISH_STOPWORDS.has(normalized)) return;
     if (/^[a-z0-9]$/u.test(normalized)) return;
     if (seenPrimary.has(normalized)) return;
     seenPrimary.add(normalized);
@@ -297,7 +378,7 @@ function extractQueryTokens(raw: string): ExtractedQueryTokens {
   const addSecondary = (value: string) => {
     const normalized = value.trim().toLowerCase();
     if (!normalized) return;
-    if (CJK_FILLER_TOKENS.has(normalized)) return;
+    if (CJK_FILLER_TOKENS.has(normalized) || ENGLISH_STOPWORDS.has(normalized)) return;
     if (/^[a-z0-9]$/u.test(normalized)) return;
     if (seenPrimary.has(normalized) || seenSecondary.has(normalized)) return;
     seenSecondary.add(normalized);
@@ -399,13 +480,36 @@ function mcpSummaryTranslationKey(mcpMeta: McpServerMetadata | null): string | n
   return null;
 }
 
+function isNormalizedAlias(left: string, right: string): boolean {
+  const normLeft = left
+    .trim()
+    .toLowerCase()
+    .replace(/[\s._:/-]+/gu, "");
+  const normRight = right
+    .trim()
+    .toLowerCase()
+    .replace(/[\s._:/-]+/gu, "");
+  return normLeft.length > 0 && normLeft === normRight;
+}
+
+function distinctShortDescription(candidate: ToolSearchCandidate): string | null {
+  const shortDesc = candidate.shortDescription?.trim();
+  if (!shortDesc) return null;
+  const fullDesc = candidate.description?.trim() ?? "";
+  if (fullDesc && fullDesc.toLowerCase().includes(shortDesc.toLowerCase())) {
+    return null;
+  }
+  return shortDesc;
+}
+
 function buildSafeDocumentText(
   candidate: ToolSearchCandidate,
   mcpMeta: McpServerMetadata | null,
   zhDescription: string | null,
+  zhShortDescription: string | null,
 ): string {
   const lines: string[] = [candidate.name];
-  if (candidate.displayName && candidate.displayName !== candidate.name) {
+  if (candidate.displayName && !isNormalizedAlias(candidate.displayName, candidate.name)) {
     lines.push(candidate.displayName);
   }
   if (candidate.kind === "mcp") {
@@ -427,11 +531,18 @@ function buildSafeDocumentText(
       lines.push(candidate.description);
     }
   } else {
+    const shortDesc = distinctShortDescription(candidate);
     if (zhDescription) {
       lines.push(zhDescription);
     }
+    if (zhShortDescription && zhShortDescription !== zhDescription) {
+      lines.push(zhShortDescription);
+    }
     if (candidate.description && candidate.description !== zhDescription) {
       lines.push(candidate.description);
+    }
+    if (shortDesc && shortDesc !== zhShortDescription && shortDesc !== zhDescription) {
+      lines.push(shortDesc);
     }
   }
   return lines.join("\n").slice(0, MAX_DOC_TEXT_CHARS);
@@ -441,9 +552,10 @@ function buildCrossEncoderDocument(
   candidate: ToolSearchCandidate,
   mcpMeta: McpServerMetadata | null,
   zhDescription: string | null,
+  zhShortDescription: string | null,
 ): string {
   const lines: string[] = [candidate.name];
-  if (candidate.displayName && candidate.displayName !== candidate.name) {
+  if (candidate.displayName && !isNormalizedAlias(candidate.displayName, candidate.name)) {
     lines.push(candidate.displayName);
   }
   if (candidate.kind === "mcp") {
@@ -464,9 +576,16 @@ function buildCrossEncoderDocument(
       lines.push(normalizeWhitespace(candidate.description));
     }
   } else {
+    const shortDesc = distinctShortDescription(candidate);
     if (zhDescription) lines.push(normalizeWhitespace(zhDescription));
+    if (zhShortDescription && zhShortDescription !== zhDescription) {
+      lines.push(normalizeWhitespace(zhShortDescription));
+    }
     if (candidate.description && candidate.description !== zhDescription) {
       lines.push(normalizeWhitespace(candidate.description).slice(0, 520));
+    }
+    if (shortDesc && shortDesc !== zhShortDescription && shortDesc !== zhDescription) {
+      lines.push(normalizeWhitespace(shortDesc));
     }
   }
   return lines.join("\n").slice(0, MAX_CROSS_ENCODER_DOC_CHARS);
@@ -476,6 +595,7 @@ function buildLlmRerankSummary(
   candidate: ToolSearchCandidate,
   mcpMeta: McpServerMetadata | null,
   zhDescription: string | null,
+  zhShortDescription: string | null,
 ): string {
   if (candidate.kind === "mcp") {
     const pieces: string[] = [];
@@ -498,8 +618,13 @@ function buildLlmRerankSummary(
     }
     return pieces.join(" | ").slice(0, MAX_LLM_RERANK_SUMMARY_CHARS);
   }
-  const primaryText = zhDescription || candidate.description || "";
-  return normalizeWhitespace(primaryText).slice(0, MAX_LLM_RERANK_SUMMARY_CHARS);
+  const pieces = [
+    zhDescription || candidate.description || "",
+    zhShortDescription || distinctShortDescription(candidate) || "",
+  ]
+    .map((p) => normalizeWhitespace(p))
+    .filter((p, idx, arr) => p.length > 0 && arr.indexOf(p) === idx);
+  return pieces.join(" | ").slice(0, MAX_LLM_RERANK_SUMMARY_CHARS);
 }
 
 function isBuiltInCandidate(candidate: ToolSearchCandidate): boolean {
@@ -638,6 +763,7 @@ export function scoreToolsLexical(
       candidate.name,
       candidate.displayName ?? "",
       candidate.description ?? "",
+      candidate.shortDescription ?? "",
       zhDesc,
       candidate.sourceLabel ?? "",
       meta?.note ?? "",
@@ -665,7 +791,9 @@ export function scoreToolsLexical(
     const { meta, zhDesc } = docTokenSets[i]!;
     const lowerName = candidate.name.toLowerCase();
     const lowerDisplay = (candidate.displayName ?? "").toLowerCase();
-    const lowerDesc = `${candidate.description ?? ""} ${zhDesc}`.trim().toLowerCase();
+    const lowerDesc = `${candidate.description ?? ""} ${candidate.shortDescription ?? ""} ${zhDesc}`
+      .trim()
+      .toLowerCase();
     const lowerSource = (candidate.sourceLabel ?? "").toLowerCase();
     const lowerNote = (meta?.note ?? "").toLowerCase();
     const lowerToolNames = (meta?.tools.map((t) => t.name).join(" ") ?? "").toLowerCase();
@@ -680,31 +808,37 @@ export function scoreToolsLexical(
       lowerName === lowerQuery || (lowerDisplay.length > 0 && lowerDisplay === lowerQuery);
     let score = 0;
     let strongSignal = false;
+    let directIdentitySignal = false;
 
     if (exact) {
       score += 1000;
       strongSignal = true;
+      directIdentitySignal = true;
     } else if (
       lowerName.startsWith(lowerQuery) ||
       (lowerDisplay && lowerDisplay.startsWith(lowerQuery))
     ) {
       score += 400;
       strongSignal = true;
+      directIdentitySignal = true;
     } else if (
       lowerName.includes(lowerQuery) ||
       (lowerDisplay && lowerDisplay.includes(lowerQuery))
     ) {
       score += 240;
       strongSignal = true;
+      directIdentitySignal = true;
     }
 
     if (lowerToolNames.includes(lowerQuery)) {
       score += 180;
       strongSignal = true;
+      directIdentitySignal = true;
     }
     if (lowerNote.includes(lowerQuery)) {
       score += 160;
       strongSignal = true;
+      directIdentitySignal = true;
     }
     if (lowerDesc.includes(lowerQuery)) {
       score += 120;
@@ -783,14 +917,16 @@ export function scoreToolsLexical(
 
     if (score <= 0) continue;
 
+    const identityMatch = directIdentitySignal || matchedIdentityCount > 0;
     const strongMatch =
       strongSignal ||
-      matchedIdentityCount > 0 ||
+      identityMatch ||
       (primaryTokens.length <= 1 ? matchedPrimaryCount >= 1 : matchedPrimaryCount >= 2);
 
     scored.push({
       candidate,
       exact,
+      identityMatch,
       strongMatch,
       score,
       snippet: pickBestMatchedSnippet(candidate, meta, lowerQuery, tokens),
@@ -1263,6 +1399,7 @@ export class ToolSearchService {
     }[];
     readonly similarityById: ReadonlyMap<string, number>;
     readonly rerankRankById?: ReadonlyMap<string, number>;
+    readonly rerankerEvaluated?: boolean;
   }): readonly ToolSearchResultItem[] {
     const vectorHits = input.allVectorScored.filter(
       (hit) => hit.similarity >= input.profile.minVectorSimilarity,
@@ -1284,11 +1421,16 @@ export class ToolSearchService {
       });
     });
 
-    // Only strong lexical hits or candidates passing the vector floor survive hybrid Stage 1.
-    // Weak single-word partial lexical hits never enter on lexical merit alone.
+    // Only vector-qualified hits or explicit identity matches survive without vector support once
+    // the cross-encoder has already evaluated and scored the pool low. Pure description-prose word
+    // overlaps cannot override both BGE-M3 and BGE-Reranker.
     const survivingIds = new Set<string>(vectorRankById.keys());
     for (const [id, entry] of input.lexicalById) {
-      if (entry.item.strongMatch) {
+      if (input.rerankerEvaluated) {
+        if (entry.item.identityMatch) {
+          survivingIds.add(id);
+        }
+      } else if (entry.item.strongMatch) {
         survivingIds.add(id);
       }
     }
@@ -1432,12 +1574,28 @@ export class ToolSearchService {
         translationSource && this.#getCachedTranslation
           ? this.#getCachedTranslation(translationSource)
           : null;
-      if (zhDescription) {
-        zhDescriptionById.set(candidate.id, zhDescription);
+      const shortDesc = candidate.kind === "skill" ? distinctShortDescription(candidate) : null;
+      const zhShortDescription =
+        shortDesc && this.#getCachedTranslation ? this.#getCachedTranslation(shortDesc) : null;
+      const combinedZh = [zhDescription, zhShortDescription]
+        .filter((s, idx, arr): s is string => Boolean(s) && arr.indexOf(s) === idx)
+        .join(" ");
+      if (combinedZh) {
+        zhDescriptionById.set(candidate.id, combinedZh);
       }
-      const docText = buildSafeDocumentText(candidate, mcpMeta, zhDescription);
-      const crossEncoderDoc = buildCrossEncoderDocument(candidate, mcpMeta, zhDescription);
-      const llmRerankSummary = buildLlmRerankSummary(candidate, mcpMeta, zhDescription);
+      const docText = buildSafeDocumentText(candidate, mcpMeta, zhDescription, zhShortDescription);
+      const crossEncoderDoc = buildCrossEncoderDocument(
+        candidate,
+        mcpMeta,
+        zhDescription,
+        zhShortDescription,
+      );
+      const llmRerankSummary = buildLlmRerankSummary(
+        candidate,
+        mcpMeta,
+        zhDescription,
+        zhShortDescription,
+      );
       return {
         candidate,
         mcpMeta,
@@ -1615,28 +1773,10 @@ export class ToolSearchService {
     };
 
     const poolMinSim = Math.min(activeProfile.minVectorSimilarity, activeProfile.poolMinSim);
-    const eligibleVectorHits = allVectorScored.filter((hit) => hit.similarity >= poolMinSim);
-    const userVectorHits = eligibleVectorHits.filter(
-      (hit) => !isBuiltInCandidate(hit.enriched.candidate),
-    );
-    const builtInVectorHits = eligibleVectorHits.filter((hit) =>
-      isBuiltInCandidate(hit.enriched.candidate),
-    );
-
-    // Reserve balanced vector slots when both user tools and large built-in catalogs coexist
-    // so built-in skills cannot crowd user-installed tools out of Stage-2 cross-encoder evaluation.
-    if (userVectorHits.length > 0 && builtInVectorHits.length > 0) {
-      const perBucketReserve = Math.floor(maxVector / 2);
-      for (const hit of userVectorHits.slice(0, perBucketReserve)) {
-        pushToPool(hit.enriched);
-      }
-      for (const hit of builtInVectorHits.slice(0, perBucketReserve)) {
-        pushToPool(hit.enriched);
-      }
-    }
-    for (const hit of eligibleVectorHits) {
-      if (rerankPool.length >= maxVector) break;
+    for (const hit of allVectorScored) {
+      if (hit.similarity < poolMinSim) break;
       pushToPool(hit.enriched);
+      if (rerankPool.length >= maxVector) break;
     }
     for (const lex of lexicalResults.slice(0, maxLexical)) {
       pushToPool(enrichedById.get(lex.candidate.id));
@@ -1696,6 +1836,7 @@ export class ToolSearchService {
           allVectorScored,
           similarityById,
           rerankRankById,
+          rerankerEvaluated: true,
         });
         return {
           query,
