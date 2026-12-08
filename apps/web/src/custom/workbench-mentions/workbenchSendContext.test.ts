@@ -210,4 +210,50 @@ describe("workbenchSendContext", () => {
     expect(markCalls).toHaveLength(0);
     expect(requestedUrls.some((url) => url.includes("/pinned-skills"))).toBe(false);
   });
+
+  it("ignores stale local mentions and selected memories when sending on a remote environment", async () => {
+    const draftKey = "draft:local-then-remote";
+    const remoteEnvId = EnvironmentId.make("env-remote");
+    useWorkbenchMentionStore.getState().setMentions(draftKey, [makeMention("m-local")]);
+    useMemoryAssistStore.getState().setItems(draftKey, [makeMemory("mem-local")]);
+
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+      atom === localEnvironmentIdAtom ? ENV_ID : undefined,
+    );
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const remoteSnapshot = snapshotWorkbenchExtras(draftKey, remoteEnvId);
+    expect(remoteSnapshot.mentions).toEqual([]);
+    expect(remoteSnapshot.memoryItems).toEqual([]);
+    expect(workbenchExtrasChanged(remoteSnapshot, draftKey, remoteEnvId)).toBe(false);
+
+    // Even if a caller passes a pre-switch local snapshot after retargeting to a remote env,
+    // prepareWorkbenchSendContext must not hit Sidecar /mentions/expand and deadlock sending.
+    const staleLocalSnapshot = snapshotWorkbenchExtras(draftKey);
+    expect(staleLocalSnapshot.mentions).toHaveLength(1);
+    expect(staleLocalSnapshot.memoryItems).toHaveLength(1);
+
+    const prepared = await prepareWorkbenchSendContext({
+      environmentId: remoteEnvId,
+      threadId: "t-remote",
+      draftKey,
+      promptText: "在远程环境继续执行",
+      workspaceRoot: "/root/.t3/scratch/demo",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: true,
+      extrasSnapshot: staleLocalSnapshot,
+    });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    expect(prepared.attachments).toEqual([]);
+    expect(prepared.contextRecords).toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Local extras stay preserved if the user switches the draft back to the local host.
+    expect(useWorkbenchMentionStore.getState().getMentions(draftKey)).toHaveLength(1);
+    expect(useMemoryAssistStore.getState().getSelectedItems(draftKey)).toHaveLength(1);
+  });
 });

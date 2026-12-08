@@ -114,7 +114,7 @@ async function requestFsPickerJson<T>(path: string, init: RequestInit = {}): Pro
         message = "文件服务暂时不可用";
       }
     }
-    throw new WorkbenchApiError(code, message ?? describeWorkbenchError(code), response.status);
+    throw new WorkbenchApiError(code, describeWorkbenchError(code, message), response.status);
   }
 
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";

@@ -2,6 +2,8 @@ import type { ComposerContextRecord, EnvironmentId } from "@t3tools/contracts";
 
 import type { ComposerFileAttachment } from "../../composerDraftStore";
 import type { buildMessageContext } from "../../lib/composerContextRecords";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import {
   appendKnowledgeContextReferences,
   mergeMessageContextWithRecords,
@@ -38,7 +40,24 @@ export type PreparedWorkbenchSendContext =
       readonly message: string;
     };
 
-export function snapshotWorkbenchExtras(draftKey: string): WorkbenchExtrasSnapshot {
+const EMPTY_WORKBENCH_EXTRAS: WorkbenchExtrasSnapshot = {
+  mentions: [],
+  memoryItems: [],
+  reflectState: undefined,
+};
+
+function isLocalWorkbenchEnvironmentId(environmentId: EnvironmentId): boolean {
+  const localEnvironmentId = appAtomRegistry.get(localEnvironmentIdAtom);
+  return localEnvironmentId !== null && localEnvironmentId === environmentId;
+}
+
+export function snapshotWorkbenchExtras(
+  draftKey: string,
+  environmentId?: EnvironmentId,
+): WorkbenchExtrasSnapshot {
+  if (environmentId !== undefined && !isLocalWorkbenchEnvironmentId(environmentId)) {
+    return EMPTY_WORKBENCH_EXTRAS;
+  }
   const mentionState = useWorkbenchMentionStore.getState();
   const memoryState = useMemoryAssistStore.getState();
   return {
@@ -48,7 +67,14 @@ export function snapshotWorkbenchExtras(draftKey: string): WorkbenchExtrasSnapsh
   };
 }
 
-export function workbenchExtrasChanged(before: WorkbenchExtrasSnapshot, draftKey: string): boolean {
+export function workbenchExtrasChanged(
+  before: WorkbenchExtrasSnapshot,
+  draftKey: string,
+  environmentId?: EnvironmentId,
+): boolean {
+  if (environmentId !== undefined && !isLocalWorkbenchEnvironmentId(environmentId)) {
+    return before.mentions.length > 0 || before.memoryItems.length > 0;
+  }
   const currentMentions = useWorkbenchMentionStore.getState().getMentions(draftKey);
   if (currentMentions.length !== before.mentions.length) return true;
   for (let index = 0; index < before.mentions.length; index += 1) {
@@ -132,7 +158,10 @@ export async function prepareWorkbenchSendContext(input: {
   let expandedAttachments: readonly ComposerFileAttachment[] = [];
   let expandedContextRecords: readonly ComposerContextRecord[] = [];
 
-  if (input.extrasSnapshot.mentions.length > 0 || input.extrasSnapshot.memoryItems.length > 0) {
+  if (
+    isLocalWorkbenchEnvironmentId(input.environmentId) &&
+    (input.extrasSnapshot.mentions.length > 0 || input.extrasSnapshot.memoryItems.length > 0)
+  ) {
     const expanded = await expandWorkbenchMentionsForSend({
       environmentId: input.environmentId,
       mentions: input.extrasSnapshot.mentions,

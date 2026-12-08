@@ -346,7 +346,7 @@ export function useImplementPlanInNewThread(input: ImplementPlanInNewThreadInput
     const nextThreadTitle = truncate(buildPlanImplementationThreadTitle(planMarkdown));
     const nextThreadModelSelection: ModelSelection = sendCtx.selectedModelSelection;
     const workbenchDraftKey = composerTargetKey(composerDraftTarget);
-    const workbenchExtrasSnapshot = snapshotWorkbenchExtras(workbenchDraftKey);
+    const workbenchExtrasSnapshot = snapshotWorkbenchExtras(workbenchDraftKey, environmentId);
     const usesAttachmentUploads =
       (appAtomRegistry.get(environmentPresentations.presentationAtom(environmentId))
         ?.serverConfig ?? null) !== null;

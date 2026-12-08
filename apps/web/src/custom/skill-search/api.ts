@@ -121,6 +121,8 @@ async function readError(response: Response): Promise<WorkbenchRequestError> {
     message = "T3 登录鉴权失败，请刷新页面或重新登录后重试。";
   } else if (code === "forbidden") {
     message = "当前会话缺少操作权限，无法访问本机技能服务。";
+  } else if (code === "not_local_environment") {
+    message = "此配置仅在运行工作台 Sidecar 的本机环境可用。";
   }
   return new WorkbenchRequestError(code, message, response.status);
 }
@@ -301,6 +303,7 @@ export async function readWorkbenchSkillFile(input: {
 }
 
 export async function translateWorkbenchSkillFile(input: {
+  readonly environmentId: EnvironmentId;
   readonly source: string;
   readonly commitSha: string;
   readonly skillPath: string;
@@ -323,6 +326,7 @@ export async function translateWorkbenchSkillFile(input: {
     {
       method: "POST",
       body: JSON.stringify({
+        environmentId: input.environmentId,
         source: input.source,
         commitSha: input.commitSha,
         skillPath: input.skillPath,

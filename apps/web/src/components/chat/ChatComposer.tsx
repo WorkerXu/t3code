@@ -1344,7 +1344,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const draftWorkbenchMentions = useDraftWorkbenchMentions(composerDraftTargetKey);
   const draftSelectedMemories = useDraftSelectedMemories(composerDraftTargetKey);
-  const workbenchExtrasCount = draftWorkbenchMentions.length + draftSelectedMemories.length;
+  const workbenchExtrasCount = isLocalWorkbenchEnv
+    ? draftWorkbenchMentions.length + draftSelectedMemories.length
+    : 0;
 
   const composerSendState = deriveComposerSendState({
     prompt,
@@ -3409,6 +3411,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // A synchronous IPC read on desktop; the setting only changes with a restart, so read it once.
   const [localEnvironmentDisabledAtMount] = useState(isLocalEnvironmentDisabled);
   const [webFolderPickerDraftKey, setWebFolderPickerDraftKey] = useState<string | null>(null);
+  const prevWorkbenchModalEnvRef = useRef(environmentId);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- closes local-only workbench modals whenever the active environment changes or stops matching the local Sidecar host so stale dialogs never query Sidecar with a remote environmentId or resurface on return
+  useEffect(() => {
+    const envChanged = prevWorkbenchModalEnvRef.current !== environmentId;
+    prevWorkbenchModalEnvRef.current = environmentId;
+    if (!isLocalWorkbenchEnv || envChanged) {
+      setSkillSearch(null);
+      setWorkbenchMentionPicker(null);
+      setMemoryPickerOpen(false);
+      setPageSearchOpen(false);
+      setWebFolderPickerDraftKey(null);
+    }
+  }, [environmentId, isLocalWorkbenchEnv]);
   const preparedConnection = usePreparedConnection(environmentId);
   const pickFolder = window.desktopBridge?.pickFolder;
   // The picker returns a path on this computer, so it is offered under the same rule as dropped
@@ -4303,7 +4318,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               composerProviderState.composerSurfaceClassName,
             )}
           >
-            <WorkbenchMentionChips draftKey={composerDraftTargetKey} />
+            {isLocalWorkbenchEnv ? (
+              <WorkbenchMentionChips draftKey={composerDraftTargetKey} />
+            ) : null}
             <ComposerMemoryBar
               draftKey={composerDraftTargetKey}
               environmentId={environmentId}
@@ -4814,7 +4831,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           </div>
         </div>
       </div>
-      {skillSearch === null ? null : (
+      {!isLocalWorkbenchEnv || skillSearch === null ? null : (
         <SkillSearchDialog
           environmentId={environmentId}
           instanceId={selectedProviderEntry?.instanceId ?? null}
@@ -4828,7 +4845,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           }}
         />
       )}
-      {workbenchMentionPicker === null ? null : (
+      {!isLocalWorkbenchEnv || workbenchMentionPicker === null ? null : (
         <WorkbenchMentionPicker
           source={workbenchMentionPicker}
           environmentId={environmentId}
@@ -4841,7 +4858,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           }}
         />
       )}
-      {memoryPickerOpen ? (
+      {isLocalWorkbenchEnv && memoryPickerOpen ? (
         <MemoryPickerDialog
           draftKey={composerDraftTargetKey}
           environmentId={environmentId}
@@ -4849,7 +4866,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           onClose={() => setMemoryPickerOpen(false)}
         />
       ) : null}
-      {pageSearchOpen ? (
+      {isLocalWorkbenchEnv && pageSearchOpen ? (
         <KnowledgePageSearchDialog
           draftKey={composerDraftTargetKey}
           environmentId={environmentId}
@@ -4857,7 +4874,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           onClose={() => setPageSearchOpen(false)}
         />
       ) : null}
-      {webFolderPickerDraftKey !== null ? (
+      {isLocalWorkbenchEnv &&
+      webFolderPickerDraftKey !== null &&
+      webFolderPickerDraftKey === composerDraftTargetKey ? (
         <MacFilePickerDialog
           environmentId={environmentId}
           mode="both"

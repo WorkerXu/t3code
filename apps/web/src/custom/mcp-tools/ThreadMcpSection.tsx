@@ -159,7 +159,10 @@ export function ThreadMcpSection({
 
   const [expandedThreadKey, setExpandedThreadKey] = useState<string | null>(null);
   const [pickerContextKey, setPickerContextKey] = useState<string | null>(null);
-  const [detailSkill, setDetailSkill] = useState<LocalSkillDetailTarget | null>(null);
+  const [detailSkillState, setDetailSkillState] = useState<{
+    readonly contextKey: string;
+    readonly skill: LocalSkillDetailTarget;
+  } | null>(null);
   const [savingPicker, setSavingPicker] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [metadataState, setMetadataState] = useState<{
@@ -177,6 +180,10 @@ export function ThreadMcpSection({
   const openerButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const pickerOpen = pickerContextKey === contextKey;
+  const detailSkill =
+    detailSkillState !== null && detailSkillState.contextKey === contextKey
+      ? detailSkillState.skill
+      : null;
   const metadataKey = isLocalWorkbench ? `${environmentId}\0${projectId}` : null;
 
   const codexSkillPaths =
@@ -552,12 +559,15 @@ export function ThreadMcpSection({
                             type="button"
                             data-thread-tool-detail={row.key}
                             onClick={() =>
-                              setDetailSkill({
-                                name: row.name,
-                                displayName: row.displayName,
-                                path: row.skillRow.path || undefined,
-                                description: row.skillRow.description || undefined,
-                                sourceLabel: row.skillRow.sourceLabel,
+                              setDetailSkillState({
+                                contextKey,
+                                skill: {
+                                  name: row.name,
+                                  displayName: row.displayName,
+                                  path: row.skillRow.path || undefined,
+                                  description: row.skillRow.description || undefined,
+                                  sourceLabel: row.skillRow.sourceLabel,
+                                },
                               })
                             }
                             className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left outline-none focus-visible:underline"
@@ -703,10 +713,11 @@ export function ThreadMcpSection({
 
       {detailSkill ? (
         <LocalSkillDetailDialog
+          key={contextKey}
           environmentId={environmentId}
           isLocalWorkbench={isLocalWorkbench}
           skill={detailSkill}
-          onClose={() => setDetailSkill(null)}
+          onClose={() => setDetailSkillState(null)}
         />
       ) : null}
     </div>

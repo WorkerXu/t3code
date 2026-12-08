@@ -1,11 +1,17 @@
 import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { fetchFsPickerRoots } from "../mac-picker/api";
+import { translateWorkbenchSkillFile } from "./api";
 import {
   freezeInstallPayload,
   installPayloadMatchesContext,
   PreviewRequests,
 } from "./skillSearchState";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("PreviewRequests", () => {
   it("aborts an older preview and ignores its response", () => {
@@ -100,5 +106,37 @@ describe("freezeInstallPayload", () => {
         cwd: "/other",
       }),
     ).toBe(false);
+  });
+});
+
+describe("not_local_environment Chinese error mapping", () => {
+  it("maps not_local_environment to Chinese in skill-search and mac-picker API clients", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "not_local_environment",
+              message: "This action only runs against the machine hosting the sidecar.",
+            },
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    await expect(
+      translateWorkbenchSkillFile({
+        environmentId: EnvironmentId.make("env-remote"),
+        source: "anthropics/skills",
+        commitSha: "a".repeat(40),
+        skillPath: "pdf",
+        filePath: "SKILL.md",
+        content: "# PDF",
+      }),
+    ).rejects.toThrow("此配置仅在运行工作台 Sidecar 的本机环境可用。");
+
+    await expect(
+      fetchFsPickerRoots({ environmentId: EnvironmentId.make("env-remote") }),
+    ).rejects.toThrow("此配置仅在运行工作台 Sidecar 的本机环境可用。");
   });
 });

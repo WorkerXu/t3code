@@ -296,7 +296,7 @@ import { filesystemEnvironment } from "../state/filesystem";
 import { revisionedQuery } from "@t3tools/client-runtime/state/revisionedQuery";
 import { useEnvironmentScope } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
-import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
+import { hostEnvironmentIdAtom, localEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { environmentThreadDetails, threadEnvironment } from "../state/threads";
 import {
   resolveProviderSkillsForCwd,
@@ -325,7 +325,9 @@ import {
   useThreadCheckpointSummaries,
 } from "../state/entities";
 import { useEnvironmentShellHasSnapshot } from "../state/shell";
+import { useDraftSelectedMemories } from "../custom/memory-assist/memoryAssistStore";
 import { resolveProviderDriverForInstance } from "../custom/providers/allowedProviders";
+import { useDraftWorkbenchMentions } from "../custom/workbench-mentions/workbenchMentionStore";
 import { disallowedProviderSendBlock } from "./chat/composerSend.logic";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import {
@@ -771,6 +773,16 @@ export default function ChatView(props: ChatViewProps) {
     const draft = store.getComposerDraft(composerDraftTarget);
     return (draft?.images.length ?? 0) > 0 || (draft?.files.length ?? 0) > 0;
   });
+  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
+  const routingDraftTargetKey = composerTargetKey(composerDraftTarget);
+  const routingWorkbenchMentions = useDraftWorkbenchMentions(routingDraftTargetKey);
+  const routingSelectedMemories = useDraftSelectedMemories(routingDraftTargetKey);
+  const hasLocalWorkbenchExtrasOnLocal =
+    localEnvironmentId !== null &&
+    environmentId === localEnvironmentId &&
+    (routingWorkbenchMentions.length > 0 || routingSelectedMemories.length > 0);
+  const composerHasRoutingPinnedAttachments =
+    composerHasAttachments || hasLocalWorkbenchExtrasOnLocal;
   const referencedThreadContexts = useComposerDraftStore(
     useShallow((store) => {
       const draft = store.getComposerDraft(composerDraftTarget);
@@ -1551,7 +1563,7 @@ export default function ChatView(props: ChatViewProps) {
     canAutoBalanceEnvironments &&
     loadBalancingSettings.loadBalancingEnabled &&
     draftThread?.environmentSelection !== "manual" &&
-    (!composerHasAttachments || Boolean(draftThread?.loadBalancedEnvironmentId)) &&
+    (!composerHasRoutingPinnedAttachments || Boolean(draftThread?.loadBalancedEnvironmentId)) &&
     (!draftThread?.branch || draftThread.environmentSelection === "auto") &&
     !draftThread?.worktreePath,
   );
@@ -2157,7 +2169,7 @@ export default function ChatView(props: ChatViewProps) {
     referencedThreadContexts,
     activeProviderInstanceId,
     selectedProvider,
-    composerHasAttachments,
+    composerHasAttachments: composerHasRoutingPinnedAttachments,
     activeProjectKey,
     activeProjectIsScratch,
     projectGroupingSettings,

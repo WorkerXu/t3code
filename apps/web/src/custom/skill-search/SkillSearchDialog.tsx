@@ -504,6 +504,7 @@ export function SkillSearchDialog(props: {
     setTranslateError(null);
     try {
       const result = await translateWorkbenchSkillFile({
+        environmentId,
         source: preview.source,
         commitSha: preview.commitSha,
         skillPath: preview.skillPath ?? "",

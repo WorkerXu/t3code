@@ -737,6 +737,7 @@ it("translates both frontmatter description and markdown body when toggling Chin
   expect(document.body.textContent).toContain("自动生成更新日志。");
   expect(api.translate).toHaveBeenCalledWith(
     expect.objectContaining({
+      environmentId,
       description: "Automate release notes from git commits",
       frontmatter: [
         { key: "name", value: "alpha" },

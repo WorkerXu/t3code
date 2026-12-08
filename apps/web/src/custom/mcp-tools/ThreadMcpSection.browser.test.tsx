@@ -1116,4 +1116,69 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
     ).toBe("仅手动");
     expect(policyBodies.length).toBeGreaterThan(0);
   });
+
+  it("closes LocalSkillDetailDialog on cross-environment switch without fetching remote path from local Sidecar", async () => {
+    const remoteEnvId = EnvironmentId.make("env-remote");
+    const detailCalls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/skill-detail")) {
+        detailCalls.push(url);
+      }
+      if (url.includes("/api/workbench/tools/metadata")) {
+        return new Response(JSON.stringify({ servers: {}, probingMcpNames: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ policies: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const remoteProvider = makeProvider("claudeAgent", [
+      {
+        name: "apk-reverse",
+        path: "/root/.claude/skills/apk-reverse/SKILL.md",
+        description: "Remote APK reverse skill",
+        scope: "user",
+      },
+    ]);
+    using ctx = setup(makeSettings([]), [remoteProvider], envId);
+    mocks.projectionByThread.set(threadA, makeProjection(threadA));
+    mocks.projectionByThread.set(threadB, makeProjection(threadB));
+
+    await using screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ThreadMcpSection
+          environmentId={remoteEnvId}
+          threadId={threadA}
+          projectId={projectId}
+          providerInstanceId={ProviderInstanceId.make("claudeAgent")}
+        />
+      </RegistryContext.Provider>,
+    );
+
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-thread-tool-detail="skill:apk-reverse"]')!,
+    );
+    await expect.element(page.getByText("远程环境暂不支持读取本地 SKILL.md 全文。")).toBeVisible();
+    expect(detailCalls).toHaveLength(0);
+
+    // Switch the same unkeyed section instance to a local thread: dialog must unmount cleanly
+    // and never forward the remote skill path to local Sidecar /tools/skill-detail.
+    await screen.rerender(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ThreadMcpSection
+          environmentId={envId}
+          threadId={threadB}
+          projectId={projectId}
+          providerInstanceId={ProviderInstanceId.make("claudeAgent")}
+        />
+      </RegistryContext.Provider>,
+    );
+    expect(document.querySelector('[data-local-skill-detail-dialog="true"]')).toBeNull();
+    expect(detailCalls).toHaveLength(0);
+  });
 });

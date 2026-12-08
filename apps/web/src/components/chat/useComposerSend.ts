@@ -712,7 +712,10 @@ export function useComposerSend(input: ComposerSendInput) {
         useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null;
       const prompt = withReplyReference(sideChatCommand.prompt, replyTo);
       const sideWorkbenchDraftKey = composerTargetKey(composerDraftTarget);
-      const sideWorkbenchExtrasSnapshot = snapshotWorkbenchExtras(sideWorkbenchDraftKey);
+      const sideWorkbenchExtrasSnapshot = snapshotWorkbenchExtras(
+        sideWorkbenchDraftKey,
+        environmentId,
+      );
       const sideWorkbenchExtrasCount =
         sideWorkbenchExtrasSnapshot.mentions.length +
         sideWorkbenchExtrasSnapshot.memoryItems.length;
@@ -789,7 +792,11 @@ export function useComposerSend(input: ComposerSendInput) {
         }
         const liveDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
         if (composerDraftContentChanged(draftBeforeSidePrep, liveDraft)) return true;
-        return workbenchExtrasChanged(sideWorkbenchExtrasSnapshot, sideWorkbenchDraftKey);
+        return workbenchExtrasChanged(
+          sideWorkbenchExtrasSnapshot,
+          sideWorkbenchDraftKey,
+          environmentId,
+        );
       };
       sendInFlightRef.current = true;
       let preparedSideWorkbench: Awaited<ReturnType<typeof prepareWorkbenchSendContext>> | null =
@@ -1052,7 +1059,7 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     const workbenchDraftKey = composerTargetKey(composerDraftTarget);
-    const workbenchExtrasAtSend = snapshotWorkbenchExtras(workbenchDraftKey);
+    const workbenchExtrasAtSend = snapshotWorkbenchExtras(workbenchDraftKey, environmentId);
     const workbenchExtrasCountAtSend =
       workbenchExtrasAtSend.mentions.length + workbenchExtrasAtSend.memoryItems.length;
     const {
@@ -1180,7 +1187,7 @@ export function useComposerSend(input: ComposerSendInput) {
       if (composerRef.current?.validateProviderInput(outgoingFollowUpText) === false) {
         return;
       }
-      const planFollowUpExtrasSnapshot = snapshotWorkbenchExtras(workbenchDraftKey);
+      const planFollowUpExtrasSnapshot = snapshotWorkbenchExtras(workbenchDraftKey, environmentId);
       const draftBeforePlanPrep = useComposerDraftStore
         .getState()
         .getComposerDraft(composerDraftTarget);
@@ -1193,7 +1200,7 @@ export function useComposerSend(input: ComposerSendInput) {
         }
         const liveDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
         if (composerDraftContentChanged(draftBeforePlanPrep, liveDraft)) return true;
-        return workbenchExtrasChanged(planFollowUpExtrasSnapshot, workbenchDraftKey);
+        return workbenchExtrasChanged(planFollowUpExtrasSnapshot, workbenchDraftKey, environmentId);
       };
       const followUpUsesAttachmentUploads =
         (readEnvironmentPresentation(environmentId)?.serverConfig ?? null) !== null;
@@ -1604,7 +1611,10 @@ export function useComposerSend(input: ComposerSendInput) {
       multipleTargets.push(resolved);
     }
 
-    const workbenchExtrasBeforePreparation = snapshotWorkbenchExtras(workbenchDraftKey);
+    const workbenchExtrasBeforePreparation = snapshotWorkbenchExtras(
+      workbenchDraftKey,
+      environmentId,
+    );
     const draftBeforePreparation = useComposerDraftStore
       .getState()
       .getComposerDraft(composerDraftTarget);
@@ -1613,7 +1623,11 @@ export function useComposerSend(input: ComposerSendInput) {
         return true;
       const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
       if (composerDraftContentChanged(draftBeforePreparation, draft)) return true;
-      return workbenchExtrasChanged(workbenchExtrasBeforePreparation, workbenchDraftKey);
+      return workbenchExtrasChanged(
+        workbenchExtrasBeforePreparation,
+        workbenchDraftKey,
+        environmentId,
+      );
     };
     sendInFlightRef.current = true;
     const sendGeneration = ++composerSendGenerationRef.current;
