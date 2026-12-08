@@ -623,4 +623,301 @@ describe("WorkbenchMentionPicker", () => {
     });
     expect(onClose).toHaveBeenCalledTimes(3);
   });
+
+  it("shows indexing notice in @library picker, switches to browse tab directly, and clears notice automatically when 2s status poll completes", async () => {
+    using env = stubFetch();
+    let indexingDone = false;
+    const realSetInterval = window.setInterval.bind(window);
+    const intervals: Array<{ readonly callback: () => void; readonly delay: number | undefined }> =
+      [];
+    const setIntervalSpy = vi.spyOn(window, "setInterval").mockImplementation(((
+      handler: TimerHandler,
+      timeout?: number,
+    ) => {
+      if (typeof handler === "function") {
+        intervals.push({ callback: handler as () => void, delay: timeout });
+      }
+      return realSetInterval(() => undefined, timeout ?? 60_000);
+    }) as typeof window.setInterval);
+
+    try {
+      env.fetchMock.mockImplementation(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/api/workbench/library/status")) {
+          return jsonResponse({
+            available: true,
+            errorCode: null,
+            errorMessage: null,
+            zgExecutable: "/usr/local/bin/zg",
+            zgVersion: "0.4.0",
+            libraryDir: "/home/ubuntu/.t3/library",
+            embeddingModel: "bge-small-zh-v1.5",
+            availableModels: [],
+            index: {
+              state: indexingDone ? "ready" : "indexing",
+              indexedFiles: indexingDone ? 2 : 0,
+              totalFiles: 2,
+              activeModel: "bge-small-zh-v1.5",
+              ftsInfo: "ok",
+              lastIndexedAt: 1760000000000,
+              lastError: null,
+            },
+            activeCrawlJobs: 0,
+          });
+        }
+        if (url.includes("/api/workbench/library/tree")) {
+          return jsonResponse({
+            folders: [
+              {
+                path: "specs",
+                name: "specs",
+                parentPath: "",
+                fileCount: 2,
+                updatedAt: 1760000000000,
+              },
+            ],
+            files: [
+              {
+                path: "specs/auth.md",
+                name: "auth.md",
+                folder: "specs",
+                extension: ".md",
+                sizeBytes: 420,
+                updatedAt: 1760000000000,
+              },
+              {
+                path: "specs/cache.md",
+                name: "cache.md",
+                folder: "specs",
+                extension: ".md",
+                sizeBytes: 320,
+                updatedAt: 1760000000000,
+              },
+            ],
+            totalFiles: 2,
+            totalSizeBytes: 740,
+          });
+        }
+        return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+      });
+
+      await using _screen = await render(
+        <WorkbenchMentionPicker
+          source="library"
+          environmentId="env-local"
+          onSelect={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+
+      const dialog = document.body.querySelector<HTMLDivElement>(
+        'div[role="dialog"][aria-modal="true"][aria-label="引用本地资料库"]',
+      );
+      expect(dialog).not.toBeNull();
+
+      await vi.waitFor(() =>
+        expect(dialog!.textContent).toContain("资料库正在后台构建索引，暂不可执行语义检索"),
+      );
+      expect(dialog!.querySelector('[role="status"]')).not.toBeNull();
+      expect(dialog!.textContent).not.toContain("未找到匹配片段");
+      expect(intervals.some((item) => item.delay === 2_000)).toBe(true);
+
+      // Clicking "切换到浏览文件" immediately switches to the browse tab with files ready
+      const switchBrowseBtn = [...dialog!.querySelectorAll("button")].find(
+        (btn) => btn.textContent?.trim() === "切换到浏览文件",
+      );
+      expect(switchBrowseBtn).toBeDefined();
+      await act(async () => {
+        switchBrowseBtn!.click();
+      });
+
+      const browseTab = [...dialog!.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find(
+        (btn) => btn.textContent?.trim() === "浏览文件",
+      );
+      expect(browseTab?.getAttribute("aria-selected")).toBe("true");
+      await vi.waitFor(() => expect(dialog!.textContent).toContain("auth.md"));
+      expect(dialog!.textContent).toContain("cache.md");
+
+      // Switch back to search tab and simulate 2s poll seeing index ready
+      const searchTab = [...dialog!.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find(
+        (btn) => btn.textContent?.trim() === "语义搜片段",
+      );
+      await act(async () => {
+        searchTab!.click();
+      });
+
+      indexingDone = true;
+      await act(async () => {
+        intervals.at(-1)?.callback();
+      });
+
+      await vi.waitFor(() => expect(dialog!.textContent).toContain("输入问题后按回车检索相关片段"));
+      expect(dialog!.textContent).not.toContain("资料库正在后台构建索引");
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
+
+  it("shows backend indexing notice instead of empty results when @library search returns indexState=indexing and supports retry after completion", async () => {
+    using env = stubFetch();
+    let indexingDone = false;
+    let searchCount = 0;
+    const realSetInterval = window.setInterval.bind(window);
+    const intervals: Array<() => void> = [];
+    const setIntervalSpy = vi.spyOn(window, "setInterval").mockImplementation(((
+      handler: TimerHandler,
+      timeout?: number,
+    ) => {
+      if (typeof handler === "function") {
+        intervals.push(handler as () => void);
+      }
+      return realSetInterval(() => undefined, timeout ?? 60_000);
+    }) as typeof window.setInterval);
+
+    try {
+      env.fetchMock.mockImplementation(async (input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/api/workbench/library/status")) {
+          return jsonResponse({
+            available: true,
+            errorCode: null,
+            errorMessage: null,
+            zgExecutable: "/usr/local/bin/zg",
+            zgVersion: "0.4.0",
+            libraryDir: "/home/ubuntu/.t3/library",
+            embeddingModel: "bge-small-zh-v1.5",
+            availableModels: [],
+            index: {
+              state: indexingDone ? "ready" : "stale",
+              indexedFiles: indexingDone ? 1 : 0,
+              totalFiles: 1,
+              activeModel: "bge-small-zh-v1.5",
+              ftsInfo: "ok",
+              lastIndexedAt: 1760000000000,
+              lastError: null,
+            },
+            activeCrawlJobs: 0,
+          });
+        }
+        if (url.includes("/api/workbench/library/tree")) {
+          return jsonResponse({
+            folders: [],
+            files: [
+              {
+                path: "specs/auth.md",
+                name: "auth.md",
+                folder: "specs",
+                extension: ".md",
+                sizeBytes: 420,
+                updatedAt: 1760000000000,
+              },
+            ],
+            totalFiles: 1,
+            totalSizeBytes: 420,
+          });
+        }
+        if (url.includes("/api/workbench/library/search")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          searchCount += 1;
+          if (!indexingDone) {
+            return jsonResponse({
+              query: String(body.query ?? ""),
+              mode: "hybrid",
+              embeddingModel: "bge-small-zh-v1.5",
+              durationMs: 1,
+              indexState: "indexing",
+              notice: "资料库正在后台构建索引，暂不可执行检索，请等待索引完成后重试。",
+              hits: [],
+            });
+          }
+          return jsonResponse({
+            query: String(body.query ?? ""),
+            mode: "hybrid",
+            embeddingModel: "bge-small-zh-v1.5",
+            durationMs: 10,
+            hits: [
+              {
+                id: "hit-auth-1",
+                path: "specs/auth.md",
+                fileName: "auth.md",
+                folder: "specs",
+                rank: 1,
+                score: 0.91,
+                kind: "section",
+                heading: "Token 刷新",
+                scope: "specs",
+                startLine: 10,
+                endLine: 22,
+                snippet: "当访问令牌即将过期时，客户端通过 refresh_token 自动换票。",
+              },
+            ],
+          });
+        }
+        return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+      });
+
+      await using _screen = await render(
+        <WorkbenchMentionPicker
+          source="library"
+          environmentId="env-local"
+          onSelect={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+
+      const dialog = document.body.querySelector<HTMLDivElement>(
+        'div[role="dialog"][aria-modal="true"][aria-label="引用本地资料库"]',
+      );
+      expect(dialog).not.toBeNull();
+
+      const searchInput = await vi.waitFor(() => {
+        const input = dialog!.querySelector<HTMLInputElement>(
+          'input[placeholder="输入问题或关键词回车检索…"]',
+        );
+        expect(input).not.toBeNull();
+        return input!;
+      });
+
+      await userEvent.type(searchInput, "Token 刷新{Enter}");
+      await vi.waitFor(() =>
+        expect(dialog!.textContent).toContain(
+          "资料库正在后台构建索引，暂不可执行检索，请等待索引完成后重试。",
+        ),
+      );
+      expect(searchCount).toBe(1);
+      expect(dialog!.textContent).not.toContain("未找到匹配片段");
+      expect(
+        [...dialog!.querySelectorAll("button")].some(
+          (btn) => btn.textContent?.trim() === "切换到浏览文件",
+        ),
+      ).toBe(true);
+
+      // Poll fires after indexing completes -> shows ready-to-retry prompt instead of empty results
+      indexingDone = true;
+      expect(intervals.length).toBeGreaterThan(0);
+      await act(async () => {
+        intervals.at(-1)?.();
+      });
+
+      await vi.waitFor(() =>
+        expect(dialog!.textContent).toContain("索引已构建完成，可立即重试检索。"),
+      );
+      expect(dialog!.textContent).not.toContain("未找到匹配片段");
+
+      const retryBtn = [...dialog!.querySelectorAll("button")].find(
+        (btn) => btn.textContent?.trim() === "重试检索",
+      );
+      expect(retryBtn).toBeDefined();
+      await act(async () => {
+        retryBtn!.click();
+      });
+
+      await vi.waitFor(() => expect(dialog!.textContent).toContain("refresh_token 自动换票"));
+      expect(searchCount).toBe(2);
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
 });

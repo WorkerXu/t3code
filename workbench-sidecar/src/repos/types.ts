@@ -111,3 +111,19 @@ export interface RepositoryCloneJobSnapshot {
   readonly result?: RepositoryCloneResult;
   readonly error?: RepositoryCloneJobError;
 }
+
+export type GitHubCreateVisibility = "private" | "public";
+
+export interface CreateGitHubRepositoryInput {
+  readonly name: string;
+  readonly visibility: GitHubCreateVisibility;
+  readonly description?: string;
+  readonly addReadme?: boolean;
+  readonly destinationPath: string;
+}
+
+export interface CreateGitHubRepositoryResult {
+  readonly repository: RepositoryEntry;
+  readonly path: string;
+  readonly remoteUrl: string;
+}

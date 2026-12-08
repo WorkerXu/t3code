@@ -753,6 +753,22 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
       );
       if (searchAbortRef.current !== controller) return;
       setSearchResult(res);
+      if (res.indexState === "indexing") {
+        setStatus((prev) =>
+          prev && prev.index.state !== "indexing"
+            ? { ...prev, index: { ...prev.index, state: "indexing" } }
+            : prev,
+        );
+        prevIndexStateRef.current = "indexing";
+      } else if (!res.notice && status?.index.state === "indexing") {
+        void fetchLibraryStatus(envId)
+          .then((nextStatus) => {
+            if (searchAbortRef.current !== controller) return;
+            prevIndexStateRef.current = nextStatus.index.state;
+            setStatus(nextStatus);
+          })
+          .catch(() => undefined);
+      }
       setSearching(false);
     } catch (err) {
       if (searchAbortRef.current !== controller) return;
@@ -942,7 +958,36 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
     }
   };
 
+  const handleDismissCrawl = (jobId: string) => {
+    setDismissedCrawlJobIds((prev) => (prev.includes(jobId) ? prev : [...prev, jobId]));
+    setCrawlJobs((prev) => prev.filter((job) => job.jobId !== jobId));
+    const nextStates = new Map(activeCrawlJobStatesRef.current);
+    nextStates.delete(jobId);
+    activeCrawlJobStatesRef.current = nextStates;
+    if (envId) {
+      void cancelLibraryCrawlJob(envId, jobId).catch(() => undefined);
+    }
+  };
+
   const handleCrawlStarted = (job: LibraryCrawlJobData) => {
+    if (job.mode === "scrape" && job.state === "done") {
+      setDismissedCrawlJobIds((prev) => (prev.includes(job.jobId) ? prev : [...prev, job.jobId]));
+      if (envId) {
+        void cancelLibraryCrawlJob(envId, job.jobId)
+          .catch(() => undefined)
+          .finally(() => {
+            void refreshLibraryData(envId).catch(() => undefined);
+          });
+      }
+      toastManager.add(
+        stackedThreadToast({
+          type: "success",
+          title: "网页已抓取入库",
+          description: job.url,
+        }),
+      );
+      return;
+    }
     setDismissedCrawlJobIds((prev) => prev.filter((id) => id !== job.jobId));
     setCrawlJobs((prev) => [job, ...prev.filter((item) => item.jobId !== job.jobId)]);
     const nextStates = new Map(activeCrawlJobStatesRef.current);
@@ -994,6 +1039,14 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
   const visibleFilesSize = visibleFiles.reduce((sum, file) => sum + file.sizeBytes, 0);
   const visibleCrawlJobs = crawlJobs.filter((job) => !dismissedCrawlJobIds.includes(job.jobId));
   const isSearchView = searchResult !== null || searching || searchError !== null;
+  const searchNoticeText = searchResult?.notice ?? null;
+  const isSearchIndexingNotice =
+    searchNoticeText !== null &&
+    (searchResult?.indexState === "indexing" || status?.index.state === "indexing");
+  const isSearchIndexNowReady =
+    searchNoticeText !== null &&
+    searchResult?.indexState === "indexing" &&
+    status?.index.state === "ready";
 
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
@@ -1433,6 +1486,14 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                         重试索引
                       </Button>
                     </div>
+                  ) : status?.index.state === "indexing" && !searchNoticeText ? (
+                    <div
+                      role="status"
+                      className="flex items-center gap-2 rounded-lg border border-info/35 bg-info/10 px-3 py-1.5 text-xs text-foreground"
+                    >
+                      <Spinner size="xs" aria-hidden="true" className="shrink-0" />
+                      <span>正在后台构建索引，构建完成后即可检索</span>
+                    </div>
                   ) : null}
 
                   {/* Active / Recent Crawl Jobs Banner */}
@@ -1490,9 +1551,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                                   size="icon-xs"
                                   variant="ghost"
                                   aria-label={`关闭抓取记录 ${job.url}`}
-                                  onClick={() =>
-                                    setDismissedCrawlJobIds((prev) => [...prev, job.jobId])
-                                  }
+                                  onClick={() => handleDismissCrawl(job.jobId)}
                                 >
                                   <XIcon className="size-3.5" />
                                 </Button>
@@ -1513,9 +1572,15 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                         <span>
                           {searching
                             ? "正在检索相关片段…"
-                            : searchResult
-                              ? `找到 ${searchResult.hits.length} 条结果 · ${searchModeLabel(searchResult.mode)} · ${searchResult.durationMs}ms`
-                              : "检索出错"}
+                            : searchNoticeText
+                              ? isSearchIndexNowReady
+                                ? "索引已就绪，可重新检索"
+                                : isSearchIndexingNotice
+                                  ? "索引构建中，暂未执行检索"
+                                  : "索引准备中"
+                              : searchResult
+                                ? `找到 ${searchResult.hits.length} 条结果 · ${searchModeLabel(searchResult.mode)} · ${searchResult.durationMs}ms`
+                                : "检索出错"}
                         </span>
                         <Button size="xs" variant="ghost" onClick={handleClearSearch}>
                           返回文件列表
@@ -1533,6 +1598,35 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                         <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
                           <Spinner size="xs" aria-hidden="true" />
                           <span>正在执行本地语义检索…</span>
+                        </div>
+                      ) : searchNoticeText ? (
+                        <div
+                          role="status"
+                          className="flex flex-col items-center gap-3 rounded-xl border border-info/35 bg-info/10 px-4 py-8 text-center text-xs text-foreground"
+                        >
+                          <div className="flex items-center justify-center gap-2">
+                            {isSearchIndexNowReady ? (
+                              <CheckIcon
+                                className="size-3.5 shrink-0 text-success"
+                                aria-hidden="true"
+                              />
+                            ) : isSearchIndexingNotice ? (
+                              <Spinner size="xs" aria-hidden="true" className="shrink-0" />
+                            ) : null}
+                            <span>
+                              {isSearchIndexNowReady
+                                ? "索引已构建完成，可立即重新检索。"
+                                : searchNoticeText}
+                            </span>
+                          </div>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={searching}
+                            onClick={() => void executeSearch(searchQuery)}
+                          >
+                            重新检索
+                          </Button>
                         </div>
                       ) : searchResult && searchResult.hits.length === 0 ? (
                         <div className="rounded-xl border border-border bg-card/50 py-10 text-center text-xs text-muted-foreground">

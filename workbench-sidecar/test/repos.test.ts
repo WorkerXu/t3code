@@ -1389,4 +1389,671 @@ describe("RepositoryService & HTTP routes", () => {
       await tmp.cleanup();
     }
   });
+
+  it("creates private and public GitHub repos via gh --input -, clones locally, retries once, and invalidates GitHub cache", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const logger = new Logger(tmp.path);
+      const secrets = new SecretStore(tmp.path);
+      const settingsStore = new WorkbenchSettingsStore(tmp.path);
+      const calls: ExecCommandInput[] = [];
+      const createdRepos: Array<Record<string, unknown>> = [];
+      let failFirstClone = true;
+
+      const runner: ExecCommandRunner = async (input) => {
+        calls.push(input);
+        if (input.command === "gh") {
+          if (input.args[1] === "user") return okExec("WorkerXu\n");
+          if (input.args.includes("--method") && input.args.includes("POST")) {
+            const payload = JSON.parse(input.stdin ?? "{}") as {
+              name: string;
+              private: boolean;
+              description?: string;
+              auto_init: boolean;
+            };
+            const record = {
+              full_name: `WorkerXu/${payload.name}`,
+              name: payload.name,
+              owner: { login: "WorkerXu" },
+              description: payload.description ?? "",
+              visibility: payload.private ? "private" : "public",
+              private: payload.private,
+              archived: false,
+              default_branch: payload.auto_init ? "main" : null,
+              html_url: `https://github.com/WorkerXu/${payload.name}`,
+              clone_url: `https://github.com/WorkerXu/${payload.name}.git`,
+              ssh_url: `git@github.com:WorkerXu/${payload.name}.git`,
+              pushed_at: "2026-12-08T10:00:00Z",
+            };
+            createdRepos.push(record);
+            return okExec(JSON.stringify(record));
+          }
+          return okExec(JSON.stringify(createdRepos));
+        }
+        if (input.command === "git" && input.args[0] === "clone") {
+          const dest = input.args.at(-1)!;
+          await mkdir(dest, { recursive: true });
+          if (failFirstClone) {
+            failFirstClone = false;
+            return {
+              exitCode: 128,
+              signal: null,
+              stdout: "",
+              stderr: "remote: Repository not found.",
+              timedOut: false,
+            };
+          }
+          await mkdir(path.join(dest, ".git"), { recursive: true });
+          return okExec("");
+        }
+        throw new Error(`Unexpected command: ${input.command}`);
+      };
+
+      const github = new GitHubRepositoryFetcher({ runner });
+      const gitlab = new GitLabRepositoryProvider({
+        dataDir: tmp.path,
+        homeDir: tmp.path,
+        secrets,
+        logger,
+        getSettings: async () => {
+          const s = await settingsStore.read();
+          return { baseUrl: s.gitlabBaseUrl, sshHost: s.gitlabSshHost };
+        },
+        runner,
+      });
+      const service = new RepositoryService({
+        github,
+        gitlab,
+        settingsStore,
+        logger,
+        runner,
+        githubCloneRetryDelayMs: 0,
+      });
+
+      // Populate initial empty GitHub cache.
+      const before = await service.search({ source: "github" });
+      assert.equal(before.items.length, 0);
+
+      // 1. Create private repository with README (first clone transiently fails, retry succeeds).
+      const privateDest = path.join(tmp.path, "projects", "my-private-app");
+      const privateResult = await service.createGitHubRepository({
+        name: "my-private-app",
+        visibility: "private",
+        description: "  内部工具项目  ",
+        addReadme: true,
+        destinationPath: privateDest,
+      });
+      assert.equal(privateResult.path, privateDest);
+      assert.equal(privateResult.remoteUrl, "https://github.com/WorkerXu/my-private-app.git");
+      assert.equal(privateResult.repository.fullName, "WorkerXu/my-private-app");
+      assert.equal(privateResult.repository.visibility, "private");
+      assert.equal(privateResult.repository.description, "内部工具项目");
+
+      const ghCreateCall = calls.find(
+        (c) => c.command === "gh" && c.args.includes("POST") && c.args.includes("user/repos"),
+      );
+      assert.ok(ghCreateCall);
+      assert.deepEqual(ghCreateCall.args, [
+        "api",
+        "--method",
+        "POST",
+        "user/repos",
+        "--input",
+        "-",
+      ]);
+      assert.deepEqual(JSON.parse(ghCreateCall.stdin ?? "{}"), {
+        name: "my-private-app",
+        private: true,
+        description: "内部工具项目",
+        auto_init: true,
+      });
+
+      const gitCloneCalls = calls.filter((c) => c.command === "git" && c.args[0] === "clone");
+      assert.equal(gitCloneCalls.length, 2);
+      assert.deepEqual(gitCloneCalls[0]!.args, [
+        "clone",
+        "--",
+        "https://github.com/WorkerXu/my-private-app.git",
+        privateDest,
+      ]);
+      assert.equal(gitCloneCalls[0]!.env?.GIT_TERMINAL_PROMPT, "0");
+
+      // GitHub cache was invalidated so next search immediately sees the new repo without refresh=1.
+      const afterPrivate = await service.search({ source: "github" });
+      assert.equal(afterPrivate.items.length, 1);
+      assert.equal(afterPrivate.items[0]?.fullName, "WorkerXu/my-private-app");
+
+      // 2. Create public repository without README and without description.
+      const publicDest = path.join(tmp.path, "projects", "open-sdk");
+      const publicResult = await service.createGitHubRepository({
+        name: "open-sdk",
+        visibility: "public",
+        addReadme: false,
+        destinationPath: publicDest,
+      });
+      assert.equal(publicResult.repository.visibility, "public");
+      const secondGhCreate = calls.filter(
+        (c) => c.command === "gh" && c.args.includes("POST") && c.args.includes("user/repos"),
+      )[1];
+      assert.ok(secondGhCreate);
+      assert.deepEqual(JSON.parse(secondGhCreate.stdin ?? "{}"), {
+        name: "open-sdk",
+        private: false,
+        auto_init: false,
+      });
+
+      const afterPublic = await service.search({ source: "github" });
+      assert.equal(afterPublic.items.length, 2);
+
+      await logger.close();
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+
+  it("blocks invalid names, visibility, sensitive paths, and existing local destinations BEFORE calling GitHub API", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const logger = new Logger(tmp.path);
+      const secrets = new SecretStore(tmp.path);
+      const settingsStore = new WorkbenchSettingsStore(tmp.path);
+      let ghCallCount = 0;
+
+      const runner: ExecCommandRunner = async (input) => {
+        if (input.command === "gh") ghCallCount += 1;
+        return okExec("{}");
+      };
+
+      const github = new GitHubRepositoryFetcher({ runner });
+      const gitlab = new GitLabRepositoryProvider({
+        dataDir: tmp.path,
+        homeDir: tmp.path,
+        secrets,
+        logger,
+        getSettings: async () => {
+          const s = await settingsStore.read();
+          return { baseUrl: s.gitlabBaseUrl, sshHost: s.gitlabSshHost };
+        },
+        runner,
+      });
+      const service = new RepositoryService({
+        github,
+        gitlab,
+        settingsStore,
+        logger,
+        runner,
+        githubCloneRetryDelayMs: 0,
+      });
+
+      const validDest = path.join(tmp.path, "projects", "fresh-dir");
+
+      for (const badName of [
+        "",
+        "   ",
+        ".",
+        "..",
+        "owner/repo",
+        "bad\\name",
+        "has space",
+        "repo.git",
+        "a".repeat(101),
+      ]) {
+        await assert.rejects(
+          () =>
+            service.createGitHubRepository({
+              name: badName,
+              visibility: "private",
+              destinationPath: validDest,
+            }),
+          (err: unknown) => err instanceof SidecarError && err.status === 400,
+          `expected 400 for name ${JSON.stringify(badName)}`,
+        );
+      }
+
+      await assert.rejects(
+        () =>
+          service.createGitHubRepository({
+            name: "valid-repo",
+            visibility: "internal" as "private",
+            destinationPath: validDest,
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+
+      await assert.rejects(
+        () =>
+          service.createGitHubRepository({
+            name: "valid-repo",
+            visibility: "private",
+            description: "x".repeat(351),
+            destinationPath: validDest,
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+
+      // Sensitive system directories rejected with 400 before calling gh.
+      for (const badDest of ["/etc/evil-repo", "/usr/local/evil-repo", "/proc/evil"]) {
+        await assert.rejects(
+          () =>
+            service.createGitHubRepository({
+              name: "valid-repo",
+              visibility: "private",
+              destinationPath: badDest,
+            }),
+          (err: unknown) => err instanceof SidecarError && err.status === 400,
+          `expected 400 for sensitive path ${badDest}`,
+        );
+      }
+
+      // Existing file at destination -> 409 destination_exists before calling gh.
+      const existingFile = path.join(tmp.path, "projects", "existing-file");
+      await mkdir(path.dirname(existingFile), { recursive: true });
+      await writeFile(existingFile, "occupied");
+      await assert.rejects(
+        () =>
+          service.createGitHubRepository({
+            name: "existing-file",
+            visibility: "private",
+            destinationPath: existingFile,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarError &&
+          err.status === 409 &&
+          err.code === "destination_exists" &&
+          /同名文件/u.test(err.message),
+      );
+
+      // Existing non-empty directory -> 409 destination_exists before calling gh.
+      const nonEmptyDir = path.join(tmp.path, "projects", "non-empty");
+      await mkdir(nonEmptyDir, { recursive: true });
+      await writeFile(path.join(nonEmptyDir, "README.md"), "hello");
+      await assert.rejects(
+        () =>
+          service.createGitHubRepository({
+            name: "non-empty",
+            visibility: "private",
+            destinationPath: nonEmptyDir,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarError &&
+          err.status === 409 &&
+          err.code === "destination_exists" &&
+          /非空/u.test(err.message),
+      );
+
+      assert.equal(ghCallCount, 0);
+      await logger.close();
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+
+  it("maps GitHub create errors (422 duplicate, 401 unauth, 403 forbidden, 503 missing gh, 504 timeout) and supports token fallback", async () => {
+    const runWithMock = (
+      runner: ExecCommandRunner,
+      githubToken?: string,
+      fetchImpl?: typeof fetch,
+    ) =>
+      new GitHubRepositoryFetcher({
+        runner,
+        ...(githubToken ? { githubToken } : {}),
+        ...(fetchImpl ? { fetchImpl } : {}),
+      });
+
+    // 422 name already exists -> 409 github_repo_exists
+    await assert.rejects(
+      () =>
+        runWithMock(async () => ({
+          exitCode: 1,
+          signal: null,
+          stdout: JSON.stringify({
+            message: "Repository creation failed.",
+            errors: [
+              {
+                resource: "Repository",
+                code: "custom",
+                field: "name",
+                message: "name already exists on this account",
+              },
+            ],
+            status: "422",
+          }),
+          stderr: "gh: Repository creation failed. (HTTP 422)\n",
+          timedOut: false,
+        })).createRepository({ name: "dup-repo", visibility: "private" }),
+      (err: unknown) =>
+        err instanceof SidecarError &&
+        err.status === 409 &&
+        err.code === "github_repo_exists" &&
+        /已存在同名仓库/u.test(err.message),
+    );
+
+    // 401 unauthenticated -> 401 github_unauthenticated
+    await assert.rejects(
+      () =>
+        runWithMock(async () => ({
+          exitCode: 1,
+          signal: null,
+          stdout: "",
+          stderr: "To get started with GitHub CLI, please run:  gh auth login",
+          timedOut: false,
+        })).createRepository({ name: "new-repo", visibility: "private" }),
+      (err: unknown) =>
+        err instanceof SidecarError &&
+        err.status === 401 &&
+        err.code === "github_unauthenticated" &&
+        /gh auth login/u.test(err.message),
+    );
+
+    // 403 forbidden -> 403 github_forbidden
+    await assert.rejects(
+      () =>
+        runWithMock(async () => ({
+          exitCode: 1,
+          signal: null,
+          stdout: JSON.stringify({
+            message: "Resource not accessible by personal access token",
+            status: "403",
+          }),
+          stderr: "gh: Resource not accessible by personal access token (HTTP 403)",
+          timedOut: false,
+        })).createRepository({ name: "new-repo", visibility: "private" }),
+      (err: unknown) =>
+        err instanceof SidecarError &&
+        err.status === 403 &&
+        err.code === "github_forbidden" &&
+        /repo/u.test(err.message),
+    );
+
+    // Timeout -> 504 github_timeout
+    await assert.rejects(
+      () =>
+        runWithMock(async () => ({
+          exitCode: null,
+          signal: "SIGTERM",
+          stdout: "",
+          stderr: "",
+          timedOut: true,
+        })).createRepository({ name: "new-repo", visibility: "private" }),
+      (err: unknown) =>
+        err instanceof SidecarError && err.status === 504 && err.code === "github_timeout",
+    );
+
+    // Missing gh without token -> 503 gh_unavailable
+    const missingErr = Object.assign(new Error("spawn gh ENOENT"), { code: "ENOENT" });
+    await assert.rejects(
+      () =>
+        runWithMock(async () => {
+          throw missingErr;
+        }).createRepository({ name: "new-repo", visibility: "private" }),
+      (err: unknown) =>
+        err instanceof SidecarError && err.status === 503 && err.code === "gh_unavailable",
+    );
+
+    // Missing gh WITH token -> falls back to direct POST https://api.github.com/user/repos
+    let fetchBody: string | null = null;
+    const fallbackRepo = await runWithMock(
+      async () => {
+        throw missingErr;
+      },
+      "ghp_synthetic_fallback_token",
+      (async (_url, init) => {
+        fetchBody = typeof init?.body === "string" ? init.body : null;
+        return new Response(
+          JSON.stringify({
+            full_name: "WorkerXu/fallback-repo",
+            name: "fallback-repo",
+            owner: { login: "WorkerXu" },
+            private: true,
+            visibility: "private",
+            html_url: "https://github.com/WorkerXu/fallback-repo",
+            clone_url: "https://github.com/WorkerXu/fallback-repo.git",
+            ssh_url: "git@github.com:WorkerXu/fallback-repo.git",
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    ).createRepository({ name: "fallback-repo", visibility: "private", addReadme: true });
+    assert.equal(fallbackRepo.fullName, "WorkerXu/fallback-repo");
+    assert.deepEqual(JSON.parse(fetchBody ?? "{}"), {
+      name: "fallback-repo",
+      private: true,
+      auto_init: true,
+    });
+  });
+
+  it("exposes POST /api/workbench/repos/github/create with auth, validation, success, and 502 clone-failure details", async () => {
+    const tmp = await makeTempDir();
+    const t3Server = http.createServer((req, res) => {
+      if (req.url === "/.well-known/t3/environment") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ environmentId: "env-local" }));
+        return;
+      }
+      if (req.url === "/api/auth/session") {
+        const cookie = req.headers.cookie ?? "";
+        res.writeHead(200, { "content-type": "application/json" });
+        if (cookie.includes("op=1")) {
+          res.end(
+            JSON.stringify({
+              authenticated: true,
+              permissions: ["orchestration:read", "orchestration:operate"],
+            }),
+          );
+          return;
+        }
+        if (cookie.includes("ro=1")) {
+          res.end(JSON.stringify({ authenticated: true, permissions: ["orchestration:read"] }));
+          return;
+        }
+        res.end(JSON.stringify({ authenticated: false }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const t3 = await listen(t3Server);
+
+    try {
+      const logger = new Logger(tmp.path);
+      const secrets = new SecretStore(tmp.path);
+      const settingsStore = new WorkbenchSettingsStore(tmp.path);
+      let failClone = false;
+
+      const runner: ExecCommandRunner = async (input) => {
+        if (input.command === "gh" && input.args.includes("POST")) {
+          const payload = JSON.parse(input.stdin ?? "{}") as {
+            name: string;
+            private: boolean;
+            description?: string;
+            auto_init: boolean;
+          };
+          return okExec(
+            JSON.stringify({
+              full_name: `WorkerXu/${payload.name}`,
+              name: payload.name,
+              owner: { login: "WorkerXu" },
+              description: payload.description ?? "",
+              visibility: payload.private ? "private" : "public",
+              private: payload.private,
+              archived: false,
+              default_branch: payload.auto_init ? "main" : null,
+              html_url: `https://github.com/WorkerXu/${payload.name}`,
+              clone_url: `https://github.com/WorkerXu/${payload.name}.git`,
+              ssh_url: `git@github.com:WorkerXu/${payload.name}.git`,
+            }),
+          );
+        }
+        if (input.command === "git" && input.args[0] === "clone") {
+          const dest = input.args.at(-1)!;
+          await mkdir(dest, { recursive: true });
+          if (failClone) {
+            return {
+              exitCode: 128,
+              signal: null,
+              stdout: "",
+              stderr: "fatal: unable to access https://github.com/: network error",
+              timedOut: false,
+            };
+          }
+          await mkdir(path.join(dest, ".git"), { recursive: true });
+          return okExec("");
+        }
+        return okExec("[]");
+      };
+
+      const github = new GitHubRepositoryFetcher({ runner });
+      const gitlab = new GitLabRepositoryProvider({
+        dataDir: tmp.path,
+        homeDir: tmp.path,
+        secrets,
+        logger,
+        getSettings: async () => {
+          const s = await settingsStore.read();
+          return { baseUrl: s.gitlabBaseUrl, sshHost: s.gitlabSshHost };
+        },
+        runner,
+      });
+      const repos = new RepositoryService({
+        github,
+        gitlab,
+        settingsStore,
+        logger,
+        runner,
+        githubCloneRetryDelayMs: 0,
+      });
+
+      const config: SidecarConfig = {
+        host: "127.0.0.1",
+        port: 0,
+        t3ServerOrigin: t3.origin,
+        t3StateDir: tmp.path,
+        t3DatabasePath: path.join(tmp.path, "statev2.sqlite"),
+        workbenchDataDir: tmp.path,
+        homeDir: tmp.path,
+        magpieBaseUrl: "http://127.0.0.1:3430",
+        magpieWebKey: null,
+        magpieConfigDir: tmp.path,
+        magpieLibraryDir: tmp.path,
+        allowedOrigins: [],
+        trustedProxyProto: false,
+        githubToken: null,
+        geminiTestOrigin: null,
+        fetchTimeoutMs: 5_000,
+      };
+
+      const server = createServer({
+        config,
+        skills: {} as SkillsShService,
+        installer: {} as Installer,
+        auth: new SessionAuthenticator({ origin: t3.origin, timeoutMs: 5_000 }),
+        localEnvironment: new LocalEnvironmentResolver({ origin: t3.origin, timeoutMs: 5_000 }),
+        threadLaunchRelations: {
+          listForThread: async ({ threadId }) => ({ threadId, relations: [], truncated: false }),
+        },
+        settingsStore,
+        repos,
+      });
+      const sidecar = await listen(server);
+      try {
+        const headers = (cookie: string): Record<string, string> => ({
+          origin: t3.origin,
+          cookie,
+          "content-type": "application/json",
+        });
+
+        // Read-only session denied -> 403
+        const roRes = await fetch(`${sidecar.origin}/api/workbench/repos/github/create`, {
+          method: "POST",
+          headers: headers("ro=1"),
+          body: JSON.stringify({
+            environmentId: "env-local",
+            name: "demo-repo",
+            visibility: "private",
+            destinationPath: path.join(tmp.path, "projects", "demo-repo"),
+          }),
+        });
+        assert.equal(roRes.status, 403);
+
+        // Invalid visibility -> 400
+        const badVis = await fetch(`${sidecar.origin}/api/workbench/repos/github/create`, {
+          method: "POST",
+          headers: headers("op=1"),
+          body: JSON.stringify({
+            environmentId: "env-local",
+            name: "demo-repo",
+            visibility: "internal",
+            destinationPath: path.join(tmp.path, "projects", "demo-repo"),
+          }),
+        });
+        assert.equal(badVis.status, 400);
+
+        // Success -> 200 { repository, path, remoteUrl }
+        const okDest = path.join(tmp.path, "projects", "demo-repo");
+        const okRes = await fetch(`${sidecar.origin}/api/workbench/repos/github/create`, {
+          method: "POST",
+          headers: headers("op=1"),
+          body: JSON.stringify({
+            environmentId: "env-local",
+            name: "demo-repo",
+            visibility: "public",
+            description: "Demo repo",
+            addReadme: true,
+            destinationPath: okDest,
+          }),
+        });
+        assert.equal(okRes.status, 200);
+        const okJson = (await okRes.json()) as {
+          repository: { fullName: string; visibility: string };
+          path: string;
+          remoteUrl: string;
+        };
+        assert.equal(okJson.repository.fullName, "WorkerXu/demo-repo");
+        assert.equal(okJson.repository.visibility, "public");
+        assert.equal(okJson.path, okDest);
+        assert.equal(okJson.remoteUrl, "https://github.com/WorkerXu/demo-repo.git");
+
+        // Remote created, local clone failed -> 502 github_created_clone_failed with details.webUrl and partial dir cleaned up
+        failClone = true;
+        const failDest = path.join(tmp.path, "projects", "created-then-failed");
+        const failRes = await fetch(`${sidecar.origin}/api/workbench/repos/github/create`, {
+          method: "POST",
+          headers: headers("op=1"),
+          body: JSON.stringify({
+            environmentId: "env-local",
+            name: "created-then-failed",
+            visibility: "private",
+            destinationPath: failDest,
+          }),
+        });
+        assert.equal(failRes.status, 502);
+        const failJson = (await failRes.json()) as {
+          error: {
+            code: string;
+            message: string;
+            details?: { fullName?: string; webUrl?: string; cloneUrl?: string };
+          };
+        };
+        assert.equal(failJson.error.code, "github_created_clone_failed");
+        assert.match(failJson.error.message, /WorkerXu\/created-then-failed/u);
+        assert.match(failJson.error.message, /我的仓库/u);
+        assert.equal(failJson.error.details?.fullName, "WorkerXu/created-then-failed");
+        assert.equal(
+          failJson.error.details?.webUrl,
+          "https://github.com/WorkerXu/created-then-failed",
+        );
+        assert.equal(
+          failJson.error.details?.cloneUrl,
+          "https://github.com/WorkerXu/created-then-failed.git",
+        );
+        // Partial clone directory was cleaned up!
+        await assert.rejects(() => stat(failDest));
+      } finally {
+        await sidecar.close();
+      }
+      await logger.close();
+    } finally {
+      await t3.close();
+      await tmp.cleanup();
+    }
+  });
 });

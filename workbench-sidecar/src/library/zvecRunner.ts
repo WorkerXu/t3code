@@ -493,6 +493,8 @@ export class ZvecLibraryRunner {
   #pendingIndex: PendingIndexRequest | null = null;
   #lastIndexedAt: number | null = null;
   #lastError: string | null = null;
+  #lastEngineStatus: LibraryEngineStatus | null = null;
+  #lastParsedStatus: ParsedZgStatus | null = null;
   #activeControllers = new Set<AbortController>();
   #disposed = false;
 
@@ -665,10 +667,57 @@ export class ZvecLibraryRunner {
   async getStatus(): Promise<LibraryStatusResponse> {
     const summary = await this.#storage.getSummary();
     const configuredModel = await this.getConfiguredEmbeddingModel();
+
+    if (this.#runningIndex !== null) {
+      const binary = await this.resolveBinary();
+      const engine: LibraryEngineStatus =
+        this.#lastEngineStatus?.available === true && this.#lastEngineStatus.binary === binary
+          ? this.#lastEngineStatus
+          : {
+              available: true,
+              binary,
+              version: this.#lastEngineStatus?.version ?? null,
+            };
+      const cachedStatus = summary.fileCount === 0 ? null : this.#lastParsedStatus;
+      const activeEmbeddingModel = cachedStatus?.embeddingModel ?? null;
+      const indexedFiles =
+        summary.fileCount === 0 ? 0 : Math.min(summary.fileCount, cachedStatus?.indexedFiles ?? 0);
+      const totalFiles = summary.fileCount;
+      const coveragePercent =
+        totalFiles === 0 || !cachedStatus?.configured
+          ? 0
+          : Math.min(100, Math.round((indexedFiles / totalFiles) * 100));
+
+      return {
+        engine,
+        index: {
+          state: "indexing",
+          indexing: true,
+          queued: this.#pendingIndex !== null,
+          indexedFiles,
+          totalFiles,
+          coveragePercent,
+          embeddingModel: configuredModel,
+          activeEmbeddingModel,
+          dims: cachedStatus?.dims ?? null,
+          fts: cachedStatus?.fts ?? null,
+          storage: cachedStatus?.storage ?? ".zvec-grep/index",
+          lastIndexedAt: this.#lastIndexedAt,
+          lastError: this.#lastError,
+        },
+        storage: summary,
+        models: CURATED_LIBRARY_MODELS,
+        activeCrawlJobs: this.#getActiveCrawlJobs(),
+      };
+    }
+
     const engine = await this.#probeEngine(summary.rootDir);
+    this.#lastEngineStatus = engine;
 
     let parsedStatus: ParsedZgStatus | null = null;
-    if (engine.available && summary.fileCount > 0) {
+    if (summary.fileCount === 0) {
+      this.#lastParsedStatus = null;
+    } else if (engine.available && this.#runningIndex === null) {
       const statusOutput = await this.#runZg({
         args: ["--status", "--mode", "direct", "--color", "never"],
         cwd: summary.rootDir,
@@ -676,17 +725,35 @@ export class ZvecLibraryRunner {
       }).catch(() => null);
       if (statusOutput && !statusOutput.timedOut && statusOutput.exitCode === 0) {
         parsedStatus = parseZgStatusOutput(statusOutput.stdout);
+        this.#lastParsedStatus = parsedStatus;
       }
+    } else if (this.#runningIndex !== null) {
+      parsedStatus = this.#lastParsedStatus;
     }
 
     const indexing = this.#runningIndex !== null;
     const queued = this.#pendingIndex !== null;
     const activeEmbeddingModel = parsedStatus?.embeddingModel ?? null;
-    const indexedFiles = summary.fileCount === 0 ? 0 : (parsedStatus?.indexedFiles ?? 0);
+    const indexedFiles =
+      summary.fileCount === 0
+        ? 0
+        : indexing
+          ? Math.min(summary.fileCount, parsedStatus?.indexedFiles ?? 0)
+          : (parsedStatus?.indexedFiles ?? 0);
     const totalFiles =
-      summary.fileCount === 0 ? 0 : Math.max(summary.fileCount, parsedStatus?.totalFiles ?? 0);
+      summary.fileCount === 0
+        ? 0
+        : indexing
+          ? summary.fileCount
+          : Math.max(summary.fileCount, parsedStatus?.totalFiles ?? 0);
     const coveragePercent =
-      summary.fileCount === 0 ? 0 : parsedStatus?.configured ? parsedStatus.coveragePercent : 0;
+      summary.fileCount === 0
+        ? 0
+        : parsedStatus?.configured
+          ? indexing
+            ? Math.min(100, Math.round((indexedFiles / totalFiles) * 100))
+            : parsedStatus.coveragePercent
+          : 0;
 
     let state: LibraryIndexState;
     if (!engine.available) {
@@ -844,6 +911,7 @@ export class ZvecLibraryRunner {
       await fs
         .rm(path.join(rootDir, ".zvec-grep"), { recursive: true, force: true })
         .catch(() => undefined);
+      this.#lastParsedStatus = null;
       this.#lastError = null;
       this.#lastIndexedAt = this.#now();
       return;
@@ -941,6 +1009,20 @@ export class ZvecLibraryRunner {
         totalHits: 0,
         durationMs: Math.max(0, this.#now() - startedAt),
         indexState: "empty",
+      };
+    }
+
+    if (this.isIndexing()) {
+      return {
+        query,
+        mode,
+        folder,
+        embeddingModel,
+        hits: [],
+        totalHits: 0,
+        durationMs: Math.max(0, this.#now() - startedAt),
+        indexState: "indexing",
+        notice: "资料库正在后台构建索引，暂不可执行检索，请等待索引完成后重试。",
       };
     }
 

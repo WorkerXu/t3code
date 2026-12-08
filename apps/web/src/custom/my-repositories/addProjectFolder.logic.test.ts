@@ -7,6 +7,7 @@ import {
   isPathInsideWorkspaceRoot,
   matchIntranetGitLabSshUrl,
   serverFoldersContainPath,
+  validateNewGitHubRepoName,
 } from "./addProjectFolder.logic";
 
 describe("addProjectFolder.logic", () => {
@@ -124,5 +125,22 @@ describe("addProjectFolder.logic", () => {
     });
     expect(failed).toEqual({ status: "failed" });
     expect(trackFailed).toHaveBeenCalledOnce();
+  });
+
+  it("validates new GitHub repository names strictly", () => {
+    expect(validateNewGitHubRepoName("my-new-project")).toBeNull();
+    expect(validateNewGitHubRepoName("  app_v2.0-beta  ")).toBeNull();
+    expect(validateNewGitHubRepoName("a".repeat(100))).toBeNull();
+
+    expect(validateNewGitHubRepoName("")).toBe("请输入仓库名称");
+    expect(validateNewGitHubRepoName("   ")).toBe("请输入仓库名称");
+    expect(validateNewGitHubRepoName("a".repeat(101))).toMatch(/100/u);
+    expect(validateNewGitHubRepoName(".")).toMatch(/\. 或 \.\./u);
+    expect(validateNewGitHubRepoName("..")).toMatch(/\. 或 \.\./u);
+    expect(validateNewGitHubRepoName("demo.git")).toMatch(/\.git/u);
+    expect(validateNewGitHubRepoName("demo.GIT")).toMatch(/\.git/u);
+    expect(validateNewGitHubRepoName("owner/repo")).not.toBeNull();
+    expect(validateNewGitHubRepoName("bad\\repo")).not.toBeNull();
+    expect(validateNewGitHubRepoName("my repo")).not.toBeNull();
   });
 });

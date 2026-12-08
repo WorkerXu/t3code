@@ -625,9 +625,11 @@ export class LibraryCrawlService {
     return [...this.#jobs.values()].sort((a, b) => b.startedAt - a.startedAt).map(toPublicJob);
   }
 
-  async cancelJob(
-    jobId: string,
-  ): Promise<{ readonly cancelled: boolean; readonly job: LibraryCrawlJob }> {
+  async cancelJob(jobId: string): Promise<{
+    readonly cancelled: boolean;
+    readonly dismissed: boolean;
+    readonly job: LibraryCrawlJob;
+  }> {
     const trimmed = jobId.trim();
     const internal = this.#jobs.get(trimmed);
     if (!internal) {
@@ -639,9 +641,10 @@ export class LibraryCrawlService {
       internal.finishedAt = this.#now();
       internal.handle?.cancel();
       await this.#refreshCrawlProgress(internal);
-      return { cancelled: true, job: toPublicJob(internal) };
+      return { cancelled: true, dismissed: false, job: toPublicJob(internal) };
     }
-    return { cancelled: false, job: toPublicJob(internal) };
+    this.#jobs.delete(trimmed);
+    return { cancelled: false, dismissed: true, job: toPublicJob(internal) };
   }
 
   dispose(): void {

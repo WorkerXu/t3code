@@ -1228,4 +1228,171 @@ describe("LibraryPage", () => {
         error.message === "服务暂时不可用（HTTP 504），请确认本机服务正常运行后重试。",
     );
   });
+
+  it("shows indexing notice instead of empty results when searching during background indexing and allows retrying once ready", async () => {
+    using env = stubFetch("env-local");
+    let indexingDone = false;
+    let searchCalls = 0;
+    const files: LibraryFileEntry[] = [
+      {
+        path: "guides/auth.md",
+        name: "auth.md",
+        folder: "guides",
+        extension: ".md",
+        sizeBytes: 512,
+        updatedAt: 1760000000000,
+      },
+    ];
+
+    const realSetInterval = window.setInterval.bind(window);
+    const intervalCallbacks: Array<() => void> = [];
+    const setIntervalSpy = vi.spyOn(window, "setInterval").mockImplementation(((
+      handler: TimerHandler,
+      timeout?: number,
+    ) => {
+      if (typeof handler === "function") {
+        intervalCallbacks.push(handler as () => void);
+      }
+      return realSetInterval(() => undefined, timeout ?? 60_000);
+    }) as typeof window.setInterval);
+
+    try {
+      env.fetchMock.mockImplementation(async (input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? "GET").toUpperCase();
+
+        if (url.includes("/api/workbench/health")) {
+          return jsonResponse({
+            ok: true,
+            pid: 100,
+            uptimeMs: 100,
+            localEnvironmentId: "env-local",
+          });
+        }
+        if (url.includes("/api/workbench/library/status")) {
+          return jsonResponse(
+            makeStatus({
+              index: {
+                state: indexingDone ? "ready" : "indexing",
+                indexedFiles: indexingDone ? 1 : 0,
+                totalFiles: 1,
+                activeModel: "bge-small-zh-v1.5",
+                ftsInfo: "ok",
+                lastIndexedAt: 1760000000000,
+                lastError: null,
+              },
+            }),
+          );
+        }
+        if (url.includes("/api/workbench/library/tree")) {
+          return jsonResponse({
+            folders: [],
+            files,
+            totalFiles: files.length,
+            totalSizeBytes: 512,
+          });
+        }
+        if (url.includes("/api/workbench/library/crawl")) {
+          return jsonResponse({ jobs: [] });
+        }
+        if (url.includes("/api/workbench/library/search") && method === "POST") {
+          searchCalls += 1;
+          if (!indexingDone) {
+            return jsonResponse({
+              query: "OAuth 鉴权",
+              mode: "hybrid",
+              embeddingModel: "bge-small-zh-v1.5",
+              durationMs: 2,
+              indexState: "indexing",
+              notice: "资料库正在后台构建索引，暂不可执行检索，请等待索引完成后重试。",
+              hits: [],
+            });
+          }
+          return jsonResponse({
+            query: "OAuth 鉴权",
+            mode: "hybrid",
+            embeddingModel: "bge-small-zh-v1.5",
+            durationMs: 12,
+            hits: [
+              {
+                id: "hit-1",
+                path: "guides/auth.md",
+                fileName: "auth.md",
+                folder: "guides",
+                rank: 1,
+                score: 0.94,
+                kind: "section",
+                heading: "鉴权说明",
+                scope: "guides",
+                startLine: 3,
+                endLine: 8,
+                snippet: "使用 OAuth2 Bearer Token 完成会话校验。",
+              },
+            ],
+          });
+        }
+        return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+      });
+
+      await using _screen = await render(
+        <SidebarProvider defaultOpen>
+          <ToastProvider>
+            <LibraryPage />
+          </ToastProvider>
+        </SidebarProvider>,
+      );
+
+      // Lightweight indexing banner is visible before searching
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain("正在后台构建索引，构建完成后即可检索"),
+      );
+
+      // Submit search while indexing is active
+      const searchInput = document.querySelector<HTMLInputElement>(
+        'input[aria-label="语义检索本地资料库"]',
+      );
+      expect(searchInput).not.toBeNull();
+      await userEvent.type(searchInput!, "OAuth 鉴权{Enter}");
+
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain(
+          "资料库正在后台构建索引，暂不可执行检索，请等待索引完成后重试。",
+        ),
+      );
+      expect(searchCalls).toBe(1);
+      expect(document.body.textContent).toContain("索引构建中，暂未执行检索");
+      expect(document.body.textContent).not.toContain("找到 0 条结果");
+      expect(document.body.textContent).not.toContain("未找到匹配片段");
+      expect(document.querySelector('[role="alert"]')).toBeNull();
+      expect(document.querySelector('[role="status"]')).not.toBeNull();
+
+      // Indexing finishes on the next poll tick -> status card invites one-click retry
+      indexingDone = true;
+      expect(intervalCallbacks.length).toBeGreaterThan(0);
+      await act(async () => {
+        intervalCallbacks.at(-1)?.();
+      });
+
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain("索引已构建完成，可立即重新检索。"),
+      );
+      expect(document.body.textContent).toContain("索引已就绪，可重新检索");
+
+      const retryBtn = [...document.querySelectorAll("button")].find(
+        (btn) => btn.textContent?.trim() === "重新检索",
+      );
+      expect(retryBtn).toBeDefined();
+      await act(async () => {
+        retryBtn!.click();
+      });
+
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain("使用 OAuth2 Bearer Token 完成会话校验。"),
+      );
+      expect(searchCalls).toBe(2);
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
 });

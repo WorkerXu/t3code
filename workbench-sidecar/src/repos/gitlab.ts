@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -8,6 +8,7 @@ import type { Logger } from "../shared/logger.ts";
 import type { SecretStatus, SecretStore } from "../shared/secrets.ts";
 import { isRecord } from "../util.ts";
 import { GitCloneProgressTracker } from "./cloneProgress.ts";
+import { inspectCloneDestination, resolveCloneDestination } from "./destination.ts";
 import { runCommand, type ExecCommandRunner } from "./exec.ts";
 import type {
   GitLabConfigStatus,
@@ -175,31 +176,7 @@ export function validateGitLabSshUrl(rawUrl: string, expectedHost: string): stri
   return trimmed;
 }
 
-export function resolveCloneDestination(rawDestination: string, homeDir: string): string {
-  const trimmed = rawDestination.trim();
-  if (!trimmed || /[\0\r\n]/u.test(trimmed)) {
-    throw new SidecarError("invalid_request", "目标目录路径无效。", 400);
-  }
-  const normalizedHome = path.resolve(homeDir);
-  let expanded = trimmed;
-  if (trimmed === "~") {
-    expanded = normalizedHome;
-  } else if (trimmed.startsWith("~/")) {
-    expanded = path.join(normalizedHome, trimmed.slice(2));
-  }
-  if (!path.isAbsolute(expanded)) {
-    throw new SidecarError("invalid_request", "克隆目标路径必须是绝对路径。", 400);
-  }
-  const resolved = path.resolve(expanded);
-  if (resolved === "/" || resolved === normalizedHome) {
-    throw new SidecarError(
-      "invalid_request",
-      "不能直接克隆到根目录或用户主目录，请指定子目录。",
-      400,
-    );
-  }
-  return resolved;
-}
+export { resolveCloneDestination };
 
 export function buildMacSshWrapperScript(): string {
   return [
@@ -323,6 +300,10 @@ export class GitLabRepositoryProvider {
     this.#timeoutMs = options.timeoutMs ?? 20_000;
     this.#cloneTimeoutMs = options.cloneTimeoutMs ?? 15 * 60_000;
     this.#runner = options.runner ?? runCommand;
+  }
+
+  get homeDir(): string {
+    return this.#homeDir;
   }
 
   async getStatus(): Promise<GitLabConfigStatus> {
@@ -566,29 +547,10 @@ export class GitLabRepositoryProvider {
     const host = extractGitLabHost(settings.baseUrl);
     const sshHost = assertValidSshHost(settings.sshHost);
     const safeSshUrl = validateGitLabSshUrl(input.sshUrl, host);
-    const resolvedDest = resolveCloneDestination(input.destinationPath, this.#homeDir);
-
-    let destExisted = false;
-    try {
-      const stat = await lstat(resolvedDest);
-      destExisted = true;
-      if (!stat.isDirectory()) {
-        throw new SidecarError("destination_exists", "目标路径已存在同名文件，请更换路径。", 409);
-      }
-      const existingEntries = await readdir(resolvedDest);
-      if (existingEntries.length > 0) {
-        throw new SidecarError(
-          "destination_exists",
-          "目标目录已存在且非空，请更换目录名或直接通过「本地文件夹」添加。",
-          409,
-        );
-      }
-    } catch (error) {
-      if (error instanceof SidecarError) throw error;
-      if (!isMissing(error)) {
-        throw new SidecarError("destination_error", "无法检查目标克隆目录。", 500);
-      }
-    }
+    const { resolvedDest, destExisted } = await inspectCloneDestination(
+      input.destinationPath,
+      this.#homeDir,
+    );
 
     return {
       host,

@@ -418,6 +418,8 @@ export async function handleLibraryRoute(
           mode: result.mode,
           embeddingModel: result.embeddingModel,
           durationMs: result.durationMs,
+          ...(result.indexState ? { indexState: result.indexState } : {}),
+          ...(result.notice ? { notice: result.notice } : {}),
           hits: result.hits.map((hit) => {
             const dir = path.posix.dirname(hit.path);
             return {
@@ -574,6 +576,7 @@ export async function handleLibraryRoute(
     sendJson(response, 200, {
       ok: true,
       cancelled: result.cancelled,
+      dismissed: result.dismissed,
       job: serializeCrawlJob(result.job),
     });
     return;

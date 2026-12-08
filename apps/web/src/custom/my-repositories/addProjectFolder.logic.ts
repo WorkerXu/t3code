@@ -144,3 +144,25 @@ export function matchIntranetGitLabSshUrl(
     return null;
   }
 }
+
+const NEW_GITHUB_REPO_NAME_PATTERN = /^[A-Za-z0-9._-]+$/u;
+
+export function validateNewGitHubRepoName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return "请输入仓库名称";
+  }
+  if (trimmed.length > 100) {
+    return "仓库名称不能超过 100 个字符";
+  }
+  if (trimmed === "." || trimmed === "..") {
+    return "仓库名称不能为 . 或 ..";
+  }
+  if (/\.git$/iu.test(trimmed)) {
+    return "仓库名称不能以 .git 结尾";
+  }
+  if (!NEW_GITHUB_REPO_NAME_PATTERN.test(trimmed)) {
+    return "仅支持字母、数字、点（.）、下划线（_）和短横线（-），不能包含空格或路径分隔符";
+  }
+  return null;
+}

@@ -118,6 +118,21 @@ export interface GitLabCloneJobData {
   };
 }
 
+class ReposApiError extends WorkbenchApiError {
+  readonly details: Readonly<Record<string, unknown>> | undefined;
+
+  constructor(
+    code: string,
+    message: string,
+    status: number,
+    details?: Readonly<Record<string, unknown>>,
+  ) {
+    super(code, message, status);
+    this.name = "ReposApiError";
+    this.details = details;
+  }
+}
+
 async function requestReposJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   let response: Response;
   try {
@@ -142,14 +157,22 @@ async function requestReposJson<T>(path: string, init: RequestInit = {}): Promis
   if (!response.ok) {
     let code = "workbench_error";
     let message: string | undefined;
+    let details: Readonly<Record<string, unknown>> | undefined;
     try {
       const body: unknown = await response.json();
       if (typeof body === "object" && body !== null) {
         const rec = body as { error?: unknown; message?: unknown };
         if (typeof rec.error === "object" && rec.error !== null) {
-          const err = rec.error as { code?: unknown; message?: unknown };
+          const err = rec.error as { code?: unknown; message?: unknown; details?: unknown };
           if (typeof err.code === "string" && err.code.trim()) code = err.code;
           if (typeof err.message === "string" && err.message.trim()) message = err.message;
+          if (
+            typeof err.details === "object" &&
+            err.details !== null &&
+            !Array.isArray(err.details)
+          ) {
+            details = err.details as Readonly<Record<string, unknown>>;
+          }
         } else if (typeof rec.error === "string" && rec.error.trim()) {
           message = rec.error;
         }
@@ -165,7 +188,7 @@ async function requestReposJson<T>(path: string, init: RequestInit = {}): Promis
     if (!message && response.status >= 400) {
       message = `请求失败（HTTP ${String(response.status)}，${code}）。`;
     }
-    throw new WorkbenchApiError(code, describeWorkbenchError(code, message), response.status);
+    throw new ReposApiError(code, describeWorkbenchError(code, message), response.status, details);
   }
 
   try {
@@ -415,6 +438,41 @@ export async function cloneGitLabRepository(input: {
   const code = job.error?.code ?? "clone_failed";
   const message = describeWorkbenchError(code, job.error?.message);
   throw new WorkbenchApiError(code, message, 500);
+}
+
+export interface CreateGitHubRepositoryInput {
+  readonly environmentId: string;
+  readonly name: string;
+  readonly visibility: "private" | "public";
+  readonly description?: string;
+  readonly addReadme?: boolean;
+  readonly destinationPath: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface CreateGitHubRepositoryResultData {
+  readonly repository: RepositoryEntryData;
+  readonly path: string;
+  readonly remoteUrl: string;
+}
+
+export async function createGitHubRepository(
+  input: CreateGitHubRepositoryInput,
+): Promise<CreateGitHubRepositoryResultData> {
+  return requestReposJson<CreateGitHubRepositoryResultData>("/github/create", {
+    method: "POST",
+    ...(input.signal ? { signal: input.signal } : {}),
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      name: input.name,
+      visibility: input.visibility,
+      ...(input.description !== undefined && input.description.length > 0
+        ? { description: input.description }
+        : {}),
+      ...(input.addReadme !== undefined ? { addReadme: input.addReadme } : {}),
+      destinationPath: input.destinationPath,
+    }),
+  });
 }
 
 export interface ProjectFolderDeleteBlockerData {

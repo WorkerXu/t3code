@@ -746,6 +746,124 @@ describe("ZvecLibraryRunner queue coalescing, model switch & empty-library handl
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
+
+  test("returns indexing status and search notice immediately without spawning zg --status or search while indexing is in progress", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-indexing-fast-"));
+    try {
+      const storage = new LibraryStorage({ libraryDir: path.join(tmp, "library") });
+      await storage.saveTextFile({ fileName: "a.md", content: "# A" });
+      await storage.saveTextFile({ fileName: "b.md", content: "# B" });
+      await storage.saveTextFile({ fileName: "c.md", content: "# C" });
+
+      const calls: ZgCommandInput[] = [];
+      const indexEntered = deferred<void>();
+      const indexGate = deferred<void>();
+      let indexCallCount = 0;
+
+      const runner = new ZvecLibraryRunner({
+        storage,
+        workbenchDataDir: path.join(tmp, "wb"),
+        zgBin: "/fake/zg",
+        execCommand: async (input): Promise<ZgCommandOutput> => {
+          calls.push(input);
+          if (input.args[0] === "--version") {
+            return { stdout: "0.3.1\n", stderr: "", exitCode: 0, signal: null, timedOut: false };
+          }
+          if (input.args[0] === "--status") {
+            return {
+              stdout: SAMPLE_ZG_STATUS_READY,
+              stderr: "",
+              exitCode: 0,
+              signal: null,
+              timedOut: false,
+            };
+          }
+          if (input.args[0] === "--index") {
+            indexCallCount += 1;
+            if (indexCallCount === 1) {
+              indexEntered.resolve();
+              await indexGate.promise;
+            }
+            return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
+          }
+          if (
+            input.args[0] === "--hybrid" ||
+            input.args[0] === "--vector" ||
+            input.args[0] === "--fts"
+          ) {
+            return {
+              stdout: SAMPLE_ZG_DETAIL,
+              stderr: "",
+              exitCode: 0,
+              signal: null,
+              timedOut: false,
+            };
+          }
+          return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
+        },
+      });
+
+      // Seed cached engine + parsed status before indexing starts
+      const beforeStatus = await runner.getStatus();
+      assert.equal(beforeStatus.engine.version, "0.3.1");
+      assert.equal(beforeStatus.index.indexedFiles, 3);
+      assert.equal(beforeStatus.index.activeEmbeddingModel, "local/multilingual-e5-small");
+
+      // Add a 4th file and hold background indexing in flight
+      await storage.saveTextFile({ fileName: "d.md", content: "# D" });
+      void runner.triggerIndex();
+      await indexEntered.promise;
+
+      const callCountWhileIndexingStarted = calls.length;
+
+      const statusDuring = await runner.getStatus();
+      assert.equal(calls.length, callCountWhileIndexingStarted);
+      assert.equal(statusDuring.engine.available, true);
+      assert.equal(statusDuring.engine.version, "0.3.1");
+      assert.equal(statusDuring.index.state, "indexing");
+      assert.equal(statusDuring.index.indexing, true);
+      assert.equal(statusDuring.index.queued, false);
+      assert.equal(statusDuring.index.totalFiles, 4);
+      assert.equal(statusDuring.index.indexedFiles, 3);
+      assert.equal(statusDuring.index.activeEmbeddingModel, "local/multilingual-e5-small");
+      assert.equal(statusDuring.index.dims, 384);
+      assert.equal(statusDuring.index.fts, "tokenizer=jieba filters=lowercase");
+
+      // Queueing another index reflects queued: true without spawning zg --status
+      void runner.triggerIndex();
+      const statusQueued = await runner.getStatus();
+      assert.equal(calls.length, callCountWhileIndexingStarted);
+      assert.equal(statusQueued.index.queued, true);
+
+      // Search returns immediately with empty hits + indexing notice without spawning zg
+      const searchDuring = await runner.search({ query: "前端发布", mode: "hybrid" });
+      assert.equal(calls.length, callCountWhileIndexingStarted);
+      assert.deepEqual(searchDuring.hits, []);
+      assert.equal(searchDuring.totalHits, 0);
+      assert.equal(searchDuring.indexState, "indexing");
+      assert.equal(
+        searchDuring.notice,
+        "资料库正在后台构建索引，暂不可执行检索，请等待索引完成后重试。",
+      );
+
+      // Release indexing and verify normal status & search resume once idle
+      indexGate.resolve();
+      await runner.waitForIdle();
+
+      const statusAfter = await runner.getStatus();
+      assert.equal(statusAfter.index.indexing, false);
+      assert.ok(
+        calls.slice(callCountWhileIndexingStarted).some((call) => call.args[0] === "--status"),
+      );
+
+      const searchAfter = await runner.search({ query: "前端发布", mode: "hybrid" });
+      assert.equal(searchAfter.hits.length, 3);
+      assert.equal(searchAfter.notice, undefined);
+      runner.dispose();
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel", () => {
@@ -871,8 +989,19 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
       // Cancel running job
       const cancelled = await crawlService.cancelJob(crawlRes.job.jobId);
       assert.equal(cancelled.cancelled, true);
+      assert.equal(cancelled.dismissed, false);
       assert.equal(cancelled.job.status, "cancelled");
       assert.equal(cancelCalls, 1);
+
+      // Dismissing a finished/cancelled job removes it permanently from listJobs()
+      const dismissed = await crawlService.cancelJob(crawlRes.job.jobId);
+      assert.equal(dismissed.cancelled, false);
+      assert.equal(dismissed.dismissed, true);
+      const jobsAfterDismiss = await crawlService.listJobs();
+      assert.equal(
+        jobsAfterDismiss.some((j) => j.jobId === crawlRes.job.jobId),
+        false,
+      );
 
       // Await the deterministic post-crawl index trigger (savedCount > 0)
       await secondIndexTriggered.promise;
@@ -1614,6 +1743,129 @@ describe("End-to-end HTTP routes via createServer", () => {
       );
       assert.equal(deleteFolderRes.status, 200);
     } finally {
+      crawl.dispose();
+      runner.dispose();
+      await runner.waitForIdle();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("HTTP /library/status and /library/search return immediately with indexing state and Chinese notice during background indexing", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-http-indexing-"));
+    const wbDir = path.join(tmp, "wb");
+    const libraryDir = path.join(wbDir, "library");
+
+    const config = makeConfig({
+      workbenchDataDir: wbDir,
+      libraryDir,
+      homeDir: tmp,
+    });
+    const localEnvironment = new LocalEnvironmentResolver({
+      origin: config.t3ServerOrigin,
+      fetchImpl: recordingFetch(() => jsonResponse({ environmentId: "env-local" })).fetch,
+      cacheTtlMs: 10,
+    });
+    const auth = new SessionAuthenticator({
+      origin: config.t3ServerOrigin,
+      fetchImpl: recordingFetch(() =>
+        jsonResponse({
+          authenticated: true,
+          permissions: ["orchestration:read", "orchestration:operate"],
+        }),
+      ).fetch,
+    });
+
+    const storage = new LibraryStorage({ libraryDir });
+    await storage.saveTextFile({ fileName: "guide.md", content: "# 部署手册\n内容" });
+
+    const zgCalls: ZgCommandInput[] = [];
+    const indexEntered = deferred<void>();
+    const indexGate = deferred<void>();
+    const runner = new ZvecLibraryRunner({
+      storage,
+      workbenchDataDir: wbDir,
+      zgBin: "/fake/zg",
+      execCommand: async (input): Promise<ZgCommandOutput> => {
+        zgCalls.push(input);
+        if (input.args[0] === "--index") {
+          indexEntered.resolve();
+          await indexGate.promise;
+          return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
+      },
+    });
+    const firecrawl = new FirecrawlService({
+      executable: "/fake/firecrawl-local",
+      runScrape: async (input) => makeFirecrawlScrapeOutput(input.args[1]!, "# Stub", "Stub"),
+    });
+    const crawl = new LibraryCrawlService({ storage, runner, firecrawl });
+    const mentions = new LibraryMentionService({ storage });
+
+    const server = createServer({
+      config,
+      skills: { search: async () => ({ query: "", items: [] }) } as unknown as SkillsShService,
+      installer: {} as unknown as Installer,
+      auth,
+      localEnvironment,
+      threadLaunchRelations: {
+        listForThread: async () => ({ launched: [], launchedBy: null }),
+      } as unknown as ThreadLaunchRelationReader,
+      firecrawl,
+      library: { storage, runner, crawl, mentions },
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const cookieHeaders = { cookie: "t3_session=ok", origin: baseUrl };
+
+    try {
+      void runner.triggerIndex();
+      await indexEntered.promise;
+      const callsBeforeHttp = zgCalls.length;
+
+      const statusRes = await fetch(
+        `${baseUrl}/api/workbench/library/status?environmentId=env-local`,
+        { headers: cookieHeaders },
+      );
+      assert.equal(statusRes.status, 200);
+      const statusBody = (await statusRes.json()) as {
+        available: boolean;
+        index: { state: string; totalFiles: number };
+      };
+      assert.equal(statusBody.available, true);
+      assert.equal(statusBody.index.state, "indexing");
+      assert.equal(statusBody.index.totalFiles, 1);
+
+      const searchRes = await fetch(`${baseUrl}/api/workbench/library/search`, {
+        method: "POST",
+        headers: { ...cookieHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          query: "部署手册",
+          mode: "hybrid",
+        }),
+      });
+      assert.equal(searchRes.status, 200);
+      const searchBody = (await searchRes.json()) as {
+        hits: unknown[];
+        indexState?: string;
+        notice?: string;
+      };
+      assert.deepEqual(searchBody.hits, []);
+      assert.equal(searchBody.indexState, "indexing");
+      assert.equal(
+        searchBody.notice,
+        "资料库正在后台构建索引，暂不可执行检索，请等待索引完成后重试。",
+      );
+
+      // Neither status nor search spawned any additional zg subprocess while indexing
+      assert.equal(zgCalls.length, callsBeforeHttp);
+    } finally {
+      indexGate.resolve();
       crawl.dispose();
       runner.dispose();
       await runner.waitForIdle();

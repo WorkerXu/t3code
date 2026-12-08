@@ -44,6 +44,7 @@ import {
   type JarvisProjectData,
   type LibraryFileEntry,
   type LibraryFolderEntry,
+  type LibraryIndexState,
   type LibrarySearchHitData,
   type LibraryStatusData,
   type WebpageScrapeData,
@@ -1410,6 +1411,8 @@ function WebpageMentionPicker({
   );
 }
 
+const LIBRARY_INDEX_POLL_INTERVAL_MS = 2_000;
+
 function LibraryMentionPicker({
   environmentId,
   onSelect,
@@ -1431,16 +1434,25 @@ function LibraryMentionPicker({
   const [searchQuery, setSearchQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchNotice, setSearchNotice] = useState<string | null>(null);
+  const [searchNoticeIndexState, setSearchNoticeIndexState] = useState<LibraryIndexState | null>(
+    null,
+  );
+  const [checkingStatus, setCheckingStatus] = useState(false);
+  const [indexReadyToRetry, setIndexReadyToRetry] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [hits, setHits] = useState<readonly LibrarySearchHitData[]>([]);
 
   const [browseFilter, setBrowseFilter] = useState("");
   const [pickedChips, setPickedChips] = useState<readonly WorkbenchMentionChip[]>([]);
 
+  const mountedRef = useRef(true);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const browseFilterInputRef = useRef<HTMLInputElement | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
+  const searchNoticeIndexStateRef = useRef<LibraryIndexState | null>(null);
+  const blockedQueryRef = useRef("");
 
   const handleClose = () => {
     searchAbortRef.current?.abort();
@@ -1457,6 +1469,7 @@ function LibraryMentionPicker({
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads initial local library status and file tree on mount
   useEffect(() => {
+    mountedRef.current = true;
     const controller = new AbortController();
     let active = true;
     const load = async () => {
@@ -1479,10 +1492,51 @@ function LibraryMentionPicker({
     void load();
     return () => {
       active = false;
+      mountedRef.current = false;
       controller.abort();
       searchAbortRef.current?.abort();
     };
   }, [environmentId]);
+
+  const isIndexBuilding =
+    !loadingInit && (status?.index.state === "indexing" || searchNoticeIndexState === "indexing");
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls lightweight library status every 2s while indexing is active so the picker clears its blocking notice automatically
+  useEffect(() => {
+    if (!isIndexBuilding) return;
+    let active = true;
+    let inFlight = false;
+    const pollStatus = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const nextStatus = await fetchLibraryStatus(environmentId);
+        if (!active) return;
+        setStatus(nextStatus);
+        if (nextStatus.index.state !== "indexing") {
+          if (searchNoticeIndexStateRef.current === "indexing") {
+            searchNoticeIndexStateRef.current = null;
+            setSearchNotice(null);
+            setSearchNoticeIndexState(null);
+          }
+          if (blockedQueryRef.current.length > 0) {
+            setIndexReadyToRetry(true);
+          }
+        }
+      } catch {
+        // Keep current state on transient poll failure.
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = window.setInterval(() => {
+      void pollStatus();
+    }, LIBRARY_INDEX_POLL_INTERVAL_MS);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [environmentId, isIndexBuilding]);
 
   const toggleChip = (chip: WorkbenchMentionChip) => {
     setPickedChips((prev) =>
@@ -1502,7 +1556,11 @@ function LibraryMentionPicker({
     searchAbortRef.current = controller;
     setSearching(true);
     setSearchError(null);
-    setHasSearched(true);
+    setSearchNotice(null);
+    setSearchNoticeIndexState(null);
+    searchNoticeIndexStateRef.current = null;
+    setIndexReadyToRetry(false);
+    blockedQueryRef.current = "";
     try {
       const res = await searchLibrary(
         environmentId,
@@ -1516,11 +1574,69 @@ function LibraryMentionPicker({
       );
       if (searchAbortRef.current !== controller) return;
       setHits(res.hits);
+      if (res.notice) {
+        const nextNoticeState = res.indexState ?? null;
+        setSearchNotice(res.notice);
+        setSearchNoticeIndexState(nextNoticeState);
+        searchNoticeIndexStateRef.current = nextNoticeState;
+        setHasSearched(false);
+        if (nextNoticeState === "indexing") {
+          blockedQueryRef.current = trimmed;
+          setStatus((prev) =>
+            prev && prev.index.state !== "indexing"
+              ? { ...prev, index: { ...prev.index, state: "indexing" } }
+              : prev,
+          );
+        }
+      } else {
+        setHasSearched(true);
+        if (status?.index.state === "indexing") {
+          setStatus((prev) =>
+            prev && prev.index.state === "indexing"
+              ? { ...prev, index: { ...prev.index, state: "ready" } }
+              : prev,
+          );
+          void fetchLibraryStatus(environmentId)
+            .then((nextStatus) => {
+              if (!mountedRef.current || searchAbortRef.current !== controller) return;
+              setStatus(nextStatus);
+            })
+            .catch(() => undefined);
+        }
+      }
       setSearching(false);
     } catch (err) {
       if (searchAbortRef.current !== controller) return;
+      setHasSearched(true);
       setSearchError(err instanceof WorkbenchApiError ? err.message : "语义检索失败，请重试。");
       setSearching(false);
+    }
+  };
+
+  const handleRecheckOrRetry = async () => {
+    if (searchQuery.trim().length > 0) {
+      await handleSearch();
+      return;
+    }
+    if (checkingStatus) return;
+    setCheckingStatus(true);
+    try {
+      const nextStatus = await fetchLibraryStatus(environmentId);
+      if (!mountedRef.current) return;
+      setStatus(nextStatus);
+      if (
+        nextStatus.index.state !== "indexing" &&
+        searchNoticeIndexStateRef.current === "indexing"
+      ) {
+        searchNoticeIndexStateRef.current = null;
+        setSearchNotice(null);
+        setSearchNoticeIndexState(null);
+      }
+    } catch {
+      // Keep current notice on transient status failure.
+    }
+    if (mountedRef.current) {
+      setCheckingStatus(false);
     }
   };
 
@@ -1646,6 +1762,7 @@ function LibraryMentionPicker({
                   onChange={(event) => {
                     setSearchQuery(event.target.value);
                     setSearchError(null);
+                    setIndexReadyToRetry(false);
                   }}
                   onKeyDown={(event) => {
                     if (event.key === "Enter") {
@@ -1710,6 +1827,58 @@ function LibraryMentionPicker({
               ) : searchError ? (
                 <div role="alert" className="p-4 text-center text-xs text-destructive">
                   {searchError}
+                </div>
+              ) : isIndexBuilding || searchNotice !== null ? (
+                <div
+                  role="status"
+                  className="mx-1 my-2 flex flex-col items-center gap-3 rounded-xl border border-info/35 bg-info/10 px-4 py-6 text-center text-xs text-foreground"
+                >
+                  <div className="flex items-center justify-center gap-2">
+                    {isIndexBuilding ? (
+                      <Spinner size="xs" aria-hidden="true" className="shrink-0" />
+                    ) : null}
+                    <span>
+                      {searchNotice ??
+                        "资料库正在后台构建索引，暂不可执行语义检索，请稍候片刻；你也可以先切换到「浏览文件」直接引用整篇文档。"}
+                    </span>
+                  </div>
+                  {searchNotice ? (
+                    <p className="text-muted-foreground">
+                      也可以先切换到「浏览文件」直接引用整篇文档。
+                    </p>
+                  ) : null}
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <Button size="xs" variant="outline" onClick={() => setActiveTab("browse")}>
+                      切换到浏览文件
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={checkingStatus || searching}
+                      onClick={() => void handleRecheckOrRetry()}
+                    >
+                      {checkingStatus ? <Spinner size="xs" aria-hidden="true" /> : null}
+                      {searchQuery.trim() ? "重试检索" : "重新检查"}
+                    </Button>
+                  </div>
+                </div>
+              ) : indexReadyToRetry && searchQuery.trim().length > 0 ? (
+                <div
+                  role="status"
+                  className="mx-1 my-2 flex flex-col items-center gap-3 rounded-xl border border-info/35 bg-info/10 px-4 py-6 text-center text-xs text-foreground"
+                >
+                  <div className="flex items-center justify-center gap-2">
+                    <CheckIcon className="size-3.5 shrink-0 text-success" aria-hidden="true" />
+                    <span>索引已构建完成，可立即重试检索。</span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <Button size="xs" variant="outline" onClick={() => void handleSearch()}>
+                      重试检索
+                    </Button>
+                    <Button size="xs" variant="ghost" onClick={() => setActiveTab("browse")}>
+                      切换到浏览文件
+                    </Button>
+                  </div>
                 </div>
               ) : !hasSearched ? (
                 <div className="py-10 text-center text-xs text-muted-foreground">

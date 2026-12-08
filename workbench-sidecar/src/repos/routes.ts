@@ -21,6 +21,20 @@ function requireEnvironmentQuery(url: URL): string {
   return environmentId;
 }
 
+function sanitizeGitHubCreateErrorDetails(
+  details: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, string>> | undefined {
+  if (!details) return undefined;
+  const safe: Record<string, string> = {};
+  for (const key of ["fullName", "webUrl", "cloneUrl"] as const) {
+    const value = details[key];
+    if (typeof value === "string" && value.length > 0) {
+      safe[key] = value.replace(/[\u0000-\u001f\u007f]/gu, " ").slice(0, 512);
+    }
+  }
+  return Object.keys(safe).length > 0 ? safe : undefined;
+}
+
 export async function handleReposRoute(
   action: string,
   request: IncomingMessage,
@@ -117,6 +131,62 @@ export async function handleReposRoute(
     const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 1000) : 500;
     const result = await service.search({ query, source, refresh, includeRemote, limit });
     sendJson(response, 200, result);
+    return;
+  }
+
+  if (action === "github/create") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for GitHub repository creation.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId");
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+
+    if (typeof body.name !== "string") {
+      throw new SidecarError("invalid_request", "请输入仓库名称。", 400);
+    }
+    const rawVisibility = body.visibility;
+    if (rawVisibility !== "private" && rawVisibility !== "public") {
+      throw new SidecarError("invalid_request", '仓库可见性仅支持 "private" 或 "public"。', 400);
+    }
+    if (body.description !== undefined && typeof body.description !== "string") {
+      throw new SidecarError("invalid_request", "仓库简介必须是字符串。", 400);
+    }
+    if (body.addReadme !== undefined && typeof body.addReadme !== "boolean") {
+      throw new SidecarError("invalid_request", '"addReadme" 必须是布尔值。', 400);
+    }
+    if (typeof body.destinationPath !== "string" || body.destinationPath.trim().length === 0) {
+      throw new SidecarError("invalid_request", "请指定本地目标路径。", 400);
+    }
+
+    try {
+      const created = await service.createGitHubRepository({
+        name: body.name,
+        visibility: rawVisibility,
+        ...(body.description !== undefined ? { description: body.description } : {}),
+        ...(body.addReadme !== undefined ? { addReadme: body.addReadme } : {}),
+        destinationPath: body.destinationPath,
+      });
+      sendJson(response, 200, created);
+    } catch (error) {
+      if (error instanceof SidecarError && error.code === "github_created_clone_failed") {
+        const details = sanitizeGitHubCreateErrorDetails(error.details);
+        sendJson(response, error.status, {
+          error: {
+            code: error.code,
+            message: error.message,
+            ...(details ? { details } : {}),
+          },
+        });
+        return;
+      }
+      throw error;
+    }
     return;
   }
 

@@ -38,8 +38,11 @@ import {
   CheckIcon,
   FolderIcon,
   FolderOpenIcon,
+  FolderPlusIcon,
   GitBranchIcon,
+  GlobeIcon,
   Link2Icon,
+  LockIcon,
   SearchIcon,
 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
@@ -47,6 +50,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { resolveTrackedFolderInput } from "../../components/settings/trackedFolders.logic";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
+import { Checkbox } from "../../components/ui/checkbox";
 import {
   Dialog,
   DialogFooter,
@@ -71,11 +75,15 @@ import {
   isAutoDiscoveredProjectSubrepo,
   isPathInsideWorkspaceRoot,
   matchIntranetGitLabSshUrl,
+  validateNewGitHubRepoName,
 } from "./addProjectFolder.logic";
 import {
   cloneGitLabRepository,
+  createGitHubRepository,
   fetchGitLabConfigStatus,
   isGitLabCloneCancelledError,
+  type CreateGitHubRepositoryInput,
+  type CreateGitHubRepositoryResultData,
   type GitLabCloneProgressData,
   type RepositoryEntryData,
   type RepositorySourceFilter,
@@ -88,8 +96,9 @@ import { MacFilePicker } from "../mac-picker/MacFilePicker";
 import { MacFilePickerDialog } from "../mac-picker/MacFilePickerDialog";
 import { MyRepositoriesToolbar } from "./MyRepositoriesToolbar";
 import { useMyRepositoriesSearch } from "./useMyRepositoriesSearch";
+import { WorkbenchApiError } from "../workbench/api";
 
-type FolderSourceTab = "local" | "git-url" | "github" | "my-repositories";
+type FolderSourceTab = "local" | "git-url" | "github" | "my-repositories" | "create-github";
 
 const BROWSE_SUGGESTION_LIMIT = 100;
 
@@ -128,11 +137,16 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
   const gitUrlInputId = useId();
   const githubInputId = useId();
   const myRepoSearchId = useId();
+  const createRepoNameInputId = useId();
+  const createRepoDescInputId = useId();
+  const createRepoNameErrorId = useId();
+  const createRepoDescErrorId = useId();
   const destinationInputId = useId();
 
   const [activeTab, setActiveTab] = useState<FolderSourceTab>("local");
   const [cloneError, setCloneError] = useState<string | null>(null);
   const [isCloning, setIsCloning] = useState(false);
+  const [isCreatingRepo, setIsCreatingRepo] = useState(false);
   const [cloneProgress, setCloneProgress] = useState<GitLabCloneProgressData | null>(null);
   const [isCancellingClone, setIsCancellingClone] = useState(false);
   const cloneAbortRef = useRef<AbortController | null>(null);
@@ -161,10 +175,22 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
   const [selectedMyRepo, setSelectedMyRepo] = useState<RepositoryEntryData | null>(null);
   const [showingGitLabConfig, setShowingGitLabConfig] = useState(false);
 
+  // Create GitHub repository tab state
+  const [createRepoName, setCreateRepoName] = useState("");
+  const [createRepoVisibility, setCreateRepoVisibility] =
+    useState<CreateGitHubRepositoryInput["visibility"]>("private");
+  const [createRepoDescription, setCreateRepoDescription] = useState("");
+  const [createRepoAddReadme, setCreateRepoAddReadme] = useState(true);
+
   // Shared clone destination
   const [destinationPath, setDestinationPath] = useState("");
   const [destinationEdited, setDestinationEdited] = useState(false);
   const [cloneDestPickerOpen, setCloneDestPickerOpen] = useState(false);
+
+  const effectiveTab: FolderSourceTab =
+    !props.isLocalEnvironment && (activeTab === "my-repositories" || activeTab === "create-github")
+      ? "local"
+      : activeTab;
 
   const canWriteSourceControl = useEnvironmentScope(
     props.environmentId,
@@ -208,7 +234,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
   // Local folder browse query (used for remote environments; local uses MacFilePicker)
   const browsePath = getFilesystemBrowsePath(localQuery, props.platform, props.canBrowse);
   const browseQuery = useEnvironmentQuery(
-    activeTab === "local" &&
+    effectiveTab === "local" &&
       !props.isLocalEnvironment &&
       browsePath.isBrowsing &&
       browsePath.directoryPath.length > 0
@@ -233,17 +259,26 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
 
   // My Repositories search
   const myReposSearch = useMyRepositoriesSearch({
-    active: activeTab === "my-repositories" && props.isLocalEnvironment && !showingGitLabConfig,
+    active: effectiveTab === "my-repositories" && props.isLocalEnvironment && !showingGitLabConfig,
     environmentId: props.isLocalEnvironment ? props.environmentId : null,
     query: myRepoQuery,
     sourceFilter: myRepoSourceFilter,
     refreshNonce: myRepoRefreshNonce,
   });
 
+  // Create GitHub repository validation
+  const trimmedCreateRepoName = createRepoName.trim();
+  const createRepoNameValidation = validateNewGitHubRepoName(createRepoName);
+  const createRepoNameError = trimmedCreateRepoName.length > 0 ? createRepoNameValidation : null;
+  const isCreateRepoNameValid = createRepoNameValidation === null;
+  const trimmedCreateRepoDesc = createRepoDescription.trim();
+  const createRepoDescError =
+    trimmedCreateRepoDesc.length > 350 ? "仓库简介不能超过 350 个字符" : null;
+
   // Resolve active clone target across the 3 remote tabs
   const normalizedGitUrl = gitUrlInput.trim() ? normalizePastedCloneUrl(gitUrlInput) : "";
   const matchedGitLabSshUrl =
-    activeTab === "git-url" && props.isLocalEnvironment
+    effectiveTab === "git-url" && props.isLocalEnvironment
       ? matchIntranetGitLabSshUrl(gitUrlInput, gitlabHost)
       : null;
 
@@ -256,7 +291,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
     readonly protocol?: "https" | "ssh";
   } | null = null;
 
-  if (activeTab === "git-url" && normalizedGitUrl.length > 0) {
+  if (effectiveTab === "git-url" && normalizedGitUrl.length > 0) {
     activeCloneTarget = matchedGitLabSshUrl
       ? {
           remoteUrl: matchedGitLabSshUrl,
@@ -268,7 +303,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
           repoHint: normalizedGitUrl,
           transport: "native",
         };
-  } else if (activeTab === "github" && githubRepo !== null) {
+  } else if (effectiveTab === "github" && githubRepo !== null) {
     activeCloneTarget = {
       remoteUrl: githubProtocol === "ssh" ? githubRepo.sshUrl : githubRepo.url,
       repoHint: githubRepo.nameWithOwner,
@@ -277,7 +312,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
       repository: githubRepo.nameWithOwner,
       protocol: githubProtocol,
     };
-  } else if (activeTab === "my-repositories" && selectedMyRepo !== null) {
+  } else if (effectiveTab === "my-repositories" && selectedMyRepo !== null) {
     activeCloneTarget =
       selectedMyRepo.cloneTransport === "mac-ssh"
         ? {
@@ -293,13 +328,21 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
   }
 
   const computedDefaultDest =
-    activeCloneTarget !== null
-      ? defaultProjectFolderCloneDestination({
-          workspaceRoot: props.workspaceRoot,
-          workspaceRootIsGit: props.workspaceRootIsGit,
-          repositoryOrRemoteUrl: activeCloneTarget.repoHint,
-        })
-      : "";
+    effectiveTab === "create-github"
+      ? isCreateRepoNameValid
+        ? defaultProjectFolderCloneDestination({
+            workspaceRoot: props.workspaceRoot,
+            workspaceRootIsGit: props.workspaceRootIsGit,
+            repositoryOrRemoteUrl: trimmedCreateRepoName,
+          })
+        : ""
+      : activeCloneTarget !== null
+        ? defaultProjectFolderCloneDestination({
+            workspaceRoot: props.workspaceRoot,
+            workspaceRootIsGit: props.workspaceRootIsGit,
+            repositoryOrRemoteUrl: activeCloneTarget.repoHint,
+          })
+        : "";
 
   const effectiveDestination = destinationEdited ? destinationPath : computedDefaultDest;
   const resolvedDestination = effectiveDestination.trim()
@@ -458,6 +501,75 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
     });
   };
 
+  const handleCreateGitHubSubmit = async () => {
+    if (isCloning || isCreatingRepo || props.busy || !props.isLocalEnvironment) return;
+    setCloneError(null);
+
+    const nameError = validateNewGitHubRepoName(createRepoName);
+    if (nameError !== null) {
+      setCloneError(nameError);
+      return;
+    }
+    if (trimmedCreateRepoDesc.length > 350) {
+      setCloneError("仓库简介不能超过 350 个字符");
+      return;
+    }
+
+    const rawDest = effectiveDestination.trim();
+    if (rawDest.length === 0) {
+      setCloneError("请填写本地保存路径。");
+      return;
+    }
+    if (isUnsupportedWindowsProjectPath(rawDest, props.platform)) {
+      setCloneError("当前环境不支持 Windows 路径格式。");
+      return;
+    }
+    if (isExplicitRelativeProjectPath(rawDest) && !props.workspaceRoot) {
+      setCloneError("请输入绝对路径作为目标目录。");
+      return;
+    }
+    const targetPath = resolveProjectPathForDispatch(rawDest, props.workspaceRoot, props.platform);
+    if (targetPath.length === 0) {
+      setCloneError("目标目录路径无效。");
+      return;
+    }
+
+    setIsCreatingRepo(true);
+    let created: CreateGitHubRepositoryResultData | null = null;
+    let failureMessage: string | null = null;
+
+    try {
+      const payload: CreateGitHubRepositoryInput = {
+        environmentId: props.environmentId,
+        name: trimmedCreateRepoName,
+        visibility: createRepoVisibility,
+        ...(trimmedCreateRepoDesc.length > 0 ? { description: trimmedCreateRepoDesc } : {}),
+        addReadme: createRepoAddReadme,
+        destinationPath: targetPath,
+      };
+      created = await createGitHubRepository(payload);
+    } catch (error) {
+      if (error instanceof WorkbenchApiError && error.code === "github_created_clone_failed") {
+        setMyRepoRefreshNonce((n) => n + 1);
+      }
+      failureMessage = error instanceof Error ? error.message : "创建 GitHub 仓库失败。";
+    }
+
+    setIsCreatingRepo(false);
+    if (failureMessage !== null) {
+      setCloneError(failureMessage);
+      return;
+    }
+    if (created === null) return;
+
+    const autoDiscovered = isAutoDiscoveredProjectSubrepo(created.path, props.workspaceRoot);
+    await props.onCloned({
+      path: created.path,
+      name: inferProjectTitleFromPath(created.path),
+      autoDiscovered,
+    });
+  };
+
   const tabs: ReadonlyArray<{
     readonly value: FolderSourceTab;
     readonly label: string;
@@ -467,22 +579,34 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
     { value: "git-url", label: "Git URL", icon: Link2Icon },
     { value: "github", label: "GitHub 仓库", icon: GitBranchIcon },
     ...(props.isLocalEnvironment
-      ? [{ value: "my-repositories" as const, label: "我的仓库", icon: BookMarkedIcon }]
+      ? [
+          { value: "my-repositories" as const, label: "我的仓库", icon: BookMarkedIcon },
+          { value: "create-github" as const, label: "新建仓库", icon: FolderPlusIcon },
+        ]
       : []),
   ];
 
-  const isBusy = props.busy || isCloning;
-  const useMacLocalPicker = props.isLocalEnvironment && activeTab === "local";
+  const isMutating = isCloning || isCreatingRepo;
+  const isBusy = props.busy || isMutating;
+  const useMacLocalPicker = props.isLocalEnvironment && effectiveTab === "local";
+  const showDestinationSection =
+    effectiveTab === "create-github" ||
+    (effectiveTab !== "local" && !showingGitLabConfig && activeCloneTarget !== null);
   const canSubmit =
-    activeTab === "local"
+    effectiveTab === "local"
       ? localFolder !== null && !isBusy
-      : activeCloneTarget !== null && resolvedDestination.length > 0 && !isBusy;
+      : effectiveTab === "create-github"
+        ? isCreateRepoNameValid &&
+          createRepoDescError === null &&
+          resolvedDestination.length > 0 &&
+          !isBusy
+        : activeCloneTarget !== null && resolvedDestination.length > 0 && !isBusy;
 
   return (
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !isCloning) props.onClose();
+        if (!open && !isMutating) props.onClose();
       }}
     >
       <DialogPopup className={useMacLocalPicker ? "sm:max-w-4xl" : "sm:max-w-xl"}>
@@ -490,13 +614,17 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
           className="flex min-h-0 flex-col"
           onSubmit={(event) => {
             event.preventDefault();
-            if (activeTab === "local") {
+            if (effectiveTab === "local") {
               if (!props.isLocalEnvironment && localFolder && !isBusy) {
                 props.onAddLocal(localFolder);
               }
               return;
             }
-            if (activeTab === "github" && githubRepo === null) {
+            if (effectiveTab === "create-github") {
+              void handleCreateGitHubSubmit();
+              return;
+            }
+            if (effectiveTab === "github" && githubRepo === null) {
               void handleLookupGitHub();
               return;
             }
@@ -513,19 +641,19 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
             >
               {tabs.map((tab) => {
                 const Icon = tab.icon;
-                const selected = activeTab === tab.value;
+                const selected = effectiveTab === tab.value;
                 return (
                   <button
                     key={tab.value}
                     type="button"
                     role="tab"
                     aria-selected={selected}
-                    disabled={isCloning}
+                    disabled={isMutating}
                     onClick={() => switchTab(tab.value)}
                     className={
                       selected
-                        ? "inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md bg-background px-2.5 text-xs font-medium text-foreground shadow-xs ring-1 ring-border/70 transition-colors"
-                        : "inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+                        ? "inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md bg-background px-2 text-xs font-medium text-foreground shadow-xs ring-1 ring-border/70 outline-none transition-colors focus-visible:ring-inset focus-visible:ring-ring"
+                        : "inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md px-2 text-xs text-muted-foreground outline-none transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
                     }
                   >
                     <Icon className="size-3.5 shrink-0" />
@@ -535,7 +663,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
               })}
             </div>
 
-            {activeTab === "local" && !props.isLocalEnvironment ? (
+            {effectiveTab === "local" && !props.isLocalEnvironment ? (
               <div className="flex flex-col gap-2 pt-2">
                 <Label htmlFor={localInputId}>文件夹路径</Label>
                 <Input
@@ -550,7 +678,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
               </div>
             ) : null}
 
-            {activeTab === "git-url" ? (
+            {effectiveTab === "git-url" ? (
               <div className="flex flex-col gap-2 pt-2">
                 <div className="flex items-center justify-between gap-2">
                   <Label htmlFor={gitUrlInputId}>远程 Git URL</Label>
@@ -567,7 +695,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                   spellCheck={false}
                   placeholder="https://github.com/owner/repo.git 或 git@host:group/repo.git"
                   value={gitUrlInput}
-                  disabled={isCloning}
+                  disabled={isMutating}
                   onChange={(event) => {
                     setGitUrlInput(event.currentTarget.value);
                     setCloneError(null);
@@ -576,7 +704,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
               </div>
             ) : null}
 
-            {activeTab === "github" ? (
+            {effectiveTab === "github" ? (
               <div className="flex flex-col gap-2 pt-2">
                 <Label htmlFor={githubInputId}>GitHub 仓库（owner/repo）</Label>
                 <div className="flex items-center gap-2">
@@ -588,7 +716,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                       spellCheck={false}
                       placeholder="owner/repository"
                       value={githubInput}
-                      disabled={isCloning || isLookingUpGitHub}
+                      disabled={isMutating || isLookingUpGitHub}
                       onChange={(event) => {
                         setGithubInput(event.currentTarget.value);
                         setGithubRepo(null);
@@ -599,7 +727,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                   <Button
                     type="button"
                     variant="outline"
-                    disabled={githubInput.trim().length === 0 || isLookingUpGitHub || isCloning}
+                    disabled={githubInput.trim().length === 0 || isLookingUpGitHub || isMutating}
                     onClick={() => void handleLookupGitHub()}
                   >
                     {isLookingUpGitHub ? (
@@ -613,7 +741,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
               </div>
             ) : null}
 
-            {activeTab === "my-repositories" && !showingGitLabConfig ? (
+            {effectiveTab === "my-repositories" && !showingGitLabConfig ? (
               <div className="flex flex-col gap-2 pt-2">
                 <Label htmlFor={myRepoSearchId}>搜索 GitHub / GitLab 仓库</Label>
                 <Input
@@ -622,7 +750,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                   spellCheck={false}
                   placeholder="输入仓库名、组织或关键词..."
                   value={myRepoQuery}
-                  disabled={isCloning}
+                  disabled={isMutating}
                   onChange={(event) => setMyRepoQuery(event.currentTarget.value)}
                 />
               </div>
@@ -652,7 +780,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
             </div>
           ) : (
             <DialogPanel>
-              {activeTab === "local" ? (
+              {effectiveTab === "local" ? (
                 <div className="-mx-2 flex min-h-40 flex-col">
                   {parentPath !== null ? (
                     <button
@@ -697,7 +825,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                 </div>
               ) : null}
 
-              {activeTab === "github" && githubRepo !== null ? (
+              {effectiveTab === "github" && githubRepo !== null ? (
                 <div className="mb-3 rounded-lg border border-border bg-muted/30 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0 flex-1">
@@ -734,7 +862,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                 </div>
               ) : null}
 
-              {activeTab === "my-repositories" ? (
+              {effectiveTab === "my-repositories" ? (
                 showingGitLabConfig ? (
                   <GitLabConfigPanel
                     embedded
@@ -842,16 +970,147 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                 )
               ) : null}
 
-              {activeTab !== "local" && !showingGitLabConfig && activeCloneTarget !== null ? (
+              {effectiveTab === "create-github" ? (
+                <div className="mb-3 flex flex-col gap-3">
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor={createRepoNameInputId}>仓库名称</Label>
+                    <Input
+                      id={createRepoNameInputId}
+                      font="mono"
+                      autoFocus
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder="my-new-project"
+                      value={createRepoName}
+                      disabled={isMutating}
+                      aria-invalid={createRepoNameError !== null}
+                      aria-describedby={
+                        createRepoNameError !== null ? createRepoNameErrorId : undefined
+                      }
+                      onChange={(event) => {
+                        setCreateRepoName(event.currentTarget.value);
+                        setCloneError(null);
+                      }}
+                    />
+                    {createRepoNameError ? (
+                      <p
+                        id={createRepoNameErrorId}
+                        role="alert"
+                        className="text-xs text-destructive"
+                      >
+                        {createRepoNameError}
+                      </p>
+                    ) : null}
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <Label>可见性</Label>
+                    <div role="group" aria-label="仓库可见性" className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={isMutating}
+                        aria-pressed={createRepoVisibility === "private"}
+                        onClick={() => {
+                          setCreateRepoVisibility("private");
+                          setCloneError(null);
+                        }}
+                        className={
+                          createRepoVisibility === "private"
+                            ? "flex cursor-pointer items-start gap-2 rounded-lg border border-primary/40 bg-primary/10 px-3 py-2 text-start outline-none transition-colors focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+                            : "flex cursor-pointer items-start gap-2 rounded-lg border border-border bg-background px-3 py-2 text-start outline-none transition-colors hover:bg-muted/50 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+                        }
+                      >
+                        <LockIcon className="mt-0.5 size-3.5 shrink-0 text-foreground" />
+                        <span className="min-w-0">
+                          <span className="block text-xs font-medium text-foreground">私有</span>
+                          <span className="block text-xs text-muted-foreground">
+                            仅自己和协作者可见
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isMutating}
+                        aria-pressed={createRepoVisibility === "public"}
+                        onClick={() => {
+                          setCreateRepoVisibility("public");
+                          setCloneError(null);
+                        }}
+                        className={
+                          createRepoVisibility === "public"
+                            ? "flex cursor-pointer items-start gap-2 rounded-lg border border-primary/40 bg-primary/10 px-3 py-2 text-start outline-none transition-colors focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+                            : "flex cursor-pointer items-start gap-2 rounded-lg border border-border bg-background px-3 py-2 text-start outline-none transition-colors hover:bg-muted/50 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+                        }
+                      >
+                        <GlobeIcon className="mt-0.5 size-3.5 shrink-0 text-foreground" />
+                        <span className="min-w-0">
+                          <span className="block text-xs font-medium text-foreground">公有</span>
+                          <span className="block text-xs text-muted-foreground">所有人可见</span>
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor={createRepoDescInputId}>仓库简介（可选）</Label>
+                    <Input
+                      id={createRepoDescInputId}
+                      autoComplete="off"
+                      placeholder="简要描述仓库用途（可选）"
+                      value={createRepoDescription}
+                      disabled={isMutating}
+                      aria-invalid={createRepoDescError !== null}
+                      aria-describedby={
+                        createRepoDescError !== null ? createRepoDescErrorId : undefined
+                      }
+                      onChange={(event) => {
+                        setCreateRepoDescription(event.currentTarget.value);
+                        setCloneError(null);
+                      }}
+                    />
+                    {createRepoDescError ? (
+                      <p
+                        id={createRepoDescErrorId}
+                        role="alert"
+                        className="text-xs text-destructive"
+                      >
+                        {createRepoDescError}
+                      </p>
+                    ) : null}
+                  </div>
+
+                  <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border/80 bg-muted/20 px-3 py-2.5 has-disabled:cursor-not-allowed has-disabled:opacity-64">
+                    <span className="mt-0.5 flex shrink-0">
+                      <Checkbox
+                        checked={createRepoAddReadme}
+                        disabled={isMutating}
+                        onCheckedChange={(checked) => setCreateRepoAddReadme(checked === true)}
+                      />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-xs font-medium text-foreground">
+                        初始化 README（推荐）
+                      </span>
+                      <span className="mt-0.5 block text-xs text-muted-foreground">
+                        生成初始提交与默认分支，便于立即创建工作树
+                      </span>
+                    </span>
+                  </label>
+                </div>
+              ) : null}
+
+              {showDestinationSection ? (
                 <div className="flex flex-col gap-2.5 rounded-lg border border-border/80 bg-muted/20 p-3">
                   <div className="flex items-center justify-between gap-2">
-                    <Label htmlFor={destinationInputId}>克隆目标目录</Label>
+                    <Label htmlFor={destinationInputId}>
+                      {effectiveTab === "create-github" ? "本地保存路径" : "克隆目标目录"}
+                    </Label>
                     {destinationEdited && computedDefaultDest.length > 0 ? (
                       <Button
                         type="button"
                         size="xs"
                         variant="ghost"
-                        disabled={isCloning}
+                        disabled={isMutating}
                         onClick={() => {
                           setDestinationEdited(false);
                           setDestinationPath("");
@@ -870,7 +1129,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                         spellCheck={false}
                         placeholder="/path/to/new-repo"
                         value={effectiveDestination}
-                        disabled={isCloning}
+                        disabled={isMutating}
                         onChange={(event) => {
                           setDestinationEdited(true);
                           setDestinationPath(event.currentTarget.value);
@@ -886,7 +1145,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                             type="button"
                             variant="outline"
                             size="icon-sm"
-                            disabled={isCloning}
+                            disabled={isMutating}
                             aria-label="选择目录"
                             onClick={() => setCloneDestPickerOpen(true)}
                           />
@@ -942,7 +1201,10 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                   <Button
                     type="button"
                     variant="outline"
-                    disabled={isCloning ? cloneProgress === null || isCancellingClone : false}
+                    disabled={
+                      isCreatingRepo ||
+                      (isCloning ? cloneProgress === null || isCancellingClone : false)
+                    }
                     onClick={
                       isCloning && cloneProgress !== null ? handleCancelClone : props.onClose
                     }
@@ -950,14 +1212,18 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
                     {isCancellingClone ? "取消中…" : "取消"}
                   </Button>
                   <Button type="submit" disabled={!canSubmit}>
-                    {isCloning ? <Spinner className="size-3.5" /> : null}
-                    {activeTab === "local"
+                    {isMutating ? <Spinner className="size-3.5" /> : null}
+                    {effectiveTab === "local"
                       ? "添加文件夹"
-                      : isCloning
-                        ? cloneProgress !== null && cloneProgress.overallPercent > 0
-                          ? `正在克隆… ${String(cloneProgress.overallPercent)}%`
-                          : "正在克隆…"
-                        : "克隆并添加"}
+                      : effectiveTab === "create-github"
+                        ? isCreatingRepo
+                          ? "创建中…"
+                          : "创建并添加"
+                        : isCloning
+                          ? cloneProgress !== null && cloneProgress.overallPercent > 0
+                            ? `正在克隆… ${String(cloneProgress.overallPercent)}%`
+                            : "正在克隆…"
+                          : "克隆并添加"}
                   </Button>
                 </>
               )}
@@ -965,7 +1231,7 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
           ) : null}
         </form>
       </DialogPopup>
-      {cloneDestPickerOpen && activeCloneTarget !== null ? (
+      {cloneDestPickerOpen && showDestinationSection ? (
         <MacFilePickerDialog
           environmentId={props.environmentId}
           mode="directory"
@@ -978,9 +1244,15 @@ export function AddProjectFolderDialog(props: AddProjectFolderDialogProps) {
           }
           projectCwd={props.workspaceRoot}
           onSelect={(entry) => {
-            const dirName = getCloneDirectoryName(activeCloneTarget.repoHint);
+            const dirHint =
+              effectiveTab === "create-github"
+                ? isCreateRepoNameValid
+                  ? trimmedCreateRepoName
+                  : ""
+                : (activeCloneTarget?.repoHint ?? "");
+            const dirName = dirHint ? getCloneDirectoryName(dirHint) : "";
             setDestinationEdited(true);
-            setDestinationPath(getCloneDestinationPath(entry.path, dirName));
+            setDestinationPath(dirName ? getCloneDestinationPath(entry.path, dirName) : entry.path);
             setCloneError(null);
             setCloneDestPickerOpen(false);
           }}

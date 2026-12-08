@@ -141,6 +141,20 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
     case "zg_not_installed":
     case "zg_unavailable":
       return fallback ?? "本机未检测到语义检索组件，暂不可执行语义索引或检索。";
+    case "gh_unavailable":
+      return fallback ?? "本机未安装 gh CLI。";
+    case "github_unauthenticated":
+      return fallback ?? "本机 gh CLI 未登录 GitHub，请先运行 gh auth login。";
+    case "github_forbidden":
+      return fallback ?? "当前 GitHub 凭证缺少建库权限（repo），请重新登录授权。";
+    case "github_repo_exists":
+      return fallback ?? "GitHub 账号下已存在同名仓库，请更换仓库名或前往「我的仓库」直接克隆。";
+    case "github_timeout":
+      return fallback ?? "创建 GitHub 仓库超时，请稍后重试。";
+    case "github_created_clone_failed":
+      return fallback ?? "GitHub 仓库已创建，但本地克隆失败，可前往「我的仓库」重新克隆。";
+    case "destination_exists":
+      return fallback ?? "目标目录已存在，请更换路径。";
     default:
       return fallback ?? `请求失败（${code}）。`;
   }
@@ -1733,12 +1747,23 @@ export interface LibrarySearchHitData {
   readonly snippet: string;
 }
 
+export type LibraryIndexState =
+  | "empty"
+  | "not_indexed"
+  | "indexing"
+  | "ready"
+  | "stale"
+  | "error"
+  | "unavailable";
+
 export interface LibrarySearchResponse {
   readonly query: string;
   readonly mode: LibrarySearchMode;
   readonly embeddingModel: string | null;
   readonly durationMs: number;
   readonly hits: readonly LibrarySearchHitData[];
+  readonly indexState?: LibraryIndexState;
+  readonly notice?: string;
 }
 
 export type LibraryCrawlBrowserMode = "auto" | "never" | "always";
@@ -1979,6 +2004,21 @@ function normalizeLibraryCrawlJob(raw: unknown): LibraryCrawlJobData {
   };
 }
 
+function parseOptionalLibraryIndexState(rawState: unknown): LibraryIndexState | undefined {
+  switch (rawState) {
+    case "empty":
+    case "not_indexed":
+    case "indexing":
+    case "ready":
+    case "stale":
+    case "error":
+    case "unavailable":
+      return rawState;
+    default:
+      return undefined;
+  }
+}
+
 function normalizeLibrarySearchResponse(raw: unknown): LibrarySearchResponse {
   const rec = isRecord(raw) ? raw : {};
   const rawHits = Array.isArray(rec.hits) ? rec.hits : [];
@@ -2012,12 +2052,16 @@ function normalizeLibrarySearchResponse(raw: unknown): LibrarySearchResponse {
     };
   });
   const mode: LibrarySearchMode = rec.mode === "vector" || rec.mode === "fts" ? rec.mode : "hybrid";
+  const indexState = parseOptionalLibraryIndexState(rec.indexState);
+  const notice = readNonEmptyString(rec.notice);
   return {
     query: typeof rec.query === "string" ? rec.query : "",
     mode,
     embeddingModel: typeof rec.embeddingModel === "string" ? rec.embeddingModel : null,
     durationMs: typeof rec.durationMs === "number" ? rec.durationMs : 0,
     hits,
+    ...(indexState !== undefined ? { indexState } : {}),
+    ...(notice !== undefined ? { notice } : {}),
   };
 }
 

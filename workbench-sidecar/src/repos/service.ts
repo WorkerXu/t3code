@@ -1,14 +1,20 @@
 import { randomUUID } from "node:crypto";
+import { mkdir, rm } from "node:fs/promises";
+import path from "node:path";
 
 import { SidecarError } from "../errors.ts";
 import type { Logger } from "../shared/logger.ts";
 import type { SecretStatus } from "../shared/secrets.ts";
 import type { WorkbenchSettingsStore } from "../shared/settingsStore.ts";
 import { createInitialCloneProgress, markCloneProgressDone } from "./cloneProgress.ts";
+import { inspectCloneDestination } from "./destination.ts";
+import { runCommand, type ExecCommandRunner } from "./exec.ts";
 import { rankRepositories } from "./fuzzy.ts";
-import type { GitHubRepositoryFetcher } from "./github.ts";
+import { validateGitHubRepositoryName, type GitHubRepositoryFetcher } from "./github.ts";
 import { extractGitLabHost, type GitLabRepositoryProvider } from "./gitlab.ts";
 import type {
+  CreateGitHubRepositoryInput,
+  CreateGitHubRepositoryResult,
   GitLabConfigStatus,
   GitLabConnectionTestResult,
   GitLabMintTokenResult,
@@ -39,6 +45,10 @@ export interface RepositoryServiceOptions {
   readonly gitlab: GitLabRepositoryProvider;
   readonly settingsStore: WorkbenchSettingsStore;
   readonly logger: Logger;
+  readonly homeDir?: string;
+  readonly runner?: ExecCommandRunner;
+  readonly githubCloneTimeoutMs?: number;
+  readonly githubCloneRetryDelayMs?: number;
   readonly cacheTtlMs?: number;
   readonly queryCacheTtlMs?: number;
   readonly now?: () => number;
@@ -46,6 +56,9 @@ export interface RepositoryServiceOptions {
 
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
 const DEFAULT_QUERY_CACHE_TTL_MS = 60_000;
+const DEFAULT_GITHUB_CLONE_TIMEOUT_MS = 60_000;
+const DEFAULT_GITHUB_CLONE_RETRY_DELAY_MS = 800;
+const MAX_GITHUB_DESCRIPTION_LENGTH = 350;
 const MAX_REMOTE_QUERY_CACHE = 40;
 const MAX_DISCOVERED_REMOTE_REPOS = 200;
 const CLONE_JOB_RETENTION_MS = 30 * 60_000;
@@ -70,6 +83,10 @@ export class RepositoryService {
   readonly #gitlab: GitLabRepositoryProvider;
   readonly #settingsStore: WorkbenchSettingsStore;
   readonly #logger: Logger;
+  readonly #homeDir: string;
+  readonly #runner: ExecCommandRunner;
+  readonly #githubCloneTimeoutMs: number;
+  readonly #githubCloneRetryDelayMs: number;
   readonly #cacheTtlMs: number;
   readonly #queryCacheTtlMs: number;
   readonly #now: () => number;
@@ -89,9 +106,20 @@ export class RepositoryService {
     this.#gitlab = options.gitlab;
     this.#settingsStore = options.settingsStore;
     this.#logger = options.logger;
+    this.#homeDir = options.homeDir ?? options.gitlab.homeDir;
+    this.#runner = options.runner ?? runCommand;
+    this.#githubCloneTimeoutMs = options.githubCloneTimeoutMs ?? DEFAULT_GITHUB_CLONE_TIMEOUT_MS;
+    this.#githubCloneRetryDelayMs =
+      options.githubCloneRetryDelayMs ?? DEFAULT_GITHUB_CLONE_RETRY_DELAY_MS;
     this.#cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.#queryCacheTtlMs = options.queryCacheTtlMs ?? DEFAULT_QUERY_CACHE_TTL_MS;
     this.#now = options.now ?? (() => Date.now());
+  }
+
+  invalidateGitHubCache(): void {
+    this.#githubGeneration += 1;
+    this.#githubCache = null;
+    this.#githubInFlight = null;
   }
 
   invalidateGitLabCache(): void {
@@ -103,9 +131,7 @@ export class RepositoryService {
   }
 
   invalidateAllCaches(): void {
-    this.#githubGeneration += 1;
-    this.#githubCache = null;
-    this.#githubInFlight = null;
+    this.invalidateGitHubCache();
     this.invalidateGitLabCache();
   }
 
@@ -127,9 +153,7 @@ export class RepositoryService {
 
     if (refresh) {
       if (sourceFilter === "all" || sourceFilter === "github") {
-        this.#githubGeneration += 1;
-        this.#githubCache = null;
-        this.#githubInFlight = null;
+        this.invalidateGitHubCache();
       }
       if (sourceFilter === "all" || sourceFilter === "gitlab") {
         this.invalidateGitLabCache();
@@ -222,6 +246,127 @@ export class RepositoryService {
 
   async testGitLabConnection(): Promise<GitLabConnectionTestResult> {
     return await this.#gitlab.testConnection();
+  }
+
+  async createGitHubRepository(
+    input: CreateGitHubRepositoryInput,
+  ): Promise<CreateGitHubRepositoryResult> {
+    const name = validateGitHubRepositoryName(input.name);
+    if (input.visibility !== "private" && input.visibility !== "public") {
+      throw new SidecarError("invalid_request", '仓库可见性仅支持 "private" 或 "public"。', 400);
+    }
+    const description = input.description?.trim() ?? "";
+    if (description.length > MAX_GITHUB_DESCRIPTION_LENGTH) {
+      throw new SidecarError(
+        "invalid_request",
+        `仓库简介长度不能超过 ${String(MAX_GITHUB_DESCRIPTION_LENGTH)} 个字符。`,
+        400,
+      );
+    }
+    const addReadme = input.addReadme ?? true;
+
+    // Validate local destination path BEFORE creating remote repo to avoid orphan repos.
+    const { resolvedDest, destExisted } = await inspectCloneDestination(
+      input.destinationPath,
+      this.#homeDir,
+    );
+
+    for (const existing of this.#cloneJobs.values()) {
+      if (existing.state === "running" && existing.destinationPath === resolvedDest) {
+        throw new SidecarError("clone_in_progress", "该目标目录已有克隆任务正在执行。", 409);
+      }
+    }
+
+    const repository = await this.#github.createRepository({
+      name,
+      visibility: input.visibility,
+      ...(description.length > 0 ? { description } : {}),
+      addReadme,
+    });
+
+    // Remote repo now exists; invalidate cached GitHub list immediately.
+    this.invalidateGitHubCache();
+
+    const cleanupPartial = async () => {
+      if (!destExisted) {
+        await rm(resolvedDest, { recursive: true, force: true }).catch(() => undefined);
+      }
+    };
+
+    const createCloneFailedError = (detail: string) =>
+      new SidecarError(
+        "github_created_clone_failed",
+        `GitHub 仓库 ${repository.fullName} 已创建，但本地克隆失败：${detail}，可前往「我的仓库」重新克隆。`,
+        502,
+        {
+          fullName: repository.fullName,
+          webUrl: repository.webUrl,
+          cloneUrl: repository.httpUrl,
+        },
+      );
+
+    try {
+      await mkdir(path.dirname(resolvedDest), { recursive: true });
+    } catch (error) {
+      const detail =
+        error instanceof Error ? truncateServiceError(error.message) : "无法创建目标父目录";
+      throw createCloneFailedError(detail);
+    }
+
+    const maxAttempts = addReadme ? 2 : 1;
+    let lastFailure = "未知错误";
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      let output;
+      try {
+        output = await this.#runner({
+          command: "git",
+          args: ["clone", "--", repository.httpUrl, resolvedDest],
+          env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+          timeoutMs: this.#githubCloneTimeoutMs,
+        });
+      } catch (error) {
+        await cleanupPartial();
+        if (isMissingBinaryError(error)) {
+          throw createCloneFailedError("本机未安装 git");
+        }
+        lastFailure =
+          error instanceof Error ? truncateServiceError(error.message) : "启动 git clone 失败";
+        throw createCloneFailedError(lastFailure);
+      }
+
+      if (!output.timedOut && output.exitCode === 0) {
+        void this.#logger.info("github_repo_created", {
+          fullName: repository.fullName,
+          visibility: repository.visibility,
+          destination: resolvedDest,
+        });
+        return {
+          repository,
+          path: resolvedDest,
+          remoteUrl: repository.httpUrl,
+        };
+      }
+
+      await cleanupPartial();
+
+      if (output.timedOut) {
+        throw createCloneFailedError("克隆超时");
+      }
+
+      lastFailure = truncateServiceError(
+        output.stderr || output.stdout || `exit ${String(output.exitCode)}`,
+      );
+
+      if (attempt + 1 < maxAttempts) {
+        if (this.#githubCloneRetryDelayMs > 0) {
+          await sleepMs(this.#githubCloneRetryDelayMs);
+        }
+        continue;
+      }
+    }
+
+    throw createCloneFailedError(lastFailure);
   }
 
   async clone(input: {
@@ -658,4 +803,25 @@ export class RepositoryService {
       return [];
     }
   }
+}
+
+function isMissingBinaryError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "ENOENT"
+  );
+}
+
+function truncateServiceError(text: string): string {
+  const compact = text.replace(/\s+/gu, " ").trim();
+  return compact.length > 220 ? `${compact.slice(0, 219)}…` : compact;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref();
+  });
 }

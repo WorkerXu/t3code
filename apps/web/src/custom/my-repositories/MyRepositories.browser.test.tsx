@@ -883,4 +883,202 @@ describe("My Repositories UI", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("shows 5th tab 新建仓库 only on local environment, validates input, links destination path, submits create API, and calls onCloned", async () => {
+    const createRequests: Array<{ method: string; url: string; body: Record<string, unknown> }> =
+      [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      if (url.includes("/api/workbench/repos/gitlab/status")) {
+        return jsonResponse({
+          baseUrl: "https://gitlab.xianghuanji.com",
+          host: "gitlab.xianghuanji.com",
+          sshHost: "mac",
+          token: { configured: false, masked: null },
+        });
+      }
+      if (url.includes("/api/workbench/repos/github/create") && method === "POST") {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        createRequests.push({ method, url, body: parsed });
+        const name = String(parsed.name ?? "repo");
+        const dest = String(parsed.destinationPath ?? `/home/ubuntu/agent/${name}`);
+        return jsonResponse({
+          repository: makeRepo({
+            id: `github:workerxu/${name.toLowerCase()}`,
+            source: "github",
+            fullName: `WorkerXu/${name}`,
+            name,
+            description: String(parsed.description ?? ""),
+            visibility: parsed.visibility === "public" ? "public" : "private",
+          }),
+          path: dest,
+          remoteUrl: `https://github.com/WorkerXu/${name}.git`,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    try {
+      // 1. Remote environment hides 我的仓库 and 新建仓库 (3 tabs total).
+      {
+        await using _remoteScreen = await render(
+          <AddProjectFolderDialog
+            environmentId={EnvironmentId.make("env-remote")}
+            isLocalEnvironment={false}
+            workspaceRoot="/remote/work"
+            workspaceRootIsGit={false}
+            platform="linux"
+            canBrowse
+            busy={false}
+            onAddLocal={vi.fn()}
+            onCloned={vi.fn()}
+            onClose={vi.fn()}
+          />,
+        );
+        const remoteTabs = page.getByRole("tab");
+        await expect.poll(() => remoteTabs.elements().length).toBe(3);
+        await expect.element(page.getByRole("tab", { name: "新建仓库" })).not.toBeInTheDocument();
+      }
+
+      // 2. Local environment shows 5 tabs including 新建仓库.
+      const onCloned = vi.fn();
+      await using _localScreen = await render(
+        <AddProjectFolderDialog
+          environmentId={EnvironmentId.make("env-local")}
+          isLocalEnvironment
+          workspaceRoot="/home/ubuntu/agent"
+          workspaceRootIsGit={false}
+          platform="linux"
+          canBrowse
+          busy={false}
+          onAddLocal={vi.fn()}
+          onCloned={onCloned}
+          onClose={vi.fn()}
+        />,
+      );
+
+      const localTabs = page.getByRole("tab");
+      await expect.poll(() => localTabs.elements().length).toBe(5);
+
+      await page.getByRole("tab", { name: "新建仓库" }).click();
+
+      // Defaults: Private selected, README checked, submit disabled when name empty.
+      const privateBtn = page.getByRole("button", { name: /私有/ });
+      const publicBtn = page.getByRole("button", { name: /公有/ });
+      await expect.element(privateBtn).toHaveAttribute("aria-pressed", "true");
+      await expect.element(publicBtn).toHaveAttribute("aria-pressed", "false");
+
+      const readmeCheckbox = page.getByRole("checkbox", { name: /初始化 README/ });
+      await expect.element(readmeCheckbox).toBeChecked();
+
+      const submitBtn = page.getByRole("button", { name: "创建并添加" });
+      await expect.element(submitBtn).toBeDisabled();
+
+      // Typing invalid repo name shows inline error and keeps submit disabled.
+      const nameInput = page.getByLabelText("仓库名称");
+      await nameInput.fill("bad/repo name");
+      await expect
+        .element(page.getByText(/仅支持字母、数字、点（\.）、下划线（_）和短横线（-）/))
+        .toBeVisible();
+      await expect.element(submitBtn).toBeDisabled();
+
+      // Typing valid repo name auto-generates destination path and enables submit.
+      await nameInput.fill("demo-new-repo");
+      const destInput = page.getByLabelText("本地保存路径");
+      await expect.element(destInput).toHaveValue("/home/ubuntu/agent/demo-new-repo");
+      await expect.element(submitBtn).toBeEnabled();
+
+      // Switch to public and add description, then submit.
+      await publicBtn.click();
+      await expect.element(publicBtn).toHaveAttribute("aria-pressed", "true");
+      await expect.element(privateBtn).toHaveAttribute("aria-pressed", "false");
+
+      await page.getByLabelText("仓库简介（可选）").fill("测试新建公有仓库");
+      await submitBtn.click();
+
+      await expect.poll(() => onCloned.mock.calls.length).toBe(1);
+      expect(createRequests).toHaveLength(1);
+      expect(createRequests[0]?.body).toEqual({
+        environmentId: "env-local",
+        name: "demo-new-repo",
+        visibility: "public",
+        description: "测试新建公有仓库",
+        addReadme: true,
+        destinationPath: "/home/ubuntu/agent/demo-new-repo",
+      });
+      expect(onCloned).toHaveBeenCalledWith({
+        path: "/home/ubuntu/agent/demo-new-repo",
+        name: "demo-new-repo",
+        autoDiscovered: true,
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("displays clear Chinese alert when GitHub repo was created but local clone failed", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/repos/gitlab/status")) {
+        return jsonResponse({
+          baseUrl: "https://gitlab.xianghuanji.com",
+          host: "gitlab.xianghuanji.com",
+          sshHost: "mac",
+          token: { configured: false, masked: null },
+        });
+      }
+      if (url.includes("/api/workbench/repos/github/create") && init?.method === "POST") {
+        return jsonResponse(
+          {
+            error: {
+              code: "github_created_clone_failed",
+              message:
+                "GitHub 仓库 WorkerXu/partial-repo 已创建，但本地克隆失败：network timeout，可前往「我的仓库」重新克隆。",
+              details: {
+                fullName: "WorkerXu/partial-repo",
+                webUrl: "https://github.com/WorkerXu/partial-repo",
+                cloneUrl: "https://github.com/WorkerXu/partial-repo.git",
+              },
+            },
+          },
+          502,
+        );
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    try {
+      const onCloned = vi.fn();
+      await using _screen = await render(
+        <AddProjectFolderDialog
+          environmentId={EnvironmentId.make("env-local")}
+          isLocalEnvironment
+          workspaceRoot="/home/ubuntu/agent"
+          workspaceRootIsGit={false}
+          platform="linux"
+          canBrowse
+          busy={false}
+          onAddLocal={vi.fn()}
+          onCloned={onCloned}
+          onClose={vi.fn()}
+        />,
+      );
+
+      await page.getByRole("tab", { name: "新建仓库" }).click();
+      await page.getByLabelText("仓库名称").fill("partial-repo");
+      await page.getByRole("button", { name: "创建并添加" }).click();
+
+      await expect
+        .element(
+          page.getByText(/GitHub 仓库 WorkerXu\/partial-repo 已创建，但本地克隆失败.*我的仓库/),
+        )
+        .toBeVisible();
+      expect(onCloned).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
