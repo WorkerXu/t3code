@@ -1,8 +1,10 @@
-import { parseDingTalkCardSummary } from "./cardSummary.ts";
+import { formatDingTalkCardSummary, parseDingTalkCard } from "./cardSummary.ts";
 import type {
   DingTalkConversation,
   DingTalkMember,
   DingTalkMessage,
+  DingTalkMessageCard,
+  DingTalkMessageResource,
   DwsEventRecord,
 } from "./types.ts";
 
@@ -104,10 +106,23 @@ export interface ParsedMessageBody {
   format: "text" | "markdown";
 }
 
+export interface ParsedDingTalkMessageContent extends ParsedMessageBody {
+  card: DingTalkMessageCard | null;
+  unsupported: boolean;
+}
+
+function cardLabel(card: DingTalkMessageCard): string {
+  return (
+    card.label?.trim() ||
+    (card.kind === "link" ? "链接" : card.kind === "chain" ? "群接龙" : "卡片")
+  );
+}
+
 export function parseMessageBody(raw: string): ParsedMessageBody {
   const clean = sanitizeDingTalkText(raw);
   if (!clean) return { text: "", cardTitle: null, format: "text" };
-  const cardish = /<imageContent>/iu.test(raw) || /^\s*(?:\[卡片|【)/u.test(clean);
+  const cardish =
+    /<imageContent>/iu.test(raw) || /^\s*(?:\[卡片|【)/u.test(raw) || /^\s*【/u.test(clean);
   if (!looksLikeMarkdown(clean)) {
     return { text: clean, cardTitle: null, format: "text" };
   }
@@ -115,13 +130,82 @@ export function parseMessageBody(raw: string): ParsedMessageBody {
   const first = lines[0]?.trim() ?? "";
   const title = cardish && first && !/^[-*>#\d]|\[[^\]]+\]\(/u.test(first) ? plainTitle(first) : "";
   const body = title ? lines.slice(1).join("\n").trimStart() : clean;
-  return { text: body || clean, cardTitle: title || null, format: "markdown" };
+  if (title && body) {
+    return { text: body, cardTitle: title, format: "markdown" };
+  }
+  return { text: clean, cardTitle: null, format: "markdown" };
+}
+
+export function parseDingTalkMessageContent(
+  raw: string,
+  resources?: readonly DingTalkMessageResource[],
+): ParsedDingTalkMessageContent {
+  const hasResources = Boolean(resources && resources.length > 0);
+  const parsedCard = parseDingTalkCard(raw);
+  if (parsedCard) {
+    const label = cardLabel(parsedCard);
+    return {
+      text: "",
+      cardTitle: `[${label}] ${parsedCard.title}`,
+      card: parsedCard,
+      format: "text",
+      unsupported: parsedCard.kind === "unsupported" && !hasResources,
+    };
+  }
+
+  let body = parseMessageBody(raw);
+  if (!body.text && LEADING_CARD_MARKER.test(raw) && !hasResources) {
+    const unsupportedCard: DingTalkMessageCard = {
+      kind: "unsupported",
+      label: "卡片",
+      title: "在钉钉中查看",
+    };
+    return {
+      text: "",
+      cardTitle: "[卡片] 在钉钉中查看",
+      card: unsupportedCard,
+      format: "text",
+      unsupported: true,
+    };
+  }
+
+  if (resources?.some(({ kind }) => kind === "file")) {
+    const names = new Set(resources.flatMap(({ name }) => (name ? [name] : [])));
+    if (names.has(body.text.trim())) {
+      body = { text: "", cardTitle: null, format: "text" };
+    }
+  }
+
+  return {
+    text: body.text,
+    cardTitle: body.cardTitle,
+    card: null,
+    format: body.format,
+    unsupported: body.text.length === 0 && !hasResources,
+  };
 }
 
 function parseQuoted(value: unknown): DingTalkMessage["quotedMessage"] | undefined {
   if (!record(value)) return undefined;
   const senderName = text(value.sender) || "未知成员";
-  const body = sanitizeDingTalkText(text(value.content) || text(value.text));
+  const rawBody = text(value.content) || text(value.text);
+  const parsedCard = parseDingTalkCard(rawBody);
+  let body = "";
+  if (parsedCard) {
+    body =
+      parsedCard.kind === "unsupported"
+        ? "[卡片] 在钉钉中查看"
+        : formatDingTalkCardSummary({
+            label: cardLabel(parsedCard),
+            title: parsedCard.title,
+            description: parsedCard.description ?? "",
+          });
+  } else {
+    body = sanitizeDingTalkText(rawBody);
+    if (!body && LEADING_CARD_MARKER.test(rawBody)) {
+      body = "[卡片] 在钉钉中查看";
+    }
+  }
   const messageId = text(value.openMessageId) || text(value.messageId);
   const createdAt = parseDwsTime(value.createTime);
   if (!body && !messageId) return undefined;
@@ -202,21 +286,7 @@ function messageFromRow(
   if (!messageId || !conversationId) return null;
   const raw = text(row.text) || text(row.content);
   const resources = parseResources(row, raw);
-  let body = parseMessageBody(raw);
-  const card = parseDingTalkCardSummary(raw);
-  if (card) {
-    body = {
-      text: card.description,
-      cardTitle: `[${card.label}] ${card.title}`,
-      format: "markdown",
-    };
-  } else if (/^\s*[[{]/u.test(body.text)) {
-    body = { text: "", cardTitle: "[卡片] 在手机上查看", format: "text" };
-  }
-  if (resources?.some(({ kind }) => kind === "file")) {
-    const names = new Set(resources.flatMap(({ name }) => (name ? [name] : [])));
-    if (names.has(body.text.trim())) body = { text: "", cardTitle: null, format: "text" };
-  }
+  const content = parseDingTalkMessageContent(raw, resources);
   const senderId = text(row.senderId) || text(row.senderOpenDingTalkId);
   const quotedMessage = parseQuoted(row.quotedMessage);
   const reactions = parseReactions(row);
@@ -226,8 +296,8 @@ function messageFromRow(
     senderName: text(row.sender) || "未知成员",
     ...(senderId ? { senderId } : {}),
     createdAt: parseDwsTime(row.createTime) ?? parseDwsTime(row.time) ?? 0,
-    text: body.text,
-    unsupported: body.text.length === 0 && !resources,
+    text: content.text,
+    unsupported: content.unsupported,
     mine: (typeof selfId === "string" ? [selfId] : (selfId ?? [])).some((id) =>
       [senderId, text(row.senderUserId), text(row.senderOpenDingTalkId)].includes(id),
     ),
@@ -235,8 +305,9 @@ function messageFromRow(
     ...(reactions ? { reactions } : {}),
     ...(resources ? { resources } : {}),
     ...(row.sendType === "bot" ? { bot: true } : {}),
-    ...(body.cardTitle ? { cardTitle: body.cardTitle } : {}),
-    ...(body.format === "markdown" ? { format: "markdown" as const } : {}),
+    ...(content.cardTitle ? { cardTitle: content.cardTitle } : {}),
+    ...(content.card ? { card: content.card } : {}),
+    ...(content.format === "markdown" ? { format: "markdown" as const } : {}),
   };
 }
 
@@ -471,6 +542,10 @@ export function dingtalkMessageSummary(message: DingTalkMessage): string {
   if (message.resources?.some(({ kind }) => kind === "image")) return "[图片]";
   const file = message.resources?.find(({ kind }) => kind === "file");
   if (file) return file.name ? `[文件] ${file.name}` : "[文件]";
+  if (message.card) {
+    if (message.card.kind === "unsupported") return "[卡片] 在钉钉中查看";
+    return `[${cardLabel(message.card)}] ${message.card.title}`;
+  }
   if (message.cardTitle) return message.cardTitle;
   if (message.text.trim()) return plainSnippet(message.text);
   if (message.unsupported) return "[非文本消息]";

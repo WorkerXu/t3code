@@ -32,7 +32,6 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
-  type ReactNode,
   type UIEvent,
 } from "react";
 
@@ -88,6 +87,7 @@ import {
   type DingTalkScoreResultData,
   type DingTalkStatusData,
 } from "../workbench/api";
+import { DingTalkMessageBody, normalizeDuplicateMentions } from "./messageContent";
 import { syncDingTalkAtMeFromConversations } from "./useDingTalkAtMeBadge";
 
 const PENDING_POLL_MS = 350;
@@ -253,10 +253,6 @@ function groupBadgeLabel(conv: DingTalkConversationData): string | null {
   return raw.slice(0, 6);
 }
 
-function normalizeDuplicateMentions(text: string): string {
-  return text.replace(/@([^\s@，。！？,.:;；：()（）]{1,24})[（(]\1[）)]/gu, "@$1");
-}
-
 const ALL_MENTION_ID = "__all__";
 
 interface MentionTrigger {
@@ -284,24 +280,6 @@ function latestRealMessage(messages: readonly DingTalkMessageData[]): DingTalkMe
     if (id && !id.startsWith("local-send:")) return msg;
   }
   return null;
-}
-
-function renderMessageText(text: string): ReactNode {
-  const normalized = normalizeDuplicateMentions(text);
-  const parts = normalized.split(/(@[^\s@，。！？,.:;；：()（）]{1,24})/gu);
-  let offset = 0;
-  return parts.map((part) => {
-    const start = offset;
-    offset += part.length;
-    if (part.startsWith("@") && part.length > 1) {
-      return (
-        <span key={`m-${start}`} className="font-medium text-primary">
-          {part}
-        </span>
-      );
-    }
-    return part;
-  });
 }
 
 function showDingTalkNotice(tone: "info" | "success" | "error", text: string): void {
@@ -1942,10 +1920,12 @@ export function DingTalkPage() {
                             imageResources.length > 0 &&
                             fileResources.length === 0 &&
                             !msg.text &&
+                            !msg.card &&
                             !msg.cardTitle &&
                             !msg.quotedMessage;
                           const hasVisibleContent =
                             Boolean(msg.text) ||
+                            Boolean(msg.card) ||
                             Boolean(msg.cardTitle) ||
                             Boolean(msg.quotedMessage) ||
                             resources.length > 0;
@@ -2105,20 +2085,16 @@ export function DingTalkPage() {
                                             </div>
                                           </div>
                                         ) : null}
-                                        {msg.cardTitle ? (
-                                          <div className="mb-1 text-xs font-semibold text-primary">
-                                            {msg.cardTitle}
-                                          </div>
-                                        ) : null}
-                                        {msg.text ? (
-                                          <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                                            {renderMessageText(msg.text)}
-                                          </div>
-                                        ) : null}
+                                        <DingTalkMessageBody
+                                          card={msg.card}
+                                          cardTitle={msg.cardTitle}
+                                          text={msg.text}
+                                          format={msg.format}
+                                        />
                                         {imageResources.length > 0 ? (
                                           <div
                                             className={`flex flex-wrap gap-1.5 ${
-                                              msg.text ? "mt-2" : ""
+                                              msg.text || msg.card || msg.cardTitle ? "mt-2" : ""
                                             }`}
                                           >
                                             {imageResources.map((resource) => {
@@ -2182,7 +2158,12 @@ export function DingTalkPage() {
                                         {fileResources.length > 0 ? (
                                           <div
                                             className={`flex flex-col gap-1.5 ${
-                                              msg.text || imageResources.length > 0 ? "mt-2" : ""
+                                              msg.text ||
+                                              msg.card ||
+                                              msg.cardTitle ||
+                                              imageResources.length > 0
+                                                ? "mt-2"
+                                                : ""
                                             }`}
                                           >
                                             {fileResources.map((resource) => {
@@ -2536,7 +2517,13 @@ export function DingTalkPage() {
 
                 <div className="rounded-lg border border-border bg-background p-2.5 text-xs text-muted-foreground">
                   <div className="font-medium text-foreground">{dispatchMessage.senderName}</div>
-                  <div className="mt-1 line-clamp-3">{dispatchMessage.text || "[非文本消息]"}</div>
+                  <div className="mt-1 line-clamp-3">
+                    {dispatchMessage.text ||
+                      (dispatchMessage.card
+                        ? `[${dispatchMessage.card.label || "卡片"}] ${dispatchMessage.card.title}`
+                        : dispatchMessage.cardTitle) ||
+                      "[非文本消息]"}
+                  </div>
                 </div>
 
                 {dispatchMode === "agent" ? (

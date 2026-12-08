@@ -3,7 +3,7 @@ import type { Logger } from "../shared/logger.ts";
 import type { DingTalkDwsClient } from "./dws/client.ts";
 import type { DingTalkDwsInstaller } from "./dws/install.ts";
 import { DingTalkLiveStore } from "./liveStore.ts";
-import { parseMessageBody, previewOfMessage } from "./parse.ts";
+import { parseDingTalkMessageContent, previewOfMessage } from "./parse.ts";
 import type {
   DingTalkAtMeSummary,
   DingTalkAuthStatus,
@@ -1158,7 +1158,7 @@ export class DingTalkService {
           `@${selfName?.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?=[\\s（(：:,，。！？!?]|$)`,
           "u",
         ).test(record.text));
-    const body = parseMessageBody(record.text);
+    const content = parseDingTalkMessageContent(record.text);
     const isMine =
       record.mine === true ||
       (!record.bot &&
@@ -1172,12 +1172,13 @@ export class DingTalkService {
       senderName: record.senderName || "未知成员",
       ...(record.senderId ? { senderId: record.senderId } : {}),
       createdAt: record.createdAt > 0 ? record.createdAt : this.#now(),
-      text: body.text,
-      unsupported: body.text.length === 0,
+      text: content.text,
+      unsupported: content.unsupported,
       mine: isMine,
       ...(record.bot ? { bot: true } : {}),
-      ...(body.cardTitle ? { cardTitle: body.cardTitle } : {}),
-      ...(body.format === "markdown" ? { format: "markdown" as const } : {}),
+      ...(content.cardTitle ? { cardTitle: content.cardTitle } : {}),
+      ...(content.card ? { card: content.card } : {}),
+      ...(content.format === "markdown" ? { format: "markdown" as const } : {}),
     };
     const now = this.#now();
     this.#live.applyEvent({

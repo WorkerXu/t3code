@@ -61,6 +61,15 @@ export interface DingTalkDispatchMark {
   threadId: string;
 }
 
+export interface DingTalkMessageCard {
+  kind: "link" | "card" | "chain" | "unsupported";
+  label?: string;
+  title: string;
+  description?: string;
+  url?: string;
+  host?: string;
+}
+
 export interface DingTalkMessage {
   messageId: string;
   conversationId: string;
@@ -76,6 +85,7 @@ export interface DingTalkMessage {
   dispatchedAgents?: DingTalkDispatchMark[];
   bot?: boolean;
   cardTitle?: string | null;
+  card?: DingTalkMessageCard | null;
   format?: "text" | "markdown";
 }
 

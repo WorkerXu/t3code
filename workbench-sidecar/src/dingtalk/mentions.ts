@@ -140,13 +140,22 @@ function formatTime(timestamp: number): string {
 
 function messageLine(message: DingTalkMessage, selected: ReadonlySet<string>): string {
   const marker = selected.has(message.messageId) ? "[选中] " : "";
-  const body = message.unsupported
-    ? `[${message.text.trim() || "非文本消息"}，请在钉钉手机上查看]`
-    : truncateMentionText(
-        message.text.replace(/\r\n/gu, "\n").trim(),
-        MAX_DWS_TEXT_CHARACTERS,
-        "…（已截断）",
-      );
+  let body: string;
+  if (message.unsupported) {
+    body = `[${message.text.trim() || "非文本消息"}，请在钉钉手机上查看]`;
+  } else if (message.card && message.card.kind !== "unsupported" && !message.text.trim()) {
+    const label = message.card.label || (message.card.kind === "link" ? "链接" : "卡片");
+    const parts = [`[${label}] ${message.card.title}`];
+    if (message.card.description) parts.push(message.card.description);
+    if (message.card.url) parts.push(message.card.url);
+    body = truncateMentionText(parts.join(" "), MAX_DWS_TEXT_CHARACTERS, "…（已截断）");
+  } else {
+    body = truncateMentionText(
+      message.text.replace(/\r\n/gu, "\n").trim(),
+      MAX_DWS_TEXT_CHARACTERS,
+      "…（已截断）",
+    );
+  }
   return `- ${marker}${formatTime(message.createdAt)} ${message.senderName}：${body}`;
 }
 
@@ -206,6 +215,7 @@ function cloneMessage(message: DingTalkMessage): DingTalkMessage {
     ...(message.dispatchedAgents
       ? { dispatchedAgents: message.dispatchedAgents.map((row) => ({ ...row })) }
       : {}),
+    ...(message.card ? { card: { ...message.card } } : {}),
   };
 }
 

@@ -146,7 +146,15 @@ function formatTime(value: number): string {
 
 function messageBody(message: DingTalkMessage): string {
   const parts: string[] = [];
-  if (message.cardTitle?.trim()) parts.push(`[卡片] ${message.cardTitle.trim()}`);
+  if (message.card && message.card.kind !== "unsupported") {
+    const label = message.card.label || (message.card.kind === "link" ? "链接" : "卡片");
+    parts.push(`[${label}] ${message.card.title}`);
+    if (message.card.description) parts.push(truncate(message.card.description, 200));
+    if (message.card.url) parts.push(message.card.url);
+  } else if (message.cardTitle?.trim()) {
+    const title = message.cardTitle.trim();
+    parts.push(title.startsWith("[") ? title : `[卡片] ${title}`);
+  }
   const file = message.resources?.find(({ kind }) => kind === "file");
   if (file) parts.push(file.name ? `[文件] ${file.name}` : "[文件]");
   if (!file && message.resources?.some(({ kind }) => kind === "image")) parts.push("[图片]");
@@ -158,7 +166,16 @@ function messageBody(message: DingTalkMessage): string {
 function pendingMessageDetails(message: DingTalkMessage): string {
   const lines: string[] = [];
   lines.push(`消息 ID：${message.messageId}`);
-  if (message.cardTitle?.trim()) {
+  if (message.card && message.card.kind !== "unsupported") {
+    const label = message.card.label || (message.card.kind === "link" ? "链接" : "卡片");
+    lines.push(`卡片标题：[${label}] ${message.card.title}`);
+    if (message.card.description) {
+      lines.push(`卡片描述：${truncate(message.card.description, 300)}`);
+    }
+    if (message.card.url) {
+      lines.push(`卡片链接：${message.card.url}`);
+    }
+  } else if (message.cardTitle?.trim()) {
     lines.push(`卡片标题：${message.cardTitle.trim()}`);
   }
   if (message.quotedMessage) {

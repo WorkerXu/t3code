@@ -1,0 +1,356 @@
+import { describe, expect, it, vi } from "vite-plus/test";
+
+import { act, render } from "../../../test/render";
+import { ToastProvider } from "../../components/ui/toast";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import { resetWorkbenchHealthCache } from "../skill-search/api";
+import type { DingTalkMessageData } from "../workbench/api";
+import { DingTalkPage } from "./DingTalkPage";
+
+let mockLocalEnvironmentId: string | null = "env-local";
+
+vi.mock(import("@effect/atom-react"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    useAtomValue: (atom: unknown) =>
+      atom === localEnvironmentIdAtom
+        ? (mockLocalEnvironmentId as never)
+        : actual.useAtomValue(atom as never),
+  };
+});
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function stubConversationWithMessages(messages: readonly DingTalkMessageData[]) {
+  mockLocalEnvironmentId = "env-local";
+  resetWorkbenchHealthCache();
+  const fetchMock = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", fetchMock);
+
+  fetchMock.mockImplementation(async (input) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/api/workbench/health")) {
+      return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+    }
+    if (url.includes("/api/workbench/dingtalk/status")) {
+      return jsonResponse({
+        dws: {
+          installed: true,
+          managed: true,
+          version: "v1.0.68",
+          expectedVersion: "v1.0.68",
+          executable: "/tmp/dws",
+          installing: false,
+          installError: null,
+          downloadedBytes: 0,
+          totalBytes: null,
+        },
+        auth: {
+          installed: true,
+          authenticated: true,
+          userId: "u-1",
+          userName: "测试用户",
+          corpName: "测试企业",
+          errorCode: null,
+        },
+        login: {
+          state: "idle",
+          userCode: null,
+          verificationUri: null,
+          expiresAt: null,
+          errorCode: null,
+        },
+        events: { running: true, pid: 200, restarts: 0 },
+      });
+    }
+    if (url.includes("/api/workbench/dingtalk/conversations")) {
+      return jsonResponse({
+        available: true,
+        pending: false,
+        errorCode: null,
+        conversations: [
+          {
+            conversationId: "cid-cards",
+            title: "卡片渲染验证群",
+            singleChat: false,
+            unreadCount: 0,
+            lastMessageAt: 1760000100000,
+            muted: false,
+            preview: "张三：[分享] 爱回收",
+          },
+        ],
+      });
+    }
+    if (url.includes("/api/workbench/dingtalk/messages")) {
+      return jsonResponse({
+        available: true,
+        pending: false,
+        errorCode: null,
+        hasMore: false,
+        nextCursor: null,
+        conversation: {
+          conversationId: "cid-cards",
+          title: "卡片渲染验证群",
+          singleChat: false,
+          unreadCount: 0,
+          lastMessageAt: 1760000100000,
+          muted: false,
+        },
+        messages,
+      });
+    }
+    if (url.includes("/api/workbench/dingtalk/mark-viewed")) return jsonResponse({});
+    if (url.includes("/api/workbench/dingtalk/mark-read")) {
+      return jsonResponse({
+        ok: true,
+        conversationId: "cid-cards",
+        messageId: messages[0]?.messageId ?? null,
+        mode: "mark-read",
+        deduplicated: false,
+        unreadCount: 0,
+        viewedAt: 1760000100000,
+        errorCode: null,
+      });
+    }
+    if (url.includes("/api/workbench/dingtalk/members")) {
+      return jsonResponse({ available: true, errorCode: null, members: [] });
+    }
+    if (url.includes("/api/workbench/dingtalk/prefetch")) {
+      return jsonResponse({ started: 0 });
+    }
+    return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+  });
+
+  return {
+    fetchMock,
+    [Symbol.dispose]() {
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
+describe("DingTalkPage card, link & markdown rendering", () => {
+  it("renders share link cards, structured chain/unsupported cards, bare URLs with attached @mentions, unwrapped dingtalk links, markdown alerts, and blocks unsafe schemes", async () => {
+    const sampleMessages: DingTalkMessageData[] = [
+      {
+        messageId: "m-json-text",
+        conversationId: "cid-cards",
+        senderName: "研发甲",
+        senderId: "dt-6",
+        createdAt: 1760000070000,
+        text: '{"requestId":"req-1","categoryId":576,"brandName":"RIMOWA"}',
+        unsupported: false,
+        mine: false,
+      },
+      {
+        messageId: "m-md-alert",
+        conversationId: "cid-cards",
+        senderName: "云监控机器人",
+        senderId: "bot-1",
+        createdAt: 1760000060000,
+        bot: true,
+        cardTitle: "【云监控】节点内存告警",
+        format: "markdown",
+        text: [
+          ">**告警名称:** [节点内存使用率_saas](dingtalk://dingtalkclient/page/link?url=https%3A%2F%2Fmonitor.example.com%2Falert%2F1&pc_slide=true)",
+          ">- **当前值:** `92.5%`",
+          "---",
+          "### 排查项",
+          "- 检查 [运行手册](https://wiki.example.com/oom) 与 [日程](dingtalk://dingtalkclient/page/calendar?id=9)",
+          "- 过滤危险链接 [点我](javascript:alert(1))",
+        ].join("\n"),
+        unsupported: false,
+        mine: false,
+      },
+      {
+        messageId: "m-bare-mention",
+        conversationId: "cid-cards",
+        senderName: "设计乙",
+        senderId: "dt-5",
+        createdAt: 1760000050000,
+        text: "设计稿已更新 https://www.figma.com/design/abc?node-id=1-2&t=abc@靳春(靳春) 请确认",
+        unsupported: false,
+        mine: false,
+      },
+      {
+        messageId: "m-unsafe-card",
+        conversationId: "cid-cards",
+        senderName: "测试丙",
+        senderId: "dt-4",
+        createdAt: 1760000040000,
+        text: "",
+        cardTitle: "[分享] 危险协议卡片",
+        card: {
+          kind: "link",
+          label: "分享",
+          title: "危险协议卡片",
+          url: "javascript:alert(1)",
+        },
+        unsupported: false,
+        mine: false,
+      },
+      {
+        messageId: "m-unsupported",
+        conversationId: "cid-cards",
+        senderName: "系统",
+        senderId: "dt-3",
+        createdAt: 1760000030000,
+        text: "",
+        cardTitle: "[卡片] 在钉钉中查看",
+        card: {
+          kind: "unsupported",
+          label: "卡片",
+          title: "在钉钉中查看",
+        },
+        unsupported: true,
+        mine: false,
+      },
+      {
+        messageId: "m-legacy-unsupported",
+        conversationId: "cid-cards",
+        senderName: "旧缓存",
+        senderId: "dt-7",
+        createdAt: 1760000025000,
+        text: "",
+        cardTitle: "[卡片] 在手机上查看",
+        unsupported: true,
+        mine: false,
+      },
+      {
+        messageId: "m-chain",
+        conversationId: "cid-cards",
+        senderName: "行政",
+        senderId: "dt-2",
+        createdAt: 1760000020000,
+        text: "",
+        cardTitle: "[群接龙] 周五聚餐报名",
+        card: {
+          kind: "chain",
+          label: "群接龙",
+          title: "周五聚餐报名",
+          description: "已有 5 人参与，详情见 https://dinner.example.com/plan",
+        },
+        unsupported: false,
+        mine: false,
+      },
+      {
+        messageId: "m-share",
+        conversationId: "cid-cards",
+        senderName: "张三",
+        senderId: "dt-1",
+        createdAt: 1760000010000,
+        text: "",
+        cardTitle: "[分享] 爱回收",
+        card: {
+          kind: "link",
+          label: "分享",
+          title: "爱回收",
+          url: "https://activity.aihuishou.com/n/minions-download",
+          host: "activity.aihuishou.com",
+        },
+        unsupported: false,
+        mine: false,
+      },
+    ];
+
+    using _env = stubConversationWithMessages(sampleMessages);
+
+    await using _screen = await render(
+      <ToastProvider>
+        <DingTalkPage />
+      </ToastProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("卡片渲染验证群"));
+    const convButton = [...document.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("卡片渲染验证群"),
+    );
+    expect(convButton).toBeDefined();
+    await act(async () => {
+      convButton!.click();
+    });
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("爱回收"));
+
+    // 1. Share link card renders as a clickable external anchor with title and host, NOT fallback copy
+    const shareLink = document.querySelector<HTMLAnchorElement>(
+      'a[href="https://activity.aihuishou.com/n/minions-download"]',
+    );
+    expect(shareLink).not.toBeNull();
+    expect(shareLink?.target).toBe("_blank");
+    expect(shareLink?.rel).toContain("noopener");
+    expect(shareLink?.rel).toContain("noreferrer");
+    expect(shareLink?.textContent).toContain("分享");
+    expect(shareLink?.textContent).toContain("爱回收");
+    expect(shareLink?.textContent).toContain("activity.aihuishou.com");
+    expect(document.body.textContent).not.toContain("[卡片] 在手机上查看");
+
+    // 2. Chain card without card.url renders structured card and linkifies URL inside description
+    expect(document.body.textContent).toContain("群接龙");
+    expect(document.body.textContent).toContain("周五聚餐报名");
+    const chainDescLink = document.querySelector<HTMLAnchorElement>(
+      'a[href="https://dinner.example.com/plan"]',
+    );
+    expect(chainDescLink).not.toBeNull();
+
+    // 3. Unsupported card renders muted notice without any anchor
+    expect(document.body.textContent).toContain("卡片 · 暂不支持预览，请在钉钉中查看");
+
+    // 4. Unsafe card URL does NOT render an <a> tag
+    expect(document.body.textContent).toContain("危险协议卡片");
+    const allLinks = [...document.querySelectorAll("a")];
+    expect(allLinks.some((a) => (a.getAttribute("href") ?? "").startsWith("javascript:"))).toBe(
+      false,
+    );
+
+    // 5. Bare URL immediately followed by @靳春(靳春) splits cleanly into link + highlighted @mention
+    const figmaLink = document.querySelector<HTMLAnchorElement>(
+      'a[href="https://www.figma.com/design/abc?node-id=1-2&t=abc"]',
+    );
+    expect(figmaLink).not.toBeNull();
+    expect(figmaLink?.textContent).toBe("https://www.figma.com/design/abc?node-id=1-2&t=abc");
+    const mentionSpan = [...document.querySelectorAll("span")].find(
+      (el) => el.textContent === "@靳春",
+    );
+    expect(mentionSpan).toBeDefined();
+    expect(mentionSpan?.className).toContain("text-primary");
+
+    // 6. Bot Markdown alert card renders blockquote, bold, inline code, list, hr, unwrapped dingtalk link, and plain non-http dingtalk/javascript labels
+    expect(document.body.textContent).toContain("【云监控】节点内存告警");
+    const alertLink = document.querySelector<HTMLAnchorElement>(
+      'a[href="https://monitor.example.com/alert/1"]',
+    );
+    expect(alertLink).not.toBeNull();
+    expect(alertLink?.textContent).toBe("节点内存使用率_saas");
+
+    const wikiLink = document.querySelector<HTMLAnchorElement>(
+      'a[href="https://wiki.example.com/oom"]',
+    );
+    expect(wikiLink).not.toBeNull();
+    expect(wikiLink?.textContent).toBe("运行手册");
+
+    expect(document.querySelector("blockquote")).not.toBeNull();
+    expect(document.querySelector("strong")?.textContent).toContain("告警名称:");
+    expect(document.querySelector("code")?.textContent).toBe("92.5%");
+    expect(document.querySelector("hr")).not.toBeNull();
+    expect(document.querySelector("ul li")).not.toBeNull();
+
+    // Non-http dingtalk:// calendar link and javascript: link render label text only (no <a>)
+    expect(document.body.textContent).toContain("日程");
+    expect(document.body.textContent).toContain("点我");
+    expect(allLinks.some((a) => a.textContent === "日程")).toBe(false);
+    expect(allLinks.some((a) => a.textContent === "点我")).toBe(false);
+
+    // 7. Pasted JSON remains visible verbatim
+    expect(document.body.textContent).toContain(
+      '{"requestId":"req-1","categoryId":576,"brandName":"RIMOWA"}',
+    );
+  });
+});

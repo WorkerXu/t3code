@@ -629,6 +629,15 @@ export interface DingTalkDispatchMarkData {
   readonly threadId: string;
 }
 
+export interface DingTalkMessageCardData {
+  readonly kind: "link" | "card" | "chain" | "unsupported";
+  readonly label?: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly url?: string;
+  readonly host?: string;
+}
+
 export interface DingTalkMessageData {
   readonly messageId: string;
   readonly conversationId: string;
@@ -650,6 +659,8 @@ export interface DingTalkMessageData {
   }[];
   readonly dispatchedAgents?: readonly DingTalkDispatchMarkData[];
   readonly cardTitle?: string | null;
+  readonly card?: DingTalkMessageCardData | null;
+  readonly format?: "text" | "markdown";
 }
 
 export interface DingTalkAgentData {

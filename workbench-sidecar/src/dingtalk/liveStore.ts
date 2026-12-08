@@ -32,6 +32,19 @@ function coverTimestamp(timestamp: number): number {
   return timestamp % 1000 === 0 ? timestamp + 999 : timestamp;
 }
 
+function cloneMessage(message: DingTalkMessage): DingTalkMessage {
+  return {
+    ...message,
+    ...(message.quotedMessage ? { quotedMessage: { ...message.quotedMessage } } : {}),
+    ...(message.reactions ? { reactions: message.reactions.map((row) => ({ ...row })) } : {}),
+    ...(message.resources ? { resources: message.resources.map((row) => ({ ...row })) } : {}),
+    ...(message.dispatchedAgents
+      ? { dispatchedAgents: message.dispatchedAgents.map((row) => ({ ...row })) }
+      : {}),
+    ...(message.card ? { card: { ...message.card } } : {}),
+  };
+}
+
 function normalizedRow(row: DingTalkConversation): DingTalkConversation {
   return {
     conversationId: row.conversationId,
@@ -313,10 +326,13 @@ export class DingTalkLiveStore {
       const previous = byId.get(message.messageId);
       const persistedMarks = this.#marks.get(`${input.conversationId}\u0000${message.messageId}`);
       const mergedMarks = previous?.dispatchedAgents ?? persistedMarks;
-      byId.set(message.messageId, {
-        ...message,
-        ...(mergedMarks && mergedMarks.length > 0 ? { dispatchedAgents: [...mergedMarks] } : {}),
-      });
+      byId.set(
+        message.messageId,
+        cloneMessage({
+          ...message,
+          ...(mergedMarks && mergedMarks.length > 0 ? { dispatchedAgents: [...mergedMarks] } : {}),
+        }),
+      );
     }
     entry.messages = [...byId.values()]
       .sort((left, right) => right.createdAt - left.createdAt)
@@ -380,7 +396,7 @@ export class DingTalkLiveStore {
       const oldest = this.#marks.keys().next().value;
       if (oldest !== undefined) this.#marks.delete(oldest);
     }
-    const updated = { ...(existing ?? message), dispatchedAgents: marks };
+    const updated = cloneMessage({ ...(existing ?? message), dispatchedAgents: marks });
     entry.messages = [
       updated,
       ...entry.messages.filter((row) => row.messageId !== message.messageId),
@@ -421,10 +437,10 @@ export class DingTalkLiveStore {
     if (entry.messagesAt !== null) {
       const previous = entry.messages.find((row) => row.messageId === message.messageId);
       entry.messages = [
-        {
+        cloneMessage({
           ...message,
           ...(previous?.dispatchedAgents ? { dispatchedAgents: previous.dispatchedAgents } : {}),
-        },
+        }),
         ...entry.messages,
       ]
         .filter(
@@ -457,7 +473,7 @@ export class DingTalkLiveStore {
   message(conversationId: string, messageId: string): DingTalkMessage | null {
     const entry = this.#entries.get(conversationId);
     const found = entry?.messages.find((message) => message.messageId === messageId);
-    return found ? { ...found } : null;
+    return found ? cloneMessage(found) : null;
   }
 
   members(
@@ -507,7 +523,7 @@ export class DingTalkLiveStore {
       ? (page.at(-1)?.createdAt ?? entry.nextCursor)
       : entry.nextCursor;
     return {
-      messages: page.map((message) => ({ ...message })),
+      messages: page.map((message) => cloneMessage(message)),
       hasMore,
       nextCursor: hasMore ? nextCursor : null,
       cachedAt: entry.messagesAt ?? 0,
