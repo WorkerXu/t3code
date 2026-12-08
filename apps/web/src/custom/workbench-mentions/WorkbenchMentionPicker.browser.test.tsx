@@ -380,4 +380,27 @@ describe("WorkbenchMentionPicker", () => {
       expect(document.body.textContent).toContain("出于安全限制，暂不允许抓取本机或内网地址。"),
     );
   });
+
+  it("portals the picker backdrop to document.body so clipped/transformed ancestors cannot cover it", async () => {
+    await using screen = await render(
+      <div
+        data-test-clipped-parent="true"
+        style={{ overflow: "hidden", transform: "translateZ(0)", width: "200px", height: "120px" }}
+      >
+        <WorkbenchMentionPicker
+          source="webpage"
+          environmentId="env-local"
+          onSelect={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </div>,
+    );
+
+    const clippedParent = screen.container.querySelector('[data-test-clipped-parent="true"]');
+    expect(clippedParent?.textContent).not.toContain("抓取网页内容");
+
+    const portalDialog = document.body.querySelector('div[role="dialog"][aria-modal="true"]');
+    expect(portalDialog).not.toBeNull();
+    expect(portalDialog?.parentElement).toBe(document.body);
+  });
 });

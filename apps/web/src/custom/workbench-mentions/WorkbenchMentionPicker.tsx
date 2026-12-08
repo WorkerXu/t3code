@@ -11,6 +11,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
@@ -67,18 +68,15 @@ export function WorkbenchMentionPicker({
   onSelect,
   onClose,
 }: WorkbenchMentionPickerProps) {
-  if (source === "dingtalk") {
-    return (
+  const content =
+    source === "dingtalk" ? (
       <DingTalkMentionPicker
         key={environmentId}
         environmentId={environmentId}
         onSelect={onSelect}
         onClose={onClose}
       />
-    );
-  }
-  if (source === "webpage") {
-    return (
+    ) : source === "webpage" ? (
       <WebpageMentionPicker
         key={`${environmentId}:${initialQuery ?? ""}`}
         environmentId={environmentId}
@@ -86,16 +84,15 @@ export function WorkbenchMentionPicker({
         onSelect={onSelect}
         onClose={onClose}
       />
+    ) : (
+      <JarvisMentionPicker
+        key={environmentId}
+        environmentId={environmentId}
+        onSelect={onSelect}
+        onClose={onClose}
+      />
     );
-  }
-  return (
-    <JarvisMentionPicker
-      key={environmentId}
-      environmentId={environmentId}
-      onSelect={onSelect}
-      onClose={onClose}
-    />
-  );
+  return typeof document !== "undefined" ? createPortal(content, document.body) : content;
 }
 
 function DingTalkMentionPicker({
@@ -285,6 +282,7 @@ function DingTalkMentionPicker({
   return (
     <div
       role="dialog"
+      aria-modal="true"
       aria-label="选择钉钉会话或消息"
       tabIndex={-1}
       onKeyDown={handleKeyDown}
@@ -822,6 +820,7 @@ function JarvisMentionPicker({
   return (
     <div
       role="dialog"
+      aria-modal="true"
       aria-label="选择 Jarvis Bug"
       tabIndex={-1}
       onKeyDown={handleKeyDown}
@@ -1180,6 +1179,7 @@ function WebpageMentionPicker({
   return (
     <div
       role="dialog"
+      aria-modal="true"
       aria-label="抓取网页内容"
       tabIndex={-1}
       onKeyDown={(event) => {
@@ -1190,7 +1190,7 @@ function WebpageMentionPicker({
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-background/70 p-4 backdrop-blur-xs"
     >
-      <div className="flex max-h-full w-full max-w-xl flex-col rounded-xl border border-border bg-card shadow-xl">
+      <div className="flex max-h-[80vh] w-full max-w-xl flex-col rounded-xl border border-border bg-card shadow-xl">
         <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
           <div className="flex items-center gap-2">
             <GlobeIcon className="size-4 text-primary" aria-hidden="true" />
@@ -1201,7 +1201,11 @@ function WebpageMentionPicker({
           </Button>
         </div>
 
-        <div className="flex items-center gap-1.5 border-b border-border px-4 py-2.5">
+        <div
+          className={`flex items-center gap-1.5 px-4 py-3 ${
+            error || loading || preview ? "border-b border-border" : ""
+          }`}
+        >
           <Input
             autoFocus
             value={urlInput}
@@ -1240,53 +1244,55 @@ function WebpageMentionPicker({
           ) : null}
         </div>
 
-        <div className="flex-1 space-y-2.5 overflow-y-auto p-4">
-          {error ? (
-            <div
-              role="alert"
-              className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-            >
-              {error}
-            </div>
-          ) : null}
+        {error || loading || preview ? (
+          <div className="flex-1 space-y-2.5 overflow-y-auto p-4">
+            {error ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              >
+                {error}
+              </div>
+            ) : null}
 
-          {loading ? (
-            <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground">
-              <Spinner size="xs" aria-hidden="true" />
-              <span>正在抓取网页正文…</span>
-            </div>
-          ) : preview ? (
-            <div className="space-y-2">
-              <div className="space-y-1">
-                <div className="break-words text-sm font-semibold text-foreground">
-                  {preview.title}
+            {loading ? (
+              <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground">
+                <Spinner size="xs" aria-hidden="true" />
+                <span>正在抓取网页正文…</span>
+              </div>
+            ) : preview ? (
+              <div className="space-y-2">
+                <div className="space-y-1">
+                  <div className="break-words text-sm font-semibold text-foreground">
+                    {preview.title}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                    <span className="truncate">{preview.host}</span>
+                    {engineLabel ? (
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-foreground">
+                        {engineLabel}
+                      </span>
+                    ) : null}
+                    <span>{preview.markdown.length.toLocaleString()} 字</span>
+                    {preview.cached ? (
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-2xs">缓存</span>
+                    ) : null}
+                    {preview.truncated ? (
+                      <span className="rounded bg-warning/15 px-1.5 py-0.5 text-2xs text-warning">
+                        已截断
+                      </span>
+                    ) : null}
+                  </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                  <span className="truncate">{preview.host}</span>
-                  {engineLabel ? (
-                    <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-foreground">
-                      {engineLabel}
-                    </span>
-                  ) : null}
-                  <span>{preview.markdown.length.toLocaleString()} 字</span>
-                  {preview.cached ? (
-                    <span className="rounded bg-muted px-1.5 py-0.5 text-2xs">缓存</span>
-                  ) : null}
-                  {preview.truncated ? (
-                    <span className="rounded bg-warning/15 px-1.5 py-0.5 text-2xs text-warning">
-                      已截断
-                    </span>
-                  ) : null}
+                <div className="max-h-72 overflow-y-auto rounded-lg border border-border bg-background p-3">
+                  <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-foreground">
+                    {preview.markdown}
+                  </pre>
                 </div>
               </div>
-              <div className="max-h-72 overflow-y-auto rounded-lg border border-border bg-background p-3">
-                <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-foreground">
-                  {preview.markdown}
-                </pre>
-              </div>
-            </div>
-          ) : null}
-        </div>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="flex items-center justify-end gap-2 border-t border-border px-4 py-2.5 text-xs">
           <Button size="xs" variant="ghost" onClick={handleClose}>
