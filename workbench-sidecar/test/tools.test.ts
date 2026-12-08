@@ -333,6 +333,177 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("filters CJK filler words, prevents weak-lexical inversion, and uses Stage-2 reranking with Stage-1 fallback", async () => {
+    const root = makeTempDir("t3-tools-rerank-");
+    try {
+      const t3Dir = path.join(root, "t3");
+      const dataDir = path.join(root, "wb");
+      mkdirSync(t3Dir, { recursive: true });
+      writeFileSync(path.join(t3Dir, "settings.json"), JSON.stringify({ mcpServers: {} }));
+
+      const mcpSchemas = new McpSchemaService({
+        t3StateDir: t3Dir,
+        workbenchDataDir: dataDir,
+      });
+
+      const richCandidates: readonly ToolSearchCandidate[] = [
+        {
+          id: "skill:hindsight-mem-page",
+          kind: "skill",
+          name: "hindsight-mem-page",
+          description: "Design, de-duplicate and maintain Hindsight custom knowledge pages",
+        },
+        {
+          id: "skill:quarkclouddrive",
+          kind: "skill",
+          name: "quarkclouddrive",
+          description: "夸克网盘文件上传下载与知识问答助手",
+        },
+        {
+          id: "skill:hindsight-recall",
+          kind: "skill",
+          name: "hindsight-recall",
+          description: "Trigger on 之前/上次/当时是怎么做的 or 查记忆",
+        },
+        {
+          id: "skill:brainstorming",
+          kind: "skill",
+          name: "brainstorming",
+          description: "Use before creating features, planning or designing requirements",
+        },
+      ];
+
+      // 1. Unrelated Chinese questions with filler words ("什么", "怎么", "明天") must not trigger lexical hits.
+      assert.equal(scoreToolsLexical(richCandidates, "今天中午吃什么火锅").length, 0);
+      assert.equal(scoreToolsLexical(richCandidates, "明天北京天气怎么样").length, 0);
+
+      // 2. Weak single-word overlap ("知识" in quarkclouddrive, "文件"/"问题" in hindsight-recall)
+      //    must not pass multi-word lexical gate even when Intl.Segmenter splits 2-char words like "上传".
+      const knowledgeLex = scoreToolsLexical(richCandidates, "维护知识页");
+      assert.equal(
+        knowledgeLex.some((hit) => hit.candidate.name === "quarkclouddrive"),
+        false,
+      );
+      const uploadLex = scoreToolsLexical(
+        [
+          ...richCandidates,
+          {
+            id: "skill:file-note",
+            kind: "skill",
+            name: "file-note",
+            description: "读取本地文件路径并记录历史问题",
+          },
+        ],
+        "上传文件",
+      );
+      assert.deepEqual(
+        uploadLex.map((hit) => hit.candidate.name),
+        ["quarkclouddrive"],
+      );
+
+      // 3. Stage-2 reranker promotes true semantic match ("设计需求" -> brainstorming), caches result,
+      //    and skips reranking on exact identifier lookups & low-similarity unrelated queries.
+      let rerankCalls = 0;
+      let shouldFailRerank = false;
+      const mockClient: ToolEmbedClient = {
+        embedContent: async ({ text }) => {
+          if (text === "设计需求") return [0.7, 0.7, 0, 0];
+          if (text === "维护知识页") return [0.72, 0.68, 0.14, 0];
+          if (text === "brainstorming") return [0, 1, 0, 0];
+          return [0, 0, 0, 1];
+        },
+        batchEmbedContents: async ({ items }) =>
+          items.map((item) => {
+            if (item.text.includes("hindsight-mem-page")) return [0.95, 0.2, 0.2, 0];
+            if (item.text.includes("brainstorming")) return [0.2, 0.96, 0, 0];
+            if (item.text.includes("quarkclouddrive")) return [0.5, 0.4, 0.7, 0];
+            return [0.1, 0.1, 0.1, 0.1];
+          }),
+        generateContent: async ({ prompt }) => {
+          rerankCalls += 1;
+          if (shouldFailRerank) throw new Error("provider_failed");
+          const parsed = JSON.parse(prompt) as { query: string };
+          if (parsed.query === "设计需求") {
+            return {
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          items: [{ id: "skill:brainstorming", score: 92 }],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            };
+          }
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: JSON.stringify({ items: [] }) }],
+                },
+              },
+            ],
+          };
+        },
+      };
+
+      const search = new ToolSearchService({
+        workbenchDataDir: dataDir,
+        mcpSchemas,
+        modelService: mockClient,
+        getCachedTranslation: (raw) =>
+          raw.includes("maintain Hindsight custom knowledge pages")
+            ? "设计、去重和维护 Hindsight 自定义知识页"
+            : null,
+        embeddingDims: 4,
+      });
+
+      const designRes = await search.search({ query: "设计需求", candidates: richCandidates });
+      assert.equal(designRes.mode, "hybrid");
+      assert.equal(designRes.degraded, false);
+      assert.equal(designRes.items.length, 1);
+      assert.equal(designRes.items[0]?.name, "brainstorming");
+      assert.equal(designRes.items[0]?.similarity, 0.92);
+      assert.equal(rerankCalls, 1);
+
+      // Repeat query hits rerank cache (no second LLM call).
+      const designCached = await search.search({ query: "设计需求", candidates: richCandidates });
+      assert.equal(designCached.items[0]?.name, "brainstorming");
+      assert.equal(rerankCalls, 1);
+
+      // Exact identifier lookup fast-paths without calling reranker.
+      const exactRes = await search.search({ query: "brainstorming", candidates: richCandidates });
+      assert.equal(exactRes.items[0]?.name, "brainstorming");
+      assert.equal(exactRes.items[0]?.matchKind, "exact");
+      assert.equal(rerankCalls, 1);
+
+      // Negative control early-exits without calling reranker.
+      const unrelatedRes = await search.search({
+        query: "明天北京天气怎么样",
+        candidates: richCandidates,
+      });
+      assert.equal(unrelatedRes.items.length, 0);
+      assert.equal(rerankCalls, 1);
+
+      // Stage-2 failure degrades seamlessly to calibrated Stage-1 hybrid (bilingual cache puts
+      // hindsight-mem-page #1 for "维护知识页", never inverted by quarkclouddrive).
+      shouldFailRerank = true;
+      const fallbackRes = await search.search({ query: "维护知识页", candidates: richCandidates });
+      assert.equal(fallbackRes.mode, "hybrid");
+      assert.equal(fallbackRes.degraded, false);
+      assert.equal(fallbackRes.items[0]?.name, "hindsight-mem-page");
+      assert.equal(fallbackRes.items[0]?.matchKind, "hybrid");
+      assert.equal(rerankCalls, 2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("LocalSkillDetailService (safe SKILL.md read + detail & batch description translation)", () => {

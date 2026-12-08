@@ -11,6 +11,7 @@ import {
 import path from "node:path";
 
 import {
+  extractGeminiText,
   GEMINI_EMBEDDING_DEFAULT_DIMS,
   GEMINI_EMBEDDING_DEFAULT_MODEL,
 } from "../shared/geminiClient.ts";
@@ -28,22 +29,48 @@ import type {
 } from "./types.ts";
 
 const VECTOR_CACHE_FILENAME = "tool-vector-index.json";
-const EXTRACTOR_VERSION = "v1";
+const EXTRACTOR_VERSION = "v2";
 const EMBED_BATCH_SIZE = 24;
 const MAX_CACHED_VECTORS = 500;
 const QUERY_VECTOR_CACHE_TTL_MS = 5 * 60_000;
 const MAX_QUERY_VECTOR_CACHE = 64;
+const RERANK_CACHE_TTL_MS = 5 * 60_000;
+const MAX_RERANK_CACHE = 128;
 const RRF_K = 40;
 /**
- * Calibrated for gemini-embedding-001 (768d, RETRIEVAL_DOCUMENT / RETRIEVAL_QUERY):
- * unrelated queries typically sit around 0.40-0.52 while true Chinese/English intent matches
- * score 0.58-0.82+. Filtering before RRF ensures unrelated tools never sneak in via rank alone.
+ * Calibrated for clean bilingual gemini-embedding-001 (768d) Stage-1 fallback:
+ * unrelated queries typically sit around 0.45-0.61 while true Chinese/English intent matches
+ * score 0.64-0.82+. Filtering before RRF keeps fallback clean when Stage-2 reranking is absent
+ * or degrades.
  */
-export const DEFAULT_MIN_VECTOR_SIMILARITY = 0.6;
-const SEMANTIC_RELATIVE_DROP = 0.1;
+export const DEFAULT_MIN_VECTOR_SIMILARITY = 0.63;
+const SEMANTIC_RELATIVE_DROP = 0.055;
+const STAGE1_RELATIVE_TRIGGER = 0.66;
+const MAX_STAGE1_SEMANTIC_ONLY_HITS = 6;
+const RERANK_POOL_MIN_SIMILARITY = 0.54;
+const RERANK_EARLY_EXIT_TOP_SIM = 0.56;
+const RERANK_SKIP_CLEAR_WINNER_SIM = 0.715;
+const RERANK_SKIP_CLEAR_WINNER_GAP = 0.08;
+const RERANK_SKIP_HYBRID_WINNER_SIM = 0.66;
+const RERANK_SKIP_HYBRID_WINNER_GAP = 0.06;
+const RERANK_MAX_VECTOR_CANDIDATES = 10;
+const RERANK_MAX_LEXICAL_CANDIDATES = 6;
+const RERANK_MAX_POOL_SIZE = 12;
+const RERANK_MIN_SCORE = 55;
+const RERANK_RELATIVE_DROP = 25;
+const RERANK_RELATIVE_TRIGGER = 85;
+const DEFAULT_RERANK_TIMEOUT_MS = 3_000;
+const RERANK_SECONDARY_MODEL = "gemini-3.1-flash-lite-preview";
+const RERANK_PRIMARY_COOLDOWN_MS = 60_000;
+const RERANK_ALL_COOLDOWN_MS = 30_000;
 const SHORT_ASCII_RE = /^[a-z0-9]{1,3}$/u;
-const MAX_DOC_TEXT_CHARS = 3200;
+const PURE_ASCII_IDENTIFIER_RE = /^[a-z0-9][a-z0-9._:/-]*$/iu;
+const MAX_DOC_TEXT_CHARS = 2400;
+const MAX_RERANK_SUMMARY_CHARS = 320;
 const MAX_SNIPPET_CHARS = 120;
+
+const TOOL_RERANK_SYSTEM_PROMPT =
+  '你是精准的工具检索重排器。给定用户搜索词与候选工具列表（MCP/Skill），请严格按“该工具能否直接满足用户搜索词意图”给每个相关候选打 0-100 的相关度整数分：90-100=核心直接匹配，70-89=高度相关可用，55-69=部分场景可用，低于55=弱相关或无关（直接忽略，不要返回）。宁缺毋滥，不要因为个别字面巧合打高分；如果搜索词与所有候选都无关，返回空数组 {"items":[]}。严格输出 JSON：{"items":[{"id":"...","score":92}]}。';
 
 const CJK_SEGMENTER =
   typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
@@ -59,6 +86,7 @@ const CJK_FILLER_TOKENS: ReadonlySet<string> = new Set([
   "与",
   "一个",
   "一下",
+  "一些",
   "可以",
   "用于",
   "用来",
@@ -68,6 +96,41 @@ const CJK_FILLER_TOKENS: ReadonlySet<string> = new Set([
   "我要",
   "我想",
   "需要",
+  "什么",
+  "怎么",
+  "怎么样",
+  "怎样",
+  "如何",
+  "哪些",
+  "哪个",
+  "为什么",
+  "请问",
+  "能否",
+  "能不能",
+  "有没有",
+  "今天",
+  "明天",
+  "昨天",
+  "现在",
+  "最近",
+  "中午",
+  "晚上",
+  "早上",
+  "这里",
+  "那里",
+  "这个",
+  "那个",
+  "进行",
+  "使用",
+  "通过",
+  "关于",
+  "相关",
+  "支持",
+  "查看",
+  "操作",
+  "处理",
+  "功能",
+  "任务",
 ]);
 
 interface CachedVectorEntry {
@@ -87,31 +150,54 @@ interface QueryVectorCacheEntry {
   readonly cachedAt: number;
 }
 
-export type ToolEmbedClient = Pick<ModelService, "embedContent" | "batchEmbedContents">;
+interface RerankScoreEntry {
+  readonly id: string;
+  readonly score: number;
+}
+
+interface RerankCacheEntry {
+  readonly scores: readonly RerankScoreEntry[];
+  readonly cachedAt: number;
+}
+
+export type ToolEmbedClient = Pick<ModelService, "embedContent" | "batchEmbedContents"> &
+  Partial<Pick<ModelService, "generateContent">>;
 
 export interface ToolSearchServiceOptions {
   readonly workbenchDataDir: string;
   readonly mcpSchemas: McpSchemaService;
   readonly modelService?: ToolEmbedClient;
+  readonly getCachedTranslation?: (rawText: string) => string | null;
   readonly logger?: Logger;
   readonly embeddingModel?: string;
   readonly embeddingDims?: number;
   readonly minVectorSimilarity?: number;
+  readonly enableRerank?: boolean;
+  readonly rerankTimeoutMs?: number;
   readonly now?: () => number;
 }
 
 interface EnrichedCandidate {
   readonly candidate: ToolSearchCandidate;
   readonly mcpMeta: McpServerMetadata | null;
+  readonly zhDescription: string | null;
   readonly docText: string;
+  readonly rerankSummary: string;
   readonly contentHash: string;
 }
 
 export interface LexicalScoredCandidate {
   readonly candidate: ToolSearchCandidate;
   readonly exact: boolean;
+  readonly strongMatch: boolean;
   readonly score: number;
   readonly snippet: string;
+}
+
+interface ExtractedQueryTokens {
+  readonly primary: readonly string[];
+  readonly secondary: readonly string[];
+  readonly all: readonly string[];
 }
 
 function writePrivateJsonAtomic(filePath: string, data: unknown): void {
@@ -147,98 +233,187 @@ function clipSnippet(raw: string): string {
   return `${cleaned.slice(0, MAX_SNIPPET_CHARS - 1).trimEnd()}…`;
 }
 
-export function tokenizeSearchText(raw: string): string[] {
+function extractQueryTokens(raw: string): ExtractedQueryTokens {
   const trimmed = raw.trim();
-  if (!trimmed) return [];
+  if (!trimmed) return { primary: [], secondary: [], all: [] };
 
-  const tokens: string[] = [];
-  const seen = new Set<string>();
-  const add = (value: string) => {
+  const primary: string[] = [];
+  const secondary: string[] = [];
+  const seenPrimary = new Set<string>();
+  const seenSecondary = new Set<string>();
+
+  const addPrimary = (value: string) => {
     const normalized = value.trim().toLowerCase();
     if (!normalized) return;
     if (CJK_FILLER_TOKENS.has(normalized)) return;
     if (/^[a-z0-9]$/u.test(normalized)) return;
-    if (seen.has(normalized)) return;
-    seen.add(normalized);
-    tokens.push(normalized);
+    if (seenPrimary.has(normalized)) return;
+    seenPrimary.add(normalized);
+    primary.push(normalized);
   };
 
-  // Split camelCase boundaries while keeping original identifier intact too.
+  const addSecondary = (value: string) => {
+    const normalized = value.trim().toLowerCase();
+    if (!normalized) return;
+    if (CJK_FILLER_TOKENS.has(normalized)) return;
+    if (/^[a-z0-9]$/u.test(normalized)) return;
+    if (seenPrimary.has(normalized) || seenSecondary.has(normalized)) return;
+    seenSecondary.add(normalized);
+    secondary.push(normalized);
+  };
+
   const parts = trimmed.split(/[\s,，。、；;:：/\\|()（）[\]{}]+/u).filter(Boolean);
   for (const part of parts) {
-    const lowerPart = part.toLowerCase();
-    add(lowerPart);
-
-    // Split hyphen/underscore/dot segments for ASCII identifiers.
-    const subIdentifiers = part.split(/[-_.:/]+/u).filter(Boolean);
-    for (const sub of subIdentifiers) {
-      add(sub);
-      const camelParts = sub.replace(/([a-z0-9])([A-Z])/gu, "$1 $2").split(/\s+/u);
-      for (const cp of camelParts) add(cp);
+    const hasHan = /\p{Script=Han}/u.test(part);
+    if (!hasHan) {
+      addPrimary(part);
+      const subIdentifiers = part.split(/[-_.:/]+/u).filter(Boolean);
+      for (const sub of subIdentifiers) {
+        addPrimary(sub);
+        const camelParts = sub.replace(/([a-z0-9])([A-Z])/gu, "$1 $2").split(/\s+/u);
+        for (const cp of camelParts) addPrimary(cp);
+      }
+      continue;
     }
 
-    // Segment CJK runs with Intl.Segmenter + overlapping 2-char bigrams for recall.
+    // Extract any ASCII segments embedded inside mixed Chinese/English queries.
+    const asciiRuns = part.match(/[A-Za-z0-9][A-Za-z0-9._:-]*/gu) ?? [];
+    for (const ascii of asciiRuns) {
+      addPrimary(ascii);
+      for (const sub of ascii.split(/[-_.:]+/u).filter(Boolean)) {
+        addPrimary(sub);
+      }
+    }
+
     const cjkRuns = part.match(/[\p{Script=Han}]+/gu) ?? [];
     for (const run of cjkRuns) {
       if (CJK_SEGMENTER) {
+        const words: string[] = [];
+        let singleCharBuffer = "";
+        const flushSingleChars = () => {
+          if (singleCharBuffer.length >= 2) {
+            words.push(singleCharBuffer);
+          }
+          singleCharBuffer = "";
+        };
         for (const seg of CJK_SEGMENTER.segment(run)) {
-          if (seg.isWordLike && seg.segment.length >= 2) {
-            add(seg.segment);
+          if (!seg.isWordLike) {
+            flushSingleChars();
+            continue;
+          }
+          if (seg.segment.length === 1 && !CJK_FILLER_TOKENS.has(seg.segment)) {
+            singleCharBuffer += seg.segment;
+          } else {
+            flushSingleChars();
+            if (seg.segment.length >= 2) {
+              words.push(seg.segment);
+            }
           }
         }
-      }
-      if (run.length >= 2) {
-        for (let i = 0; i <= run.length - 2 && tokens.length < 32; i += 1) {
-          add(run.slice(i, i + 2));
+        flushSingleChars();
+
+        if (words.length > 0) {
+          for (const word of words) {
+            addPrimary(word);
+            // Break compound words (>= 3 chars, including coalesced short runs like "知乎搜")
+            // into secondary 2-char subwords for recall without polluting primary count.
+            if (word.length >= 3) {
+              for (let i = 0; i <= word.length - 2 && secondary.length < 16; i += 1) {
+                addSecondary(word.slice(i, i + 2));
+              }
+            }
+          }
+        } else if (run.length >= 2) {
+          addPrimary(run);
+        } else if (run.length === 1) {
+          addPrimary(run);
         }
-      }
-      if (run.length === 1) {
-        add(run);
+      } else if (run.length >= 2) {
+        for (let i = 0; i <= run.length - 2 && primary.length < 24; i += 1) {
+          addPrimary(run.slice(i, i + 2));
+        }
+      } else {
+        addPrimary(run);
       }
     }
   }
 
-  return tokens.slice(0, 32);
+  const cappedPrimary = primary.slice(0, 24);
+  const cappedSecondary = secondary.slice(0, 12);
+  return {
+    primary: cappedPrimary,
+    secondary: cappedSecondary,
+    all: [...cappedPrimary, ...cappedSecondary].slice(0, 32),
+  };
+}
+
+export function tokenizeSearchText(raw: string): string[] {
+  return [...extractQueryTokens(raw).all];
 }
 
 function buildSafeDocumentText(
   candidate: ToolSearchCandidate,
   mcpMeta: McpServerMetadata | null,
+  zhDescription: string | null,
 ): string {
-  const lines: string[] = [];
-  lines.push(candidate.kind === "mcp" ? `类型: MCP 工具服务` : `类型: Skill 技能`);
-  lines.push(`名称: ${candidate.name}`);
+  const lines: string[] = [candidate.name];
   if (candidate.displayName && candidate.displayName !== candidate.name) {
-    lines.push(`显示名: ${candidate.displayName}`);
+    lines.push(candidate.displayName);
   }
   if (candidate.kind === "mcp") {
-    if (candidate.transportType) {
-      lines.push(`连接方式: ${candidate.transportType}`);
-    }
     if (mcpMeta?.note) {
-      lines.push(`用途备注: ${mcpMeta.note}`);
+      lines.push(mcpMeta.note);
     }
     if (mcpMeta?.instructions) {
-      lines.push(`使用说明: ${mcpMeta.instructions.slice(0, 400)}`);
+      lines.push(mcpMeta.instructions.slice(0, 320));
     }
     if (mcpMeta && mcpMeta.tools.length > 0) {
-      lines.push("提供的工具:");
-      for (const tool of mcpMeta.tools.slice(0, 24)) {
-        const desc = tool.description ? `: ${tool.description.slice(0, 240)}` : "";
-        lines.push(`- ${tool.name}${desc}`);
+      for (const tool of mcpMeta.tools.slice(0, 20)) {
+        const desc = tool.description ? `: ${tool.description.slice(0, 200)}` : "";
+        lines.push(`${tool.name}${desc}`);
       }
-    } else if (candidate.description) {
-      lines.push(`说明: ${candidate.description}`);
+    } else {
+      if (zhDescription) lines.push(zhDescription);
+      if (candidate.description && candidate.description !== zhDescription) {
+        lines.push(candidate.description);
+      }
     }
   } else {
-    if (candidate.description) {
-      lines.push(`说明: ${candidate.description}`);
+    if (zhDescription) {
+      lines.push(zhDescription);
     }
-    if (candidate.sourceLabel) {
-      lines.push(`来源: ${candidate.sourceLabel}`);
+    if (candidate.description && candidate.description !== zhDescription) {
+      lines.push(candidate.description);
     }
   }
   return lines.join("\n").slice(0, MAX_DOC_TEXT_CHARS);
+}
+
+function buildRerankSummary(
+  candidate: ToolSearchCandidate,
+  mcpMeta: McpServerMetadata | null,
+  zhDescription: string | null,
+): string {
+  if (candidate.kind === "mcp") {
+    const pieces: string[] = [];
+    if (mcpMeta?.note) pieces.push(normalizeWhitespace(mcpMeta.note));
+    if (mcpMeta && mcpMeta.tools.length > 0) {
+      pieces.push(
+        mcpMeta.tools
+          .slice(0, 8)
+          .map((tool) => {
+            const desc = normalizeWhitespace(tool.description).slice(0, 72);
+            return desc ? `${tool.name}(${desc})` : tool.name;
+          })
+          .join("; "),
+      );
+    } else if (zhDescription || candidate.description) {
+      pieces.push(normalizeWhitespace(zhDescription || candidate.description || ""));
+    }
+    return pieces.join(" | ").slice(0, MAX_RERANK_SUMMARY_CHARS);
+  }
+  const primaryText = zhDescription || candidate.description || "";
+  return normalizeWhitespace(primaryText).slice(0, MAX_RERANK_SUMMARY_CHARS);
 }
 
 function defaultSnippetFor(
@@ -310,23 +485,72 @@ function pickBestMatchedSnippet(
   return defaultSnippetFor(candidate, mcpMeta);
 }
 
+function parseRerankResponse(
+  rawText: string,
+  allowedIds: ReadonlySet<string>,
+): readonly RerankScoreEntry[] | null {
+  let trimmed = rawText.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("```")) {
+    trimmed = trimmed
+      .replace(/^```(?:json)?\s*/iu, "")
+      .replace(/\s*```$/u, "")
+      .trim();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start < 0 || end <= start) return null;
+    try {
+      parsed = JSON.parse(trimmed.slice(start, end + 1));
+    } catch {
+      return null;
+    }
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.items)) return null;
+
+  const byId = new Map<string, number>();
+  for (const item of parsed.items) {
+    if (!isRecord(item)) continue;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const rawScore = typeof item.score === "number" ? item.score : Number(item.score);
+    if (!id || !allowedIds.has(id) || !Number.isFinite(rawScore)) continue;
+    const clamped = Math.max(0, Math.min(100, Math.round(rawScore)));
+    const prev = byId.get(id);
+    if (prev === undefined || clamped > prev) {
+      byId.set(id, clamped);
+    }
+  }
+  return [...byId.entries()]
+    .map(([id, score]) => ({ id, score }))
+    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+}
+
 export function scoreToolsLexical(
   candidates: readonly ToolSearchCandidate[],
   query: string,
   mcpMetaMap?: ReadonlyMap<string, McpServerMetadata>,
+  zhDescriptionById?: ReadonlyMap<string, string>,
 ): readonly LexicalScoredCandidate[] {
   const trimmed = query.trim();
   if (!trimmed) return [];
   const lowerQuery = trimmed.toLowerCase();
-  const tokens = tokenizeSearchText(trimmed);
+  const extracted = extractQueryTokens(trimmed);
+  const { primary: primaryTokens, secondary: secondaryTokens, all: tokens } = extracted;
+  const hasHanQuery = /\p{Script=Han}/u.test(trimmed);
 
   // Compute simple IDF across candidates so rare discriminating terms outrank generic words.
   const docTokenSets = candidates.map((candidate) => {
     const meta = candidate.kind === "mcp" ? (mcpMetaMap?.get(candidate.name) ?? null) : null;
+    const zhDesc = zhDescriptionById?.get(candidate.id) ?? "";
     const text = [
       candidate.name,
       candidate.displayName ?? "",
       candidate.description ?? "",
+      zhDesc,
       candidate.sourceLabel ?? "",
       meta?.note ?? "",
       meta?.instructions ?? "",
@@ -334,7 +558,7 @@ export function scoreToolsLexical(
     ]
       .join(" ")
       .toLowerCase();
-    return { text, meta };
+    return { text, meta, zhDesc };
   });
 
   const docCount = Math.max(1, candidates.length);
@@ -350,10 +574,10 @@ export function scoreToolsLexical(
   const scored: LexicalScoredCandidate[] = [];
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i]!;
-    const meta = docTokenSets[i]!.meta;
+    const { meta, zhDesc } = docTokenSets[i]!;
     const lowerName = candidate.name.toLowerCase();
     const lowerDisplay = (candidate.displayName ?? "").toLowerCase();
-    const lowerDesc = (candidate.description ?? "").toLowerCase();
+    const lowerDesc = `${candidate.description ?? ""} ${zhDesc}`.trim().toLowerCase();
     const lowerSource = (candidate.sourceLabel ?? "").toLowerCase();
     const lowerNote = (meta?.note ?? "").toLowerCase();
     const lowerToolNames = (meta?.tools.map((t) => t.name).join(" ") ?? "").toLowerCase();
@@ -367,29 +591,48 @@ export function scoreToolsLexical(
     const exact =
       lowerName === lowerQuery || (lowerDisplay.length > 0 && lowerDisplay === lowerQuery);
     let score = 0;
+    let strongSignal = false;
 
     if (exact) {
       score += 1000;
+      strongSignal = true;
     } else if (
       lowerName.startsWith(lowerQuery) ||
       (lowerDisplay && lowerDisplay.startsWith(lowerQuery))
     ) {
       score += 400;
+      strongSignal = true;
     } else if (
       lowerName.includes(lowerQuery) ||
       (lowerDisplay && lowerDisplay.includes(lowerQuery))
     ) {
       score += 240;
+      strongSignal = true;
     }
 
-    if (lowerToolNames.includes(lowerQuery)) score += 180;
-    if (lowerNote.includes(lowerQuery)) score += 160;
-    if (lowerDesc.includes(lowerQuery)) score += 110;
-    if (lowerToolDescs.includes(lowerQuery)) score += 100;
-    if (lowerSource.includes(lowerQuery)) score += 90;
+    if (lowerToolNames.includes(lowerQuery)) {
+      score += 180;
+      strongSignal = true;
+    }
+    if (lowerNote.includes(lowerQuery)) {
+      score += 160;
+      strongSignal = true;
+    }
+    if (lowerDesc.includes(lowerQuery)) {
+      score += 120;
+      strongSignal = true;
+    }
+    if (lowerToolDescs.includes(lowerQuery)) {
+      score += 100;
+      strongSignal = true;
+    }
+    if (lowerSource.includes(lowerQuery)) {
+      score += 90;
+    }
 
-    let matchedTokenCount = 0;
-    for (const token of tokens) {
+    let matchedPrimaryCount = 0;
+    let matchedIdentityCount = 0;
+    for (const token of primaryTokens) {
       const idf = idfByToken.get(token) ?? 1;
       let tokenHit = false;
       if (
@@ -398,14 +641,17 @@ export function scoreToolsLexical(
       ) {
         score += 36 * idf;
         tokenHit = true;
+        matchedIdentityCount += 1;
       }
       if (fieldContainsToken(lowerToolNames, token)) {
         score += 28 * idf;
         tokenHit = true;
+        matchedIdentityCount += 1;
       }
       if (fieldContainsToken(lowerNote, token)) {
         score += 26 * idf;
         tokenHit = true;
+        matchedIdentityCount += 1;
       }
       if (fieldContainsToken(lowerDesc, token)) {
         score += 18 * idf;
@@ -419,18 +665,51 @@ export function scoreToolsLexical(
         score += 14 * idf;
         tokenHit = true;
       }
-      if (tokenHit) matchedTokenCount += 1;
+      if (tokenHit) matchedPrimaryCount += 1;
     }
 
-    if (tokens.length > 1 && matchedTokenCount === tokens.length) {
-      score += 45;
+    for (const token of secondaryTokens) {
+      const idf = idfByToken.get(token) ?? 1;
+      if (
+        fieldContainsToken(lowerName, token) ||
+        (lowerDisplay && fieldContainsToken(lowerDisplay, token))
+      ) {
+        score += 18 * idf;
+        matchedIdentityCount += 1;
+      } else if (
+        fieldContainsToken(lowerNote, token) ||
+        fieldContainsToken(lowerToolNames, token)
+      ) {
+        score += 12 * idf;
+      } else if (
+        fieldContainsToken(lowerDesc, token) ||
+        fieldContainsToken(lowerToolDescs, token)
+      ) {
+        score += 6 * idf;
+      }
+    }
+
+    if (primaryTokens.length > 1 && matchedPrimaryCount === primaryTokens.length) {
+      score += 55;
     }
 
     if (score <= 0) continue;
 
+    // Require multi-word Chinese queries to match either an identity/full-query field or at least
+    // 2 primary words so an incidental single-word description overlap does not pollute results.
+    const strongMatch =
+      strongSignal ||
+      matchedIdentityCount > 0 ||
+      (primaryTokens.length <= 1 ? matchedPrimaryCount >= 1 : matchedPrimaryCount >= 2);
+
+    if (hasHanQuery && primaryTokens.length >= 2 && !strongMatch) {
+      continue;
+    }
+
     scored.push({
       candidate,
       exact,
+      strongMatch,
       score,
       snippet: pickBestMatchedSnippet(candidate, meta, lowerQuery, tokens),
     });
@@ -439,6 +718,7 @@ export function scoreToolsLexical(
   scored.sort(
     (a, b) =>
       Number(b.exact) - Number(a.exact) ||
+      Number(b.strongMatch) - Number(a.strongMatch) ||
       b.score - a.score ||
       a.candidate.name.localeCompare(b.candidate.name),
   );
@@ -458,25 +738,34 @@ export class ToolSearchService {
   readonly #cachePath: string;
   readonly #mcpSchemas: McpSchemaService;
   readonly #modelService: ToolEmbedClient | undefined;
+  readonly #getCachedTranslation: ((rawText: string) => string | null) | undefined;
   readonly #logger: Logger | undefined;
   readonly #embeddingModel: string;
   readonly #embeddingDims: number;
   readonly #minVectorSimilarity: number;
+  readonly #enableRerank: boolean;
+  readonly #rerankTimeoutMs: number;
   readonly #now: () => number;
 
   #vectorCache: Record<string, CachedVectorEntry> = {};
   #cacheLoaded = false;
   readonly #inFlightDocEmbeds = new Map<string, Promise<readonly number[] | null>>();
   readonly #queryVectorCache = new Map<string, QueryVectorCacheEntry>();
+  readonly #rerankCache = new Map<string, RerankCacheEntry>();
+  #preferSecondaryRerankUntil = 0;
+  #rerankBackoffUntil = 0;
 
   constructor(options: ToolSearchServiceOptions) {
     this.#cachePath = path.join(options.workbenchDataDir, VECTOR_CACHE_FILENAME);
     this.#mcpSchemas = options.mcpSchemas;
     this.#modelService = options.modelService;
+    this.#getCachedTranslation = options.getCachedTranslation;
     this.#logger = options.logger;
     this.#embeddingModel = options.embeddingModel ?? GEMINI_EMBEDDING_DEFAULT_MODEL;
     this.#embeddingDims = options.embeddingDims ?? GEMINI_EMBEDDING_DEFAULT_DIMS;
     this.#minVectorSimilarity = options.minVectorSimilarity ?? DEFAULT_MIN_VECTOR_SIMILARITY;
+    this.#enableRerank = options.enableRerank ?? true;
+    this.#rerankTimeoutMs = options.rerankTimeoutMs ?? DEFAULT_RERANK_TIMEOUT_MS;
     this.#now = options.now ?? Date.now;
   }
 
@@ -664,6 +953,255 @@ export class ToolSearchService {
     return vectors;
   }
 
+  async #rerankPool(
+    query: string,
+    pool: readonly EnrichedCandidate[],
+    signal?: AbortSignal,
+  ): Promise<readonly RerankScoreEntry[] | null> {
+    const generateContent = this.#modelService?.generateContent?.bind(this.#modelService);
+    if (!this.#enableRerank || !generateContent || pool.length === 0) {
+      return null;
+    }
+
+    const poolSignature = pool
+      .map((entry) => `${entry.candidate.id}:${entry.contentHash}`)
+      .sort()
+      .join("|");
+    const cacheKey = `${query.toLowerCase()}\0${poolSignature}`;
+    const now = this.#now();
+    const cached = this.#rerankCache.get(cacheKey);
+    if (cached && now - cached.cachedAt <= RERANK_CACHE_TTL_MS) {
+      return cached.scores;
+    }
+
+    const prompt = JSON.stringify({
+      query,
+      candidates: pool.map((entry) => ({
+        id: entry.candidate.id,
+        name: entry.candidate.name,
+        kind: entry.candidate.kind,
+        desc: entry.rerankSummary,
+      })),
+    });
+    const responseSchema = {
+      type: "OBJECT",
+      properties: {
+        items: {
+          type: "ARRAY",
+          items: {
+            type: "OBJECT",
+            properties: {
+              id: { type: "STRING" },
+              score: { type: "INTEGER" },
+            },
+            required: ["id", "score"],
+          },
+        },
+      },
+      required: ["items"],
+    } as const;
+
+    const invokeRerank = async (model: string | undefined, timeoutMs: number) =>
+      generateContent({
+        ...(model ? { model } : {}),
+        systemInstruction: TOOL_RERANK_SYSTEM_PROMPT,
+        prompt,
+        responseSchema,
+        temperature: 0,
+        thinkingLevel: "minimal",
+        maxOutputTokens: 256,
+        timeoutMs,
+        ...(signal ? { signal } : {}),
+      });
+
+    const startedAt = this.#now();
+    if (startedAt < this.#rerankBackoffUntil) {
+      return null;
+    }
+    const preferSecondary = startedAt < this.#preferSecondaryRerankUntil;
+    const attempts: ReadonlyArray<string | undefined> = preferSecondary
+      ? [RERANK_SECONDARY_MODEL]
+      : [undefined, RERANK_SECONDARY_MODEL];
+
+    let rawResponse: unknown = null;
+    let lastError: unknown = null;
+    let sawRateLimit = false;
+    for (let index = 0; index < attempts.length; index += 1) {
+      const model = attempts[index];
+      const elapsed = this.#now() - startedAt;
+      const remainingMs = this.#rerankTimeoutMs - elapsed;
+      if (index > 0 && remainingMs < 800) break;
+      try {
+        rawResponse = await invokeRerank(model, Math.max(800, remainingMs));
+        lastError = null;
+        break;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        lastError = error;
+        const code =
+          isRecord(error) && typeof error.code === "string"
+            ? error.code
+            : error instanceof Error && /rate.?limit|quota/iu.test(error.message)
+              ? "rate_limited"
+              : "";
+        if (code === "rate_limited" || code === "quota_exhausted") {
+          sawRateLimit = true;
+          if (model === undefined) {
+            this.#preferSecondaryRerankUntil = this.#now() + RERANK_PRIMARY_COOLDOWN_MS;
+            continue;
+          }
+        }
+        break;
+      }
+    }
+
+    if (lastError !== null || rawResponse === null) {
+      if (sawRateLimit) {
+        this.#rerankBackoffUntil = this.#now() + RERANK_ALL_COOLDOWN_MS;
+      }
+      await this.#logger?.warn("tool_search_rerank_fallback", {
+        error: lastError instanceof Error ? lastError.message : String(lastError ?? "empty"),
+      });
+      return null;
+    }
+
+    const text = extractGeminiText(rawResponse) ?? "";
+    const allowedIds = new Set(pool.map((entry) => entry.candidate.id));
+    const scores = parseRerankResponse(text, allowedIds);
+    if (scores === null) return null;
+
+    this.#rerankCache.delete(cacheKey);
+    this.#rerankCache.set(cacheKey, { scores, cachedAt: this.#now() });
+    if (this.#rerankCache.size > MAX_RERANK_CACHE) {
+      const oldestKey = this.#rerankCache.keys().next().value;
+      if (oldestKey !== undefined) this.#rerankCache.delete(oldestKey);
+    }
+    return scores;
+  }
+
+  #buildStage1FallbackItems(input: {
+    readonly enrichedById: ReadonlyMap<string, EnrichedCandidate>;
+    readonly lexicalById: ReadonlyMap<
+      string,
+      { readonly rank: number; readonly item: LexicalScoredCandidate }
+    >;
+    readonly allVectorScored: readonly {
+      readonly enriched: EnrichedCandidate;
+      readonly similarity: number;
+    }[];
+    readonly similarityById: ReadonlyMap<string, number>;
+  }): readonly ToolSearchResultItem[] {
+    const vectorHits = input.allVectorScored.filter(
+      (hit) => hit.similarity >= this.#minVectorSimilarity,
+    );
+    const topVectorSim = vectorHits[0]?.similarity ?? 0;
+    const effectiveSemanticFloor =
+      topVectorSim >= STAGE1_RELATIVE_TRIGGER
+        ? Math.max(this.#minVectorSimilarity, topVectorSim - SEMANTIC_RELATIVE_DROP)
+        : this.#minVectorSimilarity;
+    const prunedVectorHits = vectorHits.filter((hit) => hit.similarity >= effectiveSemanticFloor);
+    const vectorRankById = new Map<
+      string,
+      { readonly rank: number; readonly similarity: number }
+    >();
+    prunedVectorHits.forEach((hit, index) => {
+      vectorRankById.set(hit.enriched.candidate.id, {
+        rank: index + 1,
+        similarity: hit.similarity,
+      });
+    });
+
+    const survivingIds = new Set<string>([...input.lexicalById.keys(), ...vectorRankById.keys()]);
+    const fused: Array<{
+      readonly item: ToolSearchResultItem;
+      readonly exact: boolean;
+      readonly strongLexical: boolean;
+      readonly rrfScore: number;
+      readonly rawSimilarity: number;
+      readonly lexicalScore: number;
+    }> = [];
+
+    for (const id of survivingIds) {
+      const entry = input.enrichedById.get(id);
+      if (!entry) continue;
+      const lex = input.lexicalById.get(id);
+      const vec = vectorRankById.get(id);
+      const exact = lex?.item.exact === true;
+      const strongLexical = lex?.item.strongMatch === true;
+
+      let matchKind: ToolSearchMatchKind;
+      if (exact) {
+        matchKind = "exact";
+      } else if (lex && vec) {
+        matchKind = "hybrid";
+      } else if (vec) {
+        matchKind = "semantic";
+      } else {
+        matchKind = "lexical";
+      }
+
+      const rawSimilarity = input.similarityById.get(id) ?? 0;
+      const hasSemanticDeficit = topVectorSim > 0 && topVectorSim - rawSimilarity >= 0.04;
+      const lexWeight =
+        lex === undefined
+          ? 0
+          : exact
+            ? 2.0
+            : strongLexical && !hasSemanticDeficit
+              ? 1.0
+              : strongLexical
+                ? 0.45
+                : 0.2;
+      const vecWeight = vec
+        ? vec.similarity >= topVectorSim - 0.015
+          ? 1.6
+          : vec.similarity >= 0.68
+            ? 1.35
+            : 1.05
+        : 0;
+      const rrfScore =
+        (lex ? lexWeight / (RRF_K + lex.rank) : 0) + (vec ? vecWeight / (RRF_K + vec.rank) : 0);
+      const snippet = lex?.item.snippet || defaultSnippetFor(entry.candidate, entry.mcpMeta);
+
+      fused.push({
+        exact,
+        strongLexical,
+        rrfScore,
+        rawSimilarity,
+        lexicalScore: lex?.item.score ?? 0,
+        item: {
+          id: entry.candidate.id,
+          kind: entry.candidate.kind,
+          name: entry.candidate.name,
+          matchKind,
+          similarity: vec ? Math.round(vec.similarity * 100) / 100 : null,
+          snippet,
+        },
+      });
+    }
+
+    fused.sort(
+      (a, b) =>
+        Number(b.exact) - Number(a.exact) ||
+        b.rrfScore - a.rrfScore ||
+        b.rawSimilarity - a.rawSimilarity ||
+        b.lexicalScore - a.lexicalScore ||
+        a.item.name.localeCompare(b.item.name),
+    );
+
+    // Cap pure semantic-only tail in Stage-1 fallback so broad queries stay concise.
+    const result: ToolSearchResultItem[] = [];
+    let semanticOnlyCount = 0;
+    for (const entry of fused) {
+      if (entry.item.matchKind === "semantic") {
+        if (semanticOnlyCount >= MAX_STAGE1_SEMANTIC_ONLY_HITS) continue;
+        semanticOnlyCount += 1;
+      }
+      result.push(entry.item);
+    }
+    return result;
+  }
+
   async search(input: {
     readonly query: string;
     readonly projectId?: string | null;
@@ -694,18 +1232,34 @@ export class ToolSearchService {
       };
     }
 
+    const zhDescriptionById = new Map<string, string>();
     const enriched: EnrichedCandidate[] = filteredCandidates.map((candidate) => {
       const mcpMeta = candidate.kind === "mcp" ? (mcpMetaMap.get(candidate.name) ?? null) : null;
-      const docText = buildSafeDocumentText(candidate, mcpMeta);
+      const zhDescription =
+        candidate.description && this.#getCachedTranslation
+          ? this.#getCachedTranslation(candidate.description)
+          : null;
+      if (zhDescription) {
+        zhDescriptionById.set(candidate.id, zhDescription);
+      }
+      const docText = buildSafeDocumentText(candidate, mcpMeta, zhDescription);
+      const rerankSummary = buildRerankSummary(candidate, mcpMeta, zhDescription);
       return {
         candidate,
         mcpMeta,
+        zhDescription,
         docText,
+        rerankSummary,
         contentHash: this.#hashDocument(docText),
       };
     });
 
-    const lexicalResults = scoreToolsLexical(filteredCandidates, query, mcpMetaMap);
+    const lexicalResults = scoreToolsLexical(
+      filteredCandidates,
+      query,
+      mcpMetaMap,
+      zhDescriptionById,
+    );
     const lexicalById = new Map<
       string,
       { readonly rank: number; readonly item: LexicalScoredCandidate }
@@ -767,8 +1321,10 @@ export class ToolSearchService {
       };
     }
 
-    // Score vector candidates and filter by minimum cosine similarity BEFORE RRF.
-    const vectorHits: Array<{
+    const enrichedById = new Map<string, EnrichedCandidate>(
+      enriched.map((item) => [item.candidate.id, item]),
+    );
+    const allVectorScored: Array<{
       readonly enriched: EnrichedCandidate;
       readonly similarity: number;
     }> = [];
@@ -779,103 +1335,140 @@ export class ToolSearchService {
       if (!vec) continue;
       const sim = dotProduct(queryVector, vec);
       similarityById.set(item.candidate.id, sim);
-      if (sim >= this.#minVectorSimilarity) {
-        vectorHits.push({ enriched: item, similarity: sim });
-      }
+      allVectorScored.push({ enriched: item, similarity: sim });
     }
-
-    vectorHits.sort(
+    allVectorScored.sort(
       (a, b) =>
         b.similarity - a.similarity ||
         a.enriched.candidate.name.localeCompare(b.enriched.candidate.name),
     );
-    const topVectorSim = vectorHits[0]?.similarity ?? 0;
-    const effectiveSemanticFloor =
-      topVectorSim >= 0.68
-        ? Math.max(this.#minVectorSimilarity, topVectorSim - SEMANTIC_RELATIVE_DROP)
-        : this.#minVectorSimilarity;
-    const prunedVectorHits = vectorHits.filter((hit) => hit.similarity >= effectiveSemanticFloor);
-    const vectorRankById = new Map<
-      string,
-      { readonly rank: number; readonly similarity: number }
-    >();
-    prunedVectorHits.forEach((hit, index) => {
-      vectorRankById.set(hit.enriched.candidate.id, {
-        rank: index + 1,
-        similarity: hit.similarity,
-      });
-    });
 
-    // RRF fusion strictly over candidates that passed at least one filtered list.
-    const enrichedById = new Map<string, EnrichedCandidate>(
-      enriched.map((item) => [item.candidate.id, item]),
-    );
-    const survivingIds = new Set<string>([...lexicalById.keys(), ...vectorRankById.keys()]);
-    const fused: Array<{
-      readonly item: ToolSearchResultItem;
-      readonly exact: boolean;
-      readonly rrfScore: number;
-      readonly rawSimilarity: number;
-      readonly lexicalScore: number;
-    }> = [];
+    const topVectorHit = allVectorScored[0];
+    const topVectorSim = topVectorHit?.similarity ?? 0;
+    const secondVectorSim = allVectorScored[1]?.similarity ?? 0;
+    const vectorGap = allVectorScored.length === 1 ? 1 : topVectorSim - secondVectorSim;
+    const topVectorHasStrongLexical =
+      topVectorHit !== undefined &&
+      lexicalById.get(topVectorHit.enriched.candidate.id)?.item.strongMatch === true;
+    const hasExactMatch = lexicalResults.some((hit) => hit.exact);
+    const isClearIdentifierLookup =
+      PURE_ASCII_IDENTIFIER_RE.test(query) &&
+      lexicalResults.length > 0 &&
+      lexicalResults[0]!.score >= 240;
+    const isClearVectorWinner =
+      (topVectorSim >= RERANK_SKIP_CLEAR_WINNER_SIM && vectorGap >= RERANK_SKIP_CLEAR_WINNER_GAP) ||
+      (topVectorHasStrongLexical &&
+        topVectorSim >= RERANK_SKIP_HYBRID_WINNER_SIM &&
+        vectorGap >= RERANK_SKIP_HYBRID_WINNER_GAP);
 
-    for (const id of survivingIds) {
-      const entry = enrichedById.get(id);
-      if (!entry) continue;
-      const lex = lexicalById.get(id);
-      const vec = vectorRankById.get(id);
-      const exact = lex?.item.exact === true;
-
-      let matchKind: ToolSearchMatchKind;
-      if (exact) {
-        matchKind = "exact";
-      } else if (lex && vec) {
-        matchKind = "hybrid";
-      } else if (vec) {
-        matchKind = "semantic";
-      } else {
-        matchKind = "lexical";
-      }
-
-      // Weight semantic rank slightly higher when a strong vector hit exists so cross-lingual
-      // intent matches beat incidental 2-char lexical overlaps.
-      const lexWeight = lex && lex.item.score >= 120 ? 1.0 : 0.65;
-      const vecWeight = vec && vec.similarity >= 0.68 ? 1.45 : 1.1;
-      const rrfScore =
-        (lex ? lexWeight / (RRF_K + lex.rank) : 0) + (vec ? vecWeight / (RRF_K + vec.rank) : 0);
-      const rawSimilarity = similarityById.get(id) ?? 0;
-      const snippet = lex?.item.snippet || defaultSnippetFor(entry.candidate, entry.mcpMeta);
-
-      fused.push({
-        exact,
-        rrfScore,
-        rawSimilarity,
-        lexicalScore: lex?.item.score ?? 0,
-        item: {
-          id: entry.candidate.id,
-          kind: entry.candidate.kind,
-          name: entry.candidate.name,
-          matchKind,
-          similarity: vec ? Math.round(vec.similarity * 100) / 100 : null,
-          snippet,
-        },
-      });
+    // Fast path: obvious negative queries (low vector ceiling + zero lexical hits) skip Stage 2.
+    if (
+      !hasExactMatch &&
+      lexicalResults.length === 0 &&
+      topVectorSim < Math.min(this.#minVectorSimilarity, RERANK_EARLY_EXIT_TOP_SIM)
+    ) {
+      return {
+        query,
+        mode: "hybrid",
+        degraded: false,
+        items: [],
+        probingMcpNames: metadata.probingMcpNames,
+      };
     }
 
-    fused.sort(
-      (a, b) =>
-        Number(b.exact) - Number(a.exact) ||
-        b.rrfScore - a.rrfScore ||
-        b.rawSimilarity - a.rawSimilarity ||
-        b.lexicalScore - a.lexicalScore ||
-        a.item.name.localeCompare(b.item.name),
-    );
+    // Fast path: exact name match, unambiguous ASCII identifier lookup, or clear single vector
+    // winner avoids extra LLM rerank latency and preserves API quota for ambiguous queries.
+    if (
+      !this.#enableRerank ||
+      !this.#modelService.generateContent ||
+      hasExactMatch ||
+      isClearIdentifierLookup ||
+      isClearVectorWinner
+    ) {
+      const items = this.#buildStage1FallbackItems({
+        enrichedById,
+        lexicalById,
+        allVectorScored,
+        similarityById,
+      });
+      return {
+        query,
+        mode: "hybrid",
+        degraded: false,
+        items,
+        probingMcpNames: metadata.probingMcpNames,
+      };
+    }
+
+    // Stage 2: Build compact recall pool (top vector + top lexical) and cross-encode rerank.
+    const poolIds = new Set<string>();
+    const rerankPool: EnrichedCandidate[] = [];
+    const pushToPool = (entry: EnrichedCandidate | undefined) => {
+      if (!entry || poolIds.has(entry.candidate.id) || rerankPool.length >= RERANK_MAX_POOL_SIZE) {
+        return;
+      }
+      poolIds.add(entry.candidate.id);
+      rerankPool.push(entry);
+    };
+
+    const poolMinSim = Math.min(this.#minVectorSimilarity, RERANK_POOL_MIN_SIMILARITY);
+    for (const hit of allVectorScored) {
+      if (hit.similarity < poolMinSim) break;
+      pushToPool(hit.enriched);
+      if (rerankPool.length >= RERANK_MAX_VECTOR_CANDIDATES) break;
+    }
+    for (const lex of lexicalResults.slice(0, RERANK_MAX_LEXICAL_CANDIDATES)) {
+      pushToPool(enrichedById.get(lex.candidate.id));
+    }
+
+    const reranked = await this.#rerankPool(query, rerankPool, input.signal);
+    if (reranked === null) {
+      const items = this.#buildStage1FallbackItems({
+        enrichedById,
+        lexicalById,
+        allVectorScored,
+        similarityById,
+      });
+      return {
+        query,
+        mode: "hybrid",
+        degraded: false,
+        items,
+        probingMcpNames: metadata.probingMcpNames,
+      };
+    }
+
+    const topRerankScore = reranked[0]?.score ?? 0;
+    const effectiveRerankFloor =
+      topRerankScore >= RERANK_RELATIVE_TRIGGER
+        ? Math.max(RERANK_MIN_SCORE, topRerankScore - RERANK_RELATIVE_DROP)
+        : RERANK_MIN_SCORE;
+
+    const kept = reranked.filter((entry) => entry.score >= effectiveRerankFloor);
+    const items: ToolSearchResultItem[] = [];
+    for (const entry of kept) {
+      const candidateEntry = enrichedById.get(entry.id);
+      if (!candidateEntry) continue;
+      const lex = lexicalById.get(entry.id);
+      const matchKind: ToolSearchMatchKind =
+        lex?.item.exact === true ? "exact" : lex?.item.strongMatch ? "hybrid" : "semantic";
+      const snippet =
+        lex?.item.snippet || defaultSnippetFor(candidateEntry.candidate, candidateEntry.mcpMeta);
+      items.push({
+        id: candidateEntry.candidate.id,
+        kind: candidateEntry.candidate.kind,
+        name: candidateEntry.candidate.name,
+        matchKind,
+        similarity: Math.round(entry.score) / 100,
+        snippet,
+      });
+    }
 
     return {
       query,
       mode: "hybrid",
       degraded: false,
-      items: fused.map((f) => f.item),
+      items,
       probingMcpNames: metadata.probingMcpNames,
     };
   }

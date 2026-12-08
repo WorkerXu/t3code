@@ -571,6 +571,17 @@ export class LocalSkillDetailService {
     }
   }
 
+  /**
+   * Read-only lookup into the cached Chinese description translations without triggering any LLM calls.
+   */
+  getCachedDescriptionTranslation(rawText: string): string | null {
+    const normalized = normalizeForHash(rawText).slice(0, MAX_DESCRIPTION_CHARS);
+    if (!normalized || isPredominantlyChinese(normalized)) return null;
+    this.#loadDescriptionCache();
+    const hash = sha256Short(normalized);
+    return this.#descriptionCache[hash]?.translated ?? null;
+  }
+
   async translateDetail(input: {
     readonly contentHash?: string;
     readonly markdown: string;

@@ -287,17 +287,18 @@ const mcpSchemaService = new McpSchemaService({
   workbenchDataDir: config.workbenchDataDir,
   logger,
 });
-const toolSearchService = new ToolSearchService({
-  workbenchDataDir: config.workbenchDataDir,
-  mcpSchemas: mcpSchemaService,
-  modelService,
-  logger,
-});
 const localSkillDetailService = new LocalSkillDetailService({
   homeDir: config.homeDir,
   t3StateDir: config.t3StateDir,
   workbenchDataDir: config.workbenchDataDir,
   modelService,
+  logger,
+});
+const toolSearchService = new ToolSearchService({
+  workbenchDataDir: config.workbenchDataDir,
+  mcpSchemas: mcpSchemaService,
+  modelService,
+  getCachedTranslation: (text) => localSkillDetailService.getCachedDescriptionTranslation(text),
   logger,
 });
 
