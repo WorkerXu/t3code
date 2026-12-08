@@ -10,12 +10,13 @@ import {
   SearchIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
+import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   WorkbenchApiError,
   cancelJarvisBugSearch,
@@ -59,6 +60,48 @@ let requestSeq = 0;
 function makeRequestId(): string {
   requestSeq += 1;
   return `req-${Date.now()}-${requestSeq}`;
+}
+
+function usePickerWindowEscape(onEscape: () => void) {
+  const handleEscape = useStableCallback(onEscape);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- captures Escape globally so the portaled picker closes even if focus has not entered the dialog
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      handleEscape();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [handleEscape]);
+}
+
+function useFocusPickerInput(
+  dialogRef: RefObject<HTMLDivElement | null>,
+  inputRef: RefObject<HTMLInputElement | null>,
+  triggerKey: string,
+) {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves keyboard focus into the portaled picker input on mount and step changes
+  useEffect(() => {
+    if (!triggerKey) return;
+    const focusTarget = (force: boolean) => {
+      const target = inputRef.current ?? dialogRef.current;
+      if (!target) return;
+      if (!force && dialogRef.current?.contains(document.activeElement)) return;
+      if (document.activeElement === target) return;
+      target.focus({ preventScroll: true });
+    };
+    focusTarget(true);
+    const rafId = window.requestAnimationFrame(() => {
+      focusTarget(false);
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [dialogRef, inputRef, triggerKey]);
 }
 
 export function WorkbenchMentionPicker({
@@ -114,6 +157,19 @@ function DingTalkMentionPicker({
   const [selectedConv, setSelectedConv] = useState<DingTalkConversationData | null>(null);
   const [messages, setMessages] = useState<readonly DingTalkMessageData[]>([]);
   const [pickedMessageIds, setPickedMessageIds] = useState<readonly string[]>([]);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useFocusPickerInput(dialogRef, searchInputRef, step);
+  usePickerWindowEscape(() => {
+    if (step === "messages") {
+      setStep("conversations");
+      setSelectedConv(null);
+      setActiveIndex(0);
+    } else {
+      onClose();
+    }
+  });
 
   const loadInitialConversations = async () => {
     setLoading(true);
@@ -227,17 +283,6 @@ function DingTalkMentionPicker({
   };
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      if (step === "messages") {
-        setStep("conversations");
-        setSelectedConv(null);
-        setActiveIndex(0);
-      } else {
-        onClose();
-      }
-      return;
-    }
     const listLen = step === "conversations" ? conversations.length : messages.length;
     if (listLen === 0) return;
     if (event.key === "ArrowDown") {
@@ -281,11 +326,17 @@ function DingTalkMentionPicker({
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-label="选择钉钉会话或消息"
       tabIndex={-1}
       onKeyDown={handleKeyDown}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-background/70 p-4 backdrop-blur-xs"
     >
       <div className="flex max-h-[75vh] w-full max-w-xl flex-col rounded-xl border border-border bg-card shadow-xl">
@@ -321,6 +372,7 @@ function DingTalkMentionPicker({
           <>
             <div className="flex items-center gap-1.5 border-b border-border px-4 py-2">
               <Input
+                ref={searchInputRef}
                 autoFocus
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
@@ -494,6 +546,9 @@ function JarvisMentionPicker({
   const activeRequestIdRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const projectLoadSeqRef = useRef(0);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const projectFilterInputRef = useRef<HTMLInputElement | null>(null);
+  const bugQueryInputRef = useRef<HTMLInputElement | null>(null);
 
   const cancelActiveSearch = () => {
     const reqId = activeRequestIdRef.current;
@@ -501,6 +556,22 @@ function JarvisMentionPicker({
     activeRequestIdRef.current = null;
     void cancelJarvisBugSearch(environmentId, reqId).catch(() => undefined);
   };
+
+  useFocusPickerInput(
+    dialogRef,
+    step === "projects" ? projectFilterInputRef : bugQueryInputRef,
+    `${step}:${String(needsSetup)}`,
+  );
+  usePickerWindowEscape(() => {
+    cancelActiveSearch();
+    if (step === "bugs") {
+      setStep("projects");
+      setSelectedProject(null);
+      setActiveIndex(0);
+    } else {
+      onClose();
+    }
+  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels any in-flight sidecar Jarvis search when the picker unmounts
   useEffect(() => {
@@ -786,18 +857,6 @@ function JarvisMentionPicker({
   );
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      cancelActiveSearch();
-      if (step === "bugs") {
-        setStep("projects");
-        setSelectedProject(null);
-        setActiveIndex(0);
-      } else {
-        onClose();
-      }
-      return;
-    }
     const listLen = step === "projects" ? filteredProjects.length : bugs.length;
     if (listLen === 0) return;
     if (event.key === "ArrowDown") {
@@ -819,11 +878,18 @@ function JarvisMentionPicker({
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-label="选择 Jarvis Bug"
       tabIndex={-1}
       onKeyDown={handleKeyDown}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          cancelActiveSearch();
+          onClose();
+        }
+      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-background/70 p-4 backdrop-blur-xs"
     >
       <div className="flex max-h-[75vh] w-full max-w-xl flex-col rounded-xl border border-border bg-card shadow-xl">
@@ -881,6 +947,7 @@ function JarvisMentionPicker({
           <>
             <div className="flex items-center gap-1.5 border-b border-border px-4 py-2">
               <Input
+                ref={projectFilterInputRef}
                 autoFocus
                 value={projectFilter}
                 onChange={(event) => {
@@ -951,6 +1018,7 @@ function JarvisMentionPicker({
             <div className="flex flex-col gap-2 border-b border-border px-4 py-2">
               <div className="flex items-center gap-1.5">
                 <Input
+                  ref={bugQueryInputRef}
                   autoFocus
                   value={bugQuery}
                   onChange={(event) => {
@@ -1102,6 +1170,8 @@ function WebpageMentionPicker({
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<WebpageScrapeData | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts any in-flight webpage scrape request when the picker unmounts
   useEffect(() => {
@@ -1115,6 +1185,9 @@ function WebpageMentionPicker({
     abortRef.current = null;
     onClose();
   };
+
+  useFocusPickerInput(dialogRef, urlInputRef, "webpage");
+  usePickerWindowEscape(handleClose);
 
   const handleScrape = async (refresh = false) => {
     const normalized = normalizeClientWebpageUrl(urlInput);
@@ -1178,13 +1251,13 @@ function WebpageMentionPicker({
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-label="抓取网页内容"
       tabIndex={-1}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          event.preventDefault();
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
           handleClose();
         }
       }}
@@ -1207,6 +1280,7 @@ function WebpageMentionPicker({
           }`}
         >
           <Input
+            ref={urlInputRef}
             autoFocus
             value={urlInput}
             onChange={(event) => {

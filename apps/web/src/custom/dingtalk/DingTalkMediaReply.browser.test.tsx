@@ -598,4 +598,44 @@ describe("DingTalkPage media & file reply", () => {
       expect(document.querySelector('button[aria-label="移除文件 failed.pdf"]')).toBeNull(),
     );
   });
+
+  it("opens staged image lightbox portaled to document.body and closes it on Escape", async () => {
+    using _mock = setupDingTalkMock();
+    await using _screen = await render(
+      <ToastProvider>
+        <DingTalkPage />
+      </ToastProvider>,
+    );
+    await openConversation("研发群");
+
+    const imageInput = document.querySelector<HTMLInputElement>('input[aria-label="选择图片"]')!;
+    await act(async () => {
+      setInputFiles(imageInput, [makePngFile("lightbox-check.png")]);
+    });
+
+    const previewBtn = await vi.waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>(
+        'button[aria-label="预览图片 lightbox-check.png"]',
+      );
+      expect(btn).not.toBeNull();
+      return btn!;
+    });
+
+    await act(async () => {
+      previewBtn.click();
+    });
+
+    const lightbox = document.body.querySelector<HTMLDivElement>(
+      'div[role="dialog"][aria-label="大图预览"]',
+    );
+    expect(lightbox).not.toBeNull();
+    expect(lightbox?.parentElement).toBe(document.body);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await vi.waitFor(() =>
+      expect(document.body.querySelector('div[role="dialog"][aria-label="大图预览"]')).toBeNull(),
+    );
+  });
 });

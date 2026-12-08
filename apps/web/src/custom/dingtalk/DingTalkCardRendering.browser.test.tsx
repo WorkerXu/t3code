@@ -525,5 +525,83 @@ describe("DingTalkPage card, link & markdown rendering", () => {
       url: "https://activity.aihuishou.com/n/minions-download",
       refresh: true,
     });
+
+    // Pressing Escape on window closes the webpage preview modal even when focus is outside the portal
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await vi.waitFor(() =>
+      expect(
+        document.body.querySelector('div[role="dialog"][aria-label="网页正文预览"]'),
+      ).toBeNull(),
+    );
+  });
+
+  it("shows an error toast when copying a link card URL is rejected by the browser clipboard", async () => {
+    const sampleMessages: DingTalkMessageData[] = [
+      {
+        messageId: "m-copy-fail",
+        conversationId: "cid-cards",
+        senderName: "张三",
+        senderId: "dt-1",
+        createdAt: 1760000010000,
+        text: "",
+        cardTitle: "[分享] 爱回收",
+        card: {
+          kind: "link",
+          label: "分享",
+          title: "爱回收",
+          url: "https://activity.aihuishou.com/n/minions-download",
+          host: "activity.aihuishou.com",
+        },
+        unsupported: false,
+        mine: false,
+      },
+    ];
+    using _env = stubConversationWithMessages(sampleMessages);
+
+    await using _screen = await render(
+      <ToastProvider>
+        <DingTalkPage />
+      </ToastProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("卡片渲染验证群"));
+    const convButton = [...document.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("卡片渲染验证群"),
+    );
+    await act(async () => {
+      convButton!.click();
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("复制链接"));
+
+    const copyButton = [...document.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "复制链接",
+    );
+    expect(copyButton).toBeDefined();
+
+    const originalClipboard = navigator.clipboard;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn().mockRejectedValue(new DOMException("Denied", "NotAllowedError")),
+      },
+    });
+    try {
+      await act(async () => {
+        copyButton!.click();
+      });
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain("复制链接失败，请手动复制。"),
+      );
+      expect(copyButton?.textContent?.trim()).toBe("复制链接");
+    } finally {
+      errorSpy.mockRestore();
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
   });
 });

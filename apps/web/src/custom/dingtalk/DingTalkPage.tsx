@@ -1138,12 +1138,33 @@ export function DingTalkPage() {
     );
   };
 
-  const closeWebpagePreview = () => {
+  const closeWebpagePreview = useStableCallback(() => {
     webpagePreviewEpochRef.current += 1;
     webpagePreviewAbortRef.current?.abort();
     webpagePreviewAbortRef.current = null;
     setWebpagePreview(null);
-  };
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- closes lightbox or webpage preview modals on Escape regardless of focus
+  useEffect(() => {
+    if (!lightboxImage && !webpagePreview) return;
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (lightboxImage) {
+        setLightboxImage(null);
+        return;
+      }
+      if (webpagePreview) {
+        closeWebpagePreview();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown, true);
+    };
+  }, [lightboxImage, webpagePreview, closeWebpagePreview]);
 
   const openWebpagePreview = async (target: DingTalkScrapeLinkTarget, refresh = false) => {
     if (!envId) return;
@@ -3112,32 +3133,38 @@ export function DingTalkPage() {
         )}
 
         {/* Image lightbox */}
-        {lightboxImage ? (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-background/85 p-6 backdrop-blur-xs"
-            onClick={() => setLightboxImage(null)}
-          >
-            <div
-              className="relative max-h-[90vh] max-w-[90vw]"
-              onClick={(event) => event.stopPropagation()}
-            >
-              <Button
-                size="icon-xs"
-                variant="outline"
-                aria-label="关闭大图"
-                className="absolute -top-3 -right-3"
+        {lightboxImage
+          ? createPortal(
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="大图预览"
+                className="fixed inset-0 z-50 flex items-center justify-center bg-background/85 p-6 backdrop-blur-xs"
                 onClick={() => setLightboxImage(null)}
               >
-                <XIcon className="size-3.5" />
-              </Button>
-              <img
-                src={lightboxImage.src}
-                alt={lightboxImage.alt}
-                className="max-h-[85vh] max-w-[85vw] rounded-xl border border-border bg-card object-contain shadow-lg"
-              />
-            </div>
-          </div>
-        ) : null}
+                <div
+                  className="relative max-h-[90vh] max-w-[90vw]"
+                  onClick={(event) => event.stopPropagation()}
+                >
+                  <Button
+                    size="icon-xs"
+                    variant="outline"
+                    aria-label="关闭大图"
+                    className="absolute -top-3 -right-3"
+                    onClick={() => setLightboxImage(null)}
+                  >
+                    <XIcon className="size-3.5" />
+                  </Button>
+                  <img
+                    src={lightboxImage.src}
+                    alt={lightboxImage.alt}
+                    className="max-h-[85vh] max-w-[85vw] rounded-xl border border-border bg-card object-contain shadow-lg"
+                  />
+                </div>
+              </div>,
+              document.body,
+            )
+          : null}
 
         {/* Agent settings modal */}
         {agentsOpen ? (
@@ -3546,14 +3573,9 @@ export function DingTalkPage() {
           ? createPortal(
               <div
                 role="dialog"
+                aria-modal="true"
                 aria-label="网页正文预览"
                 tabIndex={-1}
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    closeWebpagePreview();
-                  }
-                }}
                 onClick={(event) => {
                   if (event.target === event.currentTarget) {
                     closeWebpagePreview();

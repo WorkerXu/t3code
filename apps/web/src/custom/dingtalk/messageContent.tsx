@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 
+import { stackedThreadToast, toastManager } from "../../components/ui/toast";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import type { DingTalkMessageCardData } from "../workbench/api";
 
@@ -613,7 +614,17 @@ function DingTalkCardView(props: {
   readonly onScrapeLink?: ((target: DingTalkScrapeLinkTarget) => void) | undefined;
 }) {
   const { card, onScrapeLink } = props;
-  const { copyToClipboard, isCopied } = useCopyToClipboard();
+  const { copyToClipboard, isCopied } = useCopyToClipboard({
+    onError: () => {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "复制链接失败，请手动复制。",
+          timeout: 5_000,
+        }),
+      );
+    },
+  });
   if (card.kind === "unsupported") {
     return <UnsupportedCardNotice />;
   }

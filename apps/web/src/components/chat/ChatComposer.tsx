@@ -2286,6 +2286,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       const typedQuery = trigger.query.trim();
       applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
         expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
+        focusEditorAfterReplace: false,
       });
       dismissComposerTrigger(trigger);
       setComposerHighlightedItemId(null);

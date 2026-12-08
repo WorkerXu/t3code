@@ -403,4 +403,46 @@ describe("WorkbenchMentionPicker", () => {
     expect(portalDialog).not.toBeNull();
     expect(portalDialog?.parentElement).toBe(document.body);
   });
+
+  it("focuses the URL input on mount and closes via window Escape or backdrop click even if focus leaves the dialog", async () => {
+    const backgroundInput = document.createElement("input");
+    document.body.appendChild(backgroundInput);
+    backgroundInput.focus();
+    const onClose = vi.fn();
+
+    try {
+      await using _screen = await render(
+        <WorkbenchMentionPicker
+          source="webpage"
+          environmentId="env-local"
+          onSelect={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+
+      const dialog = document.body.querySelector<HTMLDivElement>(
+        'div[role="dialog"][aria-modal="true"]',
+      );
+      expect(dialog).not.toBeNull();
+      const urlInput = dialog?.querySelector<HTMLInputElement>("input");
+      expect(urlInput).not.toBeNull();
+      await vi.waitFor(() => expect(document.activeElement).toBe(urlInput));
+
+      // Even if focus moves back to a background element, pressing Escape closes the picker.
+      backgroundInput.focus();
+      expect(document.activeElement).toBe(backgroundInput);
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      // Clicking the backdrop overlay itself also closes the picker.
+      await act(async () => {
+        dialog!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      expect(onClose).toHaveBeenCalledTimes(2);
+    } finally {
+      backgroundInput.remove();
+    }
+  });
 });
