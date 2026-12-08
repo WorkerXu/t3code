@@ -42,6 +42,7 @@ import {
 import { isRecord } from "./util.ts";
 import { McpSchemaService } from "./tools/mcpSchemas.ts";
 import { ToolSearchService } from "./tools/search.ts";
+import { SiliconFlowToolClient } from "./tools/siliconflowClient.ts";
 import { LocalSkillDetailService } from "./tools/skillDetails.ts";
 import { WorktreeAddBranchService } from "./worktree/addBranch.ts";
 import { WorktreeSafetyService } from "./worktree/safetyService.ts";
@@ -294,9 +295,19 @@ const localSkillDetailService = new LocalSkillDetailService({
   modelService,
   logger,
 });
+const siliconflowToolClient = new SiliconFlowToolClient({
+  hindsightEnvPath: config.hindsightEnvPath,
+  homeDir: config.homeDir,
+  apiKey: config.siliconflowApiKey,
+  baseUrl: config.siliconflowBaseUrl,
+  embeddingModel: config.siliconflowEmbeddingModel,
+  rerankModel: config.siliconflowRerankModel,
+  logger,
+});
 const toolSearchService = new ToolSearchService({
   workbenchDataDir: config.workbenchDataDir,
   mcpSchemas: mcpSchemaService,
+  siliconflow: siliconflowToolClient,
   modelService,
   getCachedTranslation: (text) => localSkillDetailService.getCachedDescriptionTranslation(text),
   logger,

@@ -19,6 +19,7 @@ import type { Logger } from "../shared/logger.ts";
 import type { ModelService } from "../shared/modelService.ts";
 import { isRecord } from "../util.ts";
 import type { McpSchemaService } from "./mcpSchemas.ts";
+import type { SiliconFlowRerankHit } from "./siliconflowClient.ts";
 import type {
   McpServerMetadata,
   ToolKind,
@@ -29,7 +30,7 @@ import type {
 } from "./types.ts";
 
 const VECTOR_CACHE_FILENAME = "tool-vector-index.json";
-const EXTRACTOR_VERSION = "v2";
+const EXTRACTOR_VERSION = "v3";
 const EMBED_BATCH_SIZE = 24;
 const MAX_CACHED_VECTORS = 500;
 const QUERY_VECTOR_CACHE_TTL_MS = 5 * 60_000;
@@ -37,36 +38,47 @@ const MAX_QUERY_VECTOR_CACHE = 64;
 const RERANK_CACHE_TTL_MS = 5 * 60_000;
 const MAX_RERANK_CACHE = 128;
 const RRF_K = 40;
+
 /**
- * Calibrated for clean bilingual gemini-embedding-001 (768d) Stage-1 fallback:
- * unrelated queries typically sit around 0.45-0.61 while true Chinese/English intent matches
- * score 0.64-0.82+. Filtering before RRF keeps fallback clean when Stage-2 reranking is absent
- * or degrades.
+ * Calibrated Stage-1 dense floors per embedding model family:
+ * - BAAI/bge-m3 (1024d): unrelated queries sit <= 0.46 while real semantic intent matches score >= 0.50.
+ * - gemini-embedding-001 (768d): unrelated queries sit around 0.45-0.61 while matches score >= 0.63.
  */
+export const DEFAULT_BGE_MIN_VECTOR_SIMILARITY = 0.5;
 export const DEFAULT_MIN_VECTOR_SIMILARITY = 0.63;
+
 const SEMANTIC_RELATIVE_DROP = 0.055;
-const STAGE1_RELATIVE_TRIGGER = 0.66;
-const MAX_STAGE1_SEMANTIC_ONLY_HITS = 6;
-const RERANK_POOL_MIN_SIMILARITY = 0.54;
-const RERANK_EARLY_EXIT_TOP_SIM = 0.56;
-const RERANK_SKIP_CLEAR_WINNER_SIM = 0.715;
-const RERANK_SKIP_CLEAR_WINNER_GAP = 0.08;
-const RERANK_SKIP_HYBRID_WINNER_SIM = 0.66;
-const RERANK_SKIP_HYBRID_WINNER_GAP = 0.06;
-const RERANK_MAX_VECTOR_CANDIDATES = 10;
-const RERANK_MAX_LEXICAL_CANDIDATES = 6;
-const RERANK_MAX_POOL_SIZE = 12;
-const RERANK_MIN_SCORE = 55;
-const RERANK_RELATIVE_DROP = 25;
-const RERANK_RELATIVE_TRIGGER = 85;
-const DEFAULT_RERANK_TIMEOUT_MS = 3_000;
-const RERANK_SECONDARY_MODEL = "gemini-3.1-flash-lite-preview";
-const RERANK_PRIMARY_COOLDOWN_MS = 60_000;
-const RERANK_ALL_COOLDOWN_MS = 30_000;
+const MAX_STAGE1_SEMANTIC_ONLY_HITS = 5;
+
+const BGE_STAGE1_RELATIVE_TRIGGER = 0.56;
+const BGE_EARLY_EXIT_TOP_SIM = 0.42;
+const BGE_RERANK_POOL_MIN_SIM = 0.4;
+
+const GEMINI_STAGE1_RELATIVE_TRIGGER = 0.66;
+const GEMINI_EARLY_EXIT_TOP_SIM = 0.56;
+const GEMINI_RERANK_POOL_MIN_SIM = 0.54;
+
+const SILICONFLOW_RERANK_MAX_VECTOR = 16;
+const SILICONFLOW_RERANK_MAX_LEXICAL = 6;
+const SILICONFLOW_RERANK_MAX_POOL = 20;
+const CROSS_ENCODER_CONFIDENT_FLOOR = 0.05;
+const CROSS_ENCODER_RELATIVE_RATIO = 0.12;
+
+const GEMINI_RERANK_MAX_VECTOR = 10;
+const GEMINI_RERANK_MAX_LEXICAL = 6;
+const GEMINI_RERANK_MAX_POOL = 12;
+const GEMINI_RERANK_MIN_SCORE = 55;
+const GEMINI_RERANK_RELATIVE_DROP = 25;
+const GEMINI_RERANK_RELATIVE_TRIGGER = 85;
+
+const DEFAULT_RERANK_TIMEOUT_MS = 4_000;
+const RERANK_BACKOFF_MS = 30_000;
+
 const SHORT_ASCII_RE = /^[a-z0-9]{1,3}$/u;
 const PURE_ASCII_IDENTIFIER_RE = /^[a-z0-9][a-z0-9._:/-]*$/iu;
 const MAX_DOC_TEXT_CHARS = 2400;
-const MAX_RERANK_SUMMARY_CHARS = 320;
+const MAX_CROSS_ENCODER_DOC_CHARS = 900;
+const MAX_LLM_RERANK_SUMMARY_CHARS = 320;
 const MAX_SNIPPET_CHARS = 120;
 
 const TOOL_RERANK_SYSTEM_PROMPT =
@@ -77,6 +89,10 @@ const CJK_SEGMENTER =
     ? new Intl.Segmenter("zh-CN", { granularity: "word" })
     : null;
 
+/**
+ * Pure grammatical particles, demonstratives, interrogatives, and generic intent auxiliaries.
+ * Concrete content words (time nouns, domain verbs/nouns) are deliberately excluded.
+ */
 const CJK_FILLER_TOKENS: ReadonlySet<string> = new Set([
   "的",
   "了",
@@ -108,14 +124,7 @@ const CJK_FILLER_TOKENS: ReadonlySet<string> = new Set([
   "能否",
   "能不能",
   "有没有",
-  "今天",
-  "明天",
-  "昨天",
-  "现在",
-  "最近",
-  "中午",
-  "晚上",
-  "早上",
+  "没有",
   "这里",
   "那里",
   "这个",
@@ -126,11 +135,6 @@ const CJK_FILLER_TOKENS: ReadonlySet<string> = new Set([
   "关于",
   "相关",
   "支持",
-  "查看",
-  "操作",
-  "处理",
-  "功能",
-  "任务",
 ]);
 
 interface CachedVectorEntry {
@@ -163,9 +167,36 @@ interface RerankCacheEntry {
 export type ToolEmbedClient = Pick<ModelService, "embedContent" | "batchEmbedContents"> &
   Partial<Pick<ModelService, "generateContent">>;
 
+export interface ToolSiliconFlowClient {
+  readonly isConfigured: () => boolean;
+  readonly getEmbeddingSpec: () => { readonly model: string; readonly dims: number };
+  readonly getRerankModel: () => string;
+  readonly embedContent: (input: {
+    readonly text: string;
+    readonly model?: string;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  }) => Promise<readonly number[]>;
+  readonly batchEmbedContents: (input: {
+    readonly items: readonly { readonly text: string }[];
+    readonly model?: string;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  }) => Promise<readonly (readonly number[])[]>;
+  readonly rerank: (input: {
+    readonly query: string;
+    readonly documents: readonly string[];
+    readonly model?: string;
+    readonly topN?: number;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  }) => Promise<readonly SiliconFlowRerankHit[]>;
+}
+
 export interface ToolSearchServiceOptions {
   readonly workbenchDataDir: string;
   readonly mcpSchemas: McpSchemaService;
+  readonly siliconflow?: ToolSiliconFlowClient;
   readonly modelService?: ToolEmbedClient;
   readonly getCachedTranslation?: (rawText: string) => string | null;
   readonly logger?: Logger;
@@ -177,13 +208,23 @@ export interface ToolSearchServiceOptions {
   readonly now?: () => number;
 }
 
+interface ActiveEmbedProfile {
+  readonly provider: "siliconflow" | "gemini";
+  readonly model: string;
+  readonly dims: number;
+  readonly minVectorSimilarity: number;
+  readonly relativeTrigger: number;
+  readonly earlyExitSim: number;
+  readonly poolMinSim: number;
+}
+
 interface EnrichedCandidate {
   readonly candidate: ToolSearchCandidate;
   readonly mcpMeta: McpServerMetadata | null;
   readonly zhDescription: string | null;
   readonly docText: string;
-  readonly rerankSummary: string;
-  readonly contentHash: string;
+  readonly crossEncoderDoc: string;
+  readonly llmRerankSummary: string;
 }
 
 export interface LexicalScoredCandidate {
@@ -276,7 +317,6 @@ function extractQueryTokens(raw: string): ExtractedQueryTokens {
       continue;
     }
 
-    // Extract any ASCII segments embedded inside mixed Chinese/English queries.
     const asciiRuns = part.match(/[A-Za-z0-9][A-Za-z0-9._:-]*/gu) ?? [];
     for (const ascii of asciiRuns) {
       addPrimary(ascii);
@@ -301,6 +341,8 @@ function extractQueryTokens(raw: string): ExtractedQueryTokens {
             flushSingleChars();
             continue;
           }
+          // Coalesce adjacent non-filler single characters that ICU occasionally splits
+          // (e.g. "上传" -> "上"+"传", "网盘" -> "网"+"盘", "知乎" -> "知"+"乎").
           if (seg.segment.length === 1 && !CJK_FILLER_TOKENS.has(seg.segment)) {
             singleCharBuffer += seg.segment;
           } else {
@@ -315,8 +357,6 @@ function extractQueryTokens(raw: string): ExtractedQueryTokens {
         if (words.length > 0) {
           for (const word of words) {
             addPrimary(word);
-            // Break compound words (>= 3 chars, including coalesced short runs like "知乎搜")
-            // into secondary 2-char subwords for recall without polluting primary count.
             if (word.length >= 3) {
               for (let i = 0; i <= word.length - 2 && secondary.length < 16; i += 1) {
                 addSecondary(word.slice(i, i + 2));
@@ -351,6 +391,13 @@ export function tokenizeSearchText(raw: string): string[] {
   return [...extractQueryTokens(raw).all];
 }
 
+function mcpSummaryTranslationKey(mcpMeta: McpServerMetadata | null): string | null {
+  if (!mcpMeta || mcpMeta.note || mcpMeta.tools.length === 0) return null;
+  const first = mcpMeta.tools[0]!;
+  if (first.description) return `${first.name} · ${first.description}`;
+  return null;
+}
+
 function buildSafeDocumentText(
   candidate: ToolSearchCandidate,
   mcpMeta: McpServerMetadata | null,
@@ -364,6 +411,9 @@ function buildSafeDocumentText(
     if (mcpMeta?.note) {
       lines.push(mcpMeta.note);
     }
+    if (zhDescription && zhDescription !== mcpMeta?.note) {
+      lines.push(zhDescription);
+    }
     if (mcpMeta?.instructions) {
       lines.push(mcpMeta.instructions.slice(0, 320));
     }
@@ -372,11 +422,8 @@ function buildSafeDocumentText(
         const desc = tool.description ? `: ${tool.description.slice(0, 200)}` : "";
         lines.push(`${tool.name}${desc}`);
       }
-    } else {
-      if (zhDescription) lines.push(zhDescription);
-      if (candidate.description && candidate.description !== zhDescription) {
-        lines.push(candidate.description);
-      }
+    } else if (candidate.description && candidate.description !== zhDescription) {
+      lines.push(candidate.description);
     }
   } else {
     if (zhDescription) {
@@ -389,7 +436,42 @@ function buildSafeDocumentText(
   return lines.join("\n").slice(0, MAX_DOC_TEXT_CHARS);
 }
 
-function buildRerankSummary(
+function buildCrossEncoderDocument(
+  candidate: ToolSearchCandidate,
+  mcpMeta: McpServerMetadata | null,
+  zhDescription: string | null,
+): string {
+  const lines: string[] = [candidate.name];
+  if (candidate.displayName && candidate.displayName !== candidate.name) {
+    lines.push(candidate.displayName);
+  }
+  if (candidate.kind === "mcp") {
+    if (mcpMeta?.note) lines.push(normalizeWhitespace(mcpMeta.note));
+    if (zhDescription && zhDescription !== mcpMeta?.note) {
+      lines.push(normalizeWhitespace(zhDescription));
+    }
+    if (mcpMeta && mcpMeta.tools.length > 0) {
+      const toolSummaries = mcpMeta.tools
+        .slice(0, 10)
+        .map((tool) => {
+          const desc = normalizeWhitespace(tool.description).slice(0, 120);
+          return desc ? `${tool.name}: ${desc}` : tool.name;
+        })
+        .join("; ");
+      lines.push(toolSummaries);
+    } else if (candidate.description && candidate.description !== zhDescription) {
+      lines.push(normalizeWhitespace(candidate.description));
+    }
+  } else {
+    if (zhDescription) lines.push(normalizeWhitespace(zhDescription));
+    if (candidate.description && candidate.description !== zhDescription) {
+      lines.push(normalizeWhitespace(candidate.description).slice(0, 520));
+    }
+  }
+  return lines.join("\n").slice(0, MAX_CROSS_ENCODER_DOC_CHARS);
+}
+
+function buildLlmRerankSummary(
   candidate: ToolSearchCandidate,
   mcpMeta: McpServerMetadata | null,
   zhDescription: string | null,
@@ -397,6 +479,9 @@ function buildRerankSummary(
   if (candidate.kind === "mcp") {
     const pieces: string[] = [];
     if (mcpMeta?.note) pieces.push(normalizeWhitespace(mcpMeta.note));
+    if (zhDescription && zhDescription !== mcpMeta?.note) {
+      pieces.push(normalizeWhitespace(zhDescription));
+    }
     if (mcpMeta && mcpMeta.tools.length > 0) {
       pieces.push(
         mcpMeta.tools
@@ -407,13 +492,13 @@ function buildRerankSummary(
           })
           .join("; "),
       );
-    } else if (zhDescription || candidate.description) {
-      pieces.push(normalizeWhitespace(zhDescription || candidate.description || ""));
+    } else if (candidate.description && candidate.description !== zhDescription) {
+      pieces.push(normalizeWhitespace(candidate.description));
     }
-    return pieces.join(" | ").slice(0, MAX_RERANK_SUMMARY_CHARS);
+    return pieces.join(" | ").slice(0, MAX_LLM_RERANK_SUMMARY_CHARS);
   }
   const primaryText = zhDescription || candidate.description || "";
-  return normalizeWhitespace(primaryText).slice(0, MAX_RERANK_SUMMARY_CHARS);
+  return normalizeWhitespace(primaryText).slice(0, MAX_LLM_RERANK_SUMMARY_CHARS);
 }
 
 function defaultSnippetFor(
@@ -485,7 +570,7 @@ function pickBestMatchedSnippet(
   return defaultSnippetFor(candidate, mcpMeta);
 }
 
-function parseRerankResponse(
+function parseGeminiRerankResponse(
   rawText: string,
   allowedIds: ReadonlySet<string>,
 ): readonly RerankScoreEntry[] | null {
@@ -540,9 +625,7 @@ export function scoreToolsLexical(
   const lowerQuery = trimmed.toLowerCase();
   const extracted = extractQueryTokens(trimmed);
   const { primary: primaryTokens, secondary: secondaryTokens, all: tokens } = extracted;
-  const hasHanQuery = /\p{Script=Han}/u.test(trimmed);
 
-  // Compute simple IDF across candidates so rare discriminating terms outrank generic words.
   const docTokenSets = candidates.map((candidate) => {
     const meta = candidate.kind === "mcp" ? (mcpMetaMap?.get(candidate.name) ?? null) : null;
     const zhDesc = zhDescriptionById?.get(candidate.id) ?? "";
@@ -695,16 +778,10 @@ export function scoreToolsLexical(
 
     if (score <= 0) continue;
 
-    // Require multi-word Chinese queries to match either an identity/full-query field or at least
-    // 2 primary words so an incidental single-word description overlap does not pollute results.
     const strongMatch =
       strongSignal ||
       matchedIdentityCount > 0 ||
       (primaryTokens.length <= 1 ? matchedPrimaryCount >= 1 : matchedPrimaryCount >= 2);
-
-    if (hasHanQuery && primaryTokens.length >= 2 && !strongMatch) {
-      continue;
-    }
 
     scored.push({
       candidate,
@@ -722,6 +799,12 @@ export function scoreToolsLexical(
       b.score - a.score ||
       a.candidate.name.localeCompare(b.candidate.name),
   );
+
+  // When strong lexical hits exist (exact/identity/full-phrase or multi-term match), drop weak
+  // single-term partial tails. When none exist, keep partial hits so pure-lexical fallback retains recall.
+  if (scored.some((hit) => hit.strongMatch)) {
+    return scored.filter((hit) => hit.strongMatch);
+  }
   return scored;
 }
 
@@ -737,49 +820,80 @@ function dotProduct(a: readonly number[], b: readonly number[]): number {
 export class ToolSearchService {
   readonly #cachePath: string;
   readonly #mcpSchemas: McpSchemaService;
+  readonly #siliconflow: ToolSiliconFlowClient | undefined;
   readonly #modelService: ToolEmbedClient | undefined;
   readonly #getCachedTranslation: ((rawText: string) => string | null) | undefined;
   readonly #logger: Logger | undefined;
-  readonly #embeddingModel: string;
-  readonly #embeddingDims: number;
-  readonly #minVectorSimilarity: number;
+  readonly #overrideEmbeddingModel: string | undefined;
+  readonly #overrideEmbeddingDims: number | undefined;
+  readonly #overrideMinVectorSimilarity: number | undefined;
   readonly #enableRerank: boolean;
   readonly #rerankTimeoutMs: number;
   readonly #now: () => number;
 
   #vectorCache: Record<string, CachedVectorEntry> = {};
-  #cacheLoaded = false;
+  #loadedCacheKey: string | null = null;
   readonly #inFlightDocEmbeds = new Map<string, Promise<readonly number[] | null>>();
   readonly #queryVectorCache = new Map<string, QueryVectorCacheEntry>();
   readonly #rerankCache = new Map<string, RerankCacheEntry>();
-  #preferSecondaryRerankUntil = 0;
-  #rerankBackoffUntil = 0;
+  #geminiRerankBackoffUntil = 0;
 
   constructor(options: ToolSearchServiceOptions) {
     this.#cachePath = path.join(options.workbenchDataDir, VECTOR_CACHE_FILENAME);
     this.#mcpSchemas = options.mcpSchemas;
+    this.#siliconflow = options.siliconflow;
     this.#modelService = options.modelService;
     this.#getCachedTranslation = options.getCachedTranslation;
     this.#logger = options.logger;
-    this.#embeddingModel = options.embeddingModel ?? GEMINI_EMBEDDING_DEFAULT_MODEL;
-    this.#embeddingDims = options.embeddingDims ?? GEMINI_EMBEDDING_DEFAULT_DIMS;
-    this.#minVectorSimilarity = options.minVectorSimilarity ?? DEFAULT_MIN_VECTOR_SIMILARITY;
+    this.#overrideEmbeddingModel = options.embeddingModel;
+    this.#overrideEmbeddingDims = options.embeddingDims;
+    this.#overrideMinVectorSimilarity = options.minVectorSimilarity;
     this.#enableRerank = options.enableRerank ?? true;
     this.#rerankTimeoutMs = options.rerankTimeoutMs ?? DEFAULT_RERANK_TIMEOUT_MS;
     this.#now = options.now ?? Date.now;
   }
 
-  #ensureLoaded(): void {
-    if (this.#cacheLoaded) return;
-    this.#cacheLoaded = true;
+  #resolveEmbedProfiles(): readonly ActiveEmbedProfile[] {
+    const profiles: ActiveEmbedProfile[] = [];
+    if (this.#siliconflow?.isConfigured()) {
+      const spec = this.#siliconflow.getEmbeddingSpec();
+      profiles.push({
+        provider: "siliconflow",
+        model: this.#overrideEmbeddingModel ?? spec.model,
+        dims: this.#overrideEmbeddingDims ?? spec.dims,
+        minVectorSimilarity: this.#overrideMinVectorSimilarity ?? DEFAULT_BGE_MIN_VECTOR_SIMILARITY,
+        relativeTrigger: BGE_STAGE1_RELATIVE_TRIGGER,
+        earlyExitSim: BGE_EARLY_EXIT_TOP_SIM,
+        poolMinSim: BGE_RERANK_POOL_MIN_SIM,
+      });
+    }
+    if (this.#modelService) {
+      profiles.push({
+        provider: "gemini",
+        model: this.#overrideEmbeddingModel ?? GEMINI_EMBEDDING_DEFAULT_MODEL,
+        dims: this.#overrideEmbeddingDims ?? GEMINI_EMBEDDING_DEFAULT_DIMS,
+        minVectorSimilarity: this.#overrideMinVectorSimilarity ?? DEFAULT_MIN_VECTOR_SIMILARITY,
+        relativeTrigger: GEMINI_STAGE1_RELATIVE_TRIGGER,
+        earlyExitSim: GEMINI_EARLY_EXIT_TOP_SIM,
+        poolMinSim: GEMINI_RERANK_POOL_MIN_SIM,
+      });
+    }
+    return profiles;
+  }
+
+  #ensureLoaded(profile: ActiveEmbedProfile): void {
+    const cacheKey = `${profile.model}\0${String(profile.dims)}`;
+    if (this.#loadedCacheKey === cacheKey) return;
+    this.#loadedCacheKey = cacheKey;
+    this.#vectorCache = {};
     if (!existsSync(this.#cachePath)) return;
     try {
       const parsed: unknown = JSON.parse(readFileSync(this.#cachePath, "utf8"));
       if (
         !isRecord(parsed) ||
         parsed.version !== 1 ||
-        parsed.model !== this.#embeddingModel ||
-        parsed.dims !== this.#embeddingDims ||
+        parsed.model !== profile.model ||
+        parsed.dims !== profile.dims ||
         !isRecord(parsed.entries)
       ) {
         return;
@@ -787,7 +901,7 @@ export class ToolSearchService {
       const next: Record<string, CachedVectorEntry> = {};
       for (const [hash, entry] of Object.entries(parsed.entries)) {
         if (!isRecord(entry) || !Array.isArray(entry.values)) continue;
-        if (entry.values.length !== this.#embeddingDims) continue;
+        if (entry.values.length !== profile.dims) continue;
         if (!entry.values.every((v) => typeof v === "number" && Number.isFinite(v))) continue;
         next[hash] = {
           values: entry.values as number[],
@@ -800,7 +914,7 @@ export class ToolSearchService {
     }
   }
 
-  #persistVectorCache(): void {
+  #persistVectorCache(profile: ActiveEmbedProfile): void {
     const entries = Object.entries(this.#vectorCache);
     if (entries.length > MAX_CACHED_VECTORS) {
       entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
@@ -808,8 +922,8 @@ export class ToolSearchService {
     }
     const payload: VectorCacheFileData = {
       version: 1,
-      model: this.#embeddingModel,
-      dims: this.#embeddingDims,
+      model: profile.model,
+      dims: profile.dims,
       entries: this.#vectorCache,
     };
     try {
@@ -819,32 +933,47 @@ export class ToolSearchService {
     }
   }
 
-  #hashDocument(docText: string): string {
+  #hashDocument(docText: string, profile: ActiveEmbedProfile): string {
     return createHash("sha256")
       .update(
-        `${EXTRACTOR_VERSION}\0${this.#embeddingModel}\0${String(this.#embeddingDims)}\0RETRIEVAL_DOCUMENT\0${docText}`,
+        `${EXTRACTOR_VERSION}\0${profile.provider}\0${profile.model}\0${String(profile.dims)}\0RETRIEVAL_DOCUMENT\0${docText}`,
       )
       .digest("hex")
       .slice(0, 32);
   }
 
-  async #embedQuery(query: string, signal?: AbortSignal): Promise<readonly number[] | null> {
-    if (!this.#modelService) return null;
-    const key = `${this.#embeddingModel}\0${String(this.#embeddingDims)}\0${query.toLowerCase()}`;
+  async #embedQuery(
+    query: string,
+    profile: ActiveEmbedProfile,
+    signal?: AbortSignal,
+  ): Promise<readonly number[] | null> {
+    const key = `${profile.provider}\0${profile.model}\0${String(profile.dims)}\0${query.toLowerCase()}`;
     const now = this.#now();
     const cached = this.#queryVectorCache.get(key);
     if (cached && now - cached.cachedAt <= QUERY_VECTOR_CACHE_TTL_MS) {
       return cached.values;
     }
 
-    const vector = await this.#modelService.embedContent({
-      model: this.#embeddingModel,
-      text: query,
-      taskType: "RETRIEVAL_QUERY",
-      outputDimensionality: this.#embeddingDims,
-      timeoutMs: 6_000,
-      ...(signal ? { signal } : {}),
-    });
+    let vector: readonly number[];
+    if (profile.provider === "siliconflow") {
+      if (!this.#siliconflow) return null;
+      vector = await this.#siliconflow.embedContent({
+        model: profile.model,
+        text: query,
+        timeoutMs: 6_000,
+        ...(signal ? { signal } : {}),
+      });
+    } else {
+      if (!this.#modelService) return null;
+      vector = await this.#modelService.embedContent({
+        model: profile.model,
+        text: query,
+        taskType: "RETRIEVAL_QUERY",
+        outputDimensionality: profile.dims,
+        timeoutMs: 6_000,
+        ...(signal ? { signal } : {}),
+      });
+    }
 
     this.#queryVectorCache.delete(key);
     this.#queryVectorCache.set(key, { values: vector, cachedAt: this.#now() });
@@ -857,35 +986,44 @@ export class ToolSearchService {
 
   async #ensureDocVectors(
     enriched: readonly EnrichedCandidate[],
+    profile: ActiveEmbedProfile,
     signal?: AbortSignal,
-  ): Promise<Map<string, readonly number[]>> {
-    this.#ensureLoaded();
+  ): Promise<{
+    readonly vectors: Map<string, readonly number[]>;
+    readonly hashById: Map<string, string>;
+  }> {
+    this.#ensureLoaded(profile);
     const vectors = new Map<string, readonly number[]>();
-    if (!this.#modelService) return vectors;
+    const hashById = new Map<string, string>();
+    const hashedItems = enriched.map((entry) => {
+      const hash = this.#hashDocument(entry.docText, profile);
+      hashById.set(entry.candidate.id, hash);
+      return { entry, hash };
+    });
 
-    const toFetch: EnrichedCandidate[] = [];
+    const toFetch: Array<{ readonly entry: EnrichedCandidate; readonly hash: string }> = [];
     const pendingWaits: Array<{
       readonly hash: string;
       readonly promise: Promise<readonly number[] | null>;
     }> = [];
     const seenMissing = new Set<string>();
 
-    for (const item of enriched) {
-      const cached = this.#vectorCache[item.contentHash];
+    for (const item of hashedItems) {
+      const cached = this.#vectorCache[item.hash];
       if (cached) {
-        vectors.set(item.contentHash, cached.values);
+        vectors.set(item.hash, cached.values);
         continue;
       }
-      const inFlight = this.#inFlightDocEmbeds.get(item.contentHash);
+      const inFlight = this.#inFlightDocEmbeds.get(item.hash);
       if (inFlight) {
-        if (!seenMissing.has(item.contentHash)) {
-          seenMissing.add(item.contentHash);
-          pendingWaits.push({ hash: item.contentHash, promise: inFlight });
+        if (!seenMissing.has(item.hash)) {
+          seenMissing.add(item.hash);
+          pendingWaits.push({ hash: item.hash, promise: inFlight });
         }
         continue;
       }
-      if (!seenMissing.has(item.contentHash)) {
-        seenMissing.add(item.contentHash);
+      if (!seenMissing.has(item.hash)) {
+        seenMissing.add(item.hash);
         toFetch.push(item);
       }
     }
@@ -895,27 +1033,31 @@ export class ToolSearchService {
     if (toFetch.length > 0) {
       for (let start = 0; start < toFetch.length; start += EMBED_BATCH_SIZE) {
         const batch = toFetch.slice(start, start + EMBED_BATCH_SIZE);
-        const batchPromise = this.#modelService
-          .batchEmbedContents({
-            model: this.#embeddingModel,
-            items: batch.map((entry) => ({
-              text: entry.docText,
-              taskType: "RETRIEVAL_DOCUMENT" as const,
-              outputDimensionality: this.#embeddingDims,
-            })),
-            timeoutMs: 10_000,
-            ...(signal ? { signal } : {}),
-          })
-          .catch((error: unknown) => {
-            throw error;
-          });
+        const batchPromise =
+          profile.provider === "siliconflow"
+            ? this.#siliconflow!.batchEmbedContents({
+                model: profile.model,
+                items: batch.map((item) => ({ text: item.entry.docText })),
+                timeoutMs: 10_000,
+                ...(signal ? { signal } : {}),
+              })
+            : this.#modelService!.batchEmbedContents({
+                model: profile.model,
+                items: batch.map((item) => ({
+                  text: item.entry.docText,
+                  taskType: "RETRIEVAL_DOCUMENT" as const,
+                  outputDimensionality: profile.dims,
+                })),
+                timeoutMs: 10_000,
+                ...(signal ? { signal } : {}),
+              });
 
         for (let idx = 0; idx < batch.length; idx += 1) {
           const item = batch[idx]!;
           const itemPromise = batchPromise
             .then((results) => results[idx] ?? null)
             .catch(() => null);
-          this.#inFlightDocEmbeds.set(item.contentHash, itemPromise);
+          this.#inFlightDocEmbeds.set(item.hash, itemPromise);
         }
 
         try {
@@ -924,15 +1066,15 @@ export class ToolSearchService {
           for (let idx = 0; idx < batch.length; idx += 1) {
             const item = batch[idx]!;
             const vec = results[idx];
-            if (vec && vec.length === this.#embeddingDims) {
-              this.#vectorCache[item.contentHash] = { values: vec, updatedAt: now };
-              vectors.set(item.contentHash, vec);
+            if (vec && vec.length === profile.dims) {
+              this.#vectorCache[item.hash] = { values: vec, updatedAt: now };
+              vectors.set(item.hash, vec);
               cacheMutated = true;
             }
           }
         } finally {
           for (const item of batch) {
-            this.#inFlightDocEmbeds.delete(item.contentHash);
+            this.#inFlightDocEmbeds.delete(item.hash);
           }
         }
       }
@@ -947,15 +1089,70 @@ export class ToolSearchService {
     }
 
     if (cacheMutated) {
-      this.#persistVectorCache();
+      this.#persistVectorCache(profile);
     }
 
-    return vectors;
+    return { vectors, hashById };
   }
 
-  async #rerankPool(
+  async #rerankWithSiliconFlow(
     query: string,
     pool: readonly EnrichedCandidate[],
+    hashById: ReadonlyMap<string, string>,
+    signal?: AbortSignal,
+  ): Promise<readonly RerankScoreEntry[] | null> {
+    if (!this.#enableRerank || !this.#siliconflow?.isConfigured() || pool.length === 0) {
+      return null;
+    }
+    const rerankModel = this.#siliconflow.getRerankModel();
+    const poolSignature = pool
+      .map((entry) => `${entry.candidate.id}:${hashById.get(entry.candidate.id) ?? ""}`)
+      .sort()
+      .join("|");
+    const cacheKey = `sf\0${rerankModel}\0${query.toLowerCase()}\0${poolSignature}`;
+    const now = this.#now();
+    const cached = this.#rerankCache.get(cacheKey);
+    if (cached && now - cached.cachedAt <= RERANK_CACHE_TTL_MS) {
+      return cached.scores;
+    }
+
+    try {
+      const hits = await this.#siliconflow.rerank({
+        query,
+        documents: pool.map((entry) => entry.crossEncoderDoc),
+        model: rerankModel,
+        timeoutMs: this.#rerankTimeoutMs,
+        ...(signal ? { signal } : {}),
+      });
+      const scores: RerankScoreEntry[] = [];
+      for (const hit of hits) {
+        const entry = pool[hit.index];
+        if (!entry) continue;
+        scores.push({ id: entry.candidate.id, score: hit.score });
+      }
+      scores.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+
+      this.#rerankCache.delete(cacheKey);
+      this.#rerankCache.set(cacheKey, { scores, cachedAt: this.#now() });
+      if (this.#rerankCache.size > MAX_RERANK_CACHE) {
+        const oldestKey = this.#rerankCache.keys().next().value;
+        if (oldestKey !== undefined) this.#rerankCache.delete(oldestKey);
+      }
+      return scores;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      await this.#logger?.warn("tool_search_rerank_fallback", {
+        provider: "siliconflow",
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  }
+
+  async #rerankWithGemini(
+    query: string,
+    pool: readonly EnrichedCandidate[],
+    hashById: ReadonlyMap<string, string>,
     signal?: AbortSignal,
   ): Promise<readonly RerankScoreEntry[] | null> {
     const generateContent = this.#modelService?.generateContent?.bind(this.#modelService);
@@ -964,14 +1161,17 @@ export class ToolSearchService {
     }
 
     const poolSignature = pool
-      .map((entry) => `${entry.candidate.id}:${entry.contentHash}`)
+      .map((entry) => `${entry.candidate.id}:${hashById.get(entry.candidate.id) ?? ""}`)
       .sort()
       .join("|");
-    const cacheKey = `${query.toLowerCase()}\0${poolSignature}`;
+    const cacheKey = `gemini\0${query.toLowerCase()}\0${poolSignature}`;
     const now = this.#now();
     const cached = this.#rerankCache.get(cacheKey);
     if (cached && now - cached.cachedAt <= RERANK_CACHE_TTL_MS) {
       return cached.scores;
+    }
+    if (now < this.#geminiRerankBackoffUntil) {
+      return null;
     }
 
     const prompt = JSON.stringify({
@@ -980,7 +1180,7 @@ export class ToolSearchService {
         id: entry.candidate.id,
         name: entry.candidate.name,
         kind: entry.candidate.kind,
-        desc: entry.rerankSummary,
+        desc: entry.llmRerankSummary,
       })),
     });
     const responseSchema = {
@@ -1001,73 +1201,39 @@ export class ToolSearchService {
       required: ["items"],
     } as const;
 
-    const invokeRerank = async (model: string | undefined, timeoutMs: number) =>
-      generateContent({
-        ...(model ? { model } : {}),
+    let rawResponse: unknown;
+    try {
+      rawResponse = await generateContent({
         systemInstruction: TOOL_RERANK_SYSTEM_PROMPT,
         prompt,
         responseSchema,
         temperature: 0,
         thinkingLevel: "minimal",
         maxOutputTokens: 256,
-        timeoutMs,
+        timeoutMs: this.#rerankTimeoutMs,
         ...(signal ? { signal } : {}),
       });
-
-    const startedAt = this.#now();
-    if (startedAt < this.#rerankBackoffUntil) {
-      return null;
-    }
-    const preferSecondary = startedAt < this.#preferSecondaryRerankUntil;
-    const attempts: ReadonlyArray<string | undefined> = preferSecondary
-      ? [RERANK_SECONDARY_MODEL]
-      : [undefined, RERANK_SECONDARY_MODEL];
-
-    let rawResponse: unknown = null;
-    let lastError: unknown = null;
-    let sawRateLimit = false;
-    for (let index = 0; index < attempts.length; index += 1) {
-      const model = attempts[index];
-      const elapsed = this.#now() - startedAt;
-      const remainingMs = this.#rerankTimeoutMs - elapsed;
-      if (index > 0 && remainingMs < 800) break;
-      try {
-        rawResponse = await invokeRerank(model, Math.max(800, remainingMs));
-        lastError = null;
-        break;
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        lastError = error;
-        const code =
-          isRecord(error) && typeof error.code === "string"
-            ? error.code
-            : error instanceof Error && /rate.?limit|quota/iu.test(error.message)
-              ? "rate_limited"
-              : "";
-        if (code === "rate_limited" || code === "quota_exhausted") {
-          sawRateLimit = true;
-          if (model === undefined) {
-            this.#preferSecondaryRerankUntil = this.#now() + RERANK_PRIMARY_COOLDOWN_MS;
-            continue;
-          }
-        }
-        break;
-      }
-    }
-
-    if (lastError !== null || rawResponse === null) {
-      if (sawRateLimit) {
-        this.#rerankBackoffUntil = this.#now() + RERANK_ALL_COOLDOWN_MS;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const code =
+        isRecord(error) && typeof error.code === "string"
+          ? error.code
+          : error instanceof Error && /rate.?limit|quota/iu.test(error.message)
+            ? "rate_limited"
+            : "";
+      if (code === "rate_limited" || code === "quota_exhausted") {
+        this.#geminiRerankBackoffUntil = this.#now() + RERANK_BACKOFF_MS;
       }
       await this.#logger?.warn("tool_search_rerank_fallback", {
-        error: lastError instanceof Error ? lastError.message : String(lastError ?? "empty"),
+        provider: "gemini",
+        error: error instanceof Error ? error.message : String(error),
       });
       return null;
     }
 
     const text = extractGeminiText(rawResponse) ?? "";
     const allowedIds = new Set(pool.map((entry) => entry.candidate.id));
-    const scores = parseRerankResponse(text, allowedIds);
+    const scores = parseGeminiRerankResponse(text, allowedIds);
     if (scores === null) return null;
 
     this.#rerankCache.delete(cacheKey);
@@ -1080,6 +1246,7 @@ export class ToolSearchService {
   }
 
   #buildStage1FallbackItems(input: {
+    readonly profile: ActiveEmbedProfile;
     readonly enrichedById: ReadonlyMap<string, EnrichedCandidate>;
     readonly lexicalById: ReadonlyMap<
       string,
@@ -1090,15 +1257,16 @@ export class ToolSearchService {
       readonly similarity: number;
     }[];
     readonly similarityById: ReadonlyMap<string, number>;
+    readonly rerankRankById?: ReadonlyMap<string, number>;
   }): readonly ToolSearchResultItem[] {
     const vectorHits = input.allVectorScored.filter(
-      (hit) => hit.similarity >= this.#minVectorSimilarity,
+      (hit) => hit.similarity >= input.profile.minVectorSimilarity,
     );
     const topVectorSim = vectorHits[0]?.similarity ?? 0;
     const effectiveSemanticFloor =
-      topVectorSim >= STAGE1_RELATIVE_TRIGGER
-        ? Math.max(this.#minVectorSimilarity, topVectorSim - SEMANTIC_RELATIVE_DROP)
-        : this.#minVectorSimilarity;
+      topVectorSim >= input.profile.relativeTrigger
+        ? Math.max(input.profile.minVectorSimilarity, topVectorSim - SEMANTIC_RELATIVE_DROP)
+        : input.profile.minVectorSimilarity;
     const prunedVectorHits = vectorHits.filter((hit) => hit.similarity >= effectiveSemanticFloor);
     const vectorRankById = new Map<
       string,
@@ -1111,11 +1279,18 @@ export class ToolSearchService {
       });
     });
 
-    const survivingIds = new Set<string>([...input.lexicalById.keys(), ...vectorRankById.keys()]);
+    // Only strong lexical hits or candidates passing the vector floor survive hybrid Stage 1.
+    // Weak single-word partial lexical hits never enter on lexical merit alone.
+    const survivingIds = new Set<string>(vectorRankById.keys());
+    for (const [id, entry] of input.lexicalById) {
+      if (entry.item.strongMatch) {
+        survivingIds.add(id);
+      }
+    }
+
     const fused: Array<{
       readonly item: ToolSearchResultItem;
       readonly exact: boolean;
-      readonly strongLexical: boolean;
       readonly rrfScore: number;
       readonly rawSimilarity: number;
       readonly lexicalScore: number;
@@ -1126,13 +1301,14 @@ export class ToolSearchService {
       if (!entry) continue;
       const lex = input.lexicalById.get(id);
       const vec = vectorRankById.get(id);
+      const rerankRank = input.rerankRankById?.get(id);
       const exact = lex?.item.exact === true;
       const strongLexical = lex?.item.strongMatch === true;
 
       let matchKind: ToolSearchMatchKind;
       if (exact) {
         matchKind = "exact";
-      } else if (lex && vec) {
+      } else if (strongLexical && vec) {
         matchKind = "hybrid";
       } else if (vec) {
         matchKind = "semantic";
@@ -1155,17 +1331,19 @@ export class ToolSearchService {
       const vecWeight = vec
         ? vec.similarity >= topVectorSim - 0.015
           ? 1.6
-          : vec.similarity >= 0.68
+          : vec.similarity >= input.profile.relativeTrigger
             ? 1.35
             : 1.05
         : 0;
+      const rerankTieBreak = rerankRank !== undefined ? 0.35 / (RRF_K + rerankRank) : 0;
       const rrfScore =
-        (lex ? lexWeight / (RRF_K + lex.rank) : 0) + (vec ? vecWeight / (RRF_K + vec.rank) : 0);
+        (lex ? lexWeight / (RRF_K + lex.rank) : 0) +
+        (vec ? vecWeight / (RRF_K + vec.rank) : 0) +
+        rerankTieBreak;
       const snippet = lex?.item.snippet || defaultSnippetFor(entry.candidate, entry.mcpMeta);
 
       fused.push({
         exact,
-        strongLexical,
         rrfScore,
         rawSimilarity,
         lexicalScore: lex?.item.score ?? 0,
@@ -1189,7 +1367,6 @@ export class ToolSearchService {
         a.item.name.localeCompare(b.item.name),
     );
 
-    // Cap pure semantic-only tail in Stage-1 fallback so broad queries stay concise.
     const result: ToolSearchResultItem[] = [];
     let semanticOnlyCount = 0;
     for (const entry of fused) {
@@ -1235,22 +1412,27 @@ export class ToolSearchService {
     const zhDescriptionById = new Map<string, string>();
     const enriched: EnrichedCandidate[] = filteredCandidates.map((candidate) => {
       const mcpMeta = candidate.kind === "mcp" ? (mcpMetaMap.get(candidate.name) ?? null) : null;
+      const translationSource =
+        candidate.kind === "mcp"
+          ? (mcpSummaryTranslationKey(mcpMeta) ?? candidate.description ?? null)
+          : (candidate.description ?? null);
       const zhDescription =
-        candidate.description && this.#getCachedTranslation
-          ? this.#getCachedTranslation(candidate.description)
+        translationSource && this.#getCachedTranslation
+          ? this.#getCachedTranslation(translationSource)
           : null;
       if (zhDescription) {
         zhDescriptionById.set(candidate.id, zhDescription);
       }
       const docText = buildSafeDocumentText(candidate, mcpMeta, zhDescription);
-      const rerankSummary = buildRerankSummary(candidate, mcpMeta, zhDescription);
+      const crossEncoderDoc = buildCrossEncoderDocument(candidate, mcpMeta, zhDescription);
+      const llmRerankSummary = buildLlmRerankSummary(candidate, mcpMeta, zhDescription);
       return {
         candidate,
         mcpMeta,
         zhDescription,
         docText,
-        rerankSummary,
-        contentHash: this.#hashDocument(docText),
+        crossEncoderDoc,
+        llmRerankSummary,
       };
     });
 
@@ -1268,7 +1450,8 @@ export class ToolSearchService {
       lexicalById.set(item.candidate.id, { rank: index + 1, item });
     });
 
-    if (!this.#modelService) {
+    const embedProfiles = this.#resolveEmbedProfiles();
+    if (embedProfiles.length === 0) {
       return {
         query,
         mode: "lexical",
@@ -1285,26 +1468,34 @@ export class ToolSearchService {
       };
     }
 
+    let activeProfile: ActiveEmbedProfile | null = null;
     let queryVector: readonly number[] | null = null;
     let docVectors: Map<string, readonly number[]> | null = null;
-    let degraded = false;
+    let hashById: Map<string, string> | null = null;
 
-    try {
-      const [qVec, dVecs] = await Promise.all([
-        this.#embedQuery(query, input.signal),
-        this.#ensureDocVectors(enriched, input.signal),
-      ]);
-      queryVector = qVec;
-      docVectors = dVecs;
-    } catch (error) {
-      if (input.signal?.aborted) throw error;
-      degraded = true;
-      await this.#logger?.warn("tool_search_vector_degraded", {
-        error: error instanceof Error ? error.message : String(error),
-      });
+    for (const profile of embedProfiles) {
+      try {
+        const [qVec, docResult] = await Promise.all([
+          this.#embedQuery(query, profile, input.signal),
+          this.#ensureDocVectors(enriched, profile, input.signal),
+        ]);
+        if (qVec) {
+          activeProfile = profile;
+          queryVector = qVec;
+          docVectors = docResult.vectors;
+          hashById = docResult.hashById;
+          break;
+        }
+      } catch (error) {
+        if (input.signal?.aborted) throw error;
+        await this.#logger?.warn("tool_search_vector_degraded", {
+          provider: profile.provider,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
 
-    if (degraded || !queryVector || !docVectors) {
+    if (!activeProfile || !queryVector || !docVectors || !hashById) {
       return {
         query,
         mode: "lexical",
@@ -1331,7 +1522,8 @@ export class ToolSearchService {
     const similarityById = new Map<string, number>();
 
     for (const item of enriched) {
-      const vec = docVectors.get(item.contentHash);
+      const hash = hashById.get(item.candidate.id);
+      const vec = hash ? docVectors.get(hash) : undefined;
       if (!vec) continue;
       const sim = dotProduct(queryVector, vec);
       similarityById.set(item.candidate.id, sim);
@@ -1343,29 +1535,19 @@ export class ToolSearchService {
         a.enriched.candidate.name.localeCompare(b.enriched.candidate.name),
     );
 
-    const topVectorHit = allVectorScored[0];
-    const topVectorSim = topVectorHit?.similarity ?? 0;
-    const secondVectorSim = allVectorScored[1]?.similarity ?? 0;
-    const vectorGap = allVectorScored.length === 1 ? 1 : topVectorSim - secondVectorSim;
-    const topVectorHasStrongLexical =
-      topVectorHit !== undefined &&
-      lexicalById.get(topVectorHit.enriched.candidate.id)?.item.strongMatch === true;
-    const hasExactMatch = lexicalResults.some((hit) => hit.exact);
+    const topVectorSim = allVectorScored[0]?.similarity ?? 0;
+    const strongLexicalHits = lexicalResults.filter((hit) => hit.strongMatch);
+    const hasExactMatch = strongLexicalHits.some((hit) => hit.exact);
     const isClearIdentifierLookup =
       PURE_ASCII_IDENTIFIER_RE.test(query) &&
-      lexicalResults.length > 0 &&
-      lexicalResults[0]!.score >= 240;
-    const isClearVectorWinner =
-      (topVectorSim >= RERANK_SKIP_CLEAR_WINNER_SIM && vectorGap >= RERANK_SKIP_CLEAR_WINNER_GAP) ||
-      (topVectorHasStrongLexical &&
-        topVectorSim >= RERANK_SKIP_HYBRID_WINNER_SIM &&
-        vectorGap >= RERANK_SKIP_HYBRID_WINNER_GAP);
+      strongLexicalHits.length > 0 &&
+      strongLexicalHits[0]!.score >= 240;
 
-    // Fast path: obvious negative queries (low vector ceiling + zero lexical hits) skip Stage 2.
+    // Fast path: obvious negative queries (low vector ceiling + zero strong lexical hits).
     if (
       !hasExactMatch &&
-      lexicalResults.length === 0 &&
-      topVectorSim < Math.min(this.#minVectorSimilarity, RERANK_EARLY_EXIT_TOP_SIM)
+      strongLexicalHits.length === 0 &&
+      topVectorSim < Math.min(activeProfile.minVectorSimilarity, activeProfile.earlyExitSim)
     ) {
       return {
         query,
@@ -1376,16 +1558,18 @@ export class ToolSearchService {
       };
     }
 
-    // Fast path: exact name match, unambiguous ASCII identifier lookup, or clear single vector
-    // winner avoids extra LLM rerank latency and preserves API quota for ambiguous queries.
+    const canUseSiliconFlowRerank = Boolean(this.#siliconflow?.isConfigured());
+    const canUseGeminiRerank = Boolean(this.#modelService?.generateContent);
+
+    // Skip Stage-2 reranking only when disabled, unavailable, exact name match, or direct ASCII identifier lookup.
     if (
       !this.#enableRerank ||
-      !this.#modelService.generateContent ||
+      (!canUseSiliconFlowRerank && !canUseGeminiRerank) ||
       hasExactMatch ||
-      isClearIdentifierLookup ||
-      isClearVectorWinner
+      isClearIdentifierLookup
     ) {
       const items = this.#buildStage1FallbackItems({
+        profile: activeProfile,
         enrichedById,
         lexicalById,
         allVectorScored,
@@ -1400,70 +1584,145 @@ export class ToolSearchService {
       };
     }
 
-    // Stage 2: Build compact recall pool (top vector + top lexical) and cross-encode rerank.
+    const maxPool = canUseSiliconFlowRerank ? SILICONFLOW_RERANK_MAX_POOL : GEMINI_RERANK_MAX_POOL;
+    const maxVector = canUseSiliconFlowRerank
+      ? SILICONFLOW_RERANK_MAX_VECTOR
+      : GEMINI_RERANK_MAX_VECTOR;
+    const maxLexical = canUseSiliconFlowRerank
+      ? SILICONFLOW_RERANK_MAX_LEXICAL
+      : GEMINI_RERANK_MAX_LEXICAL;
+
     const poolIds = new Set<string>();
     const rerankPool: EnrichedCandidate[] = [];
     const pushToPool = (entry: EnrichedCandidate | undefined) => {
-      if (!entry || poolIds.has(entry.candidate.id) || rerankPool.length >= RERANK_MAX_POOL_SIZE) {
+      if (!entry || poolIds.has(entry.candidate.id) || rerankPool.length >= maxPool) {
         return;
       }
       poolIds.add(entry.candidate.id);
       rerankPool.push(entry);
     };
 
-    const poolMinSim = Math.min(this.#minVectorSimilarity, RERANK_POOL_MIN_SIMILARITY);
+    const poolMinSim = Math.min(activeProfile.minVectorSimilarity, activeProfile.poolMinSim);
     for (const hit of allVectorScored) {
       if (hit.similarity < poolMinSim) break;
       pushToPool(hit.enriched);
-      if (rerankPool.length >= RERANK_MAX_VECTOR_CANDIDATES) break;
+      if (rerankPool.length >= maxVector) break;
     }
-    for (const lex of lexicalResults.slice(0, RERANK_MAX_LEXICAL_CANDIDATES)) {
+    for (const lex of lexicalResults.slice(0, maxLexical)) {
       pushToPool(enrichedById.get(lex.candidate.id));
     }
 
-    const reranked = await this.#rerankPool(query, rerankPool, input.signal);
-    if (reranked === null) {
-      const items = this.#buildStage1FallbackItems({
-        enrichedById,
-        lexicalById,
-        allVectorScored,
-        similarityById,
-      });
-      return {
-        query,
-        mode: "hybrid",
-        degraded: false,
-        items,
-        probingMcpNames: metadata.probingMcpNames,
-      };
+    // Primary Stage-2 path: SiliconFlow cross-encoder (BAAI/bge-reranker-v2-m3).
+    if (canUseSiliconFlowRerank) {
+      const reranked = await this.#rerankWithSiliconFlow(query, rerankPool, hashById, input.signal);
+      if (reranked !== null) {
+        const topRerank = reranked[0]?.score ?? 0;
+        if (topRerank >= CROSS_ENCODER_CONFIDENT_FLOOR) {
+          const effectiveFloor = Math.max(
+            CROSS_ENCODER_CONFIDENT_FLOOR,
+            topRerank * CROSS_ENCODER_RELATIVE_RATIO,
+          );
+          const kept = reranked.filter((entry) => entry.score >= effectiveFloor);
+          const items: ToolSearchResultItem[] = [];
+          for (const entry of kept) {
+            const candidateEntry = enrichedById.get(entry.id);
+            if (!candidateEntry) continue;
+            const lex = lexicalById.get(entry.id);
+            const vecSim = similarityById.get(entry.id) ?? 0;
+            const matchKind: ToolSearchMatchKind =
+              lex?.item.exact === true ? "exact" : lex?.item.strongMatch ? "hybrid" : "semantic";
+            const snippet =
+              lex?.item.snippet ||
+              defaultSnippetFor(candidateEntry.candidate, candidateEntry.mcpMeta);
+            const displaySim = Math.max(entry.score, vecSim);
+            items.push({
+              id: candidateEntry.candidate.id,
+              kind: candidateEntry.candidate.kind,
+              name: candidateEntry.candidate.name,
+              matchKind,
+              similarity: Math.round(displaySim * 100) / 100,
+              snippet,
+            });
+          }
+          return {
+            query,
+            mode: "hybrid",
+            degraded: false,
+            items,
+            probingMcpNames: metadata.probingMcpNames,
+          };
+        }
+
+        // Cross-encoder saw no confident direct match (abstract intent or negative query):
+        // fall back to calibrated dense vector + strong lexical RRF, using cross-encoder order as tie-breaker.
+        const rerankRankById = new Map<string, number>();
+        reranked.forEach((entry, index) => {
+          rerankRankById.set(entry.id, index + 1);
+        });
+        const items = this.#buildStage1FallbackItems({
+          profile: activeProfile,
+          enrichedById,
+          lexicalById,
+          allVectorScored,
+          similarityById,
+          rerankRankById,
+        });
+        return {
+          query,
+          mode: "hybrid",
+          degraded: false,
+          items,
+          probingMcpNames: metadata.probingMcpNames,
+        };
+      }
     }
 
-    const topRerankScore = reranked[0]?.score ?? 0;
-    const effectiveRerankFloor =
-      topRerankScore >= RERANK_RELATIVE_TRIGGER
-        ? Math.max(RERANK_MIN_SCORE, topRerankScore - RERANK_RELATIVE_DROP)
-        : RERANK_MIN_SCORE;
-
-    const kept = reranked.filter((entry) => entry.score >= effectiveRerankFloor);
-    const items: ToolSearchResultItem[] = [];
-    for (const entry of kept) {
-      const candidateEntry = enrichedById.get(entry.id);
-      if (!candidateEntry) continue;
-      const lex = lexicalById.get(entry.id);
-      const matchKind: ToolSearchMatchKind =
-        lex?.item.exact === true ? "exact" : lex?.item.strongMatch ? "hybrid" : "semantic";
-      const snippet =
-        lex?.item.snippet || defaultSnippetFor(candidateEntry.candidate, candidateEntry.mcpMeta);
-      items.push({
-        id: candidateEntry.candidate.id,
-        kind: candidateEntry.candidate.kind,
-        name: candidateEntry.candidate.name,
-        matchKind,
-        similarity: Math.round(entry.score) / 100,
-        snippet,
-      });
+    // Fallback Stage-2 path: Gemini structured JSON reranker (when SiliconFlow is unconfigured).
+    if (!canUseSiliconFlowRerank && canUseGeminiRerank) {
+      const reranked = await this.#rerankWithGemini(query, rerankPool, hashById, input.signal);
+      if (reranked !== null) {
+        const topRerankScore = reranked[0]?.score ?? 0;
+        const effectiveRerankFloor =
+          topRerankScore >= GEMINI_RERANK_RELATIVE_TRIGGER
+            ? Math.max(GEMINI_RERANK_MIN_SCORE, topRerankScore - GEMINI_RERANK_RELATIVE_DROP)
+            : GEMINI_RERANK_MIN_SCORE;
+        const kept = reranked.filter((entry) => entry.score >= effectiveRerankFloor);
+        const items: ToolSearchResultItem[] = [];
+        for (const entry of kept) {
+          const candidateEntry = enrichedById.get(entry.id);
+          if (!candidateEntry) continue;
+          const lex = lexicalById.get(entry.id);
+          const matchKind: ToolSearchMatchKind =
+            lex?.item.exact === true ? "exact" : lex?.item.strongMatch ? "hybrid" : "semantic";
+          const snippet =
+            lex?.item.snippet ||
+            defaultSnippetFor(candidateEntry.candidate, candidateEntry.mcpMeta);
+          items.push({
+            id: candidateEntry.candidate.id,
+            kind: candidateEntry.candidate.kind,
+            name: candidateEntry.candidate.name,
+            matchKind,
+            similarity: Math.round(entry.score) / 100,
+            snippet,
+          });
+        }
+        return {
+          query,
+          mode: "hybrid",
+          degraded: false,
+          items,
+          probingMcpNames: metadata.probingMcpNames,
+        };
+      }
     }
 
+    const items = this.#buildStage1FallbackItems({
+      profile: activeProfile,
+      enrichedById,
+      lexicalById,
+      allVectorScored,
+      similarityById,
+    });
     return {
       query,
       mode: "hybrid",

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { Logger } from "../src/shared/logger.ts";
 import {
   extractNormalizedBatchEmbeddings,
   extractNormalizedEmbedding,
@@ -13,7 +14,18 @@ import {
   readAntigravityMcpSchemas,
   readConfiguredMcpServers,
 } from "../src/tools/mcpSchemas.ts";
-import { scoreToolsLexical, ToolSearchService, type ToolEmbedClient } from "../src/tools/search.ts";
+import {
+  scoreToolsLexical,
+  ToolSearchService,
+  type ToolEmbedClient,
+  type ToolSiliconFlowClient,
+} from "../src/tools/search.ts";
+import {
+  extractNormalizedSiliconFlowEmbeddings,
+  extractSiliconFlowRerankHits,
+  parseEnvFile,
+  SiliconFlowToolClient,
+} from "../src/tools/siliconflowClient.ts";
 import {
   isPredominantlyChinese,
   LocalSkillDetailService,
@@ -378,12 +390,15 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
       assert.equal(scoreToolsLexical(richCandidates, "今天中午吃什么火锅").length, 0);
       assert.equal(scoreToolsLexical(richCandidates, "明天北京天气怎么样").length, 0);
 
-      // 2. Weak single-word overlap ("知识" in quarkclouddrive, "文件"/"问题" in hindsight-recall)
-      //    must not pass multi-word lexical gate even when Intl.Segmenter splits 2-char words like "上传".
-      const knowledgeLex = scoreToolsLexical(richCandidates, "维护知识页");
-      assert.equal(
-        knowledgeLex.some((hit) => hit.candidate.name === "quarkclouddrive"),
-        false,
+      // 2. When strong matches exist, weak single-word tails ("知识" in quarkclouddrive, "文件" in
+      //    file-note) are pruned; when NO strong match exists, pure-lexical retains partial recall.
+      const zhMap = new Map<string, string>([
+        ["skill:hindsight-mem-page", "设计、去重和维护 Hindsight 自定义知识页"],
+      ]);
+      const knowledgeLex = scoreToolsLexical(richCandidates, "维护知识页", undefined, zhMap);
+      assert.deepEqual(
+        knowledgeLex.map((hit) => hit.candidate.name),
+        ["hindsight-mem-page"],
       );
       const uploadLex = scoreToolsLexical(
         [
@@ -401,6 +416,20 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
         uploadLex.map((hit) => hit.candidate.name),
         ["quarkclouddrive"],
       );
+      const partialOfflineLex = scoreToolsLexical(
+        [
+          ...richCandidates,
+          {
+            id: "skill:agent-browser",
+            kind: "skill",
+            name: "agent-browser",
+            description: "浏览器自动化与页面截图工具",
+          },
+        ],
+        "网页截图",
+      );
+      assert.equal(partialOfflineLex[0]?.candidate.name, "agent-browser");
+      assert.equal(partialOfflineLex[0]?.strongMatch, false);
 
       // 3. Stage-2 reranker promotes true semantic match ("设计需求" -> brainstorming), caches result,
       //    and skips reranking on exact identifier lookups & low-similarity unrelated queries.
@@ -500,6 +529,250 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
       assert.equal(fallbackRes.items[0]?.name, "hindsight-mem-page");
       assert.equal(fallbackRes.items[0]?.matchKind, "hybrid");
       assert.equal(rerankCalls, 2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reads SiliconFlow config from hindsight.env safely and validates embedding/rerank payloads", async () => {
+    const root = makeTempDir("t3-tools-sf-client-");
+    try {
+      const envPath = path.join(root, "hindsight.env");
+      const dataDir = path.join(root, "wb");
+      const logger = new Logger(dataDir);
+
+      // Missing env file -> gracefully unconfigured.
+      const missingClient = new SiliconFlowToolClient({ hindsightEnvPath: envPath, logger });
+      assert.equal(missingClient.isConfigured(), false);
+
+      // Reject unsafe non-loopback plain HTTP base URL.
+      writeFileSync(
+        envPath,
+        [
+          "# Hindsight SiliconFlow config",
+          'HINDSIGHT_API_RERANKER_SILICONFLOW_API_KEY="sk-test-secret-123456"',
+          "HINDSIGHT_API_RERANKER_SILICONFLOW_BASE_URL=http://example.com/v1",
+        ].join("\n"),
+      );
+      const unsafeClient = new SiliconFlowToolClient({ hindsightEnvPath: envPath, logger });
+      assert.equal(unsafeClient.isConfigured(), false);
+
+      // Valid HTTPS config parsed cleanly from hindsight.env.
+      writeFileSync(
+        envPath,
+        [
+          "export HINDSIGHT_API_RERANKER_SILICONFLOW_API_KEY='sk-sf-live-987654'",
+          "HINDSIGHT_API_RERANKER_SILICONFLOW_BASE_URL=https://api.siliconflow.cn/v1/",
+          "HINDSIGHT_API_RERANKER_SILICONFLOW_MODEL=BAAI/bge-reranker-v2-m3",
+        ].join("\n"),
+      );
+      const parsedEnv = parseEnvFile("export FOO='bar'\n# comment\nBAR=\"baz\"\nINVALID LINE\n");
+      assert.deepEqual(parsedEnv, { FOO: "bar", BAR: "baz" });
+
+      const capturedRequests: Array<{ url: string; auth: string | null; body: unknown }> = [];
+      const client = new SiliconFlowToolClient({
+        hindsightEnvPath: envPath,
+        embeddingDims: 2,
+        logger,
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const headers = new Headers(init?.headers);
+          const body = JSON.parse(String(init?.body ?? "{}")) as unknown;
+          capturedRequests.push({ url, auth: headers.get("authorization"), body });
+          if (url.endsWith("/embeddings")) {
+            return new Response(
+              JSON.stringify({
+                data: [
+                  { index: 1, embedding: [0, 5] },
+                  { index: 0, embedding: [3, 4] },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              results: [
+                { index: 1, relevance_score: 0.87 },
+                { index: 0, relevance_score: 0.04 },
+                { index: 99, relevance_score: 0.99 },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      assert.equal(client.isConfigured(), true);
+      assert.equal(client.resolveConfig()?.baseUrl, "https://api.siliconflow.cn/v1");
+      assert.equal(client.getEmbeddingSpec().model, "BAAI/bge-m3");
+      assert.equal(client.getRerankModel(), "BAAI/bge-reranker-v2-m3");
+
+      const vectors = await client.batchEmbedContents({
+        items: [{ text: "first" }, { text: "second" }],
+      });
+      assert.equal(vectors.length, 2);
+      assert.ok(Math.abs(vectors[0]![0]! - 0.6) < 1e-9);
+      assert.ok(Math.abs(vectors[0]![1]! - 0.8) < 1e-9);
+      assert.deepEqual(vectors[1], [0, 1]);
+      assert.equal(capturedRequests[0]?.auth, "Bearer sk-sf-live-987654");
+
+      const rerankHits = await client.rerank({
+        query: "上传文件",
+        documents: ["doc a", "doc b"],
+      });
+      assert.deepEqual(rerankHits, [
+        { index: 1, score: 0.87 },
+        { index: 0, score: 0.04 },
+      ]);
+
+      // Helper validation edge cases.
+      assert.throws(() =>
+        extractNormalizedSiliconFlowEmbeddings({ data: [{ index: 0, embedding: [0, 0] }] }, 1, 2),
+      );
+      assert.deepEqual(
+        extractSiliconFlowRerankHits(
+          {
+            results: [
+              { index: 0, relevance_score: 0.2 },
+              { index: 0, relevance_score: 0.6 },
+            ],
+          },
+          2,
+        ),
+        [{ index: 0, score: 0.6 }],
+      );
+      await logger.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("uses SiliconFlow BGE-M3 + BGE-Reranker two-regime fusion and falls back to Gemini on embed failure", async () => {
+    const root = makeTempDir("t3-tools-sf-search-");
+    try {
+      const t3Dir = path.join(root, "t3");
+      const dataDir = path.join(root, "wb");
+      mkdirSync(t3Dir, { recursive: true });
+      writeFileSync(path.join(t3Dir, "settings.json"), JSON.stringify({ mcpServers: {} }));
+
+      const mcpSchemas = new McpSchemaService({
+        t3StateDir: t3Dir,
+        workbenchDataDir: dataDir,
+      });
+
+      const sfCandidates: readonly ToolSearchCandidate[] = [
+        {
+          id: "skill:quarkclouddrive",
+          kind: "skill",
+          name: "quarkclouddrive",
+          description: "夸克网盘文件上传下载与分享转存",
+        },
+        {
+          id: "skill:brainstorming",
+          kind: "skill",
+          name: "brainstorming",
+          description: "Use before creating features or designing product ideas",
+        },
+        {
+          id: "skill:hindsight-mem-page",
+          kind: "skill",
+          name: "hindsight-mem-page",
+          description: "Design and maintain custom Hindsight knowledge pages",
+        },
+      ];
+
+      let rerankCalls = 0;
+      let failSfEmbed = false;
+      const mockSf: ToolSiliconFlowClient = {
+        isConfigured: () => true,
+        getEmbeddingSpec: () => ({ model: "BAAI/bge-m3", dims: 4 }),
+        getRerankModel: () => "BAAI/bge-reranker-v2-m3",
+        embedContent: async ({ text }) => {
+          if (failSfEmbed) throw new Error("network");
+          if (text === "上传文件") return [0.58, 0.4, 0, 0.71];
+          if (text === "整理产品思路") return [0, 0.56, 0.56, 0.61];
+          if (text === "部署 Docker 容器") return [0.15, 0.15, 0.15, 0.96];
+          return [0, 0, 0, 1];
+        },
+        batchEmbedContents: async ({ items }) => {
+          if (failSfEmbed) throw new Error("network");
+          return items.map((item) => {
+            if (item.text.includes("quarkclouddrive")) return [0.95, 0.1, 0, 0.3];
+            if (item.text.includes("brainstorming")) return [0.1, 0.95, 0.1, 0.25];
+            return [0.1, 0.1, 0.95, 0.25];
+          });
+        },
+        rerank: async ({ query, documents }) => {
+          rerankCalls += 1;
+          const idxOf = (name: string) => documents.findIndex((doc) => doc.startsWith(name));
+          if (query === "上传文件") {
+            return [
+              { index: idxOf("quarkclouddrive"), score: 0.2 },
+              { index: idxOf("brainstorming"), score: 0.008 },
+            ].filter((x) => x.index >= 0);
+          }
+          if (query === "整理产品思路") {
+            // Uncertain cross-encoder (< 0.05): should keep dense >= 0.50 hits and let rerank order brainstorming #1.
+            return [
+              { index: idxOf("brainstorming"), score: 0.037 },
+              { index: idxOf("hindsight-mem-page"), score: 0.002 },
+            ].filter((x) => x.index >= 0);
+          }
+          return documents.map((_, index) => ({ index, score: 0.002 }));
+        },
+      };
+
+      let geminiEmbedCalls = 0;
+      const fallbackGemini: ToolEmbedClient = {
+        embedContent: async () => {
+          geminiEmbedCalls += 1;
+          return [0, 1, 0, 0];
+        },
+        batchEmbedContents: async ({ items }) =>
+          items.map((item) =>
+            item.text.includes("brainstorming") ? [0, 0.95, 0.1, 0] : [0.95, 0, 0, 0],
+          ),
+      };
+
+      const service = new ToolSearchService({
+        workbenchDataDir: dataDir,
+        mcpSchemas,
+        siliconflow: mockSf,
+        modelService: fallbackGemini,
+        embeddingDims: 4,
+      });
+
+      // Regime 1: Confident cross-encoder (>= 0.05) prunes noise (0.008) & displays calibrated max(rerank, vecSim).
+      const uploadRes = await service.search({ query: "上传文件", candidates: sfCandidates });
+      assert.equal(uploadRes.mode, "hybrid");
+      assert.equal(uploadRes.degraded, false);
+      assert.deepEqual(
+        uploadRes.items.map((i) => i.name),
+        ["quarkclouddrive"],
+      );
+      assert.ok((uploadRes.items[0]?.similarity ?? 0) >= 0.55);
+      assert.equal(rerankCalls, 1);
+
+      // Regime 2: Uncertain cross-encoder (< 0.05) falls back to dense >= 0.50 + rerank tie-breaker.
+      const abstractRes = await service.search({ query: "整理产品思路", candidates: sfCandidates });
+      assert.equal(abstractRes.items[0]?.name, "brainstorming");
+      assert.equal(abstractRes.items.length, 2);
+      assert.equal(rerankCalls, 2);
+
+      // Negative control (dense ~0.46 < 0.50 AND rerank 0.002 < 0.05) returns 0 results.
+      const negRes = await service.search({ query: "部署 Docker 容器", candidates: sfCandidates });
+      assert.equal(negRes.items.length, 0);
+
+      // SiliconFlow embedding outage falls back to Gemini seamlessly.
+      failSfEmbed = true;
+      const geminiFallbackRes = await service.search({
+        query: "头脑风暴",
+        candidates: sfCandidates,
+      });
+      assert.equal(geminiFallbackRes.mode, "hybrid");
+      assert.equal(geminiFallbackRes.degraded, false);
+      assert.equal(geminiFallbackRes.items[0]?.name, "brainstorming");
+      assert.equal(geminiEmbedCalls, 1);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

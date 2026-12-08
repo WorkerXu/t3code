@@ -29,8 +29,13 @@ export interface SidecarConfig {
   readonly githubToken: string | null;
   readonly geminiTestOrigin: string | null;
   readonly hindsightConfigPath?: string;
+  readonly hindsightEnvPath?: string;
   readonly hindsightApiUrl?: string | null;
   readonly hindsightApiToken?: string | null;
+  readonly siliconflowApiKey?: string | null;
+  readonly siliconflowBaseUrl?: string | null;
+  readonly siliconflowEmbeddingModel?: string | null;
+  readonly siliconflowRerankModel?: string | null;
   readonly fetchTimeoutMs: number;
 }
 
@@ -110,10 +115,19 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
   const hindsightConfigPath = (
     env.HINDSIGHT_CONFIG?.trim() || path.join(homeDir, ".hindsight", "coding-agent.json")
   ).replace(/\/+$/u, "");
+  const hindsightEnvPath = (
+    env.HINDSIGHT_ENV_PATH?.trim() || path.join(homeDir, ".config", "hindsight", "hindsight.env")
+  ).replace(/\/+$/u, "");
   const hindsightApiUrl = env.HINDSIGHT_API_URL?.trim()
     ? readOrigin(env.HINDSIGHT_API_URL, env.HINDSIGHT_API_URL)
     : null;
   const hindsightApiToken = env.HINDSIGHT_API_TOKEN?.trim() || null;
+  const siliconflowApiKey = env.SILICONFLOW_API_KEY?.trim() || null;
+  const siliconflowBaseUrl = env.SILICONFLOW_BASE_URL?.trim()
+    ? readOrigin(env.SILICONFLOW_BASE_URL, env.SILICONFLOW_BASE_URL)
+    : null;
+  const siliconflowEmbeddingModel = env.SILICONFLOW_EMBEDDING_MODEL?.trim() || null;
+  const siliconflowRerankModel = env.SILICONFLOW_RERANK_MODEL?.trim() || null;
 
   return {
     host: env.HOST?.trim() || "127.0.0.1",
@@ -132,8 +146,13 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     githubToken: env.GITHUB_TOKEN?.trim() || null,
     geminiTestOrigin: readGeminiTestOrigin(env),
     hindsightConfigPath,
+    hindsightEnvPath,
     hindsightApiUrl,
     hindsightApiToken,
+    siliconflowApiKey,
+    siliconflowBaseUrl,
+    siliconflowEmbeddingModel,
+    siliconflowRerankModel,
     fetchTimeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 15000,
   };
 }
