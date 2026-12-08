@@ -23,19 +23,33 @@ export interface WorkbenchSettingsData {
   readonly gitlabSshHost?: string;
 }
 
+export interface GeminiKeyLastTestData {
+  readonly ok: boolean;
+  readonly latencyMs: number;
+  readonly errorCode: string | null;
+  readonly testedAt: string;
+  readonly retryAfterMs?: number | null;
+  readonly quotaScope?: "day" | "minute" | null;
+}
+
+export interface ModelTestResultData {
+  readonly ok: boolean;
+  readonly latencyMs: number;
+  readonly errorCode: string | null;
+  readonly retryAfterMs?: number | null;
+  readonly quotaScope?: "day" | "minute" | null;
+}
+
 export interface GeminiKeySummaryData {
   readonly id: string;
   readonly label: string;
   readonly masked: string;
   readonly isPrimary: boolean;
   readonly cooldownUntil: number | null;
+  readonly cooldownSource?: "server" | "fallback" | null;
+  readonly quotaScope?: "day" | "minute" | null;
   readonly lastErrorCode: string | null;
-  readonly lastTest: {
-    readonly ok: boolean;
-    readonly latencyMs: number;
-    readonly errorCode: string | null;
-    readonly testedAt: string;
-  } | null;
+  readonly lastTest: GeminiKeyLastTestData | null;
 }
 
 export interface ModelServiceStatusData {
@@ -51,11 +65,7 @@ export interface ModelServiceStatusData {
 
 export interface GeminiKeyTestResponseData {
   readonly keyId: string;
-  readonly result: {
-    readonly ok: boolean;
-    readonly latencyMs: number;
-    readonly errorCode: string | null;
-  };
+  readonly result: ModelTestResultData;
   readonly status: ModelServiceStatusData;
 }
 

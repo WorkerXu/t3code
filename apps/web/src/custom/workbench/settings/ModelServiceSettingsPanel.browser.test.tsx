@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { act, render } from "../../../../test/render";
+import { act, fakeTimers, render } from "../../../../test/render";
 import { localEnvironmentIdAtom } from "../../../state/primaryEnvironment";
 import { resetWorkbenchHealthCache } from "../../skill-search/api";
-import type { GeminiKeySummaryData } from "../api";
+import type { GeminiKeyLastTestData, GeminiKeySummaryData, ModelTestResultData } from "../api";
 import { ModelServiceSettingsPanel } from "./ModelServiceSettingsPanel";
 
 let mockLocalEnvironmentId: string | null = "env-local";
@@ -234,5 +234,183 @@ describe("ModelServiceSettingsPanel", () => {
     await act(async () => deleteBtn!.click());
     await vi.waitFor(() => expect(document.body.textContent).not.toContain("••••2222"));
     expect(document.body.textContent).toContain("••••1111");
+  });
+
+  it("displays daily quota reset time, minute rate-limit recovery countdown, test-triggered 429 update, and clears expired cooldown automatically", async () => {
+    using _timers = fakeTimers();
+    const baseNow = Date.parse("2026-12-08T07:30:00.000Z");
+    vi.setSystemTime(baseNow);
+
+    using env = stubFetch("env-local");
+    const dailyCooldownUntil = baseNow + 1_636_000;
+    const minuteCooldownUntil = baseNow + 45_000;
+    const nextDayCooldownUntil = baseNow + 23 * 60 * 60_000 + 15 * 60_000;
+
+    const formatExpectedClock = (targetMs: number, referenceMs: number) => {
+      const target = new Date(targetMs);
+      const hhmm = `${String(target.getHours()).padStart(2, "0")}:${String(target.getMinutes()).padStart(2, "0")}`;
+      const startDay = (ms: number) => {
+        const d = new Date(ms);
+        return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+      };
+      const diff = Math.round((startDay(targetMs) - startDay(referenceMs)) / 86_400_000);
+      if (diff === 0) return hhmm;
+      if (diff === 1) return `明日 ${hhmm}`;
+      return `${String(target.getMonth() + 1).padStart(2, "0")}-${String(target.getDate()).padStart(2, "0")} ${hhmm}`;
+    };
+
+    const dailyLastTest: GeminiKeyLastTestData = {
+      ok: false,
+      latencyMs: 95,
+      errorCode: "quota_exhausted",
+      testedAt: new Date(baseNow).toISOString(),
+      retryAfterMs: 1_636_000,
+      quotaScope: "day",
+    };
+
+    let keys: GeminiKeySummaryData[] = [
+      {
+        id: "key-daily",
+        label: "主力",
+        masked: "••••1111",
+        isPrimary: true,
+        cooldownUntil: dailyCooldownUntil,
+        cooldownSource: "server",
+        quotaScope: "day",
+        lastErrorCode: "quota_exhausted",
+        lastTest: dailyLastTest,
+      },
+      {
+        id: "key-minute",
+        label: "备用",
+        masked: "••••2222",
+        isPrimary: false,
+        cooldownUntil: minuteCooldownUntil,
+        cooldownSource: "server",
+        quotaScope: "minute",
+        lastErrorCode: "rate_limited",
+        lastTest: null,
+      },
+      {
+        id: "key-tomorrow",
+        label: "次日",
+        masked: "••••3333",
+        isPrimary: false,
+        cooldownUntil: nextDayCooldownUntil,
+        cooldownSource: "server",
+        quotaScope: "day",
+        lastErrorCode: "quota_exhausted",
+        lastTest: null,
+      },
+      {
+        id: "key-clickable",
+        label: "待测",
+        masked: "••••4444",
+        isPrimary: false,
+        cooldownUntil: null,
+        cooldownSource: null,
+        quotaScope: null,
+        lastErrorCode: null,
+        lastTest: null,
+      },
+    ];
+
+    const buildStatus = () => ({
+      provider: "gemini" as const,
+      modelName: "gemini-3.5-flash-lite",
+      timeoutMs: 20_000,
+      gemini: { configured: true, masked: "••••1111" },
+      keys,
+    });
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({
+          ok: true,
+          pid: 123,
+          uptimeMs: 500,
+          localEnvironmentId: "env-local",
+        });
+      }
+      if (url.includes("/api/workbench/model-service/status") && method === "GET") {
+        return jsonResponse(buildStatus());
+      }
+      if (
+        url.endsWith("/api/workbench/model-service/keys/key-clickable/test") &&
+        method === "POST"
+      ) {
+        const retryAfterMs = 1_800_000;
+        const result: ModelTestResultData = {
+          ok: false,
+          latencyMs: 110,
+          errorCode: "quota_exhausted",
+          retryAfterMs,
+          quotaScope: "day",
+        };
+        keys = keys.map((entry) =>
+          entry.id === "key-clickable"
+            ? {
+                ...entry,
+                cooldownUntil: baseNow + retryAfterMs,
+                cooldownSource: "server",
+                quotaScope: "day",
+                lastErrorCode: "quota_exhausted",
+                lastTest: {
+                  ...result,
+                  testedAt: new Date(baseNow).toISOString(),
+                },
+              }
+            : entry,
+        );
+        return jsonResponse({ keyId: "key-clickable", result, status: buildStatus() });
+      }
+      return jsonResponse({ error: { code: "not_found" } }, 404);
+    });
+
+    await using _screen = await render(<ModelServiceSettingsPanel />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Daily quota exhausted shows remaining minutes and local HH:mm reset time even with failed lastTest
+    const dailyRow = document.querySelector<HTMLElement>('[data-key-id="key-daily"]')!;
+    const dailyExpectedClock = formatExpectedClock(dailyCooldownUntil, baseNow);
+    expect(dailyRow.textContent).toContain("日配额已用尽");
+    expect(dailyRow.textContent).toContain("约 27 分钟后重置");
+    expect(dailyRow.textContent).toContain(`（${dailyExpectedClock}）`);
+
+    // 2. Per-minute rate_limited shows recovery countdown in seconds and local HH:mm
+    const minuteRow = document.querySelector<HTMLElement>('[data-key-id="key-minute"]')!;
+    const minuteExpectedClock = formatExpectedClock(minuteCooldownUntil, baseNow);
+    expect(minuteRow.textContent).toContain("限流 · 约 45 秒后恢复");
+    expect(minuteRow.textContent).toContain(`（${minuteExpectedClock}）`);
+
+    // 2b. Cross-day cooldown formats hours + minutes and "明日 HH:mm"
+    const tomorrowRow = document.querySelector<HTMLElement>('[data-key-id="key-tomorrow"]')!;
+    const tomorrowExpectedClock = formatExpectedClock(nextDayCooldownUntil, baseNow);
+    expect(tomorrowRow.textContent).toContain("日配额已用尽 · 约 23 小时 15 分钟后重置");
+    expect(tomorrowRow.textContent).toContain(`（${tomorrowExpectedClock}）`);
+
+    // 3. Clicking "测试" and getting 429 with retryAfterMs updates reset time immediately
+    const clickableRow = document.querySelector<HTMLElement>('[data-key-id="key-clickable"]')!;
+    await act(async () => {
+      findButton("测试", clickableRow).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(clickableRow.textContent).toContain("日配额已用尽 · 约 30 分钟后重置");
+
+    // 4. Advancing time past the 45s cooldown automatically clears the recovery countdown without manual refresh
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(46_000);
+    });
+    expect(minuteRow.textContent).not.toContain("限流");
+    expect(minuteRow.textContent).not.toContain("后恢复");
+    // Daily quota key is still cooling down
+    expect(dailyRow.textContent).toContain("日配额已用尽");
   });
 });

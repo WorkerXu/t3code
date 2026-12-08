@@ -28,12 +28,12 @@ import {
   type ModelServiceStatusData,
 } from "../api";
 
-function shortTestError(errorCode: string | null): string {
+function shortTestError(errorCode: string | null, quotaScope?: "day" | "minute" | null): string {
   switch (errorCode) {
     case "unauthorized":
       return "密钥无效";
     case "quota_exhausted":
-      return "配额耗尽";
+      return quotaScope === "day" ? "日配额已用尽" : "配额耗尽";
     case "rate_limited":
       return "限流";
     case "timeout":
@@ -43,6 +43,79 @@ function shortTestError(errorCode: string | null): string {
   }
 }
 
+function formatRemainingDuration(remainingMs: number): string {
+  const totalSeconds = Math.max(1, Math.ceil(remainingMs / 1_000));
+  if (totalSeconds < 60) {
+    return `约 ${String(totalSeconds)} 秒`;
+  }
+  const totalMinutes = Math.max(1, Math.round(remainingMs / 60_000));
+  if (totalMinutes < 60) {
+    return `约 ${String(totalMinutes)} 分钟`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes === 0
+    ? `约 ${String(hours)} 小时`
+    : `约 ${String(hours)} 小时 ${String(minutes)} 分钟`;
+}
+
+function startOfLocalDay(ms: number): number {
+  const date = new Date(ms);
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+function formatResetClock(targetMs: number, nowMs: number): string {
+  const target = new Date(targetMs);
+  const hh = String(target.getHours()).padStart(2, "0");
+  const mm = String(target.getMinutes()).padStart(2, "0");
+  const hhmm = `${hh}:${mm}`;
+  const dayDiff = Math.round((startOfLocalDay(targetMs) - startOfLocalDay(nowMs)) / 86_400_000);
+  if (dayDiff === 0) return hhmm;
+  if (dayDiff === 1) return `明日 ${hhmm}`;
+  const month = String(target.getMonth() + 1).padStart(2, "0");
+  const day = String(target.getDate()).padStart(2, "0");
+  return `${month}-${day} ${hhmm}`;
+}
+
+function describeCooldownStatus(
+  item: GeminiKeySummaryData,
+  cooldownUntil: number,
+  nowMs: number,
+): string {
+  const remaining = formatRemainingDuration(cooldownUntil - nowMs);
+  const resetClock = formatResetClock(cooldownUntil, nowMs);
+  const errorCode =
+    item.lastErrorCode ?? (item.lastTest && !item.lastTest.ok ? item.lastTest.errorCode : null);
+  const quotaScope =
+    item.quotaScope ??
+    (item.lastTest && !item.lastTest.ok ? (item.lastTest.quotaScope ?? null) : null);
+
+  if (quotaScope === "day") {
+    return `日配额已用尽 · ${remaining}后重置（${resetClock}）`;
+  }
+  if (errorCode === "quota_exhausted") {
+    return `配额耗尽 · ${remaining}后恢复（${resetClock}）`;
+  }
+  if (errorCode === "rate_limited" || quotaScope === "minute") {
+    return `限流 · ${remaining}后恢复（${resetClock}）`;
+  }
+  return `冷却中 · ${remaining}后恢复（${resetClock}）`;
+}
+
+function computeCooldownTickIntervalMs(
+  keys: readonly GeminiKeySummaryData[],
+  nowMs: number,
+): number | null {
+  let minRemainingMs = Number.POSITIVE_INFINITY;
+  for (const item of keys) {
+    if (item.cooldownUntil !== null && item.cooldownUntil > nowMs) {
+      minRemainingMs = Math.min(minRemainingMs, item.cooldownUntil - nowMs);
+    }
+  }
+  if (!Number.isFinite(minRemainingMs)) return null;
+  return minRemainingMs <= 60_000 ? 1_000 : 15_000;
+}
+
 export function ModelServiceSettingsPanel() {
   const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const [phase, setPhase] = useState<"loading" | "unavailable" | "ready" | "error">("loading");
@@ -50,7 +123,7 @@ export function ModelServiceSettingsPanel() {
   const [reloadNonce, setReloadNonce] = useState(0);
 
   const [status, setStatus] = useState<ModelServiceStatusData | null>(null);
-  const [statusTimestamp, setStatusTimestamp] = useState(0);
+  const [now, setNow] = useState(() => Date.now());
 
   const [labelInput, setLabelInput] = useState("");
   const [keyInput, setKeyInput] = useState("");
@@ -77,7 +150,7 @@ export function ModelServiceSettingsPanel() {
         const nextStatus = await fetchModelServiceStatus(verifiedEnv, controller.signal);
         if (!active || controller.signal.aborted) return;
         setStatus(nextStatus);
-        setStatusTimestamp(Date.now());
+        setNow(Date.now());
         setPhase("ready");
       } catch (error) {
         if (!active || controller.signal.aborted) return;
@@ -104,7 +177,7 @@ export function ModelServiceSettingsPanel() {
   };
 
   const applyTestResponse = (response: GeminiKeyTestResponseData) => {
-    setStatusTimestamp(Date.now());
+    setNow(Date.now());
     setStatus((prev) => {
       if (!prev) return response.status;
       const updated = response.status.keys.find((entry) => entry.id === response.keyId);
@@ -128,7 +201,7 @@ export function ModelServiceSettingsPanel() {
     try {
       const next = await addGeminiApiKey(localEnvironmentId, trimmedKey, labelInput.trim());
       setStatus(next);
-      setStatusTimestamp(Date.now());
+      setNow(Date.now());
       setKeyInput("");
       setLabelInput("");
     } catch (error) {
@@ -144,7 +217,7 @@ export function ModelServiceSettingsPanel() {
     try {
       const next = await deleteGeminiApiKey(localEnvironmentId, keyId);
       setStatus(next);
-      setStatusTimestamp(Date.now());
+      setNow(Date.now());
     } catch (error) {
       setActionError(error instanceof WorkbenchApiError ? error.message : "删除失败");
     }
@@ -158,7 +231,7 @@ export function ModelServiceSettingsPanel() {
     try {
       const next = await promoteGeminiApiKey(localEnvironmentId, keyId);
       setStatus(next);
-      setStatusTimestamp(Date.now());
+      setNow(Date.now());
     } catch (error) {
       setActionError(error instanceof WorkbenchApiError ? error.message : "设为主用失败");
     }
@@ -193,8 +266,18 @@ export function ModelServiceSettingsPanel() {
   };
 
   const keys: readonly GeminiKeySummaryData[] = status?.keys ?? [];
+  const cooldownTickIntervalMs = computeCooldownTickIntervalMs(keys, now);
   const anyTesting = testingIds.size > 0;
   const anyMutating = mutatingId !== null || adding;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- ticks display clock while any Gemini key cooldown is active so reset countdowns update and clear automatically
+  useEffect(() => {
+    if (cooldownTickIntervalMs === null) return;
+    const timer = window.setInterval(() => {
+      setNow(Date.now());
+    }, cooldownTickIntervalMs);
+    return () => window.clearInterval(timer);
+  }, [cooldownTickIntervalMs]);
 
   return (
     <SettingsPageContainer>
@@ -252,14 +335,24 @@ export function ModelServiceSettingsPanel() {
           ) : (
             keys.map((item) => {
               const isTesting = testingIds.has(item.id);
-              const isCooling = item.cooldownUntil !== null && item.cooldownUntil > statusTimestamp;
+              const isCooling = item.cooldownUntil !== null && item.cooldownUntil > now;
+              const effectiveErrorCode =
+                item.lastErrorCode ??
+                (item.lastTest && !item.lastTest.ok ? item.lastTest.errorCode : null);
+              const isExpiredCooldownTest =
+                item.cooldownUntil !== null &&
+                item.cooldownUntil <= now &&
+                item.lastTest !== null &&
+                !item.lastTest.ok &&
+                (item.lastTest.errorCode === "rate_limited" ||
+                  item.lastTest.errorCode === "quota_exhausted");
               return (
                 <div
                   key={item.id}
                   data-key-id={item.id}
                   className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-4"
                 >
-                  <div className="flex min-w-0 items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                     {keys.length > 1 && item.isPrimary ? (
                       <Badge size="sm" variant="secondary">
                         主
@@ -276,13 +369,22 @@ export function ModelServiceSettingsPanel() {
                         <Spinner size="xs" />
                         <span>测试中</span>
                       </span>
-                    ) : item.lastTest && !item.lastTest.ok ? (
+                    ) : isCooling && effectiveErrorCode !== "unauthorized" ? (
+                      <span className="text-xs text-warning">
+                        {describeCooldownStatus(item, item.cooldownUntil!, now)}
+                      </span>
+                    ) : item.lastTest && !item.lastTest.ok && !isExpiredCooldownTest ? (
                       <span className="inline-flex items-center gap-1 text-xs text-destructive">
                         <XCircleIcon className="size-3.5" />
-                        <span>{shortTestError(item.lastTest.errorCode)}</span>
+                        <span>
+                          {shortTestError(item.lastTest.errorCode, item.lastTest.quotaScope)}
+                        </span>
                       </span>
-                    ) : isCooling ? (
-                      <span className="text-xs text-warning">冷却中</span>
+                    ) : effectiveErrorCode === "unauthorized" ? (
+                      <span className="inline-flex items-center gap-1 text-xs text-destructive">
+                        <XCircleIcon className="size-3.5" />
+                        <span>密钥无效</span>
+                      </span>
                     ) : item.lastTest?.ok ? (
                       <span className="inline-flex items-center gap-1 text-xs text-success">
                         <CheckCircle2Icon className="size-3.5" />
