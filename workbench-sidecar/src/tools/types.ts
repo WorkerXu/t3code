@@ -82,3 +82,12 @@ export interface ToolDescriptionTranslateResponse {
   readonly cachedCount: number;
   readonly translatedCount: number;
 }
+
+export interface LocalSkillManualPolicy {
+  readonly disableModelInvocation: boolean;
+  readonly codexManualOnly: boolean;
+}
+
+export interface LocalSkillPoliciesResponse {
+  readonly policiesByPath: Readonly<Record<string, LocalSkillManualPolicy>>;
+}

@@ -1235,6 +1235,13 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         const localEnvironmentId = await localEnvironment.get();
         requireLocalEnvironment(environmentId, localEnvironmentId);
         const commitSha = requireCommitSha(body.commitSha);
+        let manualOnly = false;
+        if (body.manualOnly !== undefined) {
+          if (typeof body.manualOnly !== "boolean") {
+            throw new SidecarError("invalid_request", '"manualOnly" must be a boolean.', 400);
+          }
+          manualOnly = body.manualOnly;
+        }
         sendJson(
           response,
           200,
@@ -1246,6 +1253,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
             skillId: requireString(body, "skillId"),
             commitSha,
             resolution: readResolution(body),
+            manualOnly,
           }),
         );
         return;

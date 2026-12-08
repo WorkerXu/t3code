@@ -752,3 +752,242 @@ test("Magpie source comparison lowercases owner/repo but keeps subpath case", ()
     }),
   );
 });
+
+test("manualOnly: true atomically configures SKILL.md and agents/openai.yaml on agent install and overwrite", async () => {
+  const root = await makeRoot();
+  try {
+    const { installer } = makeInstaller({
+      target: target(path.join(root, "skills"), { available: false }),
+    });
+    const installed = await installer.install({
+      environmentId: "env-local",
+      instanceId: "codex",
+      targetMode: "agent",
+      source: "anthropics/skills",
+      skillId: "pdf",
+      commitSha: SHA,
+      resolution: "ask",
+      manualOnly: true,
+    });
+    assert.equal(installed.status, "installed");
+    assert.equal(installed.manualOnly, true);
+    const skillMd = await fs.readFile(path.join(root, "skills/pdf/SKILL.md"), "utf8");
+    const openaiYaml = await fs.readFile(path.join(root, "skills/pdf/agents/openai.yaml"), "utf8");
+    assert.match(skillMd, /^disable-model-invocation: true$/mu);
+    assert.match(openaiYaml, /policy:\n  allow_implicit_invocation: false/u);
+
+    // Overwrite preserves manualOnly config cleanly too.
+    const overwritten = await installer.install({
+      environmentId: "env-local",
+      instanceId: "codex",
+      targetMode: "agent",
+      source: "anthropics/skills",
+      skillId: "pdf",
+      commitSha: SHA,
+      resolution: "overwrite",
+      manualOnly: true,
+    });
+    assert.equal(overwritten.status, "overwritten");
+    assert.equal(overwritten.manualOnly, true);
+    assert.match(
+      await fs.readFile(path.join(root, "skills/pdf/agents/openai.yaml"), "utf8"),
+      /allow_implicit_invocation: false/u,
+    );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("manualOnly: true on agent reuse updates realpath target without breaking symlinks and rejects escaping links", async () => {
+  const root = await makeRoot();
+  const outside = await makeRoot();
+  try {
+    const libraryDir = path.join(root, "library");
+    const realSkill = path.join(libraryDir, "skills/pdf");
+    const agentDir = path.join(root, "skills");
+    await fs.mkdir(realSkill, { recursive: true });
+    await fs.mkdir(agentDir, { recursive: true });
+    await fs.writeFile(path.join(realSkill, "SKILL.md"), "---\nname: pdf\n---\n# PDF\n", "utf8");
+    await fs.symlink(realSkill, path.join(agentDir, "pdf"));
+
+    const { installer } = makeInstaller({
+      target: target(agentDir, {
+        available: true,
+        sharedMode: false,
+        agentId: "codex",
+        libraryDir,
+      }),
+    });
+    const reused = await installer.install({
+      environmentId: "env-local",
+      instanceId: "codex",
+      targetMode: "agent",
+      source: "anthropics/skills",
+      skillId: "pdf",
+      commitSha: SHA,
+      resolution: "reuse",
+      manualOnly: true,
+    });
+    assert.equal(reused.status, "reused");
+    assert.equal(reused.manualOnly, true);
+    assert.equal((await fs.lstat(path.join(agentDir, "pdf"))).isSymbolicLink(), true);
+    assert.match(
+      await fs.readFile(path.join(realSkill, "SKILL.md"), "utf8"),
+      /disable-model-invocation: true/u,
+    );
+    assert.match(
+      await fs.readFile(path.join(realSkill, "agents/openai.yaml"), "utf8"),
+      /allow_implicit_invocation: false/u,
+    );
+
+    // Symlink escaping allowed roots must be rejected.
+    const evilTarget = path.join(outside, "evil-pdf");
+    await fs.mkdir(evilTarget, { recursive: true });
+    await fs.writeFile(path.join(evilTarget, "SKILL.md"), "---\nname: pdf\n---\n", "utf8");
+    await fs.unlink(path.join(agentDir, "pdf"));
+    await fs.symlink(evilTarget, path.join(agentDir, "pdf"));
+
+    await assert.rejects(
+      () =>
+        installer.install({
+          environmentId: "env-local",
+          instanceId: "codex",
+          targetMode: "agent",
+          source: "anthropics/skills",
+          skillId: "pdf",
+          commitSha: SHA,
+          resolution: "reuse",
+          manualOnly: true,
+        }),
+      (error: unknown) => error instanceof SidecarError && error.code === "forbidden_path",
+    );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("manualOnly: true applies manual-only config after Magpie install, overwrite, and reuse", async () => {
+  const root = await makeRoot();
+  try {
+    const libraryDir = path.join(root, "magpie-library");
+    const skillDir = path.join(libraryDir, "skills/pdf");
+    const calls: MagpieCall[] = [];
+    const client = {
+      call: async (callPath: string, body: unknown) => {
+        calls.push({ path: callPath, body });
+        if (
+          callPath === "/api/library/skills/install" ||
+          callPath === "/api/library/skills/update"
+        ) {
+          await fs.mkdir(skillDir, { recursive: true });
+          await fs.writeFile(
+            path.join(skillDir, "SKILL.md"),
+            "---\nname: pdf\ndescription: PDF helper\n---\n# PDF\n",
+            "utf8",
+          );
+        }
+        return {};
+      },
+    } as unknown as MagpieClient;
+
+    // 1. Fresh Magpie install
+    const fresh = makeInstaller({
+      target: target(path.join(root, "agent-skills"), {
+        available: true,
+        sharedMode: false,
+        agentId: "codex",
+        libraryDir,
+        routerEnabled: false,
+      }),
+      magpie: { client, calls },
+      library: { dir: libraryDir, skills: [] },
+    });
+    const installed = await fresh.installer.install({
+      environmentId: "env-local",
+      instanceId: "codex",
+      targetMode: "magpie",
+      source: "anthropics/skills",
+      skillId: "pdf",
+      commitSha: SHA,
+      resolution: "ask",
+      manualOnly: true,
+    });
+    assert.equal(installed.status, "installed");
+    assert.equal(installed.manualOnly, true);
+    assert.match(
+      await fs.readFile(path.join(skillDir, "SKILL.md"), "utf8"),
+      /disable-model-invocation: true/u,
+    );
+    assert.match(
+      await fs.readFile(path.join(skillDir, "agents/openai.yaml"), "utf8"),
+      /allow_implicit_invocation: false/u,
+    );
+
+    // 2. Magpie reuse (reset skillDir without manual config first to verify reuse backfills it)
+    await fs.rm(path.join(skillDir, "agents"), { recursive: true, force: true });
+    await fs.writeFile(path.join(skillDir, "SKILL.md"), "---\nname: pdf\n---\n# Local\n", "utf8");
+    const existingLib = {
+      dir: libraryDir,
+      skills: [
+        {
+          name: "pdf",
+          source: { kind: "github", repo: "anthropics/skills", path: "pdf" },
+          agents: ["claude"],
+        },
+      ],
+    };
+    const reuser = makeInstaller({
+      target: target(path.join(root, "agent-skills"), {
+        available: true,
+        sharedMode: false,
+        agentId: "codex",
+        libraryDir,
+        routerEnabled: false,
+      }),
+      magpie: { client, calls },
+      library: existingLib,
+    });
+    const reused = await reuser.installer.install({
+      environmentId: "env-local",
+      instanceId: "codex",
+      targetMode: "magpie",
+      source: "anthropics/skills",
+      skillId: "pdf",
+      commitSha: SHA,
+      resolution: "reuse",
+      manualOnly: true,
+    });
+    assert.equal(reused.status, "reused");
+    assert.equal(reused.manualOnly, true);
+    assert.match(
+      await fs.readFile(path.join(skillDir, "SKILL.md"), "utf8"),
+      /disable-model-invocation: true/u,
+    );
+    assert.match(
+      await fs.readFile(path.join(skillDir, "agents/openai.yaml"), "utf8"),
+      /allow_implicit_invocation: false/u,
+    );
+
+    // 3. Magpie overwrite
+    await fs.rm(path.join(skillDir, "agents"), { recursive: true, force: true });
+    const overwritten = await reuser.installer.install({
+      environmentId: "env-local",
+      instanceId: "codex",
+      targetMode: "magpie",
+      source: "anthropics/skills",
+      skillId: "pdf",
+      commitSha: SHA,
+      resolution: "overwrite",
+      manualOnly: true,
+    });
+    assert.equal(overwritten.status, "overwritten");
+    assert.equal(overwritten.manualOnly, true);
+    assert.match(
+      await fs.readFile(path.join(skillDir, "agents/openai.yaml"), "utf8"),
+      /allow_implicit_invocation: false/u,
+    );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

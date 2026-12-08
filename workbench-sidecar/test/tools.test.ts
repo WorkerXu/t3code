@@ -570,4 +570,69 @@ describe("LocalSkillDetailService (safe SKILL.md read + detail & batch descripti
       ["skill:openai-docs"],
     );
   });
+
+  it("reads batch skill manual policies safely while skipping invalid, missing, and escaping paths", () => {
+    const root = makeTempDir("workbench-skill-policies-");
+    const outside = makeTempDir("workbench-skill-policies-outside-");
+    try {
+      const homeDir = path.join(root, "home");
+      const t3StateDir = path.join(homeDir, ".t3", "userdata");
+      const dataDir = path.join(root, "data");
+
+      const magpieSkill = path.join(homeDir, ".config", "magpie", "library", "skills", "grill-me");
+      const codexSkillsDir = path.join(homeDir, ".codex", "skills");
+      const codexSystemSkill = path.join(codexSkillsDir, ".system", "create-statusline");
+      mkdirSync(path.join(magpieSkill, "agents"), { recursive: true });
+      mkdirSync(path.join(codexSystemSkill, "agents"), { recursive: true });
+
+      writeFileSync(
+        path.join(magpieSkill, "SKILL.md"),
+        "---\nname: grill-me\ndisable-model-invocation: true\n---\n# Grill Me\n",
+      );
+      writeFileSync(
+        path.join(magpieSkill, "agents", "openai.yaml"),
+        'interface:\n  display_name: "Grill Me"\npolicy:\n  allow_implicit_invocation: false\n',
+      );
+      symlinkSync(magpieSkill, path.join(codexSkillsDir, "grill-me"));
+
+      writeFileSync(
+        path.join(codexSystemSkill, "SKILL.md"),
+        "---\nname: create-statusline\n---\n# Statusline\n",
+      );
+      writeFileSync(
+        path.join(codexSystemSkill, "agents", "openai.yaml"),
+        "policy:\n  allow_implicit_invocation: false\n",
+      );
+
+      writeFileSync(
+        path.join(outside, "SKILL.md"),
+        "---\nname: evil\ndisable-model-invocation: true\n---\n",
+      );
+      const evilLink = path.join(codexSkillsDir, "evil");
+      symlinkSync(outside, evilLink);
+
+      const service = new LocalSkillDetailService({
+        homeDir,
+        t3StateDir,
+        workbenchDataDir: dataDir,
+      });
+
+      const grillPath = path.join(codexSkillsDir, "grill-me", "SKILL.md");
+      const sysPath = path.join(codexSystemSkill, "SKILL.md");
+      const missingPath = path.join(codexSkillsDir, "missing", "SKILL.md");
+      const evilPath = path.join(evilLink, "SKILL.md");
+
+      const result = service.readPolicies({
+        skillPaths: [grillPath, sysPath, missingPath, evilPath, "/etc/passwd", "relative/SKILL.md"],
+      });
+
+      assert.deepEqual(result.policiesByPath, {
+        [grillPath]: { disableModelInvocation: true, codexManualOnly: true },
+        [sysPath]: { disableModelInvocation: false, codexManualOnly: true },
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
 });

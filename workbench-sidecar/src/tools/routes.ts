@@ -22,6 +22,7 @@ export interface ToolsRouteHelpers {
 }
 
 const MAX_SEARCH_CANDIDATES = 256;
+const MAX_SKILL_POLICY_PATHS = 256;
 const MAX_QUERY_CHARS = 256;
 
 function parseSearchCandidates(raw: unknown): ToolSearchCandidate[] {
@@ -233,6 +234,37 @@ export async function handleToolsRoute(
       ...(fallbackName ? { fallbackName } : {}),
       ...(fallbackDescription ? { fallbackDescription } : {}),
     });
+    sendJson(response, 200, { ok: true, data });
+    return;
+  }
+
+  if (action === "skill-policies") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for skill policies.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    helpers.requireJsonContentType(request);
+    if (!deps.skillDetails) {
+      throw new SidecarError("unavailable", "Skill detail service is not configured.", 503);
+    }
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId") ?? "";
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+    if (!Array.isArray(body.skillPaths)) {
+      throw new SidecarError("invalid_request", '"skillPaths" must be an array.', 400);
+    }
+    if (body.skillPaths.length > MAX_SKILL_POLICY_PATHS) {
+      throw new SidecarError(
+        "invalid_request",
+        `At most ${String(MAX_SKILL_POLICY_PATHS)} skillPaths are allowed.`,
+        400,
+      );
+    }
+    const skillPaths = body.skillPaths.filter((item): item is string => typeof item === "string");
+    const data = deps.skillDetails.readPolicies({ skillPaths });
     sendJson(response, 200, { ok: true, data });
     return;
   }

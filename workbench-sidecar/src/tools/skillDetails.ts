@@ -6,16 +6,20 @@ import { SidecarError } from "../errors.ts";
 import { extractGeminiText } from "../shared/geminiClient.ts";
 import type { Logger } from "../shared/logger.ts";
 import type { ModelService } from "../shared/modelService.ts";
+import { readSkillManualPolicy } from "../skills/manualConfig.ts";
 import { parseSkillMarkdown, type SkillFrontmatterEntry } from "../skills/skills-sh.ts";
 import { isRecord } from "../util.ts";
 import type {
   LocalSkillDetailResponse,
+  LocalSkillManualPolicy,
+  LocalSkillPoliciesResponse,
   LocalSkillTranslateResponse,
   ToolDescriptionTranslateItem,
   ToolDescriptionTranslateResponse,
 } from "./types.ts";
 
 const MAX_LOCAL_SKILL_BYTES = 128 * 1024;
+const MAX_SKILL_POLICY_PATHS = 256;
 const MAX_TRANSLATE_MARKDOWN_CHARS = 64 * 1024;
 const MAX_FRONTMATTER_ENTRIES = 24;
 const MAX_FRONTMATTER_VALUE_CHARS = 2048;
@@ -284,7 +288,9 @@ function isLogicalSkillPath(resolvedRequestPath: string, roots: readonly string[
     normalized.includes("/.claude/skills/") ||
     normalized.includes("/.claude/plugins/") ||
     normalized.includes("/.codex/skills/") ||
+    normalized.includes("/.codex/plugins/") ||
     normalized.includes("/.agents/skills/") ||
+    normalized.includes("/.agents/plugins/") ||
     normalized.includes("/.gemini/skills/") ||
     normalized.includes("/.gemini/config/skills/") ||
     normalized.includes("/.config/magpie/") ||
@@ -425,6 +431,45 @@ export class LocalSkillDetailService {
       markdown: parsed.body,
       contentHash: sha256Short(rawText),
     };
+  }
+
+  readPolicies(input: { readonly skillPaths: ReadonlyArray<string> }): LocalSkillPoliciesResponse {
+    const roots = this.#effectiveRoots();
+    const policiesByPath: Record<string, LocalSkillManualPolicy> = {};
+    const limit = Math.min(input.skillPaths.length, MAX_SKILL_POLICY_PATHS);
+
+    for (let index = 0; index < limit; index += 1) {
+      const requestedPath = input.skillPaths[index];
+      if (typeof requestedPath !== "string") continue;
+      if (Object.hasOwn(policiesByPath, requestedPath)) continue;
+      const trimmed = requestedPath.trim();
+      if (!trimmed || trimmed.includes("\0") || !path.isAbsolute(trimmed)) continue;
+
+      const resolvedRequest = path.resolve(trimmed);
+      if (!isLogicalSkillPath(resolvedRequest, roots)) continue;
+
+      let realPath: string;
+      try {
+        realPath = fs.realpathSync(resolvedRequest);
+      } catch {
+        continue;
+      }
+
+      if (
+        path.basename(realPath).toLowerCase() !== "skill.md" ||
+        !roots.some((root) => isInsideRoot(realPath, root))
+      ) {
+        continue;
+      }
+
+      try {
+        policiesByPath[requestedPath] = readSkillManualPolicy(realPath);
+      } catch {
+        // Safely skip unreadable, oversized, or non-regular files without failing the batch.
+      }
+    }
+
+    return { policiesByPath };
   }
 
   #detailCachePath(): string {

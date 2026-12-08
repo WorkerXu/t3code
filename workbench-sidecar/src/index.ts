@@ -133,6 +133,7 @@ const installer = new Installer({
   magpieWrites,
   readLibrary: readLibrarySnapshot,
   resolveTarget: resolveTargets,
+  homeDir: config.homeDir,
 });
 const threadLaunchRelations = new ReadOnlyRelationWorker(config.t3DatabasePath);
 const logger = new Logger(config.workbenchDataDir);

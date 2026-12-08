@@ -5,6 +5,7 @@ import path from "node:path";
 import { SidecarError } from "../errors.ts";
 import type { MagpieClient, SerialQueue } from "../magpie.ts";
 import { isRecord } from "../util.ts";
+import { ensureSkillManualOnlyConfig } from "./manualConfig.ts";
 import type { SkillPreview, SkillsShService } from "./skills-sh.ts";
 import {
   DEFAULT_TAR_LIMITS,
@@ -27,6 +28,7 @@ export interface InstallInput {
   readonly skillId: string;
   readonly commitSha: string;
   readonly resolution: InstallResolution;
+  readonly manualOnly?: boolean | undefined;
 }
 
 export interface ConflictInput {
@@ -61,6 +63,7 @@ export interface InstallResult {
   readonly targetMode: TargetMode;
   /** Null when the target (Magpie) installs from the repository's HEAD. */
   readonly commitSha: string | null;
+  readonly manualOnly?: boolean | undefined;
 }
 
 export type ResolveTarget = (
@@ -298,6 +301,7 @@ export interface InstallerOptions {
   readonly lock?: PathLock;
   readonly magpieWrites: SerialQueue;
   readonly tarLimits?: TarLimits;
+  readonly homeDir?: string;
 }
 
 export class Installer {
@@ -308,6 +312,7 @@ export class Installer {
   readonly #lock: PathLock;
   readonly #magpieWrites: SerialQueue;
   readonly #tarLimits: TarLimits;
+  readonly #homeDir: string | undefined;
 
   constructor(options: InstallerOptions) {
     this.#skills = options.skills;
@@ -317,6 +322,7 @@ export class Installer {
     this.#lock = options.lock ?? new PathLock();
     this.#magpieWrites = options.magpieWrites;
     this.#tarLimits = options.tarLimits ?? DEFAULT_TAR_LIMITS;
+    this.#homeDir = options.homeDir ? path.resolve(options.homeDir) : undefined;
   }
 
   async checkConflict(input: ConflictInput): Promise<ConflictResult> {
@@ -356,6 +362,7 @@ export class Installer {
       );
     }
 
+    const manualOnly = input.manualOnly === true;
     const targetPath = path.join(target.agentSkillsDir, skillName);
     const lockKey = await resolvePathLockKey(targetPath);
     return this.#lock.run(lockKey, async () => {
@@ -369,12 +376,20 @@ export class Installer {
         );
       }
       if (existing !== null && input.resolution === "reuse") {
+        if (manualOnly) {
+          await this.#applyManualOnlyToExistingDir(targetPath, [
+            target.agentSkillsDir,
+            ...(target.magpie.libraryDir ? [target.magpie.libraryDir] : []),
+            ...(this.#homeDir ? [this.#homeDir] : []),
+          ]);
+        }
         return {
           status: "reused",
           skillName,
           targetPath,
           targetMode: "agent",
           commitSha: input.commitSha,
+          manualOnly,
         };
       }
       const archive = await this.#skills.downloadArchive(input.source, input.commitSha);
@@ -392,6 +407,9 @@ export class Installer {
             400,
           );
         }
+        if (manualOnly) {
+          ensureSkillManualOnlyConfig(staged);
+        }
       });
       return {
         status: existing === null ? "installed" : "overwritten",
@@ -399,6 +417,7 @@ export class Installer {
         targetPath,
         targetMode: "agent",
         commitSha: input.commitSha,
+        manualOnly,
       };
     });
   }
@@ -539,13 +558,16 @@ export class Installer {
         400,
       );
     }
+    const manualOnly = input.input.manualOnly === true;
     const routerEnabled = library.skillRouter === true;
     const existing = readLibrarySkills(library).find((entry) => entry.name === input.skillName);
-    const targetPath = path.join(
-      this.#libraryDirFrom(library, input.target.magpie),
-      "skills",
-      input.skillName,
-    );
+    const libraryDir = this.#libraryDirFrom(library, input.target.magpie);
+    const targetPath = path.join(libraryDir, "skills", input.skillName);
+    const allowedRoots = [
+      libraryDir,
+      input.target.agentSkillsDir,
+      ...(this.#homeDir ? [this.#homeDir] : []),
+    ];
 
     if (existing !== undefined) {
       if (input.input.resolution === "ask") {
@@ -570,6 +592,9 @@ export class Installer {
           agents: [...agents],
         });
         await this.#ensureRouterTurnedOn(routerEnabled, input.skillName);
+        if (manualOnly) {
+          await this.#applyManualOnlyToExistingDir(targetPath, allowedRoots);
+        }
         return {
           status: "reused",
           skillName: input.skillName,
@@ -577,6 +602,7 @@ export class Installer {
           targetMode: "magpie",
           // Magpie installs from the repository's HEAD, not our pinned commit.
           commitSha: null,
+          manualOnly,
         };
       }
       if (requested === null || stored === null || requested !== stored) {
@@ -596,12 +622,16 @@ export class Installer {
         agents: [...agents],
       });
       await this.#ensureRouterTurnedOn(routerEnabled, input.skillName);
+      if (manualOnly) {
+        await this.#applyManualOnlyToExistingDir(targetPath, allowedRoots);
+      }
       return {
         status: "overwritten",
         skillName: input.skillName,
         targetPath,
         targetMode: "magpie",
         commitSha: null,
+        manualOnly,
       };
     }
 
@@ -611,13 +641,61 @@ export class Installer {
       agents: [agentId],
     });
     await this.#ensureRouterTurnedOn(routerEnabled, input.skillName);
+    if (manualOnly) {
+      await this.#applyManualOnlyToExistingDir(targetPath, allowedRoots);
+    }
     return {
       status: "installed",
       skillName: input.skillName,
       targetPath,
       targetMode: "magpie",
       commitSha: null,
+      manualOnly,
     };
+  }
+
+  async #applyManualOnlyToExistingDir(
+    targetPath: string,
+    allowedRoots: readonly string[],
+  ): Promise<void> {
+    let realSkillDir: string;
+    try {
+      realSkillDir = await fs.realpath(targetPath);
+    } catch {
+      throw new SidecarError(
+        "skill_manifest_invalid",
+        "The target skill folder could not be resolved.",
+        400,
+      );
+    }
+    const resolvedRoots: string[] = [];
+    for (const root of allowedRoots) {
+      const normalized = path.resolve(root);
+      resolvedRoots.push(normalized);
+      const realRoot = await fs.realpath(normalized).catch(() => null);
+      if (realRoot !== null && realRoot !== normalized) {
+        resolvedRoots.push(realRoot);
+      }
+    }
+    const insideAllowed = resolvedRoots.some(
+      (root) => realSkillDir === root || realSkillDir.startsWith(`${root}${path.sep}`),
+    );
+    if (!insideAllowed) {
+      throw new SidecarError(
+        "forbidden_path",
+        "Resolved skill directory is outside allowed skill folders.",
+        403,
+      );
+    }
+    const manifest = await lstatOrNull(path.join(realSkillDir, "SKILL.md"));
+    if (manifest === null || !manifest.isFile()) {
+      throw new SidecarError(
+        "skill_manifest_invalid",
+        "The target skill folder has no regular SKILL.md file.",
+        400,
+      );
+    }
+    ensureSkillManualOnlyConfig(realSkillDir);
   }
 
   async #ensureRouterTurnedOn(routerEnabled: boolean, skillName: string): Promise<void> {

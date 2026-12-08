@@ -1166,3 +1166,134 @@ test("reverse-proxy POST forwards x-forwarded-host and x-forwarded-proto to T3 s
     },
   );
 });
+
+test("POST /api/workbench/tools/skill-policies validates auth, local env, input cap, and returns policies", async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-server-policies-"));
+  const skillDir = path.join(stateDir, ".codex", "skills", "manual-demo");
+  await fs.mkdir(path.join(skillDir, "agents"), { recursive: true });
+  const skillMd = path.join(skillDir, "SKILL.md");
+  await fs.writeFile(
+    skillMd,
+    "---\nname: manual-demo\ndisable-model-invocation: true\n---\n",
+    "utf8",
+  );
+  await fs.writeFile(
+    path.join(skillDir, "agents", "openai.yaml"),
+    "policy:\n  allow_implicit_invocation: false\n",
+    "utf8",
+  );
+
+  await withServer({ stateDir, homeDir: stateDir }, async (baseUrl) => {
+    const okRes = await fetch(
+      `${baseUrl}/api/workbench/tools/skill-policies`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          skillPaths: [skillMd, "/etc/passwd"],
+        }),
+      }),
+    );
+    assert.equal(okRes.status, 200);
+    const okBody = (await okRes.json()) as {
+      ok: boolean;
+      data: {
+        policiesByPath: Record<
+          string,
+          { disableModelInvocation: boolean; codexManualOnly: boolean }
+        >;
+      };
+    };
+    assert.equal(okBody.ok, true);
+    assert.deepEqual(okBody.data.policiesByPath, {
+      [skillMd]: { disableModelInvocation: true, codexManualOnly: true },
+    });
+
+    const remoteRes = await fetch(
+      `${baseUrl}/api/workbench/tools/skill-policies`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ environmentId: "env-remote", skillPaths: [skillMd] }),
+      }),
+    );
+    assert.equal(remoteRes.status, 400);
+
+    const tooManyRes = await fetch(
+      `${baseUrl}/api/workbench/tools/skill-policies`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          skillPaths: Array.from({ length: 257 }, (_, i) => `/tmp/${String(i)}/SKILL.md`),
+        }),
+      }),
+    );
+    assert.equal(tooManyRes.status, 400);
+  });
+});
+
+test("POST /api/workbench/skills/install validates manualOnly boolean and forwards it to installer", async () => {
+  const seenInputs: Array<{ readonly manualOnly?: boolean | undefined }> = [];
+  await withServer(
+    {
+      installer: {
+        install: async (input) => {
+          seenInputs.push({ manualOnly: input.manualOnly });
+          return {
+            status: "installed",
+            skillName: "pdf",
+            targetPath: "/home/tester/.codex/skills/pdf",
+            targetMode: "agent",
+            commitSha: SHA,
+            manualOnly: input.manualOnly === true,
+          };
+        },
+      },
+    },
+    async (baseUrl) => {
+      const badRes = await fetch(
+        `${baseUrl}/api/workbench/skills/install`,
+        withCookie({
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            environmentId: "env-local",
+            instanceId: "codex",
+            targetMode: "agent",
+            source: "anthropics/skills",
+            skillId: "pdf",
+            commitSha: SHA,
+            resolution: "ask",
+            manualOnly: "yes",
+          }),
+        }),
+      );
+      assert.equal(badRes.status, 400);
+
+      const goodRes = await fetch(
+        `${baseUrl}/api/workbench/skills/install`,
+        withCookie({
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            environmentId: "env-local",
+            instanceId: "codex",
+            targetMode: "agent",
+            source: "anthropics/skills",
+            skillId: "pdf",
+            commitSha: SHA,
+            resolution: "ask",
+            manualOnly: true,
+          }),
+        }),
+      );
+      assert.equal(goodRes.status, 200);
+      const body = (await goodRes.json()) as { manualOnly?: boolean };
+      assert.equal(body.manualOnly, true);
+      assert.deepEqual(seenInputs, [{ manualOnly: true }]);
+    },
+  );
+});
