@@ -86,6 +86,39 @@ function buildWebpageAttachmentFilename(
   return candidate;
 }
 
+function buildLibraryAttachmentFilename(
+  block: {
+    readonly filename: string;
+    readonly title?: string | undefined;
+  },
+  usedNames: Set<string>,
+): string {
+  const rawTitle = (block.title?.trim() || "").replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/gu, " ");
+  const compact = rawTitle
+    .replace(/\.(?:md|txt)$/iu, "")
+    .replace(/\s+/gu, "-")
+    .replace(/^\.+|\.+$/gu, "")
+    .replace(/^-+|-+$/gu, "")
+    .slice(0, 48)
+    .replace(/[-.]+$/gu, "");
+  const fallbackStem = block.filename
+    .trim()
+    .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/gu, "-")
+    .replace(/\.(?:md|txt)$/iu, "")
+    .replace(/^\.+|\.+$/gu, "")
+    .trim();
+  const baseStem = compact
+    ? compact.toLowerCase().startsWith("library-")
+      ? compact
+      : `library-${compact}`
+    : fallbackStem
+      ? fallbackStem.toLowerCase().startsWith("library-")
+        ? fallbackStem
+        : `library-${fallbackStem}`
+      : "library-context";
+  return deduplicateMarkdownFilename(baseStem, usedNames, "library-context");
+}
+
 export async function expandWorkbenchMentionsForSend(input: {
   readonly environmentId: EnvironmentId;
   readonly mentions: readonly WorkbenchMentionChip[];
@@ -99,7 +132,10 @@ export async function expandWorkbenchMentionsForSend(input: {
   const needsFileAttachments =
     input.mentions.some(
       (chip) =>
-        chip.sourceId === "dingtalk" || chip.sourceId === "jarvis" || chip.sourceId === "webpage",
+        chip.sourceId === "dingtalk" ||
+        chip.sourceId === "jarvis" ||
+        chip.sourceId === "webpage" ||
+        chip.sourceId === "library",
     ) || memoryItems.some((item) => item.ref.kind !== "page");
   if (needsFileAttachments && !input.usesAttachmentUploads) {
     return {
@@ -189,6 +225,20 @@ export async function expandWorkbenchMentionsForSend(input: {
     if (block.sourceId === "webpage") {
       if (block.text.trim().length === 0) continue;
       const filename = buildWebpageAttachmentFilename(block, usedAttachmentNames);
+      const file = new File([block.text], filename, { type: "text/markdown;charset=utf-8" });
+      attachments.push({
+        type: "file",
+        id: `wb-mention-${requestId}-${index}`,
+        name: filename,
+        mimeType: "text/markdown",
+        sizeBytes: file.size,
+        file,
+      });
+      continue;
+    }
+    if (block.sourceId === "library") {
+      if (block.text.trim().length === 0) continue;
+      const filename = buildLibraryAttachmentFilename(block, usedAttachmentNames);
       const file = new File([block.text], filename, { type: "text/markdown;charset=utf-8" });
       attachments.push({
         type: "file",

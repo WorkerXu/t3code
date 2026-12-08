@@ -1,5 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench mention chips */
-import { BugIcon, GlobeIcon, MessageSquareDotIcon, XIcon } from "lucide-react";
+import { BugIcon, GlobeIcon, LibraryBigIcon, MessageSquareDotIcon, XIcon } from "lucide-react";
 
 import { useDraftWorkbenchMentions, useWorkbenchMentionStore } from "./workbenchMentionStore";
 
@@ -23,6 +23,8 @@ export function WorkbenchMentionChips({ draftKey }: { readonly draftKey: string 
             <MessageSquareDotIcon className="size-3 shrink-0 text-primary" />
           ) : chip.sourceId === "webpage" ? (
             <GlobeIcon className="size-3 shrink-0 text-primary" />
+          ) : chip.sourceId === "library" ? (
+            <LibraryBigIcon className="size-3 shrink-0 text-primary" />
           ) : (
             <BugIcon className="size-3 shrink-0 text-primary" />
           )}

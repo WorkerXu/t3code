@@ -1,0 +1,886 @@
+import { describe, expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
+
+import { act, render } from "../../../test/render";
+import { SidebarProvider } from "../../components/ui/sidebar";
+import { ToastProvider } from "../../components/ui/toast";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import { resetWorkbenchHealthCache } from "../skill-search/api";
+import type {
+  LibraryCrawlJobData,
+  LibraryFileEntry,
+  LibraryFolderEntry,
+  LibraryHistoricalAttachmentData,
+  LibraryStatusData,
+} from "../workbench/api";
+import { LibraryPage } from "./LibraryPage";
+import { SaveAttachmentToLibraryButton } from "./SaveAttachmentToLibraryButton";
+
+let mockLocalEnvironmentId: string | null = "env-local";
+
+vi.mock(import("@effect/atom-react"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    useAtomValue: (atom: unknown) =>
+      atom === localEnvironmentIdAtom
+        ? (mockLocalEnvironmentId as never)
+        : actual.useAtomValue(atom as never),
+  };
+});
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function makeStatus(overrides: Partial<LibraryStatusData> = {}): LibraryStatusData {
+  return {
+    available: true,
+    errorCode: null,
+    errorMessage: null,
+    zgExecutable: "/usr/local/bin/zg",
+    zgVersion: "0.4.0",
+    libraryDir: "/home/ubuntu/.t3/library",
+    embeddingModel: "bge-small-zh-v1.5",
+    availableModels: [
+      {
+        id: "bge-small-zh-v1.5",
+        label: "BGE Small ZH",
+        dims: 512,
+        sizeLabel: "95MB",
+        description: "中文轻量语义模型",
+      },
+      {
+        id: "bge-m3",
+        label: "BGE M3",
+        dims: 1024,
+        sizeLabel: "560MB",
+        description: "多语言高精度模型",
+      },
+    ],
+    index: {
+      state: "ready",
+      indexedFiles: 1,
+      totalFiles: 1,
+      activeModel: "bge-small-zh-v1.5",
+      ftsInfo: "ok",
+      lastIndexedAt: 1760000000000,
+      lastError: null,
+    },
+    activeCrawlJobs: 0,
+    ...overrides,
+  };
+}
+
+function stubFetch(localEnvironmentId: string | null) {
+  mockLocalEnvironmentId = localEnvironmentId;
+  resetWorkbenchHealthCache();
+  const fetchMock = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", fetchMock);
+  return {
+    fetchMock,
+    [Symbol.dispose]() {
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
+function readHeader(headers: HeadersInit | undefined, name: string): string | null {
+  if (!headers) return null;
+  if (headers instanceof Headers) return headers.get(name);
+  if (Array.isArray(headers)) {
+    const found = headers.find(([key]) => key.toLowerCase() === name.toLowerCase());
+    return found ? found[1] : null;
+  }
+  const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase());
+  return entry ? entry[1] : null;
+}
+
+describe("LibraryPage", () => {
+  it("shows local-only notice when local environment is unavailable", async () => {
+    using env = stubFetch(null);
+    await using _screen = await render(
+      <SidebarProvider defaultOpen>
+        <ToastProvider>
+          <LibraryPage />
+        </ToastProvider>
+      </SidebarProvider>,
+    );
+
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("本地资料库仅在运行 Sidecar 的本机环境可用"),
+    );
+    expect(env.fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("creates collections, streams uploads with octet-stream + X-Workbench-Filename, and rejects unsupported binaries with Chinese toast", async () => {
+    using env = stubFetch("env-local");
+    const folders: LibraryFolderEntry[] = [];
+    const files: LibraryFileEntry[] = [];
+    const uploadedHeaders: Array<{
+      readonly contentType: string | null;
+      readonly encodedName: string | null;
+      readonly url: string;
+    }> = [];
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/library/status")) {
+        return jsonResponse(
+          makeStatus({
+            index: {
+              state: files.length > 0 ? "ready" : "empty",
+              indexedFiles: files.length,
+              totalFiles: files.length,
+              activeModel: "bge-small-zh-v1.5",
+              ftsInfo: "ok",
+              lastIndexedAt: 1760000000000,
+              lastError: null,
+            },
+          }),
+        );
+      }
+      if (url.includes("/api/workbench/library/tree")) {
+        return jsonResponse({
+          folders,
+          files,
+          totalFiles: files.length,
+          totalSizeBytes: files.reduce((sum, f) => sum + f.sizeBytes, 0),
+        });
+      }
+      if (url.includes("/api/workbench/library/crawl")) {
+        return jsonResponse({ jobs: [] });
+      }
+      if (url.includes("/api/workbench/library/folders") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { path: string };
+        const entry: LibraryFolderEntry = {
+          path: body.path,
+          name: body.path.split("/").at(-1) ?? body.path,
+          parentPath: "",
+          fileCount: 0,
+          updatedAt: 1760000000000,
+        };
+        folders.push(entry);
+        return jsonResponse({ ok: true, folder: entry });
+      }
+      if (url.includes("/api/workbench/library/upload") && method === "POST") {
+        const encodedName = readHeader(init?.headers, "X-Workbench-Filename");
+        const contentType = readHeader(init?.headers, "Content-Type");
+        uploadedHeaders.push({ contentType, encodedName, url });
+        const decodedName = encodedName ? decodeURIComponent(encodedName) : "doc.md";
+        const parsedUrl = new URL(url, "http://localhost");
+        const folder = parsedUrl.searchParams.get("folder") ?? "";
+        const entry: LibraryFileEntry = {
+          path: folder ? `${folder}/${decodedName}` : decodedName,
+          name: decodedName,
+          folder,
+          extension: ".md",
+          sizeBytes: 128,
+          updatedAt: 1760000000000,
+        };
+        files.push(entry);
+        return jsonResponse({ ok: true, file: entry, indexingTriggered: true });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <SidebarProvider defaultOpen>
+        <ToastProvider>
+          <LibraryPage />
+        </ToastProvider>
+      </SidebarProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("本地资料库"));
+
+    // Create a collection
+    const newFolderBtn = [...document.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("新建合集"),
+    );
+    expect(newFolderBtn).toBeDefined();
+    await act(async () => {
+      newFolderBtn!.click();
+    });
+    const folderInput = document.querySelector<HTMLInputElement>(
+      'input[placeholder="合集名称，如 api-docs"]',
+    );
+    expect(folderInput).not.toBeNull();
+    await userEvent.type(folderInput!, "设计文档");
+    const createBtn = [...document.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "创建",
+    );
+    await act(async () => {
+      createBtn!.click();
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("设计文档"));
+
+    // Upload a Markdown document + an unsupported PDF in one batch
+    const uploadInput = document.querySelector<HTMLInputElement>(
+      'input[data-library-upload-input="true"]',
+    );
+    expect(uploadInput).not.toBeNull();
+    const mdFile = new File(["# 架构设计\n\n正文内容"], "架构指南.md", {
+      type: "text/markdown",
+    });
+    const pdfFile = new File(["%PDF-1.4"], "手册.pdf", { type: "application/pdf" });
+    await userEvent.upload(uploadInput!, [mdFile, pdfFile]);
+
+    await vi.waitFor(() => expect(uploadedHeaders).toHaveLength(1));
+    expect(uploadedHeaders[0]?.contentType).toBe("application/octet-stream");
+    expect(uploadedHeaders[0]?.encodedName).toBe(encodeURIComponent("架构指南.md"));
+    expect(uploadedHeaders[0]?.url).toContain(encodeURIComponent("设计文档"));
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("架构指南.md"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("不支持的文件格式"));
+  });
+
+  it("runs semantic search, opens portaled preview modal and closes on Escape, switches model rebuild, crawls with polling & cancel, and imports historical attachments", async () => {
+    using env = stubFetch("env-local");
+    let currentModel = "bge-small-zh-v1.5";
+    const files: LibraryFileEntry[] = [
+      {
+        path: "guides/auth.md",
+        name: "auth.md",
+        folder: "guides",
+        extension: ".md",
+        sizeBytes: 512,
+        updatedAt: 1760000000000,
+      },
+    ];
+    const folders: LibraryFolderEntry[] = [
+      {
+        path: "guides",
+        name: "guides",
+        parentPath: "",
+        fileCount: 1,
+        updatedAt: 1760000000000,
+      },
+    ];
+    let crawlJob: LibraryCrawlJobData | null = null;
+    let crawlPollCount = 0;
+    const reindexPayloads: Array<Record<string, unknown>> = [];
+    const importPayloads: Array<Record<string, unknown>> = [];
+    let cancelledJobId: string | null = null;
+
+    const historicalItems: LibraryHistoricalAttachmentData[] = [
+      {
+        attachmentId: "att-1",
+        fileName: "release-notes.md",
+        extension: ".md",
+        sizeBytes: 340,
+        threadTitle: "发版回顾对话",
+        createdAt: 1760000000000,
+      },
+    ];
+
+    const realSetInterval = window.setInterval.bind(window);
+    const intervalCallbacks: Array<() => void> = [];
+    const setIntervalSpy = vi.spyOn(window, "setInterval").mockImplementation(((
+      handler: TimerHandler,
+      timeout?: number,
+    ) => {
+      if (typeof handler === "function") {
+        intervalCallbacks.push(handler as () => void);
+      }
+      return realSetInterval(() => undefined, timeout ?? 60_000);
+    }) as typeof window.setInterval);
+
+    try {
+      env.fetchMock.mockImplementation(async (input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? "GET").toUpperCase();
+
+        if (url.includes("/api/workbench/health")) {
+          return jsonResponse({
+            ok: true,
+            pid: 100,
+            uptimeMs: 100,
+            localEnvironmentId: "env-local",
+          });
+        }
+        if (url.includes("/api/workbench/library/status")) {
+          return jsonResponse(
+            makeStatus({
+              embeddingModel: currentModel,
+              activeCrawlJobs: crawlJob && crawlJob.state === "running" ? 1 : 0,
+              index: {
+                state: "ready",
+                indexedFiles: files.length,
+                totalFiles: files.length,
+                activeModel: currentModel,
+                ftsInfo: "ok",
+                lastIndexedAt: 1760000000000,
+                lastError: null,
+              },
+            }),
+          );
+        }
+        if (url.includes("/api/workbench/library/tree")) {
+          return jsonResponse({
+            folders,
+            files,
+            totalFiles: files.length,
+            totalSizeBytes: files.reduce((sum, f) => sum + f.sizeBytes, 0),
+          });
+        }
+        if (url.includes("/api/workbench/library/search") && method === "POST") {
+          return jsonResponse({
+            query: "OAuth 鉴权流程",
+            mode: "hybrid",
+            embeddingModel: currentModel,
+            durationMs: 18,
+            hits: [
+              {
+                id: "hit-1",
+                path: "guides/auth.md",
+                fileName: "auth.md",
+                folder: "guides",
+                rank: 1,
+                score: 0.92,
+                kind: "section",
+                heading: "鉴权说明",
+                scope: "guides",
+                startLine: 3,
+                endLine: 8,
+                snippet: "使用 OAuth2 Bearer Token 完成会话校验。",
+              },
+            ],
+          });
+        }
+        if (url.includes("/api/workbench/library/file") && method === "GET") {
+          return jsonResponse({
+            file: files[0]!,
+            content: "# 鉴权说明\n\n使用 OAuth2 Bearer Token 完成会话校验。",
+            truncated: false,
+            totalChars: 28,
+          });
+        }
+        if (url.includes("/api/workbench/library/reindex") && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          reindexPayloads.push(body);
+          if (typeof body.embeddingModel === "string") {
+            currentModel = body.embeddingModel;
+          }
+          return jsonResponse({
+            ok: true,
+            started: true,
+            index: {
+              state: "ready",
+              indexedFiles: files.length,
+              totalFiles: files.length,
+              activeModel: currentModel,
+              ftsInfo: "ok",
+              lastIndexedAt: 1760000001000,
+              lastError: null,
+            },
+          });
+        }
+        if (url.includes("/api/workbench/library/crawl/") && method === "DELETE") {
+          cancelledJobId = "job-crawl-1";
+          crawlJob = {
+            ...crawlJob!,
+            state: "cancelled",
+            finishedAt: 1760000005000,
+          };
+          return jsonResponse({ ok: true, job: crawlJob });
+        }
+        if (url.includes("/api/workbench/library/crawl") && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            url: string;
+            mode: "scrape" | "crawl";
+            folder?: string;
+            limit?: number;
+            maxDepth?: number;
+          };
+          crawlJob = {
+            jobId: "job-crawl-1",
+            url: body.url,
+            host: "docs.example.com",
+            mode: body.mode,
+            folder: body.folder ?? "web/docs.example.com",
+            limit: body.limit ?? 50,
+            maxDepth: body.maxDepth ?? 2,
+            state: "running",
+            savedFiles: 1,
+            startedAt: 1760000000000,
+            finishedAt: null,
+            error: null,
+          };
+          return jsonResponse({ ok: true, job: crawlJob });
+        }
+        if (url.includes("/api/workbench/library/crawl") && method === "GET") {
+          if (crawlJob && crawlJob.state === "running") {
+            crawlPollCount += 1;
+            crawlJob = { ...crawlJob, savedFiles: 1 + crawlPollCount * 3 };
+          }
+          return jsonResponse({ jobs: crawlJob ? [crawlJob] : [] });
+        }
+        if (url.includes("/api/workbench/library/attachments") && method === "GET") {
+          return jsonResponse({ items: historicalItems });
+        }
+        if (url.includes("/api/workbench/library/import-attachments") && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          importPayloads.push(body);
+          const importedFile: LibraryFileEntry = {
+            path: "guides/release-notes.md",
+            name: "release-notes.md",
+            folder: "guides",
+            extension: ".md",
+            sizeBytes: 340,
+            updatedAt: 1760000002000,
+          };
+          files.push(importedFile);
+          return jsonResponse({ ok: true, imported: [importedFile], skipped: [] });
+        }
+        return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+      });
+
+      await using _screen = await render(
+        <SidebarProvider defaultOpen>
+          <ToastProvider>
+            <LibraryPage />
+          </ToastProvider>
+        </SidebarProvider>,
+      );
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain("auth.md"));
+
+      // 1. Semantic search -> click hit -> portaled preview modal -> close on Escape
+      const searchInput = document.querySelector<HTMLInputElement>(
+        'input[aria-label="语义检索本地资料库"]',
+      );
+      expect(searchInput).not.toBeNull();
+      await userEvent.type(searchInput!, "OAuth 鉴权流程{Enter}");
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain("使用 OAuth2 Bearer Token 完成会话校验。"),
+      );
+      expect(document.body.textContent).toContain("L3-L8");
+
+      const previewBtn = [...document.querySelectorAll("button")].find(
+        (btn) => btn.textContent?.trim() === "预览全文",
+      );
+      await act(async () => {
+        previewBtn!.click();
+      });
+
+      await vi.waitFor(() => {
+        const modal = document.body.querySelector('div[role="dialog"][aria-modal="true"]');
+        expect(modal).not.toBeNull();
+        expect(modal?.parentElement).toBe(document.body);
+        expect(modal?.textContent).toContain("# 鉴权说明");
+      });
+
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      await vi.waitFor(() =>
+        expect(document.body.querySelector('div[role="dialog"][aria-modal="true"]')).toBeNull(),
+      );
+
+      // 2. Switch local embedding model -> triggers reindex with rebuild + embeddingModel
+      const modelSelect = document.querySelector<HTMLSelectElement>(
+        'select[aria-label="选择向量模型"]',
+      );
+      expect(modelSelect).not.toBeNull();
+      await userEvent.selectOptions(modelSelect!, "bge-m3");
+      await vi.waitFor(() => expect(reindexPayloads).toHaveLength(1));
+      expect(reindexPayloads[0]).toMatchObject({
+        environmentId: "env-local",
+        rebuild: true,
+        embeddingModel: "bge-m3",
+      });
+
+      // 3. Open crawl dialog -> submit whole-site crawl -> verify progress polling -> cancel
+      const openCrawlBtn = [...document.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("抓取入库"),
+      );
+      await act(async () => {
+        openCrawlBtn!.click();
+      });
+      await vi.waitFor(() =>
+        expect(
+          document.body.querySelector('div[role="dialog"][aria-label="抓取网页或整站入库"]'),
+        ).not.toBeNull(),
+      );
+
+      const crawlModeBtn = [...document.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("整站抓取"),
+      );
+      await act(async () => {
+        crawlModeBtn!.click();
+      });
+      const crawlUrlInput = document.querySelector<HTMLInputElement>("#library-crawl-url");
+      await userEvent.type(crawlUrlInput!, "https://docs.example.com/start");
+      const startCrawlBtn = [...document.querySelectorAll("button")].find(
+        (btn) => btn.textContent?.trim() === "开始整站抓取",
+      );
+      await act(async () => {
+        startCrawlBtn!.click();
+      });
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain("已保存 1 篇"));
+      expect(intervalCallbacks.length).toBeGreaterThan(0);
+
+      // Trigger poll tick deterministically
+      await act(async () => {
+        intervalCallbacks.at(-1)?.();
+      });
+      await vi.waitFor(() => expect(document.body.textContent).toContain("已保存 4 篇"));
+
+      const cancelCrawlBtn = [...document.querySelectorAll("button")].find(
+        (btn) => btn.textContent?.trim() === "取消抓取",
+      );
+      expect(cancelCrawlBtn).toBeDefined();
+      await act(async () => {
+        cancelCrawlBtn!.click();
+      });
+      await vi.waitFor(() => expect(cancelledJobId).toBe("job-crawl-1"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("已取消"));
+
+      // 4. Open historical attachments dialog -> select -> import
+      const importTriggerBtn = [...document.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("历史附件"),
+      );
+      await act(async () => {
+        importTriggerBtn!.click();
+      });
+      await vi.waitFor(() => expect(document.body.textContent).toContain("release-notes.md"));
+
+      const attachmentRow = [...document.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("release-notes.md"),
+      );
+      await act(async () => {
+        attachmentRow!.click();
+      });
+      const importFolderSelect =
+        document.querySelector<HTMLSelectElement>("#library-import-folder");
+      await userEvent.selectOptions(importFolderSelect!, "guides");
+
+      const confirmImportBtn = [...document.querySelectorAll("button")].find(
+        (btn) => btn.textContent?.trim() === "导入到资料库",
+      );
+      await act(async () => {
+        confirmImportBtn!.click();
+      });
+
+      await vi.waitFor(() => expect(importPayloads).toHaveLength(1));
+      expect(importPayloads[0]).toMatchObject({
+        environmentId: "env-local",
+        attachmentIds: ["att-1"],
+        folder: "guides",
+      });
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
+
+  it("normalizes Sidecar response payloads and supports inline file rename and inline delete confirm", async () => {
+    using env = stubFetch("env-local");
+    let currentPath = "guides/old.md";
+    let deleted = false;
+    const renamePayloads: Array<Record<string, unknown>> = [];
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/library/status")) {
+        return jsonResponse({
+          engine: { available: true, binary: "/usr/local/bin/zg", version: "0.4.0" },
+          index: {
+            state: deleted ? "empty" : "ready",
+            indexing: false,
+            queued: false,
+            indexedFiles: deleted ? 0 : 1,
+            totalFiles: deleted ? 0 : 1,
+            coveragePercent: deleted ? 0 : 100,
+            embeddingModel: "local/multilingual-e5-small",
+            activeEmbeddingModel: "local/multilingual-e5-small",
+            dims: 384,
+            fts: "ready",
+            storage: "local",
+            lastIndexedAt: 1760000000000,
+            lastError: null,
+          },
+          storage: {
+            rootDir: "/tmp/library",
+            fileCount: deleted ? 0 : 1,
+            folderCount: 1,
+            totalBytes: deleted ? 0 : 256,
+          },
+          models: [
+            {
+              id: "local/multilingual-e5-small",
+              label: "Multilingual E5 Small",
+              dims: 384,
+              sizeLabel: "118 MB",
+              description: "中英双语",
+            },
+          ],
+          activeCrawlJobs: 0,
+        });
+      }
+      if (url.includes("/api/workbench/library/tree")) {
+        const parsed = new URL(url, "http://localhost");
+        const folder = parsed.searchParams.get("folder") ?? "";
+        if (folder === "guides") {
+          return jsonResponse({
+            rootDir: "/tmp/library",
+            folder: "guides",
+            folders: [],
+            files: deleted
+              ? []
+              : [
+                  {
+                    kind: "file",
+                    name: currentPath.split("/").at(-1) ?? currentPath,
+                    path: currentPath,
+                    parentPath: "guides",
+                    sizeBytes: 256,
+                    mtimeMs: 1760000000000,
+                    ext: ".md",
+                  },
+                ],
+            entries: [],
+            allFolders: ["guides"],
+            totalFiles: deleted ? 0 : 1,
+            totalBytes: deleted ? 0 : 256,
+          });
+        }
+        return jsonResponse({
+          rootDir: "/tmp/library",
+          folder: "",
+          folders: [
+            {
+              kind: "folder",
+              name: "guides",
+              path: "guides",
+              parentPath: "",
+              sizeBytes: 0,
+              mtimeMs: 1760000000000,
+              fileCount: deleted ? 0 : 1,
+            },
+          ],
+          files: [],
+          entries: [],
+          allFolders: ["guides"],
+          totalFiles: deleted ? 0 : 1,
+          totalBytes: deleted ? 0 : 256,
+        });
+      }
+      if (url.includes("/api/workbench/library/crawl")) {
+        return jsonResponse({ jobs: [] });
+      }
+      if (url.includes("/api/workbench/library/file") && method === "GET") {
+        return jsonResponse({
+          ok: true,
+          file: {
+            path: currentPath,
+            name: currentPath.split("/").at(-1) ?? currentPath,
+            ext: ".md",
+            sizeBytes: 256,
+            mtimeMs: 1760000000000,
+            totalLines: 3,
+            content: "# Sidecar 文档正文\n\n来自嵌套文件结构。",
+            truncated: false,
+          },
+        });
+      }
+      if (url.includes("/api/workbench/library/file") && method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { path: string; nextPath: string };
+        renamePayloads.push(body);
+        currentPath = body.nextPath;
+        return jsonResponse({
+          ok: true,
+          file: {
+            kind: "file",
+            name: currentPath.split("/").at(-1) ?? currentPath,
+            path: currentPath,
+            parentPath: "guides",
+            sizeBytes: 256,
+            mtimeMs: 1760000001000,
+            ext: ".md",
+          },
+        });
+      }
+      if (url.includes("/api/workbench/library/file") && method === "DELETE") {
+        deleted = true;
+        return jsonResponse({
+          ok: true,
+          deleted: true,
+          path: currentPath,
+          indexingTriggered: true,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <SidebarProvider defaultOpen>
+        <ToastProvider>
+          <LibraryPage />
+        </ToastProvider>
+      </SidebarProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("old.md"));
+    expect(document.body.textContent).toContain("已索引 1/1 篇");
+
+    // Preview reads nested `{ ok: true, file: { content } }` payload cleanly
+    const previewBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="预览 old.md"]',
+    );
+    await act(async () => {
+      previewBtn!.click();
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Sidecar 文档正文"));
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
+    // Inline rename
+    const renameBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="重命名 old.md"]',
+    );
+    await act(async () => {
+      renameBtn!.click();
+    });
+    const renameInput = document.querySelector<HTMLInputElement>(
+      'input[aria-label="重命名 old.md"]',
+    );
+    expect(renameInput).not.toBeNull();
+    await userEvent.clear(renameInput!);
+    await userEvent.type(renameInput!, "guides/renamed.md{Enter}");
+    await vi.waitFor(() => expect(renamePayloads).toHaveLength(1));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("renamed.md"));
+
+    // Inline delete with confirmation
+    const deleteBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="删除 renamed.md"]',
+    );
+    await act(async () => {
+      deleteBtn!.click();
+    });
+    const confirmDeleteBtn = [...document.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "确认删除",
+    );
+    await act(async () => {
+      confirmDeleteBtn!.click();
+    });
+    await vi.waitFor(() => expect(deleted).toBe(true));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("本地资料库暂无文档"));
+  });
+
+  it("renders quick save-to-library button only for supported non-library text attachments and imports into 对话导入", async () => {
+    mockLocalEnvironmentId = "env-local";
+    resetWorkbenchHealthCache();
+    const importPayloads: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/library/import-attachments")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        importPayloads.push(body);
+        return jsonResponse({
+          ok: true,
+          imported: [
+            {
+              path: "对话导入/spec.md",
+              name: "spec.md",
+              folder: "对话导入",
+              extension: ".md",
+              sizeBytes: 120,
+              updatedAt: 1760000000000,
+            },
+          ],
+          skipped: [],
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      await using _screen = await render(
+        <ToastProvider>
+          <div>
+            <SaveAttachmentToLibraryButton
+              environmentId="env-local"
+              file={{
+                type: "file",
+                id: "att-md-1",
+                name: "spec.md",
+                mimeType: "text/markdown",
+                sizeBytes: 120,
+              }}
+            />
+            <SaveAttachmentToLibraryButton
+              environmentId="env-local"
+              file={{
+                type: "file",
+                id: "att-self-1",
+                name: "library-existing.md",
+                mimeType: "text/markdown",
+                sizeBytes: 120,
+              }}
+            />
+            <SaveAttachmentToLibraryButton
+              environmentId="env-local"
+              file={{
+                type: "file",
+                id: "att-pdf-1",
+                name: "scan.pdf",
+                mimeType: "application/pdf",
+                sizeBytes: 4096,
+              }}
+            />
+          </div>
+        </ToastProvider>,
+      );
+
+      await vi.waitFor(() => {
+        const btns = document.querySelectorAll('button[aria-label="存入本地资料库"]');
+        expect(btns).toHaveLength(1);
+      });
+
+      const saveBtn = document.querySelector<HTMLButtonElement>(
+        'button[aria-label="存入本地资料库"]',
+      )!;
+      await act(async () => {
+        saveBtn.click();
+      });
+
+      await vi.waitFor(() => expect(importPayloads).toHaveLength(1));
+      expect(importPayloads[0]).toMatchObject({
+        environmentId: "env-local",
+        attachmentIds: ["att-md-1"],
+        folder: "对话导入",
+        nameOverrides: { "att-md-1": "spec.md" },
+      });
+      await vi.waitFor(() =>
+        expect(document.querySelector('button[aria-label="已存入本地资料库"]')).not.toBeNull(),
+      );
+      expect(document.body.textContent).toContain("已存入本地资料库（对话导入）");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

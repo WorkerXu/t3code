@@ -26,7 +26,7 @@ import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { threadEnvironment } from "../../state/threads";
 import { useThreadPinnedPagesStore } from "../hindsight-project/threadPinnedPagesStore";
 import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
-import { encodeWebpageMentionItemId } from "./mentionItems";
+import { encodeLibrarySnippetMentionItemId, encodeWebpageMentionItemId } from "./mentionItems";
 import { useWorkbenchMentionStore } from "./workbenchMentionStore";
 
 const ENV_ID = EnvironmentId.make("env-local");
@@ -1093,5 +1093,192 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
     expect(knowledgeRecords).toHaveLength(1);
     expect(knowledgeRecords[0]?.label).toBe("知识页 · 架构约定");
     expect(useMemoryAssistStore.getState().getSelectedItems(draftKey)).toEqual([]);
+  });
+
+  it("sends library mentions as uploaded markdown file attachments and clears draft mentions", async () => {
+    using _cleanup = createHarnessCleanup();
+    harnessMocks.uploadedAttachments.length = 0;
+    const presentationsAtom = environmentPresentations.presentationsAtom;
+    const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) => {
+      if (atom === localEnvironmentIdAtom) return ENV_ID as never;
+      if (atom === presentationsAtom) {
+        return new Map([
+          [ENV_ID, { serverConfig: { environment: { capabilities: {} } } }],
+        ]) as never;
+      }
+      return originalGet(atom as never);
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/mentions/expand")) {
+        return new Response(
+          JSON.stringify({
+            blocks: [
+              {
+                sourceId: "library",
+                filename: "auth.md",
+                title: "鉴权规范",
+                text: "# 鉴权规范\n\n使用短期访问令牌。",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/prepare-send")) {
+        return new Response(JSON.stringify({ shouldInject: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const promptRef = { current: "按照本地资料库中的鉴权规范帮我检查代码" };
+    const currentRouteThreadKeyRef = { current: ROUTE_KEY };
+    const stub = makeStubHarnessProps({
+      promptRef,
+      showPlanFollowUpPrompt: false,
+    });
+    const draftKey = composerTargetKey(stub.draftTarget);
+    useComposerDraftStore.getState().setPrompt(stub.draftTarget, promptRef.current);
+    useWorkbenchMentionStore.getState().addMention(draftKey, {
+      sourceId: "library",
+      itemId: encodeLibrarySnippetMentionItemId({
+        path: "specs/auth.md",
+        startLine: 1,
+        endLine: 12,
+        heading: "鉴权规范",
+      }),
+      label: "auth.md L1-L12",
+      sublabel: "鉴权规范",
+    });
+
+    let sendFn!: ReturnType<typeof useComposerSend>["onSend"];
+    function Harness() {
+      const { onSend } = useComposerSend({
+        environmentId: ENV_ID,
+        workspaceMissing: false,
+        routeThreadKey: ROUTE_KEY,
+        currentRouteThreadKeyRef,
+        draftId: null,
+        draftThread: null,
+        activeThread: stub.activeThread,
+        activeThreadKey: ROUTE_KEY,
+        activeThreadBranch: null,
+        activeProject: stub.activeProject,
+        workspaceRoot: "/work/demo",
+        latestCompactionId: null,
+        activeProjectIsScratch: false,
+        activeProjectDefaultModelSelection: null,
+        activeProposedPlan: null,
+        activeMessageCount: 2,
+        isServerThread: true,
+        isLocalDraftThread: false,
+        isGitRepo: false,
+        knownIsGitRepo: false,
+        phase: "ready",
+        runtimeMode: "full-access",
+        sendEnvMode: "local",
+        worktreeRepositories: undefined,
+        startFromOrigin: false,
+        localCheckoutBranchMismatch: null,
+        logicalProjectEnvironments: [],
+        providerInstanceEntries: [],
+        composerRef: stub.composerRef,
+        composerDraftTarget: stub.draftTarget,
+        promptRef,
+        composerImagesRef: { current: [] },
+        composerFilesRef: { current: [] },
+        composerTerminalContextsRef: { current: [] },
+        feedbackUploadsInFlightRef: { current: new Set() },
+        queuedRunEdit: { isEditing: false, saveEdit: async () => undefined } as never,
+        isRevertingCheckpoint: false,
+        threadDetailLoading: false,
+        activeEnvironmentUnavailable: false,
+        isSendBusy: false,
+        sendQueuesBehindSetup: false,
+        isDraftHeroState: false,
+        panelAnimationsActive: false,
+        panelAnimationDurationMs: 0,
+        keepFullHistory: false,
+        freshSessionAvailable: false,
+        resumeCompactionTokens: null,
+        showPlanFollowUpPrompt: false,
+        usageLimitsKey: ROUTE_KEY,
+        usageLimitsOffered: false,
+        openUsageLimits: () => false,
+        clearUsageLimitsFor: () => undefined,
+        needsLoadBalancing: false,
+        loadBalancing: {
+          refresh: () => undefined,
+          refreshSelection: async () => null,
+          pending: false,
+          environmentId: null,
+          failed: false,
+        },
+        refreshBeforeSend: () => null,
+        readPendingEnvironmentChange: () => null,
+        pendingApprovals: [],
+        respondingRequestIds: [],
+        activePendingUserInput: null,
+        onAdvanceActivePendingUserInput: () => undefined,
+        onRespondToApproval: async () => undefined,
+        beginLocalDispatch: () => undefined,
+        resetLocalDispatch: () => undefined,
+        beginWorktreeSetup: () => undefined,
+        captureDraftHeroComposerRect: () => undefined,
+        setDockedDraftHeroThreadKey: () => undefined,
+        setSetupQueueSendThreadKey: () => undefined,
+        setOptimisticUserMessages: () => undefined,
+        optimisticBlobPreviews: { track: () => undefined, release: () => undefined },
+        setFeedbackSubmissionsByThreadKey: () => undefined,
+        setThreadError: (threadId, error) => {
+          harnessMocks.threadErrors.push({ threadId, error });
+        },
+        setKeepFullHistory: () => undefined,
+        anchorNewTurn: () => undefined,
+        acknowledgeActiveThreadWoke: () => undefined,
+        handleInteractionModeChange: () => undefined,
+        onSideChat: undefined,
+        sideChatDisabledReason: null,
+        handleNewThreadInActiveProject: () => undefined,
+        persistThreadSettingsForNextTurn: async () => AsyncResult.success(undefined),
+        linkCheckoutPullRequest: () => undefined,
+      });
+      sendFn = onSend;
+      return null;
+    }
+
+    await using _screen = await render(<Harness />);
+    await act(async () => {
+      await sendFn();
+    });
+
+    expect(harnessMocks.startTurnCalls).toHaveLength(1);
+    const sentInput = (
+      harnessMocks.startTurnCalls[0] as {
+        input?: {
+          message?: {
+            attachments?: readonly unknown[];
+            context?: { records?: readonly unknown[] };
+          };
+        };
+      }
+    ).input;
+    const attachments = sentInput?.message?.attachments ?? [];
+    expect(attachments).toHaveLength(1);
+    expect(attachments[0]).toMatchObject({
+      type: "file",
+      name: "library-鉴权规范.md",
+      mimeType: "text/markdown",
+    });
+    expect(sentInput?.message?.context?.records ?? []).toEqual([]);
+    expect(harnessMocks.uploadedAttachments.map((file) => file.name)).toContain(
+      "library-鉴权规范.md",
+    );
+    expect(useWorkbenchMentionStore.getState().getMentions(draftKey)).toEqual([]);
   });
 });

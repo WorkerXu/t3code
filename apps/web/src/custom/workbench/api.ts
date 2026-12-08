@@ -124,6 +124,23 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
       return fallback ?? "抓取网页失败，请确认链接可公开访问后重试。";
     case "invalid_url":
       return fallback ?? "请输入有效的 http 或 https 公开网页链接。";
+    case "unsupported_file_type":
+      return fallback ?? "暂不支持该文件格式，仅支持 Markdown、纯文本和常见代码文档。";
+    case "file_too_large":
+      return fallback ?? "文件体积超出限制，无法上传到资料库。";
+    case "file_exists":
+      return fallback ?? "目标目录已存在同名文件。";
+    case "file_not_found":
+      return fallback ?? "资料库中未找到该文件。";
+    case "folder_not_found":
+      return fallback ?? "资料库中未找到该合集目录。";
+    case "folder_not_empty":
+      return fallback ?? "该合集目录非空，请先移除其中的文档。";
+    case "invalid_path":
+      return fallback ?? "路径或名称格式无效，请检查后重试。";
+    case "zg_not_installed":
+    case "zg_unavailable":
+      return fallback ?? "本机未检测到语义检索组件，暂不可执行语义索引或检索。";
     default:
       return fallback ?? `请求失败（${code}）。`;
   }
@@ -1270,13 +1287,13 @@ export async function scrapeWorkbenchWebpage(
 }
 
 export interface WorkbenchMentionExpandItem {
-  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage" | "library";
   readonly itemId: string;
   readonly label?: string;
 }
 
 export interface ExpandedMentionBlockData {
-  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage" | "library";
   readonly delivery?: "inline" | "attachment";
   readonly filename: string;
   readonly text: string;
@@ -1626,4 +1643,819 @@ export function reportPromptAutocompleteFeedback(input: {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(input),
   }).catch(() => undefined);
+}
+
+export interface LibraryModelOptionData {
+  readonly id: string;
+  readonly label: string;
+  readonly dims: number;
+  readonly sizeLabel: string;
+  readonly description: string;
+}
+
+export interface LibraryStatusData {
+  readonly available: boolean;
+  readonly errorCode: string | null;
+  readonly errorMessage: string | null;
+  readonly zgExecutable: string;
+  readonly zgVersion: string | null;
+  readonly libraryDir: string;
+  readonly embeddingModel: string;
+  readonly availableModels: readonly LibraryModelOptionData[];
+  readonly index: {
+    readonly state: "empty" | "ready" | "indexing" | "stale" | "error" | "unavailable";
+    readonly indexedFiles: number;
+    readonly totalFiles: number;
+    readonly activeModel: string | null;
+    readonly ftsInfo: string | null;
+    readonly lastIndexedAt: number | null;
+    readonly lastError: string | null;
+  };
+  readonly activeCrawlJobs: number;
+}
+
+export interface LibraryFolderEntry {
+  readonly path: string;
+  readonly name: string;
+  readonly parentPath: string;
+  readonly fileCount: number;
+  readonly updatedAt: number;
+}
+
+export interface LibraryFileEntry {
+  readonly path: string;
+  readonly name: string;
+  readonly folder: string;
+  readonly extension: string;
+  readonly sizeBytes: number;
+  readonly updatedAt: number;
+}
+
+export interface LibraryTreeResponse {
+  readonly folders: readonly LibraryFolderEntry[];
+  readonly files: readonly LibraryFileEntry[];
+  readonly totalFiles: number;
+  readonly totalSizeBytes: number;
+}
+
+export interface LibraryFileContentResponse {
+  readonly file: LibraryFileEntry;
+  readonly content: string;
+  readonly truncated: boolean;
+  readonly totalChars: number;
+}
+
+export type LibrarySearchMode = "hybrid" | "vector" | "fts";
+
+export interface LibrarySearchHitData {
+  readonly id: string;
+  readonly path: string;
+  readonly fileName: string;
+  readonly folder: string;
+  readonly rank: number;
+  readonly score: number;
+  readonly kind: string;
+  readonly heading: string | null;
+  readonly scope: string | null;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly snippet: string;
+}
+
+export interface LibrarySearchResponse {
+  readonly query: string;
+  readonly mode: LibrarySearchMode;
+  readonly embeddingModel: string | null;
+  readonly durationMs: number;
+  readonly hits: readonly LibrarySearchHitData[];
+}
+
+export interface LibraryCrawlJobData {
+  readonly jobId: string;
+  readonly url: string;
+  readonly host: string;
+  readonly mode: "scrape" | "crawl";
+  readonly folder: string;
+  readonly limit: number;
+  readonly maxDepth: number;
+  readonly state: "running" | "indexing" | "done" | "error" | "cancelled";
+  readonly savedFiles: number;
+  readonly startedAt: number;
+  readonly finishedAt: number | null;
+  readonly error: string | null;
+}
+
+export interface LibraryHistoricalAttachmentData {
+  readonly attachmentId: string;
+  readonly fileName: string;
+  readonly extension: string;
+  readonly sizeBytes: number;
+  readonly threadTitle: string;
+  readonly createdAt: number;
+}
+
+export interface LibraryImportAttachmentsResponse {
+  readonly ok: true;
+  readonly imported: readonly LibraryFileEntry[];
+  readonly skipped: readonly { readonly attachmentId: string; readonly reason: string }[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parentFolderOf(relPath: string): string {
+  const idx = relPath.lastIndexOf("/");
+  return idx === -1 ? "" : relPath.slice(0, idx);
+}
+
+function baseNameOf(relPath: string): string {
+  const idx = relPath.lastIndexOf("/");
+  return idx === -1 ? relPath : relPath.slice(idx + 1);
+}
+
+function safeHostOf(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host;
+  } catch {
+    return "";
+  }
+}
+
+function normalizeLibraryIndexState(rawState: unknown): LibraryStatusData["index"]["state"] {
+  switch (rawState) {
+    case "ready":
+    case "indexing":
+    case "stale":
+    case "error":
+    case "unavailable":
+    case "empty":
+      return rawState;
+    case "not_indexed":
+      return "empty";
+    default:
+      return "empty";
+  }
+}
+
+function normalizeLibraryStatus(raw: unknown): LibraryStatusData {
+  if (!isRecord(raw)) {
+    throw new WorkbenchApiError(
+      "invalid_response",
+      "服务返回了非预期格式的数据，请刷新后重试。",
+      200,
+    );
+  }
+  if (isRecord(raw.engine) && isRecord(raw.index)) {
+    const engine = raw.engine;
+    const index = raw.index;
+    const storage = isRecord(raw.storage) ? raw.storage : {};
+    const available = Boolean(engine.available);
+    const models = Array.isArray(raw.models)
+      ? (raw.models as readonly LibraryModelOptionData[])
+      : [];
+    return {
+      available,
+      errorCode: available ? null : "zg_unavailable",
+      errorMessage: typeof engine.error === "string" ? engine.error : null,
+      zgExecutable: typeof engine.binary === "string" ? engine.binary : "",
+      zgVersion: typeof engine.version === "string" ? engine.version : null,
+      libraryDir: typeof storage.rootDir === "string" ? storage.rootDir : "",
+      embeddingModel: typeof index.embeddingModel === "string" ? index.embeddingModel : "",
+      availableModels: models,
+      index: {
+        state: normalizeLibraryIndexState(index.state),
+        indexedFiles: typeof index.indexedFiles === "number" ? index.indexedFiles : 0,
+        totalFiles: typeof index.totalFiles === "number" ? index.totalFiles : 0,
+        activeModel:
+          typeof index.activeEmbeddingModel === "string"
+            ? index.activeEmbeddingModel
+            : typeof index.activeModel === "string"
+              ? index.activeModel
+              : null,
+        ftsInfo:
+          typeof index.fts === "string"
+            ? index.fts
+            : typeof index.ftsInfo === "string"
+              ? index.ftsInfo
+              : null,
+        lastIndexedAt: typeof index.lastIndexedAt === "number" ? index.lastIndexedAt : null,
+        lastError: typeof index.lastError === "string" ? index.lastError : null,
+      },
+      activeCrawlJobs: typeof raw.activeCrawlJobs === "number" ? raw.activeCrawlJobs : 0,
+    };
+  }
+  return raw as unknown as LibraryStatusData;
+}
+
+function normalizeLibraryFolderEntry(raw: unknown): LibraryFolderEntry {
+  const rec = isRecord(raw) ? raw : {};
+  const path = typeof rec.path === "string" ? rec.path : "";
+  return {
+    path,
+    name: typeof rec.name === "string" && rec.name ? rec.name : baseNameOf(path),
+    parentPath: typeof rec.parentPath === "string" ? rec.parentPath : parentFolderOf(path),
+    fileCount: typeof rec.fileCount === "number" ? rec.fileCount : 0,
+    updatedAt:
+      typeof rec.updatedAt === "number"
+        ? rec.updatedAt
+        : typeof rec.mtimeMs === "number"
+          ? rec.mtimeMs
+          : 0,
+  };
+}
+
+function normalizeLibraryFileEntry(raw: unknown): LibraryFileEntry {
+  const rec = isRecord(raw) ? raw : {};
+  const path = typeof rec.path === "string" ? rec.path : "";
+  const name = typeof rec.name === "string" && rec.name ? rec.name : baseNameOf(path);
+  return {
+    path,
+    name,
+    folder:
+      typeof rec.folder === "string"
+        ? rec.folder
+        : typeof rec.parentPath === "string"
+          ? rec.parentPath
+          : parentFolderOf(path),
+    extension:
+      typeof rec.extension === "string"
+        ? rec.extension
+        : typeof rec.ext === "string"
+          ? rec.ext
+          : "",
+    sizeBytes: typeof rec.sizeBytes === "number" ? rec.sizeBytes : 0,
+    updatedAt:
+      typeof rec.updatedAt === "number"
+        ? rec.updatedAt
+        : typeof rec.mtimeMs === "number"
+          ? rec.mtimeMs
+          : 0,
+  };
+}
+
+function normalizeLibraryCrawlJob(raw: unknown): LibraryCrawlJobData {
+  const rec = isRecord(raw) ? raw : {};
+  const url = typeof rec.url === "string" ? rec.url : "";
+  const rawState = typeof rec.state === "string" ? rec.state : rec.status;
+  let state: LibraryCrawlJobData["state"];
+  switch (rawState) {
+    case "running":
+    case "indexing":
+    case "done":
+    case "error":
+    case "cancelled":
+      state = rawState;
+      break;
+    case "completed":
+      state = "done";
+      break;
+    case "failed":
+      state = "error";
+      break;
+    default:
+      state = "running";
+  }
+  const savedFiles =
+    typeof rec.savedFiles === "number"
+      ? rec.savedFiles
+      : typeof rec.savedCount === "number"
+        ? rec.savedCount
+        : Array.isArray(rec.savedFiles)
+          ? rec.savedFiles.length
+          : 0;
+  return {
+    jobId: typeof rec.jobId === "string" ? rec.jobId : "",
+    url,
+    host: typeof rec.host === "string" && rec.host ? rec.host : safeHostOf(url),
+    mode: rec.mode === "crawl" ? "crawl" : "scrape",
+    folder: typeof rec.folder === "string" ? rec.folder : "",
+    limit: typeof rec.limit === "number" ? rec.limit : 50,
+    maxDepth: typeof rec.maxDepth === "number" ? rec.maxDepth : 2,
+    state,
+    savedFiles,
+    startedAt: typeof rec.startedAt === "number" ? rec.startedAt : 0,
+    finishedAt: typeof rec.finishedAt === "number" ? rec.finishedAt : null,
+    error: typeof rec.error === "string" ? rec.error : null,
+  };
+}
+
+function normalizeLibrarySearchResponse(raw: unknown): LibrarySearchResponse {
+  const rec = isRecord(raw) ? raw : {};
+  const rawHits = Array.isArray(rec.hits) ? rec.hits : [];
+  const hits: LibrarySearchHitData[] = rawHits.map((entry, idx) => {
+    const h = isRecord(entry) ? entry : {};
+    const path = typeof h.path === "string" ? h.path : "";
+    const rank = typeof h.rank === "number" ? h.rank : idx + 1;
+    const startLine = typeof h.startLine === "number" ? h.startLine : 1;
+    const endLine = typeof h.endLine === "number" ? h.endLine : startLine;
+    return {
+      id:
+        typeof h.id === "string" && h.id
+          ? h.id
+          : `${path}:${String(startLine)}-${String(endLine)}:${String(rank)}`,
+      path,
+      fileName: typeof h.fileName === "string" && h.fileName ? h.fileName : baseNameOf(path),
+      folder: typeof h.folder === "string" ? h.folder : parentFolderOf(path),
+      rank,
+      score: typeof h.score === "number" ? h.score : 0,
+      kind:
+        typeof h.kind === "string"
+          ? h.kind
+          : typeof h.entityType === "string"
+            ? h.entityType
+            : "chunk",
+      heading: typeof h.heading === "string" ? h.heading : null,
+      scope: typeof h.scope === "string" ? h.scope : null,
+      startLine,
+      endLine,
+      snippet: typeof h.snippet === "string" ? h.snippet : "",
+    };
+  });
+  const mode: LibrarySearchMode = rec.mode === "vector" || rec.mode === "fts" ? rec.mode : "hybrid";
+  return {
+    query: typeof rec.query === "string" ? rec.query : "",
+    mode,
+    embeddingModel: typeof rec.embeddingModel === "string" ? rec.embeddingModel : null,
+    durationMs: typeof rec.durationMs === "number" ? rec.durationMs : 0,
+    hits,
+  };
+}
+
+export async function fetchLibraryStatus(
+  environmentId: string,
+  signal?: AbortSignal,
+): Promise<LibraryStatusData> {
+  const params = new URLSearchParams({ environmentId });
+  const raw = await requestJson<unknown>(`/library/status?${params.toString()}`, {
+    method: "GET",
+    ...(signal ? { signal } : {}),
+  });
+  return normalizeLibraryStatus(raw);
+}
+
+export async function fetchLibraryTree(
+  environmentId: string,
+  options: { readonly folder?: string; readonly signal?: AbortSignal } = {},
+): Promise<LibraryTreeResponse> {
+  const params = new URLSearchParams({ environmentId });
+  if (options.folder) params.set("folder", options.folder);
+  const raw = await requestJson<unknown>(`/library/tree?${params.toString()}`, {
+    method: "GET",
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const rec = isRecord(raw) ? raw : {};
+  const folderMap = new Map<string, LibraryFolderEntry>();
+  const fileMap = new Map<string, LibraryFileEntry>();
+
+  const addTreePayload = (payload: Record<string, unknown>) => {
+    if (Array.isArray(payload.folders)) {
+      for (const entry of payload.folders) {
+        const normalized = normalizeLibraryFolderEntry(entry);
+        if (normalized.path) folderMap.set(normalized.path, normalized);
+      }
+    }
+    if (Array.isArray(payload.files)) {
+      for (const entry of payload.files) {
+        const normalized = normalizeLibraryFileEntry(entry);
+        if (normalized.path) fileMap.set(normalized.path, normalized);
+      }
+    }
+  };
+
+  addTreePayload(rec);
+
+  // Real Sidecar listTree returns direct children plus `allFolders`. When browsing the
+  // full library tree (no `folder` filter), expand subfolders so all files and nested
+  // collection counts are available in one call.
+  if (!options.folder && Array.isArray(rec.allFolders) && rec.allFolders.length > 0) {
+    const allFolders = rec.allFolders
+      .filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+      .slice(0, 60);
+    for (const folderPath of allFolders) {
+      if (!folderMap.has(folderPath)) {
+        folderMap.set(folderPath, normalizeLibraryFolderEntry({ path: folderPath }));
+      }
+    }
+    const subResults = await Promise.all(
+      allFolders.map(async (folderPath) => {
+        const subParams = new URLSearchParams({ environmentId, folder: folderPath });
+        try {
+          const subRaw = await requestJson<unknown>(`/library/tree?${subParams.toString()}`, {
+            method: "GET",
+            ...(options.signal ? { signal: options.signal } : {}),
+          });
+          return isRecord(subRaw) ? subRaw : null;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    for (const sub of subResults) {
+      if (sub) addTreePayload(sub);
+    }
+  }
+
+  const files = [...fileMap.values()];
+  const folders = [...folderMap.values()];
+  const totalFiles = typeof rec.totalFiles === "number" ? rec.totalFiles : files.length;
+  const totalSizeBytes =
+    typeof rec.totalSizeBytes === "number"
+      ? rec.totalSizeBytes
+      : typeof rec.totalBytes === "number"
+        ? rec.totalBytes
+        : files.reduce((sum, file) => sum + file.sizeBytes, 0);
+
+  return { folders, files, totalFiles, totalSizeBytes };
+}
+
+export async function createLibraryFolder(
+  environmentId: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<{ readonly ok: true; readonly folder: LibraryFolderEntry }> {
+  const raw = await requestJson<{ readonly ok: true; readonly folder: unknown }>(
+    "/library/folders",
+    {
+      method: "POST",
+      body: JSON.stringify({ environmentId, path }),
+      ...(signal ? { signal } : {}),
+    },
+  );
+  return { ok: true, folder: normalizeLibraryFolderEntry(raw.folder) };
+}
+
+export async function deleteLibraryFolder(
+  environmentId: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<{ readonly ok: true; readonly deletedPath: string }> {
+  const params = new URLSearchParams({ environmentId, path });
+  const raw = await requestJson<Record<string, unknown>>(`/library/folders?${params.toString()}`, {
+    method: "DELETE",
+    ...(signal ? { signal } : {}),
+  });
+  const deletedPath =
+    typeof raw.deletedPath === "string"
+      ? raw.deletedPath
+      : typeof raw.path === "string"
+        ? raw.path
+        : path;
+  return { ok: true, deletedPath };
+}
+
+export async function uploadLibraryFile(
+  environmentId: string,
+  input: {
+    readonly file: Blob;
+    readonly fileName?: string;
+    readonly folder?: string;
+    readonly overwrite?: boolean;
+  },
+  signal?: AbortSignal,
+): Promise<{
+  readonly ok: true;
+  readonly file: LibraryFileEntry;
+  readonly indexingTriggered: boolean;
+}> {
+  const params = new URLSearchParams({ environmentId });
+  if (input.folder) params.set("folder", input.folder);
+  if (input.overwrite === true) params.set("overwrite", "1");
+  const rawName = input.fileName ?? (input.file instanceof File ? input.file.name : "");
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Content-Type": "application/octet-stream",
+  };
+  if (rawName) {
+    headers["X-Workbench-Filename"] = encodeURIComponent(rawName);
+  }
+  let response: Response;
+  try {
+    response = await fetch(`${WORKBENCH_BASE}/library/upload?${params.toString()}`, {
+      method: "POST",
+      credentials: "include",
+      headers,
+      body: input.file,
+      ...(signal ? { signal } : {}),
+    });
+  } catch {
+    throw new WorkbenchApiError(
+      "workbench_unreachable",
+      describeWorkbenchError("workbench_unreachable"),
+      0,
+    );
+  }
+  if (!response.ok) {
+    let code = "workbench_error";
+    let message: string | undefined;
+    try {
+      const body: unknown = await response.json();
+      if (typeof body === "object" && body !== null && "error" in body) {
+        const err = (body as { error?: unknown }).error;
+        if (typeof err === "object" && err !== null) {
+          const rec = err as { code?: unknown; message?: unknown };
+          if (typeof rec.code === "string") code = rec.code;
+          if (typeof rec.message === "string") message = rec.message;
+        }
+      }
+    } catch {
+      if (response.status >= 500) {
+        message = `服务暂时不可用（HTTP ${response.status}），请确认本机服务正常运行后重试。`;
+      }
+    }
+    throw new WorkbenchApiError(code, describeWorkbenchError(code, message), response.status);
+  }
+  try {
+    const raw = (await response.json()) as Record<string, unknown>;
+    return {
+      ok: true,
+      file: normalizeLibraryFileEntry(raw.file),
+      indexingTriggered: Boolean(raw.indexingTriggered),
+    };
+  } catch {
+    throw new WorkbenchApiError(
+      "invalid_response",
+      "服务返回了非预期格式的数据，请刷新后重试。",
+      response.status,
+    );
+  }
+}
+
+export async function fetchLibraryFile(
+  environmentId: string,
+  path: string,
+  options: { readonly maxChars?: number; readonly signal?: AbortSignal } = {},
+): Promise<LibraryFileContentResponse> {
+  const params = new URLSearchParams({ environmentId, path });
+  if (options.maxChars !== undefined) params.set("maxChars", String(options.maxChars));
+  const raw = await requestJson<Record<string, unknown>>(`/library/file?${params.toString()}`, {
+    method: "GET",
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const fileRec = isRecord(raw.file) ? raw.file : {};
+  const content =
+    typeof raw.content === "string"
+      ? raw.content
+      : typeof fileRec.content === "string"
+        ? fileRec.content
+        : "";
+  const truncated =
+    typeof raw.truncated === "boolean"
+      ? raw.truncated
+      : typeof fileRec.truncated === "boolean"
+        ? fileRec.truncated
+        : false;
+  const totalChars = typeof raw.totalChars === "number" ? raw.totalChars : content.length;
+  return {
+    file: normalizeLibraryFileEntry(fileRec),
+    content,
+    truncated,
+    totalChars,
+  };
+}
+
+export async function renameLibraryFile(
+  environmentId: string,
+  path: string,
+  nextPath: string,
+  signal?: AbortSignal,
+): Promise<{ readonly ok: true; readonly file: LibraryFileEntry }> {
+  const raw = await requestJson<{ readonly ok: true; readonly file: unknown }>("/library/file", {
+    method: "PATCH",
+    body: JSON.stringify({ environmentId, path, nextPath }),
+    ...(signal ? { signal } : {}),
+  });
+  return { ok: true, file: normalizeLibraryFileEntry(raw.file) };
+}
+
+export async function deleteLibraryFile(
+  environmentId: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<{ readonly ok: true; readonly deletedPath: string }> {
+  const params = new URLSearchParams({ environmentId, path });
+  const raw = await requestJson<Record<string, unknown>>(`/library/file?${params.toString()}`, {
+    method: "DELETE",
+    ...(signal ? { signal } : {}),
+  });
+  const deletedPath =
+    typeof raw.deletedPath === "string"
+      ? raw.deletedPath
+      : typeof raw.path === "string"
+        ? raw.path
+        : path;
+  return { ok: true, deletedPath };
+}
+
+export async function searchLibrary(
+  environmentId: string,
+  input: {
+    readonly query: string;
+    readonly folder?: string;
+    readonly limit?: number;
+    readonly mode?: LibrarySearchMode;
+  },
+  signal?: AbortSignal,
+): Promise<LibrarySearchResponse> {
+  const raw = await requestJson<unknown>("/library/search", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      query: input.query,
+      ...(input.folder ? { folder: input.folder } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      ...(input.mode ? { mode: input.mode } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  return normalizeLibrarySearchResponse(raw);
+}
+
+export async function reindexLibrary(
+  environmentId: string,
+  options: {
+    readonly rebuild?: boolean;
+    readonly embeddingModel?: string;
+    readonly wait?: boolean;
+    readonly signal?: AbortSignal;
+  } = {},
+): Promise<{
+  readonly ok: true;
+  readonly started: boolean;
+  readonly index: LibraryStatusData["index"];
+}> {
+  const raw = await requestJson<Record<string, unknown>>("/library/reindex", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      ...(options.rebuild !== undefined ? { rebuild: options.rebuild } : {}),
+      ...(options.embeddingModel !== undefined ? { embeddingModel: options.embeddingModel } : {}),
+      ...(options.wait !== undefined ? { wait: options.wait } : {}),
+    }),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  if (isRecord(raw.status)) {
+    const normalizedStatus = normalizeLibraryStatus(raw.status);
+    return {
+      ok: true,
+      started: Boolean(raw.started),
+      index: normalizedStatus.index,
+    };
+  }
+  const indexRec = isRecord(raw.index) ? raw.index : {};
+  return {
+    ok: true,
+    started: Boolean(raw.started),
+    index: {
+      state: normalizeLibraryIndexState(indexRec.state),
+      indexedFiles: typeof indexRec.indexedFiles === "number" ? indexRec.indexedFiles : 0,
+      totalFiles: typeof indexRec.totalFiles === "number" ? indexRec.totalFiles : 0,
+      activeModel:
+        typeof indexRec.activeModel === "string"
+          ? indexRec.activeModel
+          : typeof indexRec.activeEmbeddingModel === "string"
+            ? indexRec.activeEmbeddingModel
+            : null,
+      ftsInfo:
+        typeof indexRec.ftsInfo === "string"
+          ? indexRec.ftsInfo
+          : typeof indexRec.fts === "string"
+            ? indexRec.fts
+            : null,
+      lastIndexedAt: typeof indexRec.lastIndexedAt === "number" ? indexRec.lastIndexedAt : null,
+      lastError: typeof indexRec.lastError === "string" ? indexRec.lastError : null,
+    },
+  };
+}
+
+export async function startLibraryCrawl(
+  environmentId: string,
+  input: {
+    readonly url: string;
+    readonly mode: "scrape" | "crawl";
+    readonly folder?: string;
+    readonly limit?: number;
+    readonly maxDepth?: number;
+  },
+  signal?: AbortSignal,
+): Promise<{ readonly ok: true; readonly job: LibraryCrawlJobData }> {
+  const raw = await requestJson<{ readonly ok: true; readonly job: unknown }>("/library/crawl", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      url: input.url,
+      mode: input.mode,
+      ...(input.folder ? { folder: input.folder } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      ...(input.maxDepth !== undefined ? { maxDepth: input.maxDepth } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  return { ok: true, job: normalizeLibraryCrawlJob(raw.job) };
+}
+
+export async function fetchLibraryCrawlJobs(
+  environmentId: string,
+  signal?: AbortSignal,
+): Promise<{ readonly jobs: readonly LibraryCrawlJobData[] }> {
+  const params = new URLSearchParams({ environmentId });
+  const raw = await requestJson<{ readonly jobs?: readonly unknown[] }>(
+    `/library/crawl?${params.toString()}`,
+    {
+      method: "GET",
+      ...(signal ? { signal } : {}),
+    },
+  );
+  const jobs = Array.isArray(raw.jobs) ? raw.jobs.map(normalizeLibraryCrawlJob) : [];
+  return { jobs };
+}
+
+export async function cancelLibraryCrawlJob(
+  environmentId: string,
+  jobId: string,
+  signal?: AbortSignal,
+): Promise<{ readonly ok: true; readonly job: LibraryCrawlJobData }> {
+  const params = new URLSearchParams({ environmentId });
+  const raw = await requestJson<{ readonly ok: true; readonly job: unknown }>(
+    `/library/crawl/${encodeURIComponent(jobId)}?${params.toString()}`,
+    {
+      method: "DELETE",
+      ...(signal ? { signal } : {}),
+    },
+  );
+  return { ok: true, job: normalizeLibraryCrawlJob(raw.job) };
+}
+
+export async function fetchLibraryHistoricalAttachments(
+  environmentId: string,
+  signal?: AbortSignal,
+): Promise<{ readonly items: readonly LibraryHistoricalAttachmentData[] }> {
+  const params = new URLSearchParams({ environmentId });
+  const raw = await requestJson<Record<string, unknown>>(
+    `/library/attachments?${params.toString()}`,
+    {
+      method: "GET",
+      ...(signal ? { signal } : {}),
+    },
+  );
+  const list = Array.isArray(raw.items)
+    ? raw.items
+    : Array.isArray(raw.attachments)
+      ? raw.attachments
+      : [];
+  const items: LibraryHistoricalAttachmentData[] = list.map((entry) => {
+    const rec = isRecord(entry) ? entry : {};
+    const mtimeMs = typeof rec.mtimeMs === "number" ? rec.mtimeMs : 0;
+    const createdAt =
+      typeof rec.createdAt === "number"
+        ? rec.createdAt
+        : typeof rec.createdAt === "string"
+          ? Date.parse(rec.createdAt) || mtimeMs
+          : mtimeMs;
+    return {
+      attachmentId: typeof rec.attachmentId === "string" ? rec.attachmentId : "",
+      fileName:
+        typeof rec.fileName === "string"
+          ? rec.fileName
+          : typeof rec.name === "string"
+            ? rec.name
+            : "",
+      extension:
+        typeof rec.extension === "string"
+          ? rec.extension
+          : typeof rec.ext === "string"
+            ? rec.ext
+            : "",
+      sizeBytes: typeof rec.sizeBytes === "number" ? rec.sizeBytes : 0,
+      threadTitle: typeof rec.threadTitle === "string" ? rec.threadTitle : "",
+      createdAt,
+    };
+  });
+  return { items };
+}
+
+export async function importLibraryHistoricalAttachments(
+  environmentId: string,
+  input: {
+    readonly attachmentIds: readonly string[];
+    readonly folder?: string;
+    readonly nameOverrides?: Readonly<Record<string, string>>;
+  },
+  signal?: AbortSignal,
+): Promise<LibraryImportAttachmentsResponse> {
+  const raw = await requestJson<Record<string, unknown>>("/library/import-attachments", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      attachmentIds: [...input.attachmentIds],
+      ...(input.folder ? { folder: input.folder } : {}),
+      ...(input.nameOverrides ? { nameOverrides: input.nameOverrides } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  const imported = Array.isArray(raw.imported) ? raw.imported.map(normalizeLibraryFileEntry) : [];
+  const skipped = Array.isArray(raw.skipped)
+    ? (raw.skipped as readonly { readonly attachmentId: string; readonly reason: string }[])
+    : [];
+  return { ok: true, imported, skipped };
 }

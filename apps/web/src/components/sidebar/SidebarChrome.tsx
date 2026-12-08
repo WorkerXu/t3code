@@ -1,4 +1,10 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  ChartNoAxesColumnIcon,
+  LibraryBigIcon,
+  SettingsIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -275,6 +281,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
     void navigate({ to: "/dingtalk" });
   };
 
+  const handleLibraryClick = () => {
+    closeMobileSidebar();
+    void navigate({ to: "/library" });
+  };
+
   const handleBackClick = () => {
     closeMobileSidebar();
     void navigateToMainApp();
@@ -320,10 +331,18 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             />
           ) : null}
           {localEnvironmentId !== null && isLocalWorkbenchReachable ? (
-            <SidebarDingTalkUtilityItem
-              environmentId={localEnvironmentId}
-              onClick={handleDingTalkClick}
-            />
+            <>
+              <SidebarDingTalkUtilityItem
+                environmentId={localEnvironmentId}
+                onClick={handleDingTalkClick}
+              />
+              <SidebarUtilityItem
+                icon={<LibraryBigIcon />}
+                // oxlint-disable-next-line t3code/no-untranslated-copy -- Chinese-only custom workbench sidebar entry
+                label="资料库"
+                onClick={handleLibraryClick}
+              />
+            </>
           ) : null}
         </>
       )}

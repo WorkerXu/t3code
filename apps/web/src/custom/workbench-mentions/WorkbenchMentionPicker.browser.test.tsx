@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { WorkbenchMentionPicker } from "./WorkbenchMentionPicker";
@@ -444,5 +445,182 @@ describe("WorkbenchMentionPicker", () => {
     } finally {
       backgroundInput.remove();
     }
+  });
+
+  it("supports @library semantic search multi-select (snippets + whole file), browse tab, focus, Escape, and backdrop close", async () => {
+    using env = stubFetch();
+    const searchBodies: Array<Record<string, unknown>> = [];
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/library/status")) {
+        return jsonResponse({
+          available: true,
+          errorCode: null,
+          errorMessage: null,
+          zgExecutable: "/usr/local/bin/zg",
+          zgVersion: "0.4.0",
+          libraryDir: "/home/ubuntu/.t3/library",
+          embeddingModel: "bge-small-zh-v1.5",
+          availableModels: [],
+          index: {
+            state: "ready",
+            indexedFiles: 2,
+            totalFiles: 2,
+            activeModel: "bge-small-zh-v1.5",
+            ftsInfo: "ok",
+            lastIndexedAt: 1760000000000,
+            lastError: null,
+          },
+          activeCrawlJobs: 0,
+        });
+      }
+      if (url.includes("/api/workbench/library/tree")) {
+        return jsonResponse({
+          folders: [
+            {
+              path: "specs",
+              name: "specs",
+              parentPath: "",
+              fileCount: 2,
+              updatedAt: 1760000000000,
+            },
+          ],
+          files: [
+            {
+              path: "specs/auth.md",
+              name: "auth.md",
+              folder: "specs",
+              extension: ".md",
+              sizeBytes: 420,
+              updatedAt: 1760000000000,
+            },
+            {
+              path: "specs/cache.md",
+              name: "cache.md",
+              folder: "specs",
+              extension: ".md",
+              sizeBytes: 320,
+              updatedAt: 1760000000000,
+            },
+          ],
+          totalFiles: 2,
+          totalSizeBytes: 740,
+        });
+      }
+      if (url.includes("/api/workbench/library/search")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        searchBodies.push(body);
+        return jsonResponse({
+          query: String(body.query ?? ""),
+          mode: "hybrid",
+          embeddingModel: "bge-small-zh-v1.5",
+          durationMs: 14,
+          hits: [
+            {
+              id: "hit-auth-1",
+              path: "specs/auth.md",
+              fileName: "auth.md",
+              folder: "specs",
+              rank: 1,
+              score: 0.91,
+              kind: "section",
+              heading: "Token 刷新",
+              scope: "specs",
+              startLine: 10,
+              endLine: 22,
+              snippet: "当访问令牌即将过期时，客户端通过 refresh_token 自动换票。",
+            },
+          ],
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    const selected: WorkbenchMentionChip[] = [];
+    const onClose = vi.fn();
+    await using _screen = await render(
+      <WorkbenchMentionPicker
+        source="library"
+        environmentId="env-local"
+        onSelect={(chips) => selected.push(...chips)}
+        onClose={onClose}
+      />,
+    );
+
+    const dialog = document.body.querySelector<HTMLDivElement>(
+      'div[role="dialog"][aria-modal="true"][aria-label="引用本地资料库"]',
+    );
+    expect(dialog).not.toBeNull();
+    expect(dialog?.parentElement).toBe(document.body);
+
+    const searchInput = await vi.waitFor(() => {
+      const input = dialog!.querySelector<HTMLInputElement>(
+        'input[placeholder="输入问题或关键词回车检索…"]',
+      );
+      expect(input).not.toBeNull();
+      return input!;
+    });
+    await vi.waitFor(() => expect(document.activeElement).toBe(searchInput));
+
+    await userEvent.type(searchInput, "Token 刷新{Enter}");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("refresh_token 自动换票"));
+    expect(searchBodies).toHaveLength(1);
+
+    // Select both the snippet AND the whole file via secondary button
+    const snippetBtn = dialog!.querySelector<HTMLButtonElement>(
+      'button[aria-label="选择片段 auth.md L10-L22"]',
+    );
+    expect(snippetBtn).not.toBeNull();
+    await act(async () => {
+      snippetBtn!.click();
+    });
+
+    const wholeFileBtn = [...dialog!.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "选整篇",
+    );
+    expect(wholeFileBtn).toBeDefined();
+    await act(async () => {
+      wholeFileBtn!.click();
+    });
+
+    // Switch to Browse Files tab and also select cache.md
+    const browseTab = [...dialog!.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find(
+      (b) => b.textContent?.trim() === "浏览文件",
+    );
+    await act(async () => {
+      browseTab!.click();
+    });
+    await vi.waitFor(() => expect(dialog!.textContent).toContain("cache.md"));
+    const cacheRow = [...dialog!.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("cache.md"),
+    );
+    await act(async () => {
+      cacheRow!.click();
+    });
+
+    expect(dialog!.textContent).toContain("已选 3 项");
+
+    const insertBtn = [...dialog!.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "插入引用",
+    );
+    await act(async () => {
+      insertBtn!.click();
+    });
+
+    expect(selected).toHaveLength(3);
+    expect(selected.every((chip) => chip.sourceId === "library")).toBe(true);
+    expect(selected.every((chip) => chip.itemId.startsWith("lib:"))).toBe(true);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Global Escape and backdrop click still invoke onClose
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      dialog!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(3);
   });
 });

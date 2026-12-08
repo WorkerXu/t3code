@@ -1222,7 +1222,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     readonly query: string;
   } | null>(null);
   const [workbenchMentionPicker, setWorkbenchMentionPicker] = useState<{
-    readonly source: "dingtalk" | "jarvis" | "webpage";
+    readonly source: "dingtalk" | "jarvis" | "webpage" | "library";
     readonly initialQuery?: string;
   } | null>(null);
   const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);

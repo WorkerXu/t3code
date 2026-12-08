@@ -6,7 +6,11 @@ import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { useThreadPinnedPagesStore } from "../hindsight-project/threadPinnedPagesStore";
 import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
-import { encodeWebpageMentionItemId } from "./mentionItems";
+import {
+  encodeLibraryFileMentionItemId,
+  encodeLibrarySnippetMentionItemId,
+  encodeWebpageMentionItemId,
+} from "./mentionItems";
 import { useWorkbenchMentionStore, type WorkbenchMentionChip } from "./workbenchMentionStore";
 
 const uploadMocks = vi.hoisted(() => ({
@@ -746,5 +750,107 @@ describe("workbenchSendContext", () => {
     expect(remotePrepared.attachments).toEqual([]);
     expect(remotePrepared.contextRecords).toEqual([]);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("uploads library mentions as deduplicated markdown file attachments and fails closed without attachment uploads", async () => {
+    const draftKey = "draft:library-attachment";
+    const snippetChip: WorkbenchMentionChip = {
+      sourceId: "library",
+      itemId: encodeLibrarySnippetMentionItemId({
+        path: "specs/auth.md",
+        startLine: 3,
+        endLine: 8,
+        heading: "鉴权说明",
+      }),
+      label: "auth.md L3-L8",
+      sublabel: "鉴权说明",
+    };
+    const fileChip: WorkbenchMentionChip = {
+      sourceId: "library",
+      itemId: encodeLibraryFileMentionItemId("specs/auth.md"),
+      label: "auth.md",
+      sublabel: "specs/auth.md",
+    };
+    useWorkbenchMentionStore.getState().setMentions(draftKey, [snippetChip, fileChip]);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+      atom === localEnvironmentIdAtom ? ENV_ID : undefined,
+    );
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/mentions/expand")) {
+        return new Response(
+          JSON.stringify({
+            blocks: [
+              {
+                sourceId: "library",
+                filename: "auth.md",
+                title: "Auth Guide",
+                text: "# Auth Guide (L3-L8)\n\nSnippet body.",
+              },
+              {
+                sourceId: "library",
+                filename: "auth.md",
+                title: "Auth Guide",
+                text: "# Auth Guide\n\nFull document body.",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/prepare-send")) {
+        return new Response(JSON.stringify({ shouldInject: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const localSnapshot = snapshotWorkbenchExtras(draftKey, ENV_ID);
+    const rejected = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-lib",
+      draftKey,
+      promptText: "结合本地资料回答",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: false,
+      extrasSnapshot: localSnapshot,
+    });
+    expect(rejected).toEqual({
+      ok: false,
+      message: "当前连接不支持文件附件上传，无法发送工作台引用上下文。",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const prepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-lib",
+      draftKey,
+      promptText: "结合本地资料回答",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: true,
+      extrasSnapshot: localSnapshot,
+    });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    expect(prepared.contextRecords).toEqual([]);
+    expect(prepared.attachments.map((item) => item.name)).toEqual([
+      "library-Auth-Guide.md",
+      "library-Auth-Guide-2.md",
+    ]);
+    expect(prepared.attachments.every((item) => item.mimeType === "text/markdown")).toBe(true);
+    expect(await prepared.attachments[0]?.file?.text()).toContain("Snippet body.");
+    expect(await prepared.attachments[1]?.file?.text()).toContain("Full document body.");
+    expect(uploadMocks.started).toHaveLength(2);
   });
 });

@@ -1,0 +1,1801 @@
+/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench local resource library page */
+import { useAtomValue } from "@effect/atom-react";
+import {
+  CheckIcon,
+  CopyIcon,
+  EyeIcon,
+  FileTextIcon,
+  FolderIcon,
+  FolderOpenIcon,
+  FolderPlusIcon,
+  GlobeIcon,
+  LibraryBigIcon,
+  PanelLeftIcon,
+  PaperclipIcon,
+  PencilIcon,
+  RefreshCwIcon,
+  SearchIcon,
+  Trash2Icon,
+  UploadIcon,
+  XIcon,
+} from "lucide-react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
+import { createPortal } from "react-dom";
+
+import { Badge } from "../../components/ui/badge";
+import { Button } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
+import { SidebarInset } from "../../components/ui/sidebar";
+import { Spinner } from "../../components/ui/spinner";
+import { stackedThreadToast, toastManager } from "../../components/ui/toast";
+import { useStableCallback } from "../../hooks/useStableCallback";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import {
+  WorkbenchApiError,
+  cancelLibraryCrawlJob,
+  createLibraryFolder,
+  deleteLibraryFile,
+  deleteLibraryFolder,
+  fetchLibraryCrawlJobs,
+  fetchLibraryFile,
+  fetchLibraryStatus,
+  fetchLibraryTree,
+  reindexLibrary,
+  renameLibraryFile,
+  resolveWorkbenchLocalEnvironment,
+  searchLibrary,
+  uploadLibraryFile,
+  type LibraryCrawlJobData,
+  type LibraryFileContentResponse,
+  type LibraryFileEntry,
+  type LibraryFolderEntry,
+  type LibraryImportAttachmentsResponse,
+  type LibrarySearchHitData,
+  type LibrarySearchMode,
+  type LibrarySearchResponse,
+  type LibraryStatusData,
+  type LibraryTreeResponse,
+} from "../workbench/api";
+import { LibraryCrawlDialog } from "./LibraryCrawlDialog";
+import { LibraryImportAttachmentsDialog } from "./LibraryImportAttachmentsDialog";
+import {
+  LIBRARY_UPLOAD_ACCEPT,
+  formatLibraryBytes,
+  formatLibraryTimestamp,
+  isSupportedLibraryUploadFile,
+  normalizeLibraryFolderPath,
+  useFocusLibraryDialogInput,
+  useLibraryDialogEscape,
+} from "./libraryHelpers";
+
+const POLL_INTERVAL_MS = 1_500;
+const FOLDER_INDENT_CLASSES = ["pl-2.5", "pl-5", "pl-7", "pl-9", "pl-11"] as const;
+
+function folderIndentClass(folderPath: string): string {
+  const depth = Math.max(0, folderPath.split("/").length - 1);
+  return (
+    FOLDER_INDENT_CLASSES[Math.min(depth, FOLDER_INDENT_CLASSES.length - 1)] ??
+    FOLDER_INDENT_CLASSES[0]
+  );
+}
+
+function searchModeLabel(mode: LibrarySearchMode): string {
+  if (mode === "vector") return "语义";
+  if (mode === "fts") return "精确";
+  return "混合";
+}
+
+function crawlStateBadge(state: LibraryCrawlJobData["state"]): {
+  readonly label: string;
+  readonly variant: "info" | "success" | "error" | "secondary";
+} {
+  switch (state) {
+    case "running":
+      return { label: "抓取中", variant: "info" };
+    case "indexing":
+      return { label: "索引中", variant: "info" };
+    case "done":
+      return { label: "已完成", variant: "success" };
+    case "error":
+      return { label: "失败", variant: "error" };
+    case "cancelled":
+      return { label: "已取消", variant: "secondary" };
+  }
+}
+
+function renderIndexStatusPill(status: LibraryStatusData | null) {
+  if (!status) return null;
+  if (!status.available || status.index.state === "unavailable") {
+    return (
+      <Badge variant="error" size="default" data-library-index-state="unavailable">
+        索引不可用
+      </Badge>
+    );
+  }
+  switch (status.index.state) {
+    case "indexing":
+      return (
+        <Badge variant="info" size="default" data-library-index-state="indexing">
+          <Spinner size="xs" aria-hidden="true" />
+          索引中…
+        </Badge>
+      );
+    case "ready":
+      return (
+        <Badge variant="success" size="default" data-library-index-state="ready">
+          已索引 {status.index.indexedFiles}/{status.index.totalFiles} 篇
+        </Badge>
+      );
+    case "stale":
+      return (
+        <Badge variant="warning" size="default" data-library-index-state="stale">
+          待更新 {status.index.indexedFiles}/{status.index.totalFiles} 篇
+        </Badge>
+      );
+    case "error":
+      return (
+        <Badge variant="error" size="default" data-library-index-state="error">
+          索引异常
+        </Badge>
+      );
+    case "empty":
+      return (
+        <Badge variant="secondary" size="default" data-library-index-state="empty">
+          未建索引
+        </Badge>
+      );
+  }
+}
+
+interface PreviewModalState {
+  readonly path: string;
+  readonly lineRange?: { readonly startLine: number; readonly endLine: number } | undefined;
+  readonly heading?: string | null | undefined;
+  readonly loading: boolean;
+  readonly error: string | null;
+  readonly data: LibraryFileContentResponse | null;
+}
+
+function LibraryFilePreviewModal({
+  preview,
+  onRetry,
+  onClose,
+}: {
+  readonly preview: PreviewModalState | null;
+  readonly onRetry: () => void;
+  readonly onClose: () => void;
+}) {
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const open = preview !== null;
+
+  useFocusLibraryDialogInput(open, dialogRef, closeButtonRef, preview?.path ?? "");
+  useLibraryDialogEscape(open, onClose);
+
+  if (!preview) return null;
+
+  const copied = copiedPath === preview.path;
+  const activePreviewPath = preview.path;
+
+  const handleCopy = async () => {
+    const text = preview.data?.content;
+    if (!text) return;
+    if (!navigator.clipboard?.writeText) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "复制失败",
+          description: "当前浏览器环境不支持剪贴板写入。",
+        }),
+      );
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedPath(activePreviewPath);
+      window.setTimeout(() => {
+        setCopiedPath((prev) => (prev === activePreviewPath ? null : prev));
+      }, 1_800);
+    } catch {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "复制失败",
+          description: "写入剪贴板被拒绝，请手动选中复制。",
+        }),
+      );
+    }
+  };
+
+  const content = (
+    <div
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label="预览资料文档"
+      tabIndex={-1}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-xs"
+    >
+      <div className="flex max-h-full w-full max-w-3xl flex-col rounded-xl border border-border bg-card shadow-xl">
+        <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <FileTextIcon className="size-4 shrink-0 text-primary" aria-hidden="true" />
+            <h2 className="min-w-0 truncate text-sm font-semibold text-foreground">
+              {preview.data?.file.name ?? preview.path.split("/").at(-1) ?? preview.path}
+            </h2>
+            {preview.lineRange ? (
+              <Badge variant="info" size="sm">
+                L{preview.lineRange.startLine}-L{preview.lineRange.endLine}
+              </Badge>
+            ) : null}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={!preview.data?.content}
+              onClick={() => void handleCopy()}
+            >
+              {copied ? (
+                <>
+                  <CheckIcon className="size-3.5 text-success" />
+                  已复制
+                </>
+              ) : (
+                <>
+                  <CopyIcon className="size-3.5" />
+                  复制内容
+                </>
+              )}
+            </Button>
+            <Button
+              ref={closeButtonRef}
+              size="icon-xs"
+              variant="ghost"
+              aria-label="关闭文档预览"
+              onClick={onClose}
+            >
+              <XIcon className="size-4" />
+            </Button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 border-b border-border/70 bg-muted/30 px-4 py-1.5 text-xs text-muted-foreground">
+          <span className="truncate font-mono">{preview.data?.file.path ?? preview.path}</span>
+          {preview.data ? (
+            <>
+              <span>·</span>
+              <span>{formatLibraryBytes(preview.data.file.sizeBytes)}</span>
+              <span>·</span>
+              <span>{preview.data.totalChars.toLocaleString()} 字</span>
+            </>
+          ) : null}
+          {preview.heading ? (
+            <Badge variant="secondary" size="sm">
+              {preview.heading}
+            </Badge>
+          ) : null}
+          {preview.data?.truncated ? (
+            <Badge variant="warning" size="sm">
+              已截断显示
+            </Badge>
+          ) : null}
+        </div>
+
+        <div className="min-h-48 flex-1 overflow-y-auto p-4">
+          {preview.loading ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+              <Spinner size="xs" aria-hidden="true" />
+              <span>正在读取文档内容…</span>
+            </div>
+          ) : preview.error ? (
+            <div
+              role="alert"
+              className="flex flex-col items-center gap-2 py-8 text-center text-xs text-destructive"
+            >
+              <span>{preview.error}</span>
+              <Button size="xs" variant="outline" onClick={onRetry}>
+                重试
+              </Button>
+            </div>
+          ) : (
+            <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-foreground">
+              {preview.data?.content || "（空文件）"}
+            </pre>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  return typeof document !== "undefined" ? createPortal(content, document.body) : content;
+}
+
+export function LibraryPage() {
+  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
+  return (
+    <LibraryPageInner
+      key={localEnvironmentId ?? "no-local-env"}
+      localEnvironmentId={localEnvironmentId}
+    />
+  );
+}
+
+function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId: string | null }) {
+  const [envId, setEnvId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(localEnvironmentId !== null);
+  const [unavailable, setUnavailable] = useState<string | null>(
+    localEnvironmentId === null ? "本地资料库仅在运行 Sidecar 的本机环境可用。" : null,
+  );
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [status, setStatus] = useState<LibraryStatusData | null>(null);
+  const [tree, setTree] = useState<LibraryTreeResponse>({
+    folders: [],
+    files: [],
+    totalFiles: 0,
+    totalSizeBytes: 0,
+  });
+  const [crawlJobs, setCrawlJobs] = useState<readonly LibraryCrawlJobData[]>([]);
+  const [dismissedCrawlJobIds, setDismissedCrawlJobIds] = useState<readonly string[]>([]);
+
+  const [selectedFolder, setSelectedFolder] = useState("");
+  const [narrowSidebarOpen, setNarrowSidebarOpen] = useState(false);
+
+  // Collection create & delete confirm
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [folderBusy, setFolderBusy] = useState(false);
+  const [confirmDeleteFolderPath, setConfirmDeleteFolderPath] = useState<string | null>(null);
+
+  // File upload & drag-drop
+  const [uploading, setUploading] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Inline rename & delete confirm for files
+  const [renamingFilePath, setRenamingFilePath] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [fileActionBusyPath, setFileActionBusyPath] = useState<string | null>(null);
+  const [confirmDeleteFilePath, setConfirmDeleteFilePath] = useState<string | null>(null);
+
+  // Semantic search
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchMode, setSearchMode] = useState<LibrarySearchMode>("hybrid");
+  const [scopeToCurrentFolder, setScopeToCurrentFolder] = useState(true);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchResult, setSearchResult] = useState<LibrarySearchResponse | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
+
+  // Reindex / model switching
+  const [reindexing, setReindexing] = useState(false);
+
+  // Modals
+  const [crawlDialogOpen, setCrawlDialogOpen] = useState(false);
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [previewModal, setPreviewModal] = useState<PreviewModalState | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
+
+  const prevIndexStateRef = useRef<LibraryStatusData["index"]["state"] | null>(null);
+  const activeCrawlJobStatesRef = useRef<ReadonlyMap<string, LibraryCrawlJobData["state"]>>(
+    new Map(),
+  );
+
+  const refreshLibraryData = useStableCallback(
+    async (targetEnvId: string, signal?: AbortSignal) => {
+      const [nextStatus, nextTree, nextJobs] = await Promise.all([
+        fetchLibraryStatus(targetEnvId, signal),
+        fetchLibraryTree(targetEnvId, signal ? { signal } : {}),
+        fetchLibraryCrawlJobs(targetEnvId, signal).catch(() => ({ jobs: [] as const })),
+      ]);
+      if (signal?.aborted) return;
+      setStatus(nextStatus);
+      prevIndexStateRef.current = nextStatus.index.state;
+      setTree(nextTree);
+      setCrawlJobs(nextJobs.jobs);
+      activeCrawlJobStatesRef.current = new Map(
+        nextJobs.jobs.map((job) => [job.jobId, job.state] as const),
+      );
+    },
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- resolves local sidecar environment and loads initial library state
+  useEffect(() => {
+    if (!localEnvironmentId) return;
+    const controller = new AbortController();
+    let active = true;
+
+    const boot = async () => {
+      const resolved = await resolveWorkbenchLocalEnvironment(localEnvironmentId);
+      if (!active) return;
+      if (!resolved) {
+        setEnvId(null);
+        setUnavailable("无法连接本机工作台 Sidecar，本地资料库仅在本机环境可用。");
+        setLoading(false);
+        return;
+      }
+      setEnvId(resolved);
+      try {
+        await refreshLibraryData(resolved, controller.signal);
+        if (!active) return;
+        setLoading(false);
+      } catch (err) {
+        if (!active || controller.signal.aborted) return;
+        setLoadError(err instanceof WorkbenchApiError ? err.message : "加载本地资料库失败。");
+        setLoading(false);
+      }
+    };
+
+    void boot();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [localEnvironmentId, refreshLibraryData]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts any in-flight search or preview request on unmount
+  useEffect(() => {
+    return () => {
+      searchAbortRef.current?.abort();
+      previewAbortRef.current?.abort();
+    };
+  }, []);
+
+  const hasActiveCrawlJob = crawlJobs.some(
+    (job) => job.state === "running" || job.state === "indexing",
+  );
+  const shouldPoll = envId !== null && (status?.index.state === "indexing" || hasActiveCrawlJob);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls crawl jobs and index status while indexing or crawling is in progress
+  useEffect(() => {
+    if (!shouldPoll || !envId) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const [nextStatus, nextJobs] = await Promise.all([
+          fetchLibraryStatus(envId),
+          fetchLibraryCrawlJobs(envId),
+        ]);
+        if (!active) return;
+        const prevStates = activeCrawlJobStatesRef.current;
+        let completedCount = 0;
+        let completedSavedFiles = 0;
+        for (const job of nextJobs.jobs) {
+          const prev = prevStates.get(job.jobId);
+          if ((prev === "running" || prev === "indexing") && job.state === "done") {
+            completedCount += 1;
+            completedSavedFiles += job.savedFiles;
+          }
+        }
+        activeCrawlJobStatesRef.current = new Map(
+          nextJobs.jobs.map((job) => [job.jobId, job.state] as const),
+        );
+        const indexJustFinished =
+          prevIndexStateRef.current === "indexing" && nextStatus.index.state === "ready";
+        prevIndexStateRef.current = nextStatus.index.state;
+        setStatus(nextStatus);
+        setCrawlJobs(nextJobs.jobs);
+        if (completedCount > 0 || indexJustFinished) {
+          const nextTree = await fetchLibraryTree(envId);
+          if (!active) return;
+          setTree(nextTree);
+          if (completedCount > 0) {
+            toastManager.add(
+              stackedThreadToast({
+                type: "success",
+                title: "网页抓取已完成",
+                description: `已入库 ${completedSavedFiles} 篇文档。`,
+              }),
+            );
+          }
+        }
+      } catch {
+        // Keep current UI state on transient poll failure.
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, POLL_INTERVAL_MS);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [envId, shouldPoll]);
+
+  const handleRetryBoot = async () => {
+    if (!envId) return;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      await refreshLibraryData(envId);
+      setLoading(false);
+    } catch (err) {
+      setLoadError(err instanceof WorkbenchApiError ? err.message : "加载本地资料库失败。");
+      setLoading(false);
+    }
+  };
+
+  const handleCreateFolder = async () => {
+    if (!envId || folderBusy) return;
+    const raw = newFolderName.trim();
+    if (!raw) return;
+    const targetPath =
+      selectedFolder && !raw.startsWith("/") && !raw.includes("/")
+        ? normalizeLibraryFolderPath(`${selectedFolder}/${raw}`)
+        : normalizeLibraryFolderPath(raw);
+    if (!targetPath) return;
+
+    setFolderBusy(true);
+    try {
+      const res = await createLibraryFolder(envId, targetPath);
+      await refreshLibraryData(envId);
+      setSelectedFolder(res.folder.path);
+      setNewFolderName("");
+      setCreatingFolder(false);
+      toastManager.add(
+        stackedThreadToast({
+          type: "success",
+          title: "合集已创建",
+          description: res.folder.path,
+        }),
+      );
+    } catch (err) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "创建合集失败",
+          description: err instanceof WorkbenchApiError ? err.message : "请检查合集名称后重试。",
+        }),
+      );
+    }
+    setFolderBusy(false);
+  };
+
+  const handleDeleteFolder = async (folderPath: string) => {
+    if (!envId || folderBusy) return;
+    setFolderBusy(true);
+    try {
+      await deleteLibraryFolder(envId, folderPath);
+      if (selectedFolder === folderPath || selectedFolder.startsWith(`${folderPath}/`)) {
+        setSelectedFolder("");
+      }
+      setConfirmDeleteFolderPath(null);
+      await refreshLibraryData(envId);
+      toastManager.add(
+        stackedThreadToast({
+          type: "success",
+          title: "合集已删除",
+          description: folderPath,
+        }),
+      );
+    } catch (err) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "删除合集失败",
+          description: err instanceof WorkbenchApiError ? err.message : "请稍后重试。",
+        }),
+      );
+    }
+    setFolderBusy(false);
+  };
+
+  const handleUploadFiles = async (rawFiles: readonly File[]) => {
+    if (!envId || rawFiles.length === 0) return;
+    const supported: File[] = [];
+    const unsupportedNames: string[] = [];
+
+    for (const file of rawFiles) {
+      if (isSupportedLibraryUploadFile(file)) {
+        supported.push(file);
+      } else {
+        unsupportedNames.push(file.name);
+      }
+    }
+
+    if (unsupportedNames.length > 0) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "不支持的文件格式",
+          description: `已跳过图片、PDF 或二进制文件（${unsupportedNames.slice(0, 3).join("、")}${unsupportedNames.length > 3 ? " 等" : ""}），仅支持 Markdown、纯文本与常见代码文档。`,
+        }),
+      );
+    }
+
+    if (supported.length === 0) return;
+
+    setUploading(true);
+    let uploadedCount = 0;
+    const failedMessages: string[] = [];
+
+    for (const file of supported) {
+      try {
+        await uploadLibraryFile(envId, {
+          file,
+          fileName: file.name,
+          ...(selectedFolder ? { folder: selectedFolder } : {}),
+        });
+        uploadedCount += 1;
+      } catch (err) {
+        const msg = err instanceof WorkbenchApiError ? err.message : "上传失败";
+        failedMessages.push(`${file.name}：${msg}`);
+      }
+    }
+
+    try {
+      await refreshLibraryData(envId);
+    } catch {
+      // Keep existing tree on refresh failure.
+    }
+
+    if (uploadedCount > 0) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "success",
+          title: uploadedCount === 1 ? "文档已上传" : `已上传 ${uploadedCount} 篇文档`,
+          description: selectedFolder ? `已保存至「${selectedFolder}」` : "已保存至资料库根目录",
+        }),
+      );
+    }
+    if (failedMessages.length > 0) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "部分文档上传失败",
+          description: failedMessages.slice(0, 2).join("；"),
+        }),
+      );
+    }
+    setUploading(false);
+  };
+
+  const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  };
+
+  const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragActive(false);
+    }
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+    const droppedFiles = Array.from(event.dataTransfer.files);
+    if (droppedFiles.length > 0) {
+      void handleUploadFiles(droppedFiles);
+    }
+  };
+
+  const executeSearch = async (
+    queryText: string,
+    modeOverride?: LibrarySearchMode,
+    folderOverride?: string,
+  ) => {
+    if (!envId) return;
+    const trimmed = queryText.trim();
+    if (!trimmed) {
+      searchAbortRef.current?.abort();
+      setSearching(false);
+      setSearchError(null);
+      setSearchResult(null);
+      return;
+    }
+
+    const activeMode = modeOverride ?? searchMode;
+    const activeFolder =
+      folderOverride !== undefined
+        ? folderOverride
+        : scopeToCurrentFolder && selectedFolder
+          ? selectedFolder
+          : "";
+
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    setSearching(true);
+    setSearchError(null);
+
+    try {
+      const res = await searchLibrary(
+        envId,
+        {
+          query: trimmed,
+          mode: activeMode,
+          limit: 20,
+          ...(activeFolder ? { folder: activeFolder } : {}),
+        },
+        controller.signal,
+      );
+      if (searchAbortRef.current !== controller) return;
+      setSearchResult(res);
+      setSearching(false);
+    } catch (err) {
+      if (searchAbortRef.current !== controller) return;
+      setSearchError(err instanceof WorkbenchApiError ? err.message : "检索失败，请稍后重试。");
+      setSearching(false);
+    }
+  };
+
+  const handleClearSearch = () => {
+    searchAbortRef.current?.abort();
+    setSearchQuery("");
+    setSearching(false);
+    setSearchError(null);
+    setSearchResult(null);
+  };
+
+  const handleReindex = async (embeddingModel?: string) => {
+    if (!envId || reindexing) return;
+    setReindexing(true);
+    try {
+      const res = await reindexLibrary(envId, {
+        rebuild: true,
+        ...(embeddingModel ? { embeddingModel } : {}),
+      });
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              embeddingModel: embeddingModel ?? prev.embeddingModel,
+              index: res.index,
+            }
+          : prev,
+      );
+      const modelLabel = embeddingModel
+        ? (status?.availableModels.find((item) => item.id === embeddingModel)?.label ??
+          embeddingModel)
+        : null;
+      toastManager.add(
+        stackedThreadToast({
+          type: res.index.state === "ready" ? "success" : "info",
+          title: modelLabel ? "已切换向量模型并触发重建" : "已开始重建索引",
+          description:
+            res.index.state === "ready"
+              ? `已完成 ${res.index.indexedFiles}/${res.index.totalFiles} 篇文档索引。`
+              : modelLabel
+                ? `正在使用 ${modelLabel} 重建本地向量索引。`
+                : "正在后台重建本地资料库索引。",
+        }),
+      );
+    } catch (err) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: embeddingModel ? "切换模型失败" : "重建索引失败",
+          description: err instanceof WorkbenchApiError ? err.message : "请稍后重试。",
+        }),
+      );
+    }
+    setReindexing(false);
+  };
+
+  const openFilePreview = async (
+    path: string,
+    options?: {
+      readonly lineRange?: { readonly startLine: number; readonly endLine: number };
+      readonly heading?: string | null;
+    },
+  ) => {
+    if (!envId) return;
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+
+    setPreviewModal({
+      path,
+      lineRange: options?.lineRange,
+      heading: options?.heading,
+      loading: true,
+      error: null,
+      data: null,
+    });
+
+    try {
+      const data = await fetchLibraryFile(envId, path, { signal: controller.signal });
+      if (previewAbortRef.current !== controller) return;
+      setPreviewModal((prev) => (prev ? { ...prev, loading: false, error: null, data } : null));
+    } catch (err) {
+      if (previewAbortRef.current !== controller) return;
+      setPreviewModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              loading: false,
+              error: err instanceof WorkbenchApiError ? err.message : "读取文档失败。",
+            }
+          : null,
+      );
+    }
+  };
+
+  const closeFilePreview = () => {
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    setPreviewModal(null);
+  };
+
+  const handleRenameSubmit = async (originalPath: string) => {
+    if (!envId) return;
+    const nextPath = normalizeLibraryFolderPath(renameValue);
+    if (!nextPath || nextPath === originalPath) {
+      setRenamingFilePath(null);
+      return;
+    }
+    setFileActionBusyPath(originalPath);
+    try {
+      await renameLibraryFile(envId, originalPath, nextPath);
+      setRenamingFilePath(null);
+      await refreshLibraryData(envId);
+      toastManager.add(
+        stackedThreadToast({
+          type: "success",
+          title: "文档已重命名",
+          description: nextPath,
+        }),
+      );
+    } catch (err) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "重命名失败",
+          description: err instanceof WorkbenchApiError ? err.message : "请检查路径后重试。",
+        }),
+      );
+    }
+    setFileActionBusyPath(null);
+  };
+
+  const handleDeleteFile = async (path: string) => {
+    if (!envId) return;
+    setFileActionBusyPath(path);
+    try {
+      await deleteLibraryFile(envId, path);
+      setConfirmDeleteFilePath(null);
+      await refreshLibraryData(envId);
+      toastManager.add(
+        stackedThreadToast({
+          type: "success",
+          title: "文档已删除",
+          description: path,
+        }),
+      );
+    } catch (err) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "删除文档失败",
+          description: err instanceof WorkbenchApiError ? err.message : "请稍后重试。",
+        }),
+      );
+    }
+    setFileActionBusyPath(null);
+  };
+
+  const handleCancelCrawl = async (jobId: string) => {
+    if (!envId) return;
+    try {
+      const res = await cancelLibraryCrawlJob(envId, jobId);
+      setCrawlJobs((prev) => prev.map((job) => (job.jobId === jobId ? res.job : job)));
+      const nextStates = new Map(activeCrawlJobStatesRef.current);
+      nextStates.set(jobId, res.job.state);
+      activeCrawlJobStatesRef.current = nextStates;
+      toastManager.add(
+        stackedThreadToast({
+          type: "info",
+          title: "已取消抓取任务",
+          description: res.job.url,
+        }),
+      );
+    } catch (err) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "取消任务失败",
+          description: err instanceof WorkbenchApiError ? err.message : "请稍后重试。",
+        }),
+      );
+    }
+  };
+
+  const handleCrawlStarted = (job: LibraryCrawlJobData) => {
+    setDismissedCrawlJobIds((prev) => prev.filter((id) => id !== job.jobId));
+    setCrawlJobs((prev) => [job, ...prev.filter((item) => item.jobId !== job.jobId)]);
+    const nextStates = new Map(activeCrawlJobStatesRef.current);
+    nextStates.set(job.jobId, job.state);
+    activeCrawlJobStatesRef.current = nextStates;
+    if (job.state === "done") {
+      if (envId) {
+        void refreshLibraryData(envId).catch(() => undefined);
+      }
+      toastManager.add(
+        stackedThreadToast({
+          type: "success",
+          title: "网页已抓取入库",
+          description: job.url,
+        }),
+      );
+      return;
+    }
+    toastManager.add(
+      stackedThreadToast({
+        type: "info",
+        title: job.mode === "crawl" ? "已启动整站抓取" : "已启动网页抓取",
+        description: job.url,
+      }),
+    );
+  };
+
+  const handleAttachmentsImported = (result: LibraryImportAttachmentsResponse) => {
+    if (envId) {
+      void refreshLibraryData(envId).catch(() => undefined);
+    }
+    const skippedSuffix = result.skipped.length > 0 ? `，跳过 ${result.skipped.length} 个` : "";
+    toastManager.add(
+      stackedThreadToast({
+        type: result.imported.length > 0 ? "success" : "warning",
+        title: `已导入 ${result.imported.length} 个附件${skippedSuffix}`,
+      }),
+    );
+  };
+
+  const sortedFolders = [...tree.folders].toSorted((left, right) =>
+    left.path.localeCompare(right.path),
+  );
+  const visibleFiles: readonly LibraryFileEntry[] = selectedFolder
+    ? tree.files.filter(
+        (file) => file.folder === selectedFolder || file.folder.startsWith(`${selectedFolder}/`),
+      )
+    : tree.files;
+  const visibleFilesSize = visibleFiles.reduce((sum, file) => sum + file.sizeBytes, 0);
+  const visibleCrawlJobs = crawlJobs.filter((job) => !dismissedCrawlJobIds.includes(job.jobId));
+  const isSearchView = searchResult !== null || searching || searchError !== null;
+
+  return (
+    <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground">
+        {loading ? (
+          <div className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
+            <Spinner size="sm" aria-hidden="true" />
+            <span>正在加载本地资料库…</span>
+          </div>
+        ) : unavailable ? (
+          <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
+            {unavailable}
+          </div>
+        ) : loadError ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm">
+            <p className="text-destructive">{loadError}</p>
+            <Button size="sm" variant="outline" onClick={() => void handleRetryBoot()}>
+              重试
+            </Button>
+          </div>
+        ) : (
+          <>
+            {/* Top Header */}
+            <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/40 px-4 py-2.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label="切换合集侧栏"
+                  className="md:hidden"
+                  onClick={() => setNarrowSidebarOpen((prev) => !prev)}
+                >
+                  <PanelLeftIcon className="size-4" />
+                </Button>
+                <LibraryBigIcon className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                <h1 className="truncate text-sm font-semibold text-foreground">本地资料库</h1>
+                {renderIndexStatusPill(status)}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {status && status.availableModels.length > 0 ? (
+                  <select
+                    aria-label="选择向量模型"
+                    value={status.embeddingModel}
+                    disabled={reindexing || !status.available || status.index.state === "indexing"}
+                    onChange={(event) => {
+                      const nextModel = event.target.value;
+                      if (nextModel && nextModel !== status.embeddingModel) {
+                        void handleReindex(nextModel);
+                      }
+                    }}
+                    className="h-7 max-w-48 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30 disabled:opacity-60"
+                  >
+                    {status.availableModels.map((model) => (
+                      <option key={model.id} value={model.id}>
+                        {model.label} ({model.sizeLabel})
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={reindexing || !status?.available || status.index.state === "indexing"}
+                  onClick={() => void handleReindex()}
+                >
+                  {reindexing || status?.index.state === "indexing" ? (
+                    <Spinner size="xs" aria-hidden="true" />
+                  ) : (
+                    <RefreshCwIcon className="size-3.5" />
+                  )}
+                  重建索引
+                </Button>
+
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept={LIBRARY_UPLOAD_ACCEPT}
+                  className="hidden"
+                  data-library-upload-input="true"
+                  onChange={(event) => {
+                    const files = event.target.files ? Array.from(event.target.files) : [];
+                    event.target.value = "";
+                    if (files.length > 0) {
+                      void handleUploadFiles(files);
+                    }
+                  }}
+                />
+                <Button
+                  size="xs"
+                  disabled={uploading}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {uploading ? (
+                    <Spinner size="xs" aria-hidden="true" />
+                  ) : (
+                    <UploadIcon className="size-3.5" />
+                  )}
+                  上传文档
+                </Button>
+
+                <Button size="xs" variant="outline" onClick={() => setCrawlDialogOpen(true)}>
+                  <GlobeIcon className="size-3.5" />
+                  抓取入库
+                </Button>
+
+                <Button size="xs" variant="outline" onClick={() => setImportDialogOpen(true)}>
+                  <PaperclipIcon className="size-3.5" />
+                  历史附件
+                </Button>
+              </div>
+            </header>
+
+            {/* Body: Collection sidebar + main workspace */}
+            <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+              {/* Left Collection Tree */}
+              <aside
+                className={`${
+                  narrowSidebarOpen ? "flex" : "hidden md:flex"
+                } w-52 shrink-0 flex-col border-r border-border/80 bg-card/30 lg:w-60`}
+              >
+                <div className="flex items-center justify-between border-b border-border/70 px-3 py-2">
+                  <span className="text-xs font-medium text-muted-foreground">资料合集</span>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => {
+                      setCreatingFolder((prev) => !prev);
+                      setNewFolderName("");
+                    }}
+                  >
+                    <FolderPlusIcon className="size-3.5" />
+                    新建合集
+                  </Button>
+                </div>
+
+                {creatingFolder ? (
+                  <form
+                    className="space-y-1.5 border-b border-border/70 bg-muted/25 p-2.5"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void handleCreateFolder();
+                    }}
+                  >
+                    {selectedFolder ? (
+                      <div className="truncate text-2xs text-muted-foreground">
+                        位置：{selectedFolder}/
+                      </div>
+                    ) : null}
+                    <Input
+                      autoFocus
+                      value={newFolderName}
+                      onChange={(event) => setNewFolderName(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          setCreatingFolder(false);
+                          setNewFolderName("");
+                        }
+                      }}
+                      placeholder="合集名称，如 api-docs"
+                      size="compact"
+                    />
+                    <div className="flex items-center justify-end gap-1">
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={folderBusy}
+                        onClick={() => {
+                          setCreatingFolder(false);
+                          setNewFolderName("");
+                        }}
+                      >
+                        取消
+                      </Button>
+                      <Button
+                        size="xs"
+                        type="submit"
+                        disabled={folderBusy || !newFolderName.trim()}
+                      >
+                        创建
+                      </Button>
+                    </div>
+                  </form>
+                ) : null}
+
+                <nav aria-label="资料合集列表" className="flex-1 space-y-0.5 overflow-y-auto p-2">
+                  <button
+                    type="button"
+                    aria-current={selectedFolder === "" ? "page" : undefined}
+                    onClick={() => {
+                      setSelectedFolder("");
+                      setConfirmDeleteFolderPath(null);
+                      setNarrowSidebarOpen(false);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                      selectedFolder === ""
+                        ? "bg-accent font-medium text-accent-foreground"
+                        : "text-foreground/85 hover:bg-accent/50"
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <LibraryBigIcon className="size-3.5 shrink-0 text-primary" />
+                      <span className="truncate">全部资料</span>
+                    </span>
+                    <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+                      {tree.totalFiles}
+                    </span>
+                  </button>
+
+                  {sortedFolders.map((folder: LibraryFolderEntry) => {
+                    const active = selectedFolder === folder.path;
+                    const confirmingDelete = confirmDeleteFolderPath === folder.path;
+                    return (
+                      <div
+                        key={folder.path}
+                        className={`group flex items-center gap-1 rounded-lg pr-1.5 transition-colors ${folderIndentClass(
+                          folder.path,
+                        )} ${
+                          active
+                            ? "bg-accent text-accent-foreground"
+                            : "text-foreground/85 hover:bg-accent/50"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          aria-current={active ? "page" : undefined}
+                          onClick={() => {
+                            setSelectedFolder(folder.path);
+                            setConfirmDeleteFolderPath(null);
+                            setNarrowSidebarOpen(false);
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 py-1.5 text-left text-xs"
+                        >
+                          {active ? (
+                            <FolderOpenIcon className="size-3.5 shrink-0 text-primary" />
+                          ) : (
+                            <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                          )}
+                          <span className="truncate font-medium">{folder.name}</span>
+                        </button>
+
+                        {confirmingDelete ? (
+                          <div className="flex shrink-0 items-center gap-1">
+                            <Button
+                              size="micro"
+                              variant="destructive"
+                              disabled={folderBusy}
+                              onClick={() => void handleDeleteFolder(folder.path)}
+                            >
+                              确认
+                            </Button>
+                            <Button
+                              size="micro"
+                              variant="ghost"
+                              disabled={folderBusy}
+                              onClick={() => setConfirmDeleteFolderPath(null)}
+                            >
+                              取消
+                            </Button>
+                          </div>
+                        ) : (
+                          <div className="flex shrink-0 items-center gap-1">
+                            <span className="text-2xs tabular-nums text-muted-foreground">
+                              {folder.fileCount}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`删除合集 ${folder.path}`}
+                              onClick={() => setConfirmDeleteFolderPath(folder.path)}
+                              className="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-background/80 hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100"
+                            >
+                              <Trash2Icon className="size-3" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </nav>
+
+                {status ? (
+                  <div className="border-t border-border/70 px-3 py-2 text-2xs text-muted-foreground">
+                    <div className="truncate">
+                      共 {tree.totalFiles} 篇 · {formatLibraryBytes(tree.totalSizeBytes)}
+                    </div>
+                  </div>
+                ) : null}
+              </aside>
+
+              {/* Main Area */}
+              <main
+                className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                onDragEnter={handleDragEnter}
+                onDragOver={handleDragOver}
+                onDragLeave={handleDragLeave}
+                onDrop={handleDrop}
+              >
+                {/* Drag-and-drop overlay */}
+                {dragActive ? (
+                  <div className="pointer-events-none absolute inset-3 z-30 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-primary/10 text-center backdrop-blur-xs">
+                    <UploadIcon className="size-6 text-primary" />
+                    <div className="text-sm font-medium text-foreground">
+                      松开上传到「{selectedFolder || "根目录"}」
+                    </div>
+                    <div className="text-xs text-muted-foreground">
+                      支持 Markdown、纯文本与常见代码文档
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* Semantic Search Bar */}
+                <div className="shrink-0 space-y-2 border-b border-border/80 bg-card/20 px-4 py-3">
+                  <form
+                    className="flex flex-wrap items-center gap-2"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void executeSearch(searchQuery);
+                    }}
+                  >
+                    <div className="flex min-w-52 flex-1 items-center gap-1.5 rounded-lg border border-input bg-background px-2.5 focus-within:border-ring focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/25">
+                      {searching ? (
+                        <Spinner size="xs" aria-hidden="true" className="shrink-0" />
+                      ) : (
+                        <SearchIcon
+                          className="size-3.5 shrink-0 text-muted-foreground"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <input
+                        type="text"
+                        aria-label="语义检索本地资料库"
+                        value={searchQuery}
+                        onChange={(event) => {
+                          const nextVal = event.target.value;
+                          setSearchQuery(nextVal);
+                          if (!nextVal.trim() && searchResult !== null) {
+                            handleClearSearch();
+                          }
+                        }}
+                        placeholder="输入问题做中文语义与关键词混合检索…"
+                        className="h-8 w-full min-w-0 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+                      />
+                      {searchQuery || searchResult ? (
+                        <button
+                          type="button"
+                          aria-label="清空检索"
+                          onClick={handleClearSearch}
+                          className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-foreground"
+                        >
+                          <XIcon className="size-3.5" />
+                        </button>
+                      ) : null}
+                    </div>
+
+                    <div
+                      role="group"
+                      aria-label="检索模式"
+                      className="inline-flex items-center rounded-lg border border-border bg-muted/40 p-0.5"
+                    >
+                      {(["hybrid", "vector", "fts"] as const).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          aria-pressed={searchMode === mode}
+                          onClick={() => {
+                            setSearchMode(mode);
+                            if (searchQuery.trim() && searchResult !== null) {
+                              void executeSearch(searchQuery, mode);
+                            }
+                          }}
+                          className={`rounded-md px-2 py-1 text-xs transition-colors ${
+                            searchMode === mode
+                              ? "bg-background font-medium text-foreground shadow-xs"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          {searchModeLabel(mode)}
+                        </button>
+                      ))}
+                    </div>
+
+                    {selectedFolder ? (
+                      <Button
+                        size="xs"
+                        variant={scopeToCurrentFolder ? "secondary" : "outline"}
+                        onClick={() => {
+                          const nextScoped = !scopeToCurrentFolder;
+                          setScopeToCurrentFolder(nextScoped);
+                          if (searchQuery.trim() && searchResult !== null) {
+                            void executeSearch(
+                              searchQuery,
+                              searchMode,
+                              nextScoped ? selectedFolder : "",
+                            );
+                          }
+                        }}
+                      >
+                        {scopeToCurrentFolder ? `仅 ${selectedFolder}` : "全部范围"}
+                      </Button>
+                    ) : null}
+
+                    <Button
+                      size="xs"
+                      type="submit"
+                      disabled={searching || !searchQuery.trim() || !status?.available}
+                    >
+                      检索
+                    </Button>
+                  </form>
+
+                  {/* Engine unavailable or index error banner */}
+                  {status && !status.available ? (
+                    <div
+                      role="alert"
+                      className="flex items-center justify-between gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-1.5 text-xs text-warning-foreground"
+                    >
+                      <span>
+                        {status.errorMessage ??
+                          "本机语义检索引擎暂不可用，仍可继续上传、抓取和浏览资料文档。"}
+                      </span>
+                    </div>
+                  ) : status?.index.state === "error" && status.index.lastError ? (
+                    <div
+                      role="alert"
+                      className="flex items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+                    >
+                      <span className="truncate">索引异常：{status.index.lastError}</span>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={reindexing}
+                        onClick={() => void handleReindex()}
+                      >
+                        重试索引
+                      </Button>
+                    </div>
+                  ) : null}
+
+                  {/* Active / Recent Crawl Jobs Banner */}
+                  {visibleCrawlJobs.length > 0 ? (
+                    <div className="space-y-1.5" data-library-crawl-banner="true">
+                      {visibleCrawlJobs.map((job) => {
+                        const badge = crawlStateBadge(job.state);
+                        const active = job.state === "running" || job.state === "indexing";
+                        return (
+                          <div
+                            key={job.jobId}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs"
+                          >
+                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                              <Badge variant={badge.variant} size="sm">
+                                {active ? <Spinner size="xs" aria-hidden="true" /> : null}
+                                {badge.label}
+                              </Badge>
+                              <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
+                                {job.mode === "crawl" ? "整站" : "单页"}
+                              </span>
+                              <span className="min-w-0 truncate font-medium text-foreground">
+                                {job.url}
+                              </span>
+                              <span className="text-muted-foreground">
+                                已保存 {job.savedFiles} 篇
+                              </span>
+                              {job.folder ? (
+                                <span className="text-muted-foreground">合集：{job.folder}</span>
+                              ) : null}
+                              {job.error ? (
+                                <span className="text-destructive">{job.error}</span>
+                              ) : null}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {active ? (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  onClick={() => void handleCancelCrawl(job.jobId)}
+                                >
+                                  取消抓取
+                                </Button>
+                              ) : (
+                                <Button
+                                  size="icon-xs"
+                                  variant="ghost"
+                                  aria-label={`关闭抓取记录 ${job.url}`}
+                                  onClick={() =>
+                                    setDismissedCrawlJobIds((prev) => [...prev, job.jobId])
+                                  }
+                                >
+                                  <XIcon className="size-3.5" />
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+
+                {/* Main Scrollable Content: Search Hits OR File List */}
+                <div className="min-h-0 flex-1 overflow-y-auto p-4">
+                  {isSearchView ? (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                        <span>
+                          {searching
+                            ? "正在检索相关片段…"
+                            : searchResult
+                              ? `找到 ${searchResult.hits.length} 条结果 · ${searchModeLabel(searchResult.mode)} · ${searchResult.durationMs}ms`
+                              : "检索出错"}
+                        </span>
+                        <Button size="xs" variant="ghost" onClick={handleClearSearch}>
+                          返回文件列表
+                        </Button>
+                      </div>
+
+                      {searchError ? (
+                        <div
+                          role="alert"
+                          className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                        >
+                          {searchError}
+                        </div>
+                      ) : searching ? (
+                        <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+                          <Spinner size="xs" aria-hidden="true" />
+                          <span>正在执行本地语义检索…</span>
+                        </div>
+                      ) : searchResult && searchResult.hits.length === 0 ? (
+                        <div className="rounded-xl border border-border bg-card/50 py-10 text-center text-xs text-muted-foreground">
+                          未找到匹配片段，可切换检索模式或尝试其他关键词。
+                        </div>
+                      ) : searchResult ? (
+                        <div className="space-y-2.5">
+                          {searchResult.hits.map((hit: LibrarySearchHitData) => (
+                            <div
+                              key={hit.id}
+                              className="rounded-xl border border-border bg-card p-3 transition-colors hover:border-ring/60"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void openFilePreview(hit.path, {
+                                      lineRange: {
+                                        startLine: hit.startLine,
+                                        endLine: hit.endLine,
+                                      },
+                                      heading: hit.heading ?? hit.scope,
+                                    })
+                                  }
+                                  className="flex min-w-0 flex-wrap items-center gap-1.5 text-left text-xs font-semibold text-foreground hover:text-primary"
+                                >
+                                  <FileTextIcon className="size-3.5 shrink-0 text-primary" />
+                                  <span className="truncate">{hit.fileName}</span>
+                                  {hit.folder ? (
+                                    <Badge variant="secondary" size="sm">
+                                      {hit.folder}
+                                    </Badge>
+                                  ) : null}
+                                  {hit.heading || hit.scope ? (
+                                    <Badge variant="outline" size="sm">
+                                      {hit.heading ?? hit.scope}
+                                    </Badge>
+                                  ) : null}
+                                </button>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <Badge variant="info" size="sm">
+                                    L{hit.startLine}-L{hit.endLine}
+                                  </Badge>
+                                  <Badge variant="secondary" size="sm">
+                                    {hit.score.toFixed(2)}
+                                  </Badge>
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    onClick={() =>
+                                      void openFilePreview(hit.path, {
+                                        lineRange: {
+                                          startLine: hit.startLine,
+                                          endLine: hit.endLine,
+                                        },
+                                        heading: hit.heading ?? hit.scope,
+                                      })
+                                    }
+                                  >
+                                    预览全文
+                                  </Button>
+                                </div>
+                              </div>
+                              <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg bg-muted/40 px-3 py-2 font-mono text-xs leading-relaxed text-foreground/90">
+                                {hit.snippet}
+                              </pre>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : visibleFiles.length === 0 ? (
+                    <div className="flex h-full min-h-64 flex-col items-center justify-center rounded-xl border border-dashed border-border bg-card/30 px-6 py-10 text-center">
+                      <LibraryBigIcon
+                        className="mb-3 size-8 text-muted-foreground/70"
+                        aria-hidden="true"
+                      />
+                      <h2 className="text-sm font-semibold text-foreground">
+                        {selectedFolder ? `「${selectedFolder}」暂无文档` : "本地资料库暂无文档"}
+                      </h2>
+                      <p className="mt-1 max-w-sm text-xs text-muted-foreground">
+                        上传本地 Markdown 与文本文档，或直接抓取网页入库，在对话中用 @ 本地资料库
+                        引用片段。
+                      </p>
+                      <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                        <Button size="sm" onClick={() => fileInputRef.current?.click()}>
+                          <UploadIcon className="size-3.5" />
+                          上传文档
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setCrawlDialogOpen(true)}
+                        >
+                          <GlobeIcon className="size-3.5" />
+                          抓取网页或整站
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={() => setImportDialogOpen(true)}>
+                          <PaperclipIcon className="size-3.5" />
+                          导入历史附件
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                        <span className="font-medium text-foreground">
+                          {selectedFolder || "全部资料"}
+                        </span>
+                        <span>
+                          {visibleFiles.length} 篇文档 · {formatLibraryBytes(visibleFilesSize)}
+                        </span>
+                      </div>
+
+                      <div className="overflow-hidden rounded-xl border border-border bg-card">
+                        <div className="divide-y divide-border/70">
+                          {visibleFiles.map((file) => {
+                            const isRenaming = renamingFilePath === file.path;
+                            const isConfirmingDelete = confirmDeleteFilePath === file.path;
+                            const rowBusy = fileActionBusyPath === file.path;
+                            return (
+                              <div
+                                key={file.path}
+                                className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs transition-colors hover:bg-accent/35"
+                              >
+                                {isRenaming ? (
+                                  <form
+                                    className="flex min-w-0 flex-1 items-center gap-2"
+                                    onSubmit={(event) => {
+                                      event.preventDefault();
+                                      void handleRenameSubmit(file.path);
+                                    }}
+                                  >
+                                    <Input
+                                      autoFocus
+                                      aria-label={`重命名 ${file.name}`}
+                                      value={renameValue}
+                                      onChange={(event) => setRenameValue(event.target.value)}
+                                      onKeyDown={(event) => {
+                                        if (event.key === "Escape") {
+                                          event.preventDefault();
+                                          setRenamingFilePath(null);
+                                        }
+                                      }}
+                                      size="compact"
+                                    />
+                                    <Button
+                                      size="xs"
+                                      type="submit"
+                                      disabled={rowBusy || !renameValue.trim()}
+                                    >
+                                      保存
+                                    </Button>
+                                    <Button
+                                      size="xs"
+                                      variant="ghost"
+                                      disabled={rowBusy}
+                                      onClick={() => setRenamingFilePath(null)}
+                                    >
+                                      取消
+                                    </Button>
+                                  </form>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => void openFilePreview(file.path)}
+                                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                    >
+                                      <FileTextIcon className="size-4 shrink-0 text-primary/85" />
+                                      <span className="truncate font-medium text-foreground hover:text-primary">
+                                        {file.name}
+                                      </span>
+                                      {!selectedFolder && file.folder ? (
+                                        <Badge variant="secondary" size="sm">
+                                          {file.folder}
+                                        </Badge>
+                                      ) : null}
+                                    </button>
+
+                                    <div className="flex shrink-0 items-center gap-3 text-muted-foreground">
+                                      <span className="hidden tabular-nums sm:inline">
+                                        {formatLibraryBytes(file.sizeBytes)}
+                                      </span>
+                                      <span className="hidden tabular-nums lg:inline">
+                                        {formatLibraryTimestamp(file.updatedAt)}
+                                      </span>
+
+                                      {isConfirmingDelete ? (
+                                        <div className="flex items-center gap-1">
+                                          <Button
+                                            size="xs"
+                                            variant="destructive"
+                                            disabled={rowBusy}
+                                            onClick={() => void handleDeleteFile(file.path)}
+                                          >
+                                            确认删除
+                                          </Button>
+                                          <Button
+                                            size="xs"
+                                            variant="ghost"
+                                            disabled={rowBusy}
+                                            onClick={() => setConfirmDeleteFilePath(null)}
+                                          >
+                                            取消
+                                          </Button>
+                                        </div>
+                                      ) : (
+                                        <div className="flex items-center gap-0.5">
+                                          <Button
+                                            size="icon-xs"
+                                            variant="ghost"
+                                            aria-label={`预览 ${file.name}`}
+                                            onClick={() => void openFilePreview(file.path)}
+                                          >
+                                            <EyeIcon className="size-3.5" />
+                                          </Button>
+                                          <Button
+                                            size="icon-xs"
+                                            variant="ghost"
+                                            aria-label={`重命名 ${file.name}`}
+                                            onClick={() => {
+                                              setConfirmDeleteFilePath(null);
+                                              setRenamingFilePath(file.path);
+                                              setRenameValue(file.path);
+                                            }}
+                                          >
+                                            <PencilIcon className="size-3.5" />
+                                          </Button>
+                                          <Button
+                                            size="icon-xs"
+                                            variant="ghost-destructive"
+                                            aria-label={`删除 ${file.name}`}
+                                            onClick={() => {
+                                              setRenamingFilePath(null);
+                                              setConfirmDeleteFilePath(file.path);
+                                            }}
+                                          >
+                                            <Trash2Icon className="size-3.5" />
+                                          </Button>
+                                        </div>
+                                      )}
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </main>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Portaled Modals */}
+      {envId ? (
+        <>
+          <LibraryCrawlDialog
+            open={crawlDialogOpen}
+            environmentId={envId}
+            folders={sortedFolders}
+            defaultFolder={selectedFolder}
+            onStarted={handleCrawlStarted}
+            onClose={() => setCrawlDialogOpen(false)}
+          />
+          <LibraryImportAttachmentsDialog
+            open={importDialogOpen}
+            environmentId={envId}
+            folders={sortedFolders}
+            defaultFolder={selectedFolder}
+            onImported={handleAttachmentsImported}
+            onClose={() => setImportDialogOpen(false)}
+          />
+        </>
+      ) : null}
+
+      <LibraryFilePreviewModal
+        preview={previewModal}
+        onRetry={() => {
+          if (previewModal) {
+            void openFilePreview(previewModal.path, {
+              ...(previewModal.lineRange ? { lineRange: previewModal.lineRange } : {}),
+              ...(previewModal.heading !== undefined ? { heading: previewModal.heading } : {}),
+            });
+          }
+        }}
+        onClose={closeFilePreview}
+      />
+    </SidebarInset>
+  );
+}

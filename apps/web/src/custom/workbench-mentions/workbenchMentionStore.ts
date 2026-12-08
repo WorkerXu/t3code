@@ -3,7 +3,7 @@ import { create } from "zustand";
 export const MAX_WORKBENCH_MENTIONS_PER_DRAFT = 4;
 
 export interface WorkbenchMentionChip {
-  readonly sourceId: "dingtalk" | "jarvis" | "webpage";
+  readonly sourceId: "dingtalk" | "jarvis" | "webpage" | "library";
   readonly itemId: string;
   readonly label: string;
   readonly sublabel?: string;

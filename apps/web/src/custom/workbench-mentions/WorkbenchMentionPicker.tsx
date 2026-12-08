@@ -4,7 +4,9 @@ import {
   ArrowLeftIcon,
   BugIcon,
   CheckIcon,
+  FileTextIcon,
   GlobeIcon,
+  LibraryBigIcon,
   MessageSquareDotIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -25,30 +27,39 @@ import {
   fetchJarvisBugSearchStatus,
   fetchJarvisLastProject,
   fetchJarvisProjects,
+  fetchLibraryStatus,
+  fetchLibraryTree,
   previewJarvisBugs,
   primeDingTalkMentionMessages,
   primeJarvisBugDetail,
   rememberJarvisProject,
   scrapeWorkbenchWebpage,
   searchDingTalk,
+  searchLibrary,
   startJarvisBugSearch,
   type DingTalkConversationData,
   type DingTalkMessageData,
   type JarvisBugData,
   type JarvisConditionData,
   type JarvisProjectData,
+  type LibraryFileEntry,
+  type LibraryFolderEntry,
+  type LibrarySearchHitData,
+  type LibraryStatusData,
   type WebpageScrapeData,
 } from "../workbench/api";
 import {
   encodeDingTalkConversationItemId,
   encodeDingTalkMessagesItemId,
   encodeJarvisBugItemId,
+  encodeLibraryFileMentionItemId,
+  encodeLibrarySnippetMentionItemId,
   encodeWebpageMentionItemId,
 } from "./mentionItems";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
 export interface WorkbenchMentionPickerProps {
-  readonly source: "dingtalk" | "jarvis" | "webpage";
+  readonly source: "dingtalk" | "jarvis" | "webpage" | "library";
   readonly environmentId: string;
   readonly initialQuery?: string | undefined;
   readonly onSelect: (chips: readonly WorkbenchMentionChip[]) => void;
@@ -124,6 +135,13 @@ export function WorkbenchMentionPicker({
         key={`${environmentId}:${initialQuery ?? ""}`}
         environmentId={environmentId}
         initialQuery={initialQuery}
+        onSelect={onSelect}
+        onClose={onClose}
+      />
+    ) : source === "library" ? (
+      <LibraryMentionPicker
+        key={environmentId}
+        environmentId={environmentId}
         onSelect={onSelect}
         onClose={onClose}
       />
@@ -1386,6 +1404,502 @@ function WebpageMentionPicker({
               直接加入
             </Button>
           )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function LibraryMentionPicker({
+  environmentId,
+  onSelect,
+  onClose,
+}: {
+  readonly environmentId: string;
+  readonly onSelect: (chips: readonly WorkbenchMentionChip[]) => void;
+  readonly onClose: () => void;
+}) {
+  const navigate = useNavigate();
+  const [activeTab, setActiveTab] = useState<"search" | "browse">("search");
+  const [loadingInit, setLoadingInit] = useState(true);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [status, setStatus] = useState<LibraryStatusData | null>(null);
+  const [folders, setFolders] = useState<readonly LibraryFolderEntry[]>([]);
+  const [files, setFiles] = useState<readonly LibraryFileEntry[]>([]);
+
+  const [folderFilter, setFolderFilter] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [hits, setHits] = useState<readonly LibrarySearchHitData[]>([]);
+
+  const [browseFilter, setBrowseFilter] = useState("");
+  const [pickedChips, setPickedChips] = useState<readonly WorkbenchMentionChip[]>([]);
+
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const browseFilterInputRef = useRef<HTMLInputElement | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
+
+  const handleClose = () => {
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = null;
+    onClose();
+  };
+
+  useFocusPickerInput(
+    dialogRef,
+    activeTab === "search" ? searchInputRef : browseFilterInputRef,
+    activeTab,
+  );
+  usePickerWindowEscape(handleClose);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads initial local library status and file tree on mount
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    const load = async () => {
+      try {
+        const [nextStatus, nextTree] = await Promise.all([
+          fetchLibraryStatus(environmentId, controller.signal),
+          fetchLibraryTree(environmentId, { signal: controller.signal }),
+        ]);
+        if (!active || controller.signal.aborted) return;
+        setStatus(nextStatus);
+        setFolders([...nextTree.folders].toSorted((a, b) => a.path.localeCompare(b.path)));
+        setFiles(nextTree.files);
+        setLoadingInit(false);
+      } catch (err) {
+        if (!active || controller.signal.aborted) return;
+        setInitError(err instanceof WorkbenchApiError ? err.message : "读取本地资料库失败。");
+        setLoadingInit(false);
+      }
+    };
+    void load();
+    return () => {
+      active = false;
+      controller.abort();
+      searchAbortRef.current?.abort();
+    };
+  }, [environmentId]);
+
+  const toggleChip = (chip: WorkbenchMentionChip) => {
+    setPickedChips((prev) =>
+      prev.some((entry) => entry.itemId === chip.itemId)
+        ? prev.filter((entry) => entry.itemId !== chip.itemId)
+        : [...prev, chip],
+    );
+  };
+
+  const hasChip = (itemId: string): boolean => pickedChips.some((entry) => entry.itemId === itemId);
+
+  const handleSearch = async () => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) return;
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    setSearching(true);
+    setSearchError(null);
+    setHasSearched(true);
+    try {
+      const res = await searchLibrary(
+        environmentId,
+        {
+          query: trimmed,
+          mode: "hybrid",
+          limit: 12,
+          ...(folderFilter ? { folder: folderFilter } : {}),
+        },
+        controller.signal,
+      );
+      if (searchAbortRef.current !== controller) return;
+      setHits(res.hits);
+      setSearching(false);
+    } catch (err) {
+      if (searchAbortRef.current !== controller) return;
+      setSearchError(err instanceof WorkbenchApiError ? err.message : "语义检索失败，请重试。");
+      setSearching(false);
+    }
+  };
+
+  const handleInsert = () => {
+    if (pickedChips.length === 0) return;
+    onSelect(pickedChips);
+    handleClose();
+  };
+
+  const goToLibraryPage = () => {
+    handleClose();
+    void navigate({ to: "/library" });
+  };
+
+  const browseNeedle = browseFilter.trim().toLocaleLowerCase();
+  const visibleBrowseFiles = files.filter((file) => {
+    if (
+      folderFilter &&
+      file.folder !== folderFilter &&
+      !file.folder.startsWith(`${folderFilter}/`)
+    ) {
+      return false;
+    }
+    if (!browseNeedle) return true;
+    return (
+      file.name.toLocaleLowerCase().includes(browseNeedle) ||
+      file.path.toLocaleLowerCase().includes(browseNeedle)
+    );
+  });
+
+  const isEmptyLibrary = !loadingInit && !initError && files.length === 0;
+  const isSearchEngineUnavailable = !loadingInit && status !== null && !status.available;
+
+  return (
+    <div
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label="引用本地资料库"
+      tabIndex={-1}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          handleClose();
+        }
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-background/70 p-4 backdrop-blur-xs"
+    >
+      <div className="flex max-h-full w-full max-w-2xl flex-col rounded-xl border border-border bg-card shadow-xl">
+        <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            <LibraryBigIcon className="size-4 text-primary" aria-hidden="true" />
+            <span className="text-sm font-semibold text-foreground">引用本地资料库</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button size="xs" variant="ghost" onClick={goToLibraryPage}>
+              打开资料库
+            </Button>
+            <Button size="icon-xs" variant="ghost" aria-label="关闭" onClick={handleClose}>
+              <XIcon className="size-4" />
+            </Button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 border-b border-border px-4 py-1.5">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "search"}
+            onClick={() => setActiveTab("search")}
+            className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+              activeTab === "search"
+                ? "bg-accent text-accent-foreground"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            语义搜片段
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "browse"}
+            onClick={() => setActiveTab("browse")}
+            className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+              activeTab === "browse"
+                ? "bg-accent text-accent-foreground"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            浏览文件
+          </button>
+        </div>
+
+        {loadingInit ? (
+          <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+            <Spinner size="xs" aria-hidden="true" />
+            <span>正在加载本地资料库…</span>
+          </div>
+        ) : initError ? (
+          <div className="flex flex-col items-center gap-3 p-6 text-center text-xs">
+            <p className="text-destructive">{initError}</p>
+            <Button size="xs" variant="outline" onClick={goToLibraryPage}>
+              前往资料库上传或抓取
+            </Button>
+          </div>
+        ) : isEmptyLibrary ? (
+          <div className="flex flex-col items-center gap-3 p-8 text-center text-xs">
+            <LibraryBigIcon className="size-7 text-muted-foreground/70" aria-hidden="true" />
+            <p className="text-muted-foreground">
+              本地资料库还没有文档，先上传本地文档或抓取网页入库。
+            </p>
+            <Button size="sm" onClick={goToLibraryPage}>
+              前往资料库上传或抓取
+            </Button>
+          </div>
+        ) : activeTab === "search" ? (
+          <>
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-border px-4 py-2.5">
+              <div className="min-w-44 flex-1">
+                <Input
+                  ref={searchInputRef}
+                  autoFocus
+                  value={searchQuery}
+                  onChange={(event) => {
+                    setSearchQuery(event.target.value);
+                    setSearchError(null);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      void handleSearch();
+                    }
+                  }}
+                  placeholder="输入问题或关键词回车检索…"
+                  size="sm"
+                />
+              </div>
+              {folders.length > 0 ? (
+                <select
+                  aria-label="筛选合集"
+                  value={folderFilter}
+                  onChange={(event) => setFolderFilter(event.target.value)}
+                  className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30"
+                >
+                  <option value="">全部合集</option>
+                  {folders.map((folder) => (
+                    <option key={folder.path} value={folder.path}>
+                      {folder.path}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={searching || !searchQuery.trim() || isSearchEngineUnavailable}
+                onClick={() => void handleSearch()}
+              >
+                {searching ? (
+                  <Spinner size="xs" aria-hidden="true" />
+                ) : (
+                  <SearchIcon className="size-3.5" />
+                )}
+                检索
+              </Button>
+            </div>
+
+            <div className="min-h-48 flex-1 overflow-y-auto p-2">
+              {isSearchEngineUnavailable ? (
+                <div className="flex flex-col items-center gap-2.5 py-8 text-center text-xs">
+                  <p className="text-muted-foreground">
+                    {status?.errorMessage ?? "语义检索引擎暂不可用，可切换到浏览文件直接选取文档。"}
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <Button size="xs" variant="outline" onClick={() => setActiveTab("browse")}>
+                      切换到浏览文件
+                    </Button>
+                    <Button size="xs" variant="ghost" onClick={goToLibraryPage}>
+                      前往资料库上传或抓取
+                    </Button>
+                  </div>
+                </div>
+              ) : searching ? (
+                <div className="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
+                  <Spinner size="xs" aria-hidden="true" />
+                  <span>正在语义检索资料片段…</span>
+                </div>
+              ) : searchError ? (
+                <div role="alert" className="p-4 text-center text-xs text-destructive">
+                  {searchError}
+                </div>
+              ) : !hasSearched ? (
+                <div className="py-10 text-center text-xs text-muted-foreground">
+                  输入问题后按回车检索相关片段，或切换到「浏览文件」直接勾选整篇文档。
+                </div>
+              ) : hits.length === 0 ? (
+                <div className="py-10 text-center text-xs text-muted-foreground">
+                  未找到匹配片段，可尝试调整关键词或切换合集范围。
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {hits.map((hit) => {
+                    const snippetItemId = encodeLibrarySnippetMentionItemId({
+                      path: hit.path,
+                      startLine: hit.startLine,
+                      endLine: hit.endLine,
+                      heading: hit.heading,
+                    });
+                    const fileItemId = encodeLibraryFileMentionItemId(hit.path);
+                    const snippetChecked = hasChip(snippetItemId);
+                    const fileChecked = hasChip(fileItemId);
+                    const snippetChip: WorkbenchMentionChip = {
+                      sourceId: "library",
+                      itemId: snippetItemId,
+                      label: `${hit.fileName} L${hit.startLine}-L${hit.endLine}`,
+                      sublabel: hit.heading ?? (hit.folder || hit.path),
+                    };
+                    const fileChip: WorkbenchMentionChip = {
+                      sourceId: "library",
+                      itemId: fileItemId,
+                      label: hit.fileName,
+                      sublabel: hit.path,
+                    };
+                    return (
+                      <div
+                        key={hit.id}
+                        className={`rounded-lg border px-3 py-2 text-xs transition-colors ${
+                          snippetChecked || fileChecked
+                            ? "border-primary/50 bg-accent/60"
+                            : "border-border bg-background hover:bg-accent/40"
+                        }`}
+                      >
+                        <div className="flex items-start gap-2">
+                          <button
+                            type="button"
+                            aria-pressed={snippetChecked}
+                            aria-label={`选择片段 ${hit.fileName} L${hit.startLine}-L${hit.endLine}`}
+                            onClick={() => toggleChip(snippetChip)}
+                            className="flex min-w-0 flex-1 items-start gap-2 text-left"
+                          >
+                            <span
+                              className={`mt-0.5 flex size-4 shrink-0 items-center justify-center rounded border ${
+                                snippetChecked
+                                  ? "border-primary bg-primary text-primary-foreground"
+                                  : "border-border bg-card"
+                              }`}
+                            >
+                              {snippetChecked ? <CheckIcon className="size-3" /> : null}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="truncate font-medium text-foreground">
+                                  {hit.fileName}
+                                </span>
+                                <span className="rounded bg-info/15 px-1.5 py-0.5 text-2xs text-info-foreground">
+                                  L{hit.startLine}-L{hit.endLine}
+                                </span>
+                                {hit.heading || hit.scope ? (
+                                  <span className="truncate rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
+                                    {hit.heading ?? hit.scope}
+                                  </span>
+                                ) : null}
+                                {hit.folder ? (
+                                  <span className="truncate text-2xs text-muted-foreground">
+                                    {hit.folder}
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div className="mt-1 line-clamp-3 whitespace-pre-wrap break-words font-mono text-2xs text-muted-foreground">
+                                {hit.snippet}
+                              </div>
+                            </div>
+                          </button>
+                          <Button
+                            size="xs"
+                            variant={fileChecked ? "secondary" : "outline"}
+                            onClick={() => toggleChip(fileChip)}
+                          >
+                            {fileChecked ? "已选整篇" : "选整篇"}
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-border px-4 py-2.5">
+              <div className="min-w-44 flex-1">
+                <Input
+                  ref={browseFilterInputRef}
+                  autoFocus
+                  value={browseFilter}
+                  onChange={(event) => setBrowseFilter(event.target.value)}
+                  placeholder="按文件名或路径筛选…"
+                  size="sm"
+                />
+              </div>
+              {folders.length > 0 ? (
+                <select
+                  aria-label="筛选合集"
+                  value={folderFilter}
+                  onChange={(event) => setFolderFilter(event.target.value)}
+                  className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30"
+                >
+                  <option value="">全部合集</option>
+                  {folders.map((folder) => (
+                    <option key={folder.path} value={folder.path}>
+                      {folder.path}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+            </div>
+            <div className="min-h-48 flex-1 overflow-y-auto p-2">
+              {visibleBrowseFiles.length === 0 ? (
+                <div className="py-10 text-center text-xs text-muted-foreground">
+                  当前筛选范围内没有文档
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  {visibleBrowseFiles.map((file) => {
+                    const itemId = encodeLibraryFileMentionItemId(file.path);
+                    const checked = hasChip(itemId);
+                    const chip: WorkbenchMentionChip = {
+                      sourceId: "library",
+                      itemId,
+                      label: file.name,
+                      sublabel: file.path,
+                    };
+                    return (
+                      <button
+                        key={file.path}
+                        type="button"
+                        aria-pressed={checked}
+                        onClick={() => toggleChip(chip)}
+                        className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs transition-colors ${
+                          checked ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"
+                        }`}
+                      >
+                        <span
+                          className={`flex size-4 shrink-0 items-center justify-center rounded border ${
+                            checked
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "border-border bg-background"
+                          }`}
+                        >
+                          {checked ? <CheckIcon className="size-3" /> : null}
+                        </span>
+                        <FileTextIcon className="size-3.5 shrink-0 text-primary" />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium text-foreground">{file.name}</div>
+                          {file.folder ? (
+                            <div className="truncate text-2xs text-muted-foreground">
+                              {file.folder}
+                            </div>
+                          ) : null}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        <div className="flex items-center justify-between border-t border-border px-4 py-2.5 text-xs">
+          <span className="text-muted-foreground">已选 {pickedChips.length} 项</span>
+          <div className="flex items-center gap-2">
+            <Button size="xs" variant="ghost" onClick={handleClose}>
+              取消
+            </Button>
+            <Button size="xs" disabled={pickedChips.length === 0} onClick={handleInsert}>
+              插入引用
+            </Button>
+          </div>
         </div>
       </div>
     </div>

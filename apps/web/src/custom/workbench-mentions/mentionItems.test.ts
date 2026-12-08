@@ -4,6 +4,8 @@ import {
   encodeDingTalkConversationItemId,
   encodeDingTalkMessagesItemId,
   encodeJarvisBugItemId,
+  encodeLibraryFileMentionItemId,
+  encodeLibrarySnippetMentionItemId,
   encodeWebpageMentionItemId,
   matchWorkbenchMentionMenuItems,
 } from "./mentionItems";
@@ -25,6 +27,17 @@ describe("workbench mention items & store", () => {
 
     const webpageId = encodeWebpageMentionItemId("https://example.com/article");
     expect(webpageId.startsWith("wp:")).toBe(true);
+
+    const libraryFileId = encodeLibraryFileMentionItemId("guides/auth.md");
+    expect(libraryFileId.startsWith("lib:")).toBe(true);
+
+    const librarySnippetId = encodeLibrarySnippetMentionItemId({
+      path: "guides/auth.md",
+      startLine: 3,
+      endLine: 8,
+      heading: "鉴权说明",
+    });
+    expect(librarySnippetId.startsWith("lib:")).toBe(true);
   });
 
   it("matches @ menu items by Chinese, English, and URL keywords", () => {
@@ -33,6 +46,7 @@ describe("workbench mention items & store", () => {
       "dingtalk",
       "jarvis",
       "webpage",
+      "library",
     ]);
     expect(matchWorkbenchMentionMenuItems("记忆").map((i) => i.source)).toEqual(["memory"]);
     expect(matchWorkbenchMentionMenuItems("钉钉").map((i) => i.source)).toEqual(["dingtalk"]);
@@ -42,6 +56,10 @@ describe("workbench mention items & store", () => {
     expect(
       matchWorkbenchMentionMenuItems("https://docs.example.com/guide").map((i) => i.source),
     ).toEqual(["webpage"]);
+    expect(matchWorkbenchMentionMenuItems("本地资料").map((i) => i.source)).toEqual(["library"]);
+    expect(matchWorkbenchMentionMenuItems("资料库").map((i) => i.source)).toEqual(["library"]);
+    expect(matchWorkbenchMentionMenuItems("library").map((i) => i.source)).toEqual(["library"]);
+    expect(matchWorkbenchMentionMenuItems("zvec").map((i) => i.source)).toEqual(["library"]);
     expect(matchWorkbenchMentionMenuItems("unrelated-xyz")).toEqual([]);
   });
 
