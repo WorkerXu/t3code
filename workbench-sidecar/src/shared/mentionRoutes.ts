@@ -2,6 +2,11 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import type { DingTalkMentionService } from "../dingtalk/mentions.ts";
 import { SidecarError } from "../errors.ts";
+import {
+  WEBPAGE_MENTION_EXPAND_TIMEOUT_MS,
+  WEBPAGE_MENTION_MAX_ITEM_ID_LENGTH,
+  type FirecrawlService,
+} from "../firecrawl/service.ts";
 import type { JarvisMentionService } from "../jarvis/mentions.ts";
 import type { MemoryService } from "../memory/service.ts";
 import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
@@ -19,6 +24,7 @@ export interface MentionRouteDeps {
   readonly dingtalk?: DingTalkMentionService;
   readonly jarvis?: JarvisMentionService;
   readonly memory?: MemoryService;
+  readonly firecrawl?: FirecrawlService;
 }
 
 export interface MentionRouteHelpers {
@@ -30,9 +36,12 @@ export interface MentionRouteHelpers {
 }
 
 export interface ExpandedMentionBlock {
-  readonly sourceId: "dingtalk" | "jarvis" | "memory";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage";
   readonly filename: string;
   readonly text: string;
+  readonly title?: string;
+  readonly url?: string;
+  readonly host?: string;
 }
 
 export class MentionExpandController {
@@ -76,14 +85,21 @@ function parseMentions(value: unknown): MentionInput[] {
     const sourceId = readString(entry, "sourceId");
     const itemId = readString(entry, "itemId");
     const label = readString(entry, "label") ?? undefined;
-    if (sourceId !== "dingtalk" && sourceId !== "jarvis" && sourceId !== "memory") {
+    if (
+      sourceId !== "dingtalk" &&
+      sourceId !== "jarvis" &&
+      sourceId !== "memory" &&
+      sourceId !== "webpage"
+    ) {
       throw new SidecarError(
         "invalid_request",
         `Unsupported mention source "${sourceId ?? ""}".`,
         400,
       );
     }
-    if (!itemId || itemId.length > MENTION_MAX_ITEM_ID_LENGTH) {
+    const maxItemIdLength =
+      sourceId === "webpage" ? WEBPAGE_MENTION_MAX_ITEM_ID_LENGTH : MENTION_MAX_ITEM_ID_LENGTH;
+    if (!itemId || itemId.length > maxItemIdLength) {
       throw new SidecarError("invalid_request", "Invalid mention itemId.", 400);
     }
     const key = `${sourceId}\u0000${itemId}`;
@@ -96,7 +112,7 @@ function parseMentions(value: unknown): MentionInput[] {
   if (externalCount > MENTION_MAX_ITEMS) {
     throw new SidecarError(
       "mention_limit_exceeded",
-      `单轮最多引用 ${MENTION_MAX_ITEMS} 条钉钉/Jarvis 上下文，请减少引用后重试。`,
+      `单轮最多引用 ${MENTION_MAX_ITEMS} 条钉钉/Jarvis/网页上下文，请减少引用后重试。`,
       400,
     );
   }
@@ -148,23 +164,28 @@ export async function handleMentionRoute(
     const abortController = requestId ? controller.register(requestId) : new AbortController();
     const deadline = AbortSignal.timeout(MENTION_EXPAND_TIMEOUT_MS);
     const signal = AbortSignal.any([abortController.signal, deadline]);
+    const webpageDeadline = AbortSignal.timeout(WEBPAGE_MENTION_EXPAND_TIMEOUT_MS);
+    const webpageSignal = AbortSignal.any([abortController.signal, webpageDeadline]);
 
     try {
       const dingtalkMentions = mentions.filter((m) => m.sourceId === "dingtalk");
       const jarvisMentions = mentions.filter((m) => m.sourceId === "jarvis");
       const memoryMentions = mentions.filter((m) => m.sourceId === "memory");
+      const webpageMentions = mentions.filter((m) => m.sourceId === "webpage");
 
-      const tasks: Promise<ExpandedMentionBlock>[] = [];
+      const tasks: Promise<readonly ExpandedMentionBlock[]>[] = [];
       if (memoryMentions.length > 0) {
         if (!deps.memory) {
           throw new SidecarError("service_unavailable", "Hindsight 记忆服务未启用。", 503);
         }
         tasks.push(
-          deps.memory.expandMentions(memoryMentions, { failClosed: true, signal }).then((raw) => ({
-            sourceId: "memory" as const,
-            filename: "hindsight-memory-context.txt",
-            text: truncateMentionText(raw, MENTION_MAX_TURN_CHARS, "\n…（记忆上下文已截断）"),
-          })),
+          deps.memory.expandMentions(memoryMentions, { failClosed: true, signal }).then((raw) => [
+            {
+              sourceId: "memory" as const,
+              filename: "hindsight-memory-context.txt",
+              text: truncateMentionText(raw, MENTION_MAX_TURN_CHARS, "\n…（记忆上下文已截断）"),
+            },
+          ]),
         );
       }
       if (dingtalkMentions.length > 0) {
@@ -180,11 +201,13 @@ export async function handleMentionRoute(
             })
             .then((map) => {
               const raw = [...map.values()][0] ?? "";
-              return {
-                sourceId: "dingtalk" as const,
-                filename: "dingtalk-context.txt",
-                text: truncateMentionText(raw, MENTION_MAX_ITEM_CHARS, "\n…（上下文已截断）"),
-              };
+              return [
+                {
+                  sourceId: "dingtalk" as const,
+                  filename: "dingtalk-context.txt",
+                  text: truncateMentionText(raw, MENTION_MAX_ITEM_CHARS, "\n…（上下文已截断）"),
+                },
+              ];
             }),
         );
       }
@@ -201,16 +224,28 @@ export async function handleMentionRoute(
             })
             .then((map) => {
               const raw = [...map.values()][0] ?? "";
-              return {
-                sourceId: "jarvis" as const,
-                filename: "jarvis-context.txt",
-                text: truncateMentionText(raw, MENTION_MAX_ITEM_CHARS, "\n…（上下文已截断）"),
-              };
+              return [
+                {
+                  sourceId: "jarvis" as const,
+                  filename: "jarvis-context.txt",
+                  text: truncateMentionText(raw, MENTION_MAX_ITEM_CHARS, "\n…（上下文已截断）"),
+                },
+              ];
             }),
         );
       }
+      if (webpageMentions.length > 0) {
+        if (!deps.firecrawl) {
+          throw new SidecarError("service_unavailable", "网页抓取服务未启用。", 503);
+        }
+        tasks.push(
+          deps.firecrawl.expandMentions(webpageMentions, {
+            signal: webpageSignal,
+          }),
+        );
+      }
 
-      const blocks = await Promise.all(tasks);
+      const blocks = (await Promise.all(tasks)).flat();
       let remaining = MENTION_MAX_TURN_CHARS;
       const bounded: ExpandedMentionBlock[] = [];
       for (const block of blocks) {

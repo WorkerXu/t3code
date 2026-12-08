@@ -597,6 +597,10 @@ export async function handleDingTalkRoute(
               rawDirect.replyScope === "direct" ? ("direct" as const) : ("group" as const),
           }
         : null;
+      if (body.includeLinkContent !== undefined && typeof body.includeLinkContent !== "boolean") {
+        throw new SidecarError("invalid_request", '"includeLinkContent" must be a boolean.', 400);
+      }
+      const includeLinkContent = body.includeLinkContent === true;
       sendJson(
         response,
         200,
@@ -604,6 +608,7 @@ export async function handleDingTalkRoute(
           environmentId,
           extraInstructions: rawExtra,
           directDispatch,
+          includeLinkContent,
         }),
       );
       return;

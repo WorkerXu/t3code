@@ -7,6 +7,7 @@ export type SidecarErrorStatus =
   | 409
   | 413
   | 415
+  | 422
   | 429
   | 500
   | 502

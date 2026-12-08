@@ -9,6 +9,7 @@ import { DingTalkDwsInstaller } from "./dingtalk/dws/install.ts";
 import { DingTalkMentionService } from "./dingtalk/mentions.ts";
 import { DingTalkService } from "./dingtalk/service.ts";
 import type { DingTalkSettingsView } from "./dingtalk/types.ts";
+import { FirecrawlService } from "./firecrawl/service.ts";
 import { FsPickerService } from "./fs-picker/service.ts";
 import { HostDiskService } from "./host-disk/service.ts";
 import { JarvisMentionService } from "./jarvis/mentions.ts";
@@ -236,6 +237,9 @@ const dingtalkAgentCatalog = new DingTalkAgentCatalog({
   magpie,
   logger,
 });
+const firecrawlService = new FirecrawlService({
+  homeDir: config.homeDir,
+});
 const dingtalkDispatcher = new DingTalkDispatcher({
   service: dingtalkService,
   settings: dingtalkAgentSettings,
@@ -243,6 +247,7 @@ const dingtalkDispatcher = new DingTalkDispatcher({
   model: modelService,
   client: dingtalkClient,
   progressReader: threadLaunchRelations,
+  firecrawl: firecrawlService,
   logger,
   dataDir: config.workbenchDataDir,
   getWebPublicUrl: async () => (await settingsStore.read()).webPublicUrl,
@@ -346,6 +351,7 @@ const server = createServer({
   worktreeAddBranch: worktreeAddBranchService,
   worktreeSafety: worktreeSafetyService,
   fsPicker: fsPickerService,
+  firecrawl: firecrawlService,
   hostDisk: hostDiskService,
   promptPredict: promptPredictService,
   tools: {

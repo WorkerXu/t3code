@@ -14,6 +14,7 @@ import { requireCommitSha } from "./skills/skills-sh.ts";
 import { describeTargets, type TargetDescription } from "./skills/targets.ts";
 import type { DingTalkRouteDeps } from "./dingtalk/routes.ts";
 import { handleDingTalkRoute } from "./dingtalk/routes.ts";
+import { FirecrawlService } from "./firecrawl/service.ts";
 import { handleFsPickerRoute } from "./fs-picker/routes.ts";
 import type { FsPickerService } from "./fs-picker/service.ts";
 import { HostDiskService, type HostDiskServiceLike } from "./host-disk/service.ts";
@@ -74,6 +75,7 @@ export interface ServerDependencies {
   readonly worktreeAddBranch?: WorktreeAddBranchService;
   readonly worktreeSafety?: WorktreeSafetyService;
   readonly fsPicker?: FsPickerService;
+  readonly firecrawl?: FirecrawlService;
   readonly hostDisk?: HostDiskServiceLike;
   readonly promptPredict?: PromptPredictServiceLike;
   readonly tools?: ToolsRouteDeps;
@@ -109,6 +111,7 @@ const HINDSIGHT_PREFIX = "/api/workbench/hindsight/";
 const REPOS_PREFIX = "/api/workbench/repos/";
 const WORKTREE_PREFIX = "/api/workbench/worktree/";
 const FS_PICKER_PREFIX = "/api/workbench/fs-picker/";
+const WEBPAGE_SCRAPE_PATH = "/api/workbench/webpage/scrape";
 const MENTIONS_PREFIX = "/api/workbench/mentions/";
 const TOOLS_PREFIX = "/api/workbench/tools/";
 const SKILLS_PREFIX = "/api/workbench/skills/";
@@ -389,6 +392,12 @@ export function createServer(dependencies: ServerDependencies): http.Server {
     dependencies.hostDisk ??
     new HostDiskService({
       t3StateDir: config.t3StateDir,
+      homeDir: config.homeDir,
+      now,
+    });
+  const firecrawl =
+    dependencies.firecrawl ??
+    new FirecrawlService({
       homeDir: config.homeDir,
       now,
     });
@@ -997,6 +1006,54 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       return;
     }
 
+    if (pathname === WEBPAGE_SCRAPE_PATH) {
+      if (request.method !== "POST") {
+        throw new SidecarError("method_not_allowed", "Use POST for webpage scrape.", 405);
+      }
+      const controller = new AbortController();
+      const onClose = () => {
+        if (!response.writableFinished) {
+          controller.abort();
+        }
+      };
+      if (response.destroyed || response.writableEnded) {
+        controller.abort();
+      } else {
+        response.once("close", onClose);
+      }
+      try {
+        await requireSessionScope("orchestration:read");
+        requireJsonContentType(request);
+        const body = await readJsonBody(request);
+        const environmentId = requireString(body, "environmentId");
+        requireLocalEnvironment(environmentId, await localEnvironment.get());
+        const targetUrl = requireString(body, "url");
+        if (body.refresh !== undefined && typeof body.refresh !== "boolean") {
+          throw new SidecarError("invalid_request", '"refresh" must be a boolean.', 400);
+        }
+        const refresh = body.refresh === true;
+        let timeoutMs: number | undefined;
+        if (body.timeoutMs !== undefined) {
+          if (typeof body.timeoutMs !== "number" || !Number.isFinite(body.timeoutMs)) {
+            throw new SidecarError("invalid_request", '"timeoutMs" must be a finite number.', 400);
+          }
+          timeoutMs = body.timeoutMs;
+        }
+        if (controller.signal.aborted) return;
+        const webpage = await firecrawl.scrape(targetUrl, {
+          refresh,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          signal: controller.signal,
+        });
+        if (!response.writableEnded && !response.destroyed) {
+          sendJson(response, 200, { webpage });
+        }
+      } finally {
+        response.off("close", onClose);
+      }
+      return;
+    }
+
     if (pathname.startsWith(MENTIONS_PREFIX)) {
       await handleMentionRoute(
         pathname.slice(MENTIONS_PREFIX.length),
@@ -1006,6 +1063,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
           ...(dependencies.dingtalk ? { dingtalk: dependencies.dingtalk.mentions } : {}),
           ...(dependencies.jarvis ? { jarvis: dependencies.jarvis.mentions } : {}),
           ...(dependencies.memory ? { memory: dependencies.memory } : {}),
+          firecrawl,
         },
         mentionController,
         {
