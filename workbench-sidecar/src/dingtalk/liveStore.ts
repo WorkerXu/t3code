@@ -239,6 +239,7 @@ export class DingTalkLiveStore {
       const merged = mergeRow(entry.row, row);
       if (protectedByEvent) {
         if (entry.row.atMe === true) merged.atMe = true;
+        if (entry.row.singleChat === true) merged.singleChat = true;
         if (entry.row.unreadCount > merged.unreadCount) {
           merged.unreadCount = entry.row.unreadCount;
         }

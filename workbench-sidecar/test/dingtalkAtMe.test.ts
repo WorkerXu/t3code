@@ -900,4 +900,171 @@ describe("DingTalk @me reconciliation, summary & SSE", () => {
       await tmp.cleanup();
     }
   });
+
+  it("counts each unread direct chat as +1 alongside group @me, ignores own messages, and clears on markViewed/markRead", async () => {
+    const tmp = await makeTempDir();
+    let now = 1_760_000_000_000;
+    const logger = new Logger(tmp.path);
+    const mock = createMockDwsHarness();
+    const service = new DingTalkService({
+      logger,
+      client: mock.client,
+      installer: mock.installer,
+      now: () => now,
+    });
+
+    try {
+      // Warm up with 2 unread direct chats (one with 5 unread messages, one with 1),
+      // 1 unread group @me, 1 normal unread group, and 1 read direct chat.
+      mock.setUnreadHandler(async () => ({
+        conversations: [
+          {
+            conversationId: "cid-dm-1",
+            title: "张三",
+            singleChat: true,
+            unreadCount: 5,
+            lastMessageAt: now - 1_000,
+            muted: false,
+          },
+          {
+            conversationId: "cid-dm-2",
+            title: "李四",
+            singleChat: true,
+            unreadCount: 1,
+            lastMessageAt: now - 3_000,
+            muted: false,
+          },
+          {
+            conversationId: "cid-dm-read",
+            title: "王五",
+            singleChat: true,
+            unreadCount: 0,
+            lastMessageAt: now - 4_000,
+            muted: false,
+          },
+          {
+            conversationId: "cid-group-at",
+            title: "研发群",
+            singleChat: false,
+            unreadCount: 2,
+            lastMessageAt: now - 2_000,
+            muted: false,
+          },
+          {
+            conversationId: "cid-group-normal",
+            title: "闲聊群",
+            singleChat: false,
+            unreadCount: 10,
+            lastMessageAt: now - 500,
+            muted: false,
+          },
+        ],
+        errorCode: null,
+      }));
+      mock.setAtMeHitsHandler(async () => ({
+        hits: [
+          { conversationId: "cid-group-at", createdAt: now - 2_000 },
+          // Even if a direct chat also appears in atMeHits, it must still only count once (+1).
+          { conversationId: "cid-dm-1", createdAt: now - 1_000 },
+        ],
+        errorCode: null,
+      }));
+
+      await service.warmUp();
+      const initial = service.atMeSummary();
+      assert.equal(initial.authenticated, true);
+      assert.equal(initial.count, 3);
+      assert.equal(initial.directCount, 2);
+      assert.equal(initial.atMeCount, 1);
+      assert.deepEqual(
+        initial.conversations.map((c) => ({
+          conversationId: c.conversationId,
+          singleChat: c.singleChat,
+        })),
+        [
+          { conversationId: "cid-dm-1", singleChat: true },
+          { conversationId: "cid-group-at", singleChat: false },
+          { conversationId: "cid-dm-2", singleChat: true },
+        ],
+      );
+
+      const events: DingTalkStreamEvent[] = [];
+      const atMeEvents = () =>
+        events.filter(
+          (ev): ev is Extract<DingTalkStreamEvent, { type: "at-me" }> => ev.type === "at-me",
+        );
+      const unsub = service.subscribe((ev) => events.push(ev));
+
+      // Real-time direct message from a brand-new peer increments count by +1 (3 -> 4).
+      now += 1_000;
+      mock.emitEvent({
+        messageId: "m-dm-new-1",
+        conversationId: "cid-dm-3",
+        senderName: "赵六",
+        text: "在吗，帮看个问题",
+        createdAt: now,
+        kind: "direct",
+        atMe: false,
+        atAll: false,
+      });
+      assert.equal(atMeEvents().length, 1);
+      assert.equal(atMeEvents()[0]?.summary.count, 4);
+      assert.equal(atMeEvents()[0]?.summary.directCount, 3);
+      assert.equal(atMeEvents()[0]?.summary.atMeCount, 1);
+
+      // Second message in the same direct chat keeps conversation count at 4 (not 5).
+      now += 1_000;
+      mock.emitEvent({
+        messageId: "m-dm-new-2",
+        conversationId: "cid-dm-3",
+        senderName: "赵六",
+        text: "发你链接了",
+        createdAt: now,
+        kind: "direct",
+        atMe: false,
+        atAll: false,
+      });
+      assert.equal(service.atMeSummary().count, 4);
+      assert.equal(service.atMeSummary().directCount, 3);
+
+      // Own outgoing message in a new direct chat does NOT increment count.
+      now += 1_000;
+      mock.emitEvent({
+        messageId: "m-dm-self-1",
+        conversationId: "cid-dm-self",
+        senderName: "测试用户",
+        senderId: "u-self",
+        text: "我发给别人",
+        createdAt: now,
+        kind: "direct",
+        atMe: false,
+        atAll: false,
+        mine: true,
+      });
+      assert.equal(service.atMeSummary().count, 4);
+
+      // markViewed on cid-dm-1 decrements count by 1 (4 -> 3).
+      now += 1_000;
+      await service.markViewed("cid-dm-1", now, true);
+      assert.equal(service.atMeSummary().count, 3);
+      assert.equal(service.atMeSummary().directCount, 2);
+
+      // markRead on cid-dm-3 decrements count by 1 (3 -> 2).
+      now += 1_000;
+      await service.markRead({ conversationId: "cid-dm-3", messageId: "m-dm-new-2" });
+      assert.equal(service.atMeSummary().count, 2);
+      assert.equal(service.atMeSummary().directCount, 1);
+
+      // markAllRead clears all remaining direct + @me counts to 0.
+      now += 1_000;
+      await service.markAllRead();
+      assert.equal(service.atMeSummary().count, 0);
+
+      unsub();
+    } finally {
+      await service.dispose();
+      await logger.close();
+      await tmp.cleanup();
+    }
+  });
 });

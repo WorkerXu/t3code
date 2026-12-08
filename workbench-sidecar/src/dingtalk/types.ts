@@ -24,11 +24,14 @@ export interface DingTalkAtMeConversationHint {
   readonly title: string;
   readonly unreadCount: number;
   readonly lastMessageAt: number | null;
+  readonly singleChat?: boolean;
 }
 
 export interface DingTalkAtMeSummary {
   readonly authenticated: boolean;
   readonly count: number;
+  readonly directCount?: number;
+  readonly atMeCount?: number;
   readonly conversations: readonly DingTalkAtMeConversationHint[];
 }
 

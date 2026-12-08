@@ -120,7 +120,14 @@ function atMeSummarySignature(summary: DingTalkAtMeSummary): string {
   return JSON.stringify([
     summary.authenticated,
     summary.count,
-    summary.conversations.map((item) => [item.conversationId, item.title, item.unreadCount]),
+    summary.directCount ?? 0,
+    summary.atMeCount ?? 0,
+    summary.conversations.map((item) => [
+      item.conversationId,
+      item.title,
+      item.unreadCount,
+      item.singleChat === true,
+    ]),
   ]);
 }
 
@@ -200,16 +207,24 @@ export class DingTalkService {
       return { authenticated: false, count: 0, conversations: [] };
     }
     const matches = this.#cachedConversations()
-      .filter((row) => row.atMe === true && row.unreadCount > 0)
+      .filter((row) => row.unreadCount > 0 && (row.singleChat === true || row.atMe === true))
       .sort((left, right) => (right.lastMessageAt ?? 0) - (left.lastMessageAt ?? 0));
+    if (matches.length === 0) {
+      return { authenticated: true, count: 0, conversations: [] };
+    }
+    const directCount = matches.filter((row) => row.singleChat === true).length;
+    const atMeCount = matches.length - directCount;
     return {
       authenticated: true,
       count: matches.length,
+      directCount,
+      atMeCount,
       conversations: matches.slice(0, AT_ME_SUMMARY_LIMIT).map((row) => ({
         conversationId: row.conversationId,
         title: row.title.trim() || "钉钉会话",
         unreadCount: row.unreadCount,
         lastMessageAt: row.lastMessageAt,
+        singleChat: row.singleChat === true,
       })),
     };
   }
