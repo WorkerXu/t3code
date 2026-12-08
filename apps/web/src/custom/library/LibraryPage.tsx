@@ -471,7 +471,10 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
   useEffect(() => {
     if (!shouldPoll || !envId) return;
     let active = true;
+    let inFlight = false;
     const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const [nextStatus, nextJobs] = await Promise.all([
           fetchLibraryStatus(envId),
@@ -488,30 +491,35 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
             completedSavedFiles += job.savedFiles;
           }
         }
+        const indexJustFinished =
+          prevIndexStateRef.current === "indexing" && nextStatus.index.state === "ready";
+        const nextTree =
+          completedCount > 0 || indexJustFinished
+            ? await fetchLibraryTree(envId).catch(() => null)
+            : null;
+        if (!active) return;
         activeCrawlJobStatesRef.current = new Map(
           nextJobs.jobs.map((job) => [job.jobId, job.state] as const),
         );
-        const indexJustFinished =
-          prevIndexStateRef.current === "indexing" && nextStatus.index.state === "ready";
         prevIndexStateRef.current = nextStatus.index.state;
         setStatus(nextStatus);
         setCrawlJobs(nextJobs.jobs);
-        if (completedCount > 0 || indexJustFinished) {
-          const nextTree = await fetchLibraryTree(envId);
-          if (!active) return;
+        if (nextTree) {
           setTree(nextTree);
-          if (completedCount > 0) {
-            toastManager.add(
-              stackedThreadToast({
-                type: "success",
-                title: "网页抓取已完成",
-                description: `已入库 ${completedSavedFiles} 篇文档。`,
-              }),
-            );
-          }
+        }
+        if (completedCount > 0) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "success",
+              title: "网页抓取已完成",
+              description: `已入库 ${completedSavedFiles} 篇文档。`,
+            }),
+          );
         }
       } catch {
         // Keep current UI state on transient poll failure.
+      } finally {
+        inFlight = false;
       }
     };
     const timer = window.setInterval(() => {

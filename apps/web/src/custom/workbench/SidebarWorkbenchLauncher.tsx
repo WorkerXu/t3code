@@ -36,7 +36,7 @@ const WORKBENCH_SIDEBAR_APPS: readonly WorkbenchSidebarApp[] = [
     id: "library",
     path: "/library",
     label: "本地资料库",
-    description: "文本文档检索、网页抓取与 @ 引用",
+    description: "文档检索、网页抓取与 @ 引用",
     icon: LibraryBigIcon,
   },
 ];
