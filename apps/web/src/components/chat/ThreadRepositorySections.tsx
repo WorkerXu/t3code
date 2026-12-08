@@ -157,7 +157,7 @@ const RepositorySection = memo(function RepositorySection(props: {
         </span>
       </ThreadDetailsControl>
       {props.expanded ? (
-        <div id={bodyId} className="flex flex-col ps-4">
+        <div id={bodyId} data-thread-details-repository-body className="flex flex-col ps-4">
           <GitActionsControl
             target={{ key: props.sectionKey, cwd: props.cwd, name: props.name }}
             threadRef={props.threadRef}

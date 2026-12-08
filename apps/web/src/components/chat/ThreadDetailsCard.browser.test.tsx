@@ -113,3 +113,66 @@ it("reopens after a normal close", async () => {
   await setOpen(true);
   await expect.element(page.getByText("Details for thread-b")).toBeVisible();
 });
+
+it("keeps repositories visible when expanding a visible repository body or showing custom blocks", async () => {
+  using fixture = setup();
+  const threadRepo: ScopedThreadRef = {
+    environmentId: EnvironmentId.make("environment"),
+    threadId: ThreadId.make("thread-repo-expand"),
+  };
+
+  function RepoExpandCard({ expanded }: { readonly expanded: boolean }) {
+    return (
+      <StrictMode>
+        <ChatCanvasContext
+          value={{
+            container,
+            lane: { padding: 48, minChatWidth: 640 },
+            layout: resolveChatCanvasLayout({ container, preview: null }),
+            previewKey: null,
+            measureDetailsCard: () => {},
+            detailsCardTopInset: 0,
+            preferredDetailsCard: placement,
+            detailsCardPlacement: placement,
+          }}
+        >
+          <ThreadDetailsCard
+            threadRef={threadRepo}
+            anchor={fixture.anchor}
+            handle={fixture.handle}
+            contentKey="repo-expand"
+          >
+            {(density) => (
+              <>
+                <div style={{ height: density === "full" ? 450 : 350 }}>Core rows</div>
+                {density !== "essential" ? (
+                  <div data-testid="repositories-block">
+                    <div role="group" aria-label="Repository colab">
+                      <div style={{ height: 32 }}>colab</div>
+                      {expanded ? (
+                        <div data-thread-details-repository-body style={{ height: 120 }}>
+                          Expanded colab actions
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+                <div data-thread-details-block-id="custom:pinnedPages" style={{ height: 80 }}>
+                  <div data-thread-details-pinned-list="true" style={{ height: 40 }} />
+                </div>
+                <div data-thread-details-block-id="custom:mcpTools" style={{ height: 80 }} />
+              </>
+            )}
+          </ThreadDetailsCard>
+        </ChatCanvasContext>
+      </StrictMode>
+    );
+  }
+
+  await using screen = await render(<RepoExpandCard expanded={false} />);
+  await expect.element(page.getByTestId("repositories-block")).toBeVisible();
+
+  await screen.rerender(<RepoExpandCard expanded={true} />);
+  await expect.element(page.getByTestId("repositories-block")).toBeVisible();
+  await expect.element(page.getByText("Expanded colab actions")).toBeVisible();
+});
