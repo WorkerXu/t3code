@@ -1024,7 +1024,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                         void handleReindex(nextModel);
                       }
                     }}
-                    className="h-7 max-w-48 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30 disabled:opacity-60"
+                    className="h-7 max-w-72 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30 disabled:opacity-60"
                   >
                     {status.availableModels.map((model) => (
                       <option key={model.id} value={model.id}>

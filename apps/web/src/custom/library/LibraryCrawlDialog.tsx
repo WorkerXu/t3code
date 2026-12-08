@@ -94,8 +94,8 @@ function LibraryCrawlDialogInner({
     const parsedLimit = Number.parseInt(limitInput.trim(), 10);
     const parsedDepth = Number.parseInt(maxDepthInput.trim(), 10);
     if (mode === "crawl") {
-      if (!Number.isFinite(parsedLimit) || parsedLimit < 1 || parsedLimit > 500) {
-        setError("页面上限需在 1 到 500 之间。");
+      if (!Number.isFinite(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
+        setError("页面上限需在 1 到 200 之间。");
         return;
       }
       if (!Number.isFinite(parsedDepth) || parsedDepth < 1 || parsedDepth > 5) {
@@ -260,7 +260,7 @@ function LibraryCrawlDialogInner({
                   id="library-crawl-limit"
                   type="number"
                   min={1}
-                  max={500}
+                  max={200}
                   value={limitInput}
                   onChange={(event) => {
                     setLimitInput(event.target.value);

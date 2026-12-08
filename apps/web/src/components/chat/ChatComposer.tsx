@@ -2288,7 +2288,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
         focusEditorAfterReplace: false,
       });
-      dismissComposerTrigger(trigger);
+      resetComposerTrigger(null);
       setComposerHighlightedItemId(null);
       if (item.source === "memory") {
         setMemoryPickerOpen(true);
