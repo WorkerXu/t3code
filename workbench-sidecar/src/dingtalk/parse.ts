@@ -50,11 +50,17 @@ export function parseDwsTime(value: unknown): number | null {
 }
 
 const IMAGE_CONTENT_PATTERN = /<imageContent>[\s\S]*?<\/imageContent>/giu;
+const MARKDOWN_MEDIA_IMAGE_PATTERN =
+  /!\[[^\]\n]*\]\(\s*(?:(?:mediaId|fileId)\s*[=:]\s*[^)\n]+|@l[A-Za-z0-9_-]{8,})\s*\)/giu;
 const MEDIA_MARKER_PATTERN =
   /\[(?:图片消息|语音消息|视频消息|表情|链接|卡片消息|合并转发|文件)\]\s*(?:\([^)\n]*\)|fileId:\s*\S+)?/giu;
 const MEDIA_ID_PATTERN = /(?:mediaId|fileId)\s*[=:]\s*[^\s,，;；)）\]】]+/giu;
 const HTML_TAG_PATTERN = /<\/?[a-zA-Z][^>]*>/gu;
 const LEADING_CARD_MARKER = /^\s*(?:\[卡片\]|\[卡片消息\])\s*/u;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
 
 function decodeEntities(value: string): string {
   return value
@@ -70,6 +76,7 @@ export function sanitizeDingTalkText(value: string): string {
   return decodeEntities(
     value
       .replace(IMAGE_CONTENT_PATTERN, "\n")
+      .replace(MARKDOWN_MEDIA_IMAGE_PATTERN, "")
       .replace(MEDIA_MARKER_PATTERN, "")
       .replace(MEDIA_ID_PATTERN, "")
       .replace(/注意：如需下载使用\s*dws chat message download-media\s*命令下载/gu, "")
@@ -153,7 +160,19 @@ export function parseDingTalkMessageContent(
     };
   }
 
-  let body = parseMessageBody(raw);
+  let cleanedRaw = raw;
+  if (resources && resources.length > 0) {
+    for (const resource of resources) {
+      if (resource.kind !== "image" || !resource.resourceId) continue;
+      const escapedId = escapeRegExp(resource.resourceId);
+      cleanedRaw = cleanedRaw.replace(
+        new RegExp(`!\\[[^\\]\\n]*\\]\\(\\s*(?:mediaId\\s*[=:]\\s*)?${escapedId}\\s*\\)`, "giu"),
+        "",
+      );
+    }
+  }
+
+  let body = parseMessageBody(cleanedRaw);
   if (!body.text && LEADING_CARD_MARKER.test(raw) && !hasResources) {
     const unsupportedCard: DingTalkMessageCard = {
       kind: "unsupported",
@@ -246,7 +265,7 @@ function parseReactions(row: Record<string, unknown>): DingTalkMessage["reaction
 
 function parseResources(row: Record<string, unknown>, raw: string): DingTalkMessage["resources"] {
   const refs = (Array.isArray(row.resourceRefs) ? row.resourceRefs : []).filter(record);
-  const hasImageMarker = /\[图片消息\]/u.test(raw);
+  const hasImageMarker = /\[图片消息\]|!\[[^\]\n]*\]\([^)\n]+\)/u.test(raw);
   const hasTypedImage = refs.some((ref) => text(ref.contentType).toLowerCase() === "image");
   const resources: NonNullable<DingTalkMessage["resources"]> = [];
   const seen = new Set<string>();
@@ -270,6 +289,20 @@ function parseResources(row: Record<string, unknown>, raw: string): DingTalkMess
       ...(sizeBytes !== null ? { sizeBytes } : {}),
       resourceId,
       resourceIdType,
+    });
+  }
+  const inlineImageRe =
+    /!\[([^\]\n]*)\]\(\s*(?:mediaId\s*[=:]\s*([^)\s]+)|(@l[A-Za-z0-9_-]{8,}))\s*\)/giu;
+  for (const match of raw.matchAll(inlineImageRe)) {
+    const alt = (match[1] ?? "").trim();
+    const resourceId = (match[2] ?? match[3] ?? "").trim();
+    if (!resourceId || seen.has(resourceId)) continue;
+    seen.add(resourceId);
+    resources.push({
+      kind: "image",
+      ...(alt && alt !== "图片" ? { name: alt } : {}),
+      resourceId,
+      resourceIdType: "mediaId",
     });
   }
   return resources.length > 0 ? resources : undefined;

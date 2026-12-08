@@ -37,11 +37,106 @@ export interface MentionRouteHelpers {
 
 export interface ExpandedMentionBlock {
   readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage";
+  readonly delivery?: "inline" | "attachment";
   readonly filename: string;
   readonly text: string;
   readonly title?: string;
   readonly url?: string;
   readonly host?: string;
+}
+
+function allocateFairBudgets(lengths: readonly number[], budget: number): number[] {
+  const allocated = new Array<number>(lengths.length).fill(0);
+  if (budget <= 0 || lengths.length === 0) return allocated;
+
+  let remaining = budget;
+  let pending = lengths.map((_, index) => index);
+
+  while (pending.length > 0 && remaining > 0) {
+    const share = Math.floor(remaining / pending.length);
+    if (share === 0) {
+      for (let i = 0; i < remaining && i < pending.length; i += 1) {
+        allocated[pending[i]!] = 1;
+      }
+      return allocated;
+    }
+    const nextPending: number[] = [];
+    let settledAny = false;
+    for (const index of pending) {
+      const len = lengths[index]!;
+      if (len <= share) {
+        allocated[index] = len;
+        remaining -= len;
+        settledAny = true;
+      } else {
+        nextPending.push(index);
+      }
+    }
+    if (!settledAny) {
+      const base = Math.floor(remaining / nextPending.length);
+      let extra = remaining % nextPending.length;
+      for (const index of nextPending) {
+        allocated[index] = base + (extra > 0 ? 1 : 0);
+        if (extra > 0) extra -= 1;
+      }
+      break;
+    }
+    pending = nextPending;
+  }
+
+  return allocated;
+}
+
+function boundExpandedMentionBlocks(
+  blocks: readonly ExpandedMentionBlock[],
+  maxTurnChars: number,
+): ExpandedMentionBlock[] {
+  let totalChars = 0;
+  for (const block of blocks) totalChars += block.text.length;
+  if (totalChars <= maxTurnChars) {
+    return [...blocks];
+  }
+
+  const inlineIndices: number[] = [];
+  const otherIndices: number[] = [];
+  for (let index = 0; index < blocks.length; index += 1) {
+    if (blocks[index]!.delivery === "inline") {
+      inlineIndices.push(index);
+    } else {
+      otherIndices.push(index);
+    }
+  }
+
+  const budgets = new Array<number>(blocks.length).fill(0);
+  const inlineBudgets = allocateFairBudgets(
+    inlineIndices.map((index) => blocks[index]!.text.length),
+    maxTurnChars,
+  );
+  let usedInline = 0;
+  for (let i = 0; i < inlineIndices.length; i += 1) {
+    const limit = inlineBudgets[i] ?? 0;
+    budgets[inlineIndices[i]!] = limit;
+    usedInline += limit;
+  }
+
+  const remainingForOthers = Math.max(0, maxTurnChars - usedInline);
+  const otherBudgets = allocateFairBudgets(
+    otherIndices.map((index) => blocks[index]!.text.length),
+    remainingForOthers,
+  );
+  for (let i = 0; i < otherIndices.length; i += 1) {
+    budgets[otherIndices[i]!] = otherBudgets[i] ?? 0;
+  }
+
+  const bounded: ExpandedMentionBlock[] = [];
+  for (let index = 0; index < blocks.length; index += 1) {
+    const limit = budgets[index] ?? 0;
+    if (limit <= 0) continue;
+    const block = blocks[index]!;
+    const text = truncateMentionText(block.text, limit, "\n…（已达单轮上下文上限）");
+    bounded.push({ ...block, text });
+  }
+  return bounded;
 }
 
 export class MentionExpandController {
@@ -178,15 +273,7 @@ export async function handleMentionRoute(
         if (!deps.memory) {
           throw new SidecarError("service_unavailable", "Hindsight 记忆服务未启用。", 503);
         }
-        tasks.push(
-          deps.memory.expandMentions(memoryMentions, { failClosed: true, signal }).then((raw) => [
-            {
-              sourceId: "memory" as const,
-              filename: "hindsight-memory-context.txt",
-              text: truncateMentionText(raw, MENTION_MAX_TURN_CHARS, "\n…（记忆上下文已截断）"),
-            },
-          ]),
-        );
+        tasks.push(deps.memory.expandMentionBlocks(memoryMentions, { failClosed: true, signal }));
       }
       if (dingtalkMentions.length > 0) {
         if (!deps.dingtalk) {
@@ -246,14 +333,7 @@ export async function handleMentionRoute(
       }
 
       const blocks = (await Promise.all(tasks)).flat();
-      let remaining = MENTION_MAX_TURN_CHARS;
-      const bounded: ExpandedMentionBlock[] = [];
-      for (const block of blocks) {
-        if (remaining <= 0) break;
-        const text = truncateMentionText(block.text, remaining, "\n…（已达单轮上下文上限）");
-        remaining -= text.length;
-        bounded.push({ ...block, text });
-      }
+      const bounded = boundExpandedMentionBlocks(blocks, MENTION_MAX_TURN_CHARS);
       sendJson(response, 200, { blocks: bounded });
     } finally {
       if (requestId) controller.done(requestId, abortController);

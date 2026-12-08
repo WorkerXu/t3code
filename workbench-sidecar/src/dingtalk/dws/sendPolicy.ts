@@ -147,6 +147,16 @@ export class DingTalkSendPolicy {
       this.#reject();
     }
     const output = [...args];
+    if (command === "chat message send" && argument(output, ["--msg-type"]) === "file") {
+      const file = argument(output, ["--file"]);
+      if (
+        !file ||
+        output.some((value) => value === "--content" || value.startsWith("--content="))
+      ) {
+        this.#reject();
+      }
+      return output;
+    }
     const contentIndex = output.indexOf("--content");
     if (contentIndex < 0 || typeof output[contentIndex + 1] !== "string") this.#reject();
     const content = output[contentIndex + 1] ?? "";

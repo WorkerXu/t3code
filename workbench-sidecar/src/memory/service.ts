@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 
 import { SidecarError } from "../errors.ts";
 import type { Logger } from "../shared/logger.ts";
-import { decodeMentionItem, encodeMentionItem, type MentionInput } from "../shared/mentions.ts";
+import {
+  MENTION_MAX_TURN_CHARS,
+  decodeMentionItem,
+  encodeMentionItem,
+  truncateMentionText,
+  type MentionInput,
+} from "../shared/mentions.ts";
 import { isRecord } from "../util.ts";
 import type { HindsightClient } from "./hindsightClient.ts";
 import { buildHindsightMemoryInjection } from "./memoryPrompt.ts";
@@ -56,10 +62,53 @@ interface CachedReflectEntry {
   readonly at: number;
 }
 
-interface ResolvedSelectionBlock {
+interface ExpandedMemoryMentionBlock {
+  readonly sourceId: "memory";
+  readonly delivery: "inline" | "attachment";
+  readonly filename: string;
+  readonly text: string;
+}
+
+interface ResolvedPageIndexBlock {
+  readonly category: "page_index";
+  readonly bankId: string;
   readonly heading: string;
   readonly body: string;
 }
+
+interface ResolvedReflectBlock {
+  readonly category: "reflect";
+  readonly bankId: string;
+  readonly query: string;
+  readonly contextLabel: string | null;
+  readonly text: string;
+  readonly heading: string;
+  readonly body: string;
+}
+
+interface ResolvedMemoryBlock {
+  readonly category: "memory";
+  readonly bankId: string;
+  readonly factType: string;
+  readonly text: string;
+  readonly context: string | null;
+  readonly heading: string;
+  readonly body: string;
+}
+
+interface ResolvedMentalModelFallbackBlock {
+  readonly category: "mental_model_fallback";
+  readonly bankId: string;
+  readonly name: string;
+  readonly heading: string;
+  readonly body: string;
+}
+
+type ResolvedSelectionBlock =
+  | ResolvedPageIndexBlock
+  | ResolvedReflectBlock
+  | ResolvedMemoryBlock
+  | ResolvedMentalModelFallbackBlock;
 
 interface IndexedPageNode {
   readonly pageId: string;
@@ -102,14 +151,68 @@ function indexPageTree(nodes: readonly HindsightPageNode[]): PageTreeIndex {
 function formatPageRefBlock(
   bankId: string,
   page: { readonly pageId: string; readonly name: string; readonly folderPath: string },
-): ResolvedSelectionBlock {
+): ResolvedPageIndexBlock {
   const body = page.folderPath
     ? `目录：${page.folderPath}\npage_id: ${page.pageId}`
     : `page_id: ${page.pageId}`;
   return {
+    category: "page_index",
+    bankId,
     heading: `[知识页 · ${page.name} · ${bankId}]`,
     body,
   };
+}
+
+function formatReflectMarkdown(blocks: readonly ResolvedReflectBlock[]): string {
+  if (blocks.length === 1) {
+    const block = blocks[0]!;
+    const question = block.contextLabel ? `${block.query}（${block.contextLabel}）` : block.query;
+    return [
+      "# Hindsight 反思结论",
+      "",
+      `- 记忆库：${block.bankId}`,
+      `- 问题：${question}`,
+      "",
+      block.text.trim(),
+    ].join("\n");
+  }
+  const sections = blocks.map((block, index) => {
+    const question = block.contextLabel ? `${block.query}（${block.contextLabel}）` : block.query;
+    return [
+      `## ${String(index + 1)}. ${question}`,
+      "",
+      `- 记忆库：${block.bankId}`,
+      `- 问题：${question}`,
+      "",
+      block.text.trim(),
+    ].join("\n");
+  });
+  return `# Hindsight 反思结论\n\n${sections.join("\n\n---\n\n")}`;
+}
+
+function formatMemoriesMarkdown(
+  blocks: readonly (ResolvedMemoryBlock | ResolvedMentalModelFallbackBlock)[],
+  title: string,
+): string {
+  const sections = blocks.map((block, index) => {
+    if (block.category === "mental_model_fallback") {
+      return [
+        `## ${String(index + 1)}. 知识页 · ${block.name} · ${block.bankId}`,
+        "",
+        block.body.trim(),
+      ].join("\n");
+    }
+    const lines = [
+      `## ${String(index + 1)}. ${factTypeLabel(block.factType)} · ${block.bankId}`,
+      "",
+      block.text.trim(),
+    ];
+    if (block.context?.trim()) {
+      lines.push("", `上下文：${block.context.trim()}`);
+    }
+    return lines.join("\n");
+  });
+  return `# ${title}\n\n${sections.join("\n\n")}`;
 }
 
 function factTypeLabel(type: string): string {
@@ -564,7 +667,7 @@ export class MemoryService {
     id: string,
     pageTreeIndex: PageTreeIndex,
     signal?: AbortSignal,
-  ): Promise<ResolvedSelectionBlock | null> {
+  ): Promise<ResolvedPageIndexBlock | ResolvedMentalModelFallbackBlock | null> {
     const preferMentalModel = id.startsWith("mm-");
     if (preferMentalModel) {
       const treeNode = pageTreeIndex.byMentalModelId.get(id) ?? pageTreeIndex.byPageId.get(id);
@@ -575,6 +678,9 @@ export class MemoryService {
       if (mm) {
         const body = mm.content.trim() || "(暂无正文)";
         return {
+          category: "mental_model_fallback",
+          bankId,
+          name: mm.name,
           heading: `[知识页 · ${mm.name} · ${bankId}]`,
           body,
         };
@@ -606,6 +712,9 @@ export class MemoryService {
     if (mm) {
       const body = mm.content.trim() || "(暂无正文)";
       return {
+        category: "mental_model_fallback",
+        bankId,
+        name: mm.name,
         heading: `[知识页 · ${mm.name} · ${bankId}]`,
         body,
       };
@@ -648,6 +757,11 @@ export class MemoryService {
           ? `问题：${cached.query}（${cached.contextLabel}）`
           : `问题：${cached.query}`;
         blocks.push({
+          category: "reflect",
+          bankId: ref.bankId,
+          query: cached.query,
+          contextLabel: cached.contextLabel,
+          text: cached.text,
           heading: `[反思 · ${ref.bankId}] ${questionHeading}`,
           body: cached.text,
         });
@@ -708,12 +822,91 @@ export class MemoryService {
       }
       const contextLine = resolved.context ? `\n上下文：${resolved.context}` : "";
       blocks.push({
+        category: "memory",
+        bankId: ref.bankId,
+        factType: resolved.type,
+        text: resolved.text,
+        context: resolved.context,
         heading: `[${factTypeLabel(resolved.type)} · ${ref.bankId}]`,
         body: `${resolved.text}${contextLine}`,
       });
     }
 
     return blocks;
+  }
+
+  async expandMentionBlocks(
+    mentions: readonly MentionInput[],
+    options: { readonly failClosed?: boolean; readonly signal?: AbortSignal } = {},
+  ): Promise<readonly ExpandedMemoryMentionBlock[]> {
+    const refs = mentions.map((mention) => decodeHindsightMentionItem(mention.itemId));
+    if (refs.length === 0) {
+      throw new SidecarError("invalid_mention_item", "未选择任何记忆。", 400);
+    }
+    const resolved = await this.#resolveSelections(refs, options);
+    if (resolved.length === 0) {
+      throw new SidecarError("memory_not_found", "选中的记忆不存在，请移除后重试。", 404);
+    }
+
+    const indexBlocks: ResolvedPageIndexBlock[] = [];
+    const reflectBlocks: ResolvedReflectBlock[] = [];
+    const memoryBlocks: (ResolvedMemoryBlock | ResolvedMentalModelFallbackBlock)[] = [];
+
+    for (const block of resolved) {
+      if (block.category === "page_index") {
+        indexBlocks.push(block);
+      } else if (block.category === "reflect") {
+        reflectBlocks.push(block);
+      } else {
+        memoryBlocks.push(block);
+      }
+    }
+
+    const out: ExpandedMemoryMentionBlock[] = [];
+    if (indexBlocks.length > 0) {
+      const indexBody = indexBlocks
+        .map((block, index) => `${index + 1}. ${block.heading}\n${block.body}`)
+        .join("\n\n");
+      out.push({
+        sourceId: "memory",
+        delivery: "inline",
+        filename: "hindsight-page-index.txt",
+        text: truncateMentionText(
+          buildHindsightMemoryInjection(indexBody),
+          MENTION_MAX_TURN_CHARS,
+          "\n…（记忆上下文已截断）",
+        ),
+      });
+    }
+    if (reflectBlocks.length > 0) {
+      out.push({
+        sourceId: "memory",
+        delivery: "attachment",
+        filename: "hindsight-reflect.md",
+        text: truncateMentionText(
+          formatReflectMarkdown(reflectBlocks),
+          MENTION_MAX_TURN_CHARS,
+          "\n\n…（反思内容已截断）",
+        ),
+      });
+    }
+    if (memoryBlocks.length > 0) {
+      const onlyMentalModelFallback = memoryBlocks.every(
+        (block) => block.category === "mental_model_fallback",
+      );
+      out.push({
+        sourceId: "memory",
+        delivery: "attachment",
+        filename: onlyMentalModelFallback ? "hindsight-mental-model.md" : "hindsight-memories.md",
+        text: truncateMentionText(
+          formatMemoriesMarkdown(memoryBlocks, onlyMentalModelFallback ? "知识页正文" : "引用记忆"),
+          MENTION_MAX_TURN_CHARS,
+          "\n\n…（记忆内容已截断）",
+        ),
+      });
+    }
+
+    return out;
   }
 
   async expandMentions(

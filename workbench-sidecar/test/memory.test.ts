@@ -592,49 +592,232 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
       });
       assert.equal(expandRes.status, 200);
       const expandJson = (await expandRes.json()) as {
-        blocks: Array<{ sourceId: string; filename: string; text: string }>;
+        blocks: Array<{
+          sourceId: string;
+          delivery?: "inline" | "attachment";
+          filename: string;
+          text: string;
+        }>;
       };
-      assert.equal(expandJson.blocks.length, 1);
-      const expandedText = expandJson.blocks[0]?.text ?? "";
-      assert.ok(expandedText.startsWith("<hindsight_memory>"));
-      assert.ok(expandedText.endsWith("</hindsight_memory>"));
-      assert.ok(expandedText.includes("[反思 · coding-agent::t3-scratch]"));
-      assert.ok(expandedText.includes("本机 Sidecar 运行在 3880 端口"));
-      assert.ok(expandedText.includes("Workbench Sidecar 端口为 3880"));
-      assert.ok(expandedText.includes("未命中本地缓存时从 Hindsight 拉回的记忆"));
+      assert.equal(expandJson.blocks.length, 3);
+
+      const inlineBlock = expandJson.blocks[0];
+      assert.equal(inlineBlock?.sourceId, "memory");
+      assert.equal(inlineBlock?.delivery, "inline");
+      assert.equal(inlineBlock?.filename, "hindsight-page-index.txt");
+      const inlineText = inlineBlock?.text ?? "";
+      assert.ok(inlineText.startsWith("<hindsight_memory>"));
+      assert.ok(inlineText.endsWith("</hindsight_memory>"));
       // Compact page ref for root kp-* page (no full body, no redundant read instruction)
       assert.ok(
-        expandedText.includes(
+        inlineText.includes(
           "[知识页 · 页面与交互实现规范 · coding-agent::t3-scratch]\npage_id: kp-page-1",
         ),
       );
-      assert.ok(!expandedText.includes("文案禁用全角破折号"));
-      assert.ok(!expandedText.includes("hindsight_read_page"));
-      assert.ok(!expandedText.includes("请先用"));
+      assert.ok(!inlineText.includes("文案禁用全角破折号"));
+      assert.ok(!inlineText.includes("hindsight_read_page"));
+      assert.ok(!inlineText.includes("请先用"));
       // mm-* mapped to real kp-* page via page tree, with folderPath, without dumping body
       assert.ok(
-        expandedText.includes(
+        inlineText.includes(
           "[知识页 · T3 工作台开发与上线约定 · coding-agent::t3-scratch]\n目录：工具\npage_id: kp-guide-1",
         ),
       );
-      assert.ok(!expandedText.includes("最新正文：只改 custom 与 sidecar"));
+      assert.ok(!inlineText.includes("最新正文：只改 custom 与 sidecar"));
       // Unlisted kp-* verified via getPage still outputs compact page_id without body
       assert.ok(
-        expandedText.includes(
+        inlineText.includes(
           "[知识页 · 树外知识页 · coding-agent::t3-scratch]\npage_id: kp-unlisted-1",
         ),
       );
-      assert.ok(!expandedText.includes("大段正文不应被直接展开塞入上下文"));
-      // Standalone non-page mental model safely falls back to full content
-      assert.ok(
-        expandedText.includes(
-          "[知识页 · 独立心智模型 · coding-agent::t3-scratch]\n非页面心智模型回退正文内容。",
-        ),
-      );
+      assert.ok(!inlineText.includes("大段正文不应被直接展开塞入上下文"));
+      // Reflect, memories, and orphaned mental model body must NOT leak into the inline index block
+      assert.ok(!inlineText.includes("本机 Sidecar 运行在 3880 端口"));
+      assert.ok(!inlineText.includes("Workbench Sidecar 端口为 3880"));
+      assert.ok(!inlineText.includes("非页面心智模型回退正文内容。"));
+
+      const reflectBlock = expandJson.blocks[1];
+      assert.equal(reflectBlock?.sourceId, "memory");
+      assert.equal(reflectBlock?.delivery, "attachment");
+      assert.equal(reflectBlock?.filename, "hindsight-reflect.md");
+      const reflectText = reflectBlock?.text ?? "";
+      assert.ok(!reflectText.includes("<hindsight_memory>"));
+      assert.ok(!reflectText.includes("</hindsight_memory>"));
+      assert.ok(reflectText.startsWith("# Hindsight 反思结论"));
+      assert.ok(reflectText.includes("coding-agent::t3-scratch"));
+      assert.ok(reflectText.includes("Sidecar 部署端口和重启规则是什么？"));
+      assert.ok(reflectText.includes("本机 Sidecar 运行在 3880 端口"));
+
+      const memoriesBlock = expandJson.blocks[2];
+      assert.equal(memoriesBlock?.sourceId, "memory");
+      assert.equal(memoriesBlock?.delivery, "attachment");
+      assert.equal(memoriesBlock?.filename, "hindsight-memories.md");
+      const memoriesText = memoriesBlock?.text ?? "";
+      assert.ok(!memoriesText.includes("<hindsight_memory>"));
+      assert.ok(!memoriesText.includes("</hindsight_memory>"));
+      assert.ok(memoriesText.startsWith("# 引用记忆"));
+      assert.ok(memoriesText.includes("Workbench Sidecar 端口为 3880"));
+      assert.ok(memoriesText.includes("未命中本地缓存时从 Hindsight 拉回的记忆"));
+      // Standalone non-page mental model safely falls back to full content in attachment delivery
+      assert.ok(memoriesText.includes("独立心智模型"));
+      assert.ok(memoriesText.includes("非页面心智模型回退正文内容。"));
+
       // Single pages/tree call reused across all page mentions for the same bankId
       const expandRequests = recorded.slice(recordedBeforeExpand);
       const treeRequests = expandRequests.filter((r) => r.url.endsWith("/pages/tree"));
       assert.equal(treeRequests.length, 1);
+
+      // 5b. Pure page selection -> 1 inline block only
+      const purePageRes = await fetch(`${base}/api/workbench/mentions/expand`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          mentions: [
+            {
+              sourceId: "memory",
+              itemId: encodeHindsightMentionItem({
+                kind: "page",
+                bankId: "coding-agent::t3-scratch",
+                id: "kp-page-1",
+              }),
+            },
+            {
+              sourceId: "memory",
+              itemId: encodeHindsightMentionItem({
+                kind: "page",
+                bankId: "coding-agent::t3-scratch",
+                id: "mm-guide-1",
+              }),
+            },
+          ],
+        }),
+      });
+      assert.equal(purePageRes.status, 200);
+      const purePageJson = (await purePageRes.json()) as {
+        blocks: Array<{ delivery?: string; filename: string; text: string }>;
+      };
+      assert.equal(purePageJson.blocks.length, 1);
+      assert.equal(purePageJson.blocks[0]?.delivery, "inline");
+      assert.equal(purePageJson.blocks[0]?.filename, "hindsight-page-index.txt");
+      assert.ok(purePageJson.blocks[0]?.text.includes("page_id: kp-page-1"));
+      assert.ok(purePageJson.blocks[0]?.text.includes("目录：工具\npage_id: kp-guide-1"));
+
+      // 5c. Pure memories selection -> merged into 1 Markdown attachment
+      const pureMemoriesRes = await fetch(`${base}/api/workbench/mentions/expand`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          mentions: [
+            {
+              sourceId: "memory",
+              itemId: encodeHindsightMentionItem({
+                kind: "memory",
+                bankId: "coding-agent::t3-scratch",
+                id: "mem-1",
+              }),
+            },
+            {
+              sourceId: "memory",
+              itemId: encodeHindsightMentionItem({
+                kind: "memory",
+                bankId: "coding-agent::t3-scratch",
+                id: "uncached-mem-99",
+              }),
+            },
+          ],
+        }),
+      });
+      assert.equal(pureMemoriesRes.status, 200);
+      const pureMemoriesJson = (await pureMemoriesRes.json()) as {
+        blocks: Array<{ delivery?: string; filename: string; text: string }>;
+      };
+      assert.equal(pureMemoriesJson.blocks.length, 1);
+      assert.equal(pureMemoriesJson.blocks[0]?.delivery, "attachment");
+      assert.equal(pureMemoriesJson.blocks[0]?.filename, "hindsight-memories.md");
+      assert.ok(!pureMemoriesJson.blocks[0]?.text.includes("<hindsight_memory>"));
+      assert.ok(pureMemoriesJson.blocks[0]?.text.includes("## 1. 观察 · coding-agent::t3-scratch"));
+      assert.ok(pureMemoriesJson.blocks[0]?.text.includes("## 2. 世界 · coding-agent::t3-scratch"));
+      assert.ok(pureMemoriesJson.blocks[0]?.text.includes("上下文：live lookup"));
+
+      // 5d. Pure orphaned mm-* fallback -> classified as attachment (hindsight-mental-model.md)
+      const pureOrphanRes = await fetch(`${base}/api/workbench/mentions/expand`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          mentions: [
+            {
+              sourceId: "memory",
+              itemId: encodeHindsightMentionItem({
+                kind: "page",
+                bankId: "coding-agent::t3-scratch",
+                id: "mm-standalone-1",
+              }),
+            },
+          ],
+        }),
+      });
+      assert.equal(pureOrphanRes.status, 200);
+      const pureOrphanJson = (await pureOrphanRes.json()) as {
+        blocks: Array<{ delivery?: string; filename: string; text: string }>;
+      };
+      assert.equal(pureOrphanJson.blocks.length, 1);
+      assert.equal(pureOrphanJson.blocks[0]?.delivery, "attachment");
+      assert.equal(pureOrphanJson.blocks[0]?.filename, "hindsight-mental-model.md");
+      assert.ok(!pureOrphanJson.blocks[0]?.text.includes("<hindsight_memory>"));
+      assert.ok(pureOrphanJson.blocks[0]?.text.includes("非页面心智模型回退正文内容。"));
+
+      // 5e. Pure reflect selection (2 reflects) -> 1 clean Markdown attachment with numbered sections
+      const secondReflectRes = await fetch(`${base}/api/workbench/memory/reflect`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "coding-agent::t3-scratch",
+          query: "第二次反思：服务重启边界是什么？",
+        }),
+      });
+      assert.equal(secondReflectRes.status, 200);
+      const secondReflectJson = (await secondReflectRes.json()) as { reflectId: string };
+      const pureReflectRes = await fetch(`${base}/api/workbench/mentions/expand`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          mentions: [
+            {
+              sourceId: "memory",
+              itemId: encodeHindsightMentionItem({
+                kind: "reflect",
+                bankId: "coding-agent::t3-scratch",
+                id: reflectJson.reflectId,
+              }),
+            },
+            {
+              sourceId: "memory",
+              itemId: encodeHindsightMentionItem({
+                kind: "reflect",
+                bankId: "coding-agent::t3-scratch",
+                id: secondReflectJson.reflectId,
+              }),
+            },
+          ],
+        }),
+      });
+      assert.equal(pureReflectRes.status, 200);
+      const pureReflectJson = (await pureReflectRes.json()) as {
+        blocks: Array<{ delivery?: string; filename: string; text: string }>;
+      };
+      assert.equal(pureReflectJson.blocks.length, 1);
+      assert.equal(pureReflectJson.blocks[0]?.delivery, "attachment");
+      assert.equal(pureReflectJson.blocks[0]?.filename, "hindsight-reflect.md");
+      assert.ok(!pureReflectJson.blocks[0]?.text.includes("<hindsight_memory>"));
+      assert.ok(
+        pureReflectJson.blocks[0]?.text.includes("## 1. Sidecar 部署端口和重启规则是什么？"),
+      );
+      assert.ok(pureReflectJson.blocks[0]?.text.includes("## 2. 第二次反思：服务重启边界是什么？"));
 
       // 6. Missing page fails closed with 404 memory_not_found
       const missingRes = await fetch(`${base}/api/workbench/mentions/expand`, {
@@ -1446,14 +1629,15 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
       });
       assert.equal(expandRes.status, 200);
       const expandJson = (await expandRes.json()) as {
-        blocks: Array<{ text: string }>;
+        blocks: Array<{ delivery?: string; filename: string; text: string }>;
       };
+      assert.equal(expandJson.blocks.length, 1);
+      assert.equal(expandJson.blocks[0]?.delivery, "attachment");
+      assert.equal(expandJson.blocks[0]?.filename, "hindsight-reflect.md");
       const expandedText = expandJson.blocks[0]?.text ?? "";
-      assert.ok(
-        expandedText.includes(
-          "[反思 · 主工作区] 问题：这轮遗漏了什么吗？（针对：新增带上下文反思）",
-        ),
-      );
+      assert.ok(!expandedText.includes("<hindsight_memory>"));
+      assert.ok(expandedText.includes("- 记忆库：主工作区"));
+      assert.ok(expandedText.includes("- 问题：这轮遗漏了什么吗？（针对：新增带上下文反思）"));
       assert.ok(!expandedText.includes(secretTurnPhrase));
 
       // Route validation rejects invalid turnContext shapes with 400
@@ -1479,6 +1663,215 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
         });
         assert.equal(res.status, 400, `Expected 400 for payload: ${JSON.stringify(bad)}`);
       }
+    } finally {
+      await sidecar.close();
+      await hindsightListener.close();
+      await logger.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves inline page index first and shares remaining MENTION_MAX_TURN_CHARS budget fairly across attachment blocks", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "t3-hindsight-budget-test-"));
+    const hugeReflectText = `REFLECT_START ${"R".repeat(95_000)} REFLECT_END`;
+    const hugeMemoryText = `MEMORY_START ${"M".repeat(95_000)} MEMORY_END`;
+
+    const fakeHindsight = http.createServer(async (req, res) => {
+      const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const pathname = parsedUrl.pathname;
+      const bankPrefix = `/v1/default/banks/${encodeURIComponent("bank-budget")}`;
+
+      if (req.method === "POST" && pathname === `${bankPrefix}/reflect`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            text: hugeReflectText,
+            based_on: {
+              memories: [
+                {
+                  id: "mem-huge-1",
+                  bank_id: "bank-budget",
+                  type: "world",
+                  text: hugeMemoryText,
+                  context: null,
+                  tags: [],
+                },
+              ],
+              mental_models: [],
+              directives: [],
+            },
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === `${bankPrefix}/pages/tree`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            roots: [
+              {
+                kind: "page",
+                id: "kp-small-index",
+                name: "精简索引页",
+                parent_id: null,
+                mental_model_id: null,
+                managed: false,
+                description: null,
+                tags: [],
+                timestamp: "2026-12-08T00:00:00Z",
+                is_stale: false,
+                last_refresh_failed_at: null,
+                trigger: null,
+                children: [],
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ detail: "not found" }));
+    });
+
+    const hindsightListener = await listen(fakeHindsight);
+    const configPath = path.join(tmpDir, "coding-agent.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        apiUrl: `http://127.0.0.1:${hindsightListener.port}`,
+        apiToken: "synthetic-test-token",
+      }),
+      "utf8",
+    );
+
+    const logger = new Logger(tmpDir);
+    const hindsightClient = new HindsightClient({
+      configPath,
+      homeDir: tmpDir,
+      reflectTimeoutMs: 5_000,
+    });
+    const memoryService = new MemoryService({ hindsight: hindsightClient, logger });
+    const sidecarConfig: SidecarConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      t3ServerOrigin: "http://127.0.0.1:5733",
+      t3StateDir: tmpDir,
+      t3DatabasePath: path.join(tmpDir, "statev2.sqlite"),
+      workbenchDataDir: tmpDir,
+      homeDir: tmpDir,
+      magpieBaseUrl: "http://127.0.0.1:3430",
+      magpieWebKey: null,
+      magpieConfigDir: tmpDir,
+      magpieLibraryDir: tmpDir,
+      allowedOrigins: [],
+      trustedProxyProto: false,
+      githubToken: null,
+      geminiTestOrigin: null,
+      hindsightConfigPath: configPath,
+      hindsightApiUrl: null,
+      hindsightApiToken: null,
+      fetchTimeoutMs: 5_000,
+    };
+    const server = createServer({
+      config: sidecarConfig,
+      skills: {} as never,
+      installer: {} as never,
+      auth: {
+        isAuthenticated: async () => true,
+        readSessionAccess: async () => ({ authenticated: true, permissions: null }),
+      } as never,
+      localEnvironment: { get: async () => "env-local" } as never,
+      threadLaunchRelations: {
+        listForThread: async () => ({ threadId: "", children: [], parent: null }),
+      } as never,
+      memory: memoryService,
+    });
+    const sidecar = await listen(server);
+    const base = `http://127.0.0.1:${sidecar.port}`;
+    const headers = {
+      cookie: "t3_session=ok",
+      origin: base,
+      "content-type": "application/json",
+    };
+
+    try {
+      const reflectRes = await fetch(`${base}/api/workbench/memory/reflect`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "bank-budget",
+          query: "超长预算测试",
+        }),
+      });
+      assert.equal(reflectRes.status, 200);
+      const { reflectId } = (await reflectRes.json()) as { reflectId: string };
+
+      const expandRes = await fetch(`${base}/api/workbench/mentions/expand`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          mentions: [
+            {
+              sourceId: "memory",
+              itemId: encodeHindsightMentionItem({
+                kind: "reflect",
+                bankId: "bank-budget",
+                id: reflectId,
+              }),
+            },
+            {
+              sourceId: "memory",
+              itemId: encodeHindsightMentionItem({
+                kind: "memory",
+                bankId: "bank-budget",
+                id: "mem-huge-1",
+              }),
+            },
+            {
+              sourceId: "memory",
+              itemId: encodeHindsightMentionItem({
+                kind: "page",
+                bankId: "bank-budget",
+                id: "kp-small-index",
+              }),
+            },
+          ],
+        }),
+      });
+      assert.equal(expandRes.status, 200);
+      const expandJson = (await expandRes.json()) as {
+        blocks: Array<{ delivery?: string; filename: string; text: string }>;
+      };
+      assert.equal(expandJson.blocks.length, 3);
+      const totalChars = expandJson.blocks.reduce((sum, block) => sum + block.text.length, 0);
+      assert.ok(totalChars <= 131_072);
+
+      // Inline page index block must be preserved completely intact without truncation
+      const inlineBlock = expandJson.blocks[0]!;
+      assert.equal(inlineBlock.delivery, "inline");
+      assert.equal(inlineBlock.filename, "hindsight-page-index.txt");
+      assert.ok(inlineBlock.text.includes("page_id: kp-small-index"));
+      assert.ok(inlineBlock.text.endsWith("</hindsight_memory>"));
+      assert.ok(!inlineBlock.text.includes("已达单轮上下文上限"));
+
+      // Both large attachments must be preserved fairly (neither dropped)
+      const reflectBlock = expandJson.blocks[1]!;
+      const memoryBlock = expandJson.blocks[2]!;
+      assert.equal(reflectBlock.delivery, "attachment");
+      assert.equal(reflectBlock.filename, "hindsight-reflect.md");
+      assert.ok(reflectBlock.text.includes("REFLECT_START"));
+      assert.ok(reflectBlock.text.includes("已达单轮上下文上限"));
+      assert.ok(reflectBlock.text.length > 50_000);
+
+      assert.equal(memoryBlock.delivery, "attachment");
+      assert.equal(memoryBlock.filename, "hindsight-memories.md");
+      assert.ok(memoryBlock.text.includes("MEMORY_START"));
+      assert.ok(memoryBlock.text.includes("已达单轮上下文上限"));
+      assert.ok(memoryBlock.text.length > 50_000);
     } finally {
       await sidecar.close();
       await hindsightListener.close();

@@ -305,11 +305,23 @@ export class DingTalkLiveStore {
     for (const [messageId, message] of byId) {
       if (liveIds.has(messageId)) continue;
       if (messageId.startsWith("local-send:")) {
-        const matchedReal = input.messages.some(
-          (incoming) =>
-            incoming.text.trim() === message.text.trim() &&
-            Math.abs(incoming.createdAt - message.createdAt) <= 120_000,
-        );
+        const optImages = (message.resources ?? []).filter((r) => r.kind === "image");
+        const optFiles = (message.resources ?? []).filter((r) => r.kind === "file");
+        const matchedReal = input.messages.some((incoming) => {
+          if (Math.abs(incoming.createdAt - message.createdAt) > 120_000) return false;
+          if (optFiles.length > 0) {
+            const incomingFiles = (incoming.resources ?? []).filter((r) => r.kind === "file");
+            if (incomingFiles.length === 0) return false;
+            return optFiles.some((file) =>
+              incomingFiles.some((inc) => !file.name || !inc.name || inc.name === file.name),
+            );
+          }
+          if (optImages.length > 0) {
+            const incomingImages = (incoming.resources ?? []).filter((r) => r.kind === "image");
+            return incomingImages.length > 0 && incoming.text.trim() === message.text.trim();
+          }
+          return incoming.text.trim() === message.text.trim();
+        });
         if (
           matchedReal ||
           (message.createdAt <= newestCoveredAt && message.createdAt >= oldestAt)

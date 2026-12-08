@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Readable } from "node:stream";
 import { describe, it } from "node:test";
 import { MessageChannel } from "node:worker_threads";
 
@@ -39,8 +40,14 @@ import {
   encodeDingTalkConversation,
   encodeDingTalkMessages,
 } from "../src/dingtalk/mentions.ts";
+import { parseMessages, previewOfMessage } from "../src/dingtalk/parse.ts";
 import { DingTalkService } from "../src/dingtalk/service.ts";
 import type { DingTalkSettingsView } from "../src/dingtalk/types.ts";
+import {
+  DingTalkUploadStore,
+  MAX_IMAGE_UPLOAD_BYTES,
+  sanitizeUploadFileName,
+} from "../src/dingtalk/uploads.ts";
 import { createServer } from "../src/server.ts";
 import { Logger } from "../src/shared/logger.ts";
 import { ModelService } from "../src/shared/modelService.ts";
@@ -2210,6 +2217,813 @@ describe("ThreadProgressReader, DingTalkDispatcher & mentions expand", () => {
       } finally {
         await restrictedService.dispose();
         await restrictedClient.dispose();
+      }
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+
+  it("enforces DingTalkSendPolicy allowlist for --msg-type file sends and markdown image sends", async () => {
+    const policy = new DingTalkSendPolicy({
+      environment: { [SEND_ALLOWLIST_ENV]: "cid-allowed" },
+      readParentEnvironment: async () => "",
+    });
+
+    const allowedFileArgs = await policy.prepare([
+      "chat",
+      "message",
+      "send",
+      "--ai-tag=false",
+      "--conversation-id",
+      "cid-allowed",
+      "--msg-type",
+      "file",
+      "--file",
+      "/tmp/report.pdf",
+      "--timeout",
+      "300",
+      "--yes",
+    ]);
+    assert.deepEqual(allowedFileArgs, [
+      "chat",
+      "message",
+      "send",
+      "--ai-tag=false",
+      "--conversation-id",
+      "cid-allowed",
+      "--msg-type",
+      "file",
+      "--file",
+      "/tmp/report.pdf",
+      "--timeout",
+      "300",
+      "--yes",
+    ]);
+
+    const allowedInlineImageArgs = await policy.prepare([
+      "chat",
+      "message",
+      "send",
+      "--ai-tag=false",
+      "--conversation-id",
+      "cid-allowed",
+      "--content",
+      "![图片](/tmp/image-1.png)",
+      "--timeout",
+      "60",
+      "--yes",
+    ]);
+    assert.equal(
+      allowedInlineImageArgs[allowedInlineImageArgs.indexOf("--content") + 1],
+      `${TEST_MESSAGE_PREFIX}![图片](/tmp/image-1.png)`,
+    );
+
+    await assert.rejects(
+      () =>
+        policy.prepare([
+          "chat",
+          "message",
+          "send",
+          "--conversation-id",
+          "cid-blocked",
+          "--msg-type",
+          "file",
+          "--file",
+          "/tmp/report.pdf",
+          "--yes",
+        ]),
+      { code: "dingtalk_send_not_allowed", status: 403 },
+    );
+    await assert.rejects(
+      () =>
+        policy.prepare([
+          "chat",
+          "message",
+          "send",
+          "--open-dingtalk-id",
+          "dt-user-1",
+          "--msg-type",
+          "file",
+          "--file",
+          "/tmp/report.pdf",
+          "--yes",
+        ]),
+      { code: "dingtalk_send_not_allowed", status: 403 },
+    );
+    await assert.rejects(
+      () =>
+        policy.prepare([
+          "chat",
+          "message",
+          "send",
+          "--user",
+          "u-1",
+          "--msg-type",
+          "file",
+          "--file",
+          "/tmp/report.pdf",
+          "--yes",
+        ]),
+      { code: "dingtalk_send_not_allowed", status: 403 },
+    );
+    await assert.rejects(
+      () =>
+        policy.prepare([
+          "chat",
+          "message",
+          "send",
+          "--conversation-id",
+          "cid-allowed",
+          "--msg-type",
+          "file",
+          "--yes",
+        ]),
+      { code: "dingtalk_send_not_allowed", status: 403 },
+    );
+  });
+
+  it("streams browser-local image/file uploads, validates CSRF/magic/size/TTL/binding, and handles mixed & partial-failure sends", async () => {
+    const tmp = await makeTempDir();
+    try {
+      const { readFile } = await import("node:fs/promises");
+      const dwsLog = path.join(tmp.path, "dws-media-send.log");
+      const failFlagPath = path.join(tmp.path, "fail-once.flag");
+      await writeFile(failFlagPath, "1", "utf8");
+
+      const fakeDws = path.join(tmp.path, "fake-dws-media.mjs");
+      await writeFile(
+        fakeDws,
+        `#!/usr/bin/env node
+import { appendFileSync, existsSync, unlinkSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(dwsLog)}, JSON.stringify(args) + "\\n");
+const out = (v) => process.stdout.write(JSON.stringify(v));
+if (args[0] === "--version") {
+  process.stdout.write("dws version v1.0.68\\n");
+} else if (args[0] === "auth" && args[1] === "status") {
+  out({ authenticated: true, user_id: "u-self", user_name: "测试用户", corp_name: "测试企业" });
+} else if (args[0] === "chat" && args[1] === "message" && args[2] === "list-unread-conversations") {
+  out({
+    result: {
+      conversations: [
+        { openConversationId: "cid-group-1", title: "普通群", singleChat: false, unreadPoint: 0, lastMsgCreateAt: 1760000000000, notificationOff: 0 },
+      ],
+    },
+  });
+} else if (args[0] === "chat" && args[1] === "+conversation-info") {
+  const idx = args.indexOf("--group");
+  const cid = idx >= 0 ? args[idx + 1] : "cid-group-1";
+  out({
+    result: {
+      conversationInfo: { openConversationId: cid, title: "普通群", singleChat: false, memberCount: 3, groupType: "normal" },
+    },
+  });
+} else if (args[0] === "chat" && args[1] === "message" && args[2] === "list") {
+  out({ messages: [], hasMore: false });
+} else if (args[0] === "chat" && args[1] === "message" && args[2] === "send") {
+  const fileIdx = args.indexOf("--file");
+  if (fileIdx >= 0) {
+    const filePath = args[fileIdx + 1] || "";
+    if (!existsSync(filePath)) {
+      out({ success: false, error: { code: "file_missing", message: "missing file" } });
+      process.exit(0);
+    }
+    if (filePath.includes("flaky.pdf") && existsSync(${JSON.stringify(failFlagPath)})) {
+      unlinkSync(${JSON.stringify(failFlagPath)});
+      out({ success: false, error: { code: "upload_timeout", message: "simulated file failure" } });
+      process.exit(0);
+    }
+    out({ success: true, openTaskId: "task-file-ok" });
+  } else {
+    out({ success: true, openTaskId: "task-msg-ok" });
+  }
+} else {
+  out({ success: true });
+}
+`,
+        { mode: 0o755 },
+      );
+      await chmod(fakeDws, 0o755);
+
+      const uploadRoot = path.join(tmp.path, "staged-uploads");
+      await mkdir(uploadRoot, { recursive: true });
+      let currentNow = 1_760_000_000_000;
+      const uploadStore = new DingTalkUploadStore({
+        now: () => currentNow,
+        ttlMs: 10 * 60_000,
+        maxPending: 20,
+        baseTempDir: uploadRoot,
+        sweepIntervalMs: 60_000,
+      });
+
+      const logger = new Logger(path.join(tmp.path, "logs"));
+      const settingsStore = new WorkbenchSettingsStore(tmp.path);
+      await settingsStore.update({
+        dingtalkDwsExecutable: fakeDws,
+        dingtalkHome: tmp.path,
+        dingtalkCodexHome: tmp.path,
+      });
+      const readDtSettings = async (): Promise<DingTalkSettingsView> => {
+        const s = await settingsStore.read();
+        return {
+          dwsVersion: s.dingtalkDwsVersion,
+          dwsDownloadUrl: s.dingtalkDwsDownloadUrl,
+          dwsSha256: s.dingtalkDwsSha256,
+          dwsChecksumsUrl: s.dingtalkDwsChecksumsUrl,
+          dwsExecutable: s.dingtalkDwsExecutable,
+          home: s.dingtalkHome ?? tmp.path,
+          codexHome: s.dingtalkCodexHome ?? tmp.path,
+        };
+      };
+      const installer = new DingTalkDwsInstaller({
+        dataDir: tmp.path,
+        logger,
+        getSettings: readDtSettings,
+      });
+      const client = new DingTalkDwsClient({
+        dataDir: tmp.path,
+        logger,
+        getSettings: readDtSettings,
+        installer,
+        sendPolicy: { environment: {}, readParentEnvironment: async () => "" },
+      });
+      const service = new DingTalkService({
+        logger,
+        client,
+        installer,
+        now: () => currentNow,
+        uploadStore,
+      });
+
+      const fakeT3 = await startFakeServer((req, res) => {
+        if (req.url === "/api/auth/session") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              authenticated: true,
+              permissions: ["orchestration:read", "orchestration:operate"],
+            }),
+          );
+          return;
+        }
+        if (req.url === "/.well-known/t3/environment") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ environmentId: "env-local" }));
+          return;
+        }
+        res.writeHead(404).end();
+      });
+
+      const dbPath = path.join(tmp.path, "statev2.sqlite");
+      createSyntheticProgressDb(dbPath).close();
+      const agentSettings = new DingTalkAgentSettingsStore(tmp.path);
+      const agentCatalog = new DingTalkAgentCatalog({
+        getSettings: readDtSettings,
+        magpie: null,
+        logger,
+      });
+      const dispatcher = new DingTalkDispatcher({
+        service,
+        settings: agentSettings,
+        agents: agentCatalog,
+        model: { generateContent: async () => null },
+        client,
+        progressReader: new ThreadProgressReader(dbPath),
+        logger,
+      });
+      const mentions = new DingTalkMentionService({
+        service,
+        client,
+        getDwsCommand: () => fakeDws,
+      });
+      const config: SidecarConfig = {
+        host: "127.0.0.1",
+        port: 0,
+        t3ServerOrigin: fakeT3.origin,
+        allowedOrigins: [],
+        trustedProxyProto: false,
+        t3StateDir: tmp.path,
+        t3DatabasePath: dbPath,
+        homeDir: tmp.path,
+        magpieBaseUrl: "http://127.0.0.1:1",
+        magpieWebKey: null,
+        magpieConfigDir: path.join(tmp.path, "mc"),
+        magpieLibraryDir: path.join(tmp.path, "ml"),
+        workbenchDataDir: tmp.path,
+        githubToken: null,
+        geminiTestOrigin: null,
+        fetchTimeoutMs: 5_000,
+      };
+      const server = createServer({
+        config,
+        skills: {} as SkillsShService,
+        installer: {} as Installer,
+        auth: new SessionAuthenticator({ origin: fakeT3.origin, timeoutMs: 5_000 }),
+        localEnvironment: new LocalEnvironmentResolver({ origin: fakeT3.origin, timeoutMs: 5_000 }),
+        threadLaunchRelations: {
+          listForThread: async ({ threadId }) => ({ threadId, relations: [], truncated: false }),
+        },
+        settingsStore,
+        modelService: new ModelService({
+          secrets: new SecretStore(tmp.path),
+          logger,
+          getSettings: () => settingsStore.read(),
+        }),
+        dingtalk: {
+          installer,
+          client,
+          service,
+          agentSettings,
+          agentCatalog,
+          dispatcher,
+          mentions,
+        },
+      });
+      const bound = await listen(server);
+
+      const PNG_BYTES = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52,
+      ]);
+      const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+      const WEBP_BYTES = Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ", "latin1");
+
+      const uploadRaw = (input: {
+        kind: string;
+        conversationId?: string;
+        environmentId?: string;
+        contentType?: string;
+        fileName?: string;
+        mime?: string;
+        body: Buffer;
+      }) => {
+        const params = new URLSearchParams({
+          environmentId: input.environmentId ?? "env-local",
+          conversationId: input.conversationId ?? "cid-group-1",
+          kind: input.kind,
+        });
+        const headers: Record<string, string> = {
+          origin: bound.origin,
+          cookie: "sid=ok",
+          "content-type": input.contentType ?? "application/octet-stream",
+        };
+        if (input.fileName !== undefined) {
+          headers["x-workbench-filename"] = encodeURIComponent(input.fileName);
+        }
+        if (input.mime !== undefined) {
+          headers["x-workbench-mime"] = input.mime;
+        }
+        return fetch(`${bound.origin}/api/workbench/dingtalk/upload?${params.toString()}`, {
+          method: "POST",
+          headers,
+          body: new Uint8Array(input.body),
+        });
+      };
+
+      const postSend = (body: unknown) =>
+        fetch(`${bound.origin}/api/workbench/dingtalk/send`, {
+          method: "POST",
+          headers: {
+            origin: bound.origin,
+            cookie: "sid=ok",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+        });
+
+      const readDwsCalls = async (): Promise<string[][]> => {
+        const raw = await readFile(dwsLog, "utf8").catch(() => "");
+        return raw
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as string[]);
+      };
+
+      try {
+        // 1. Filename sanitization edge cases
+        assert.equal(sanitizeUploadFileName("../../etc/passwd"), "passwd");
+        assert.equal(
+          sanitizeUploadFileName(encodeURIComponent("C:\\Users\\demo\\中文报告 (终版).xlsx")),
+          "中文报告 (终版).xlsx",
+        );
+        assert.equal(sanitizeUploadFileName(".."), "attachment.bin");
+        assert.equal(sanitizeUploadFileName("bad\u0000\nname..pdf"), "badname.pdf");
+
+        // 2. CSRF protection: reject simple Content-Types with 415
+        for (const badType of [
+          "text/plain",
+          "application/x-www-form-urlencoded",
+          "multipart/form-data; boundary=abc",
+          "application/json",
+        ]) {
+          const res = await uploadRaw({ kind: "image", contentType: badType, body: PNG_BYTES });
+          assert.equal(res.status, 415);
+        }
+
+        // 3. Reject empty upload (400) and spoofed image magic bytes (400), deleting temp files
+        const emptyRes = await uploadRaw({
+          kind: "file",
+          fileName: "empty.txt",
+          body: Buffer.alloc(0),
+        });
+        assert.equal(emptyRes.status, 400);
+
+        const spoofedRes = await uploadRaw({
+          kind: "image",
+          fileName: "fake.png",
+          mime: "image/png",
+          body: Buffer.from("<html>not really a png</html>"),
+        });
+        assert.equal(spoofedRes.status, 400);
+        const spoofedBody = (await spoofedRes.json()) as { error: { code: string } };
+        assert.equal(spoofedBody.error.code, "invalid_image");
+        assert.equal(uploadStore.size(), 0);
+
+        // 4. Reject oversized image (> 10 MiB) with 413 (both content-length and chunked streaming)
+        const overLimitBuffer = Buffer.alloc(MAX_IMAGE_UPLOAD_BYTES + 1024);
+        PNG_BYTES.copy(overLimitBuffer);
+        const oversizedRes = await uploadRaw({
+          kind: "image",
+          fileName: "huge.png",
+          body: overLimitBuffer,
+        });
+        assert.equal(oversizedRes.status, 413);
+
+        // Streamed chunked overflow without content-length header directly into uploadStore
+        const streamedOverflow = Readable.from([
+          PNG_BYTES,
+          Buffer.alloc(6 * 1024 * 1024),
+          Buffer.alloc(5 * 1024 * 1024),
+        ]) as unknown as IncomingMessage;
+        (streamedOverflow as { headers: Record<string, string> }).headers = {};
+        await assert.rejects(
+          () =>
+            uploadStore.stageStream({
+              request: streamedOverflow,
+              environmentId: "env-local",
+              conversationId: "cid-group-1",
+              kind: "image",
+              rawFileName: "streamed.png",
+            }),
+          { code: "payload_too_large", status: 413 },
+        );
+        assert.equal(uploadStore.size(), 0);
+
+        // 5. Valid PNG upload: safe fixed filename on disk, 0o700 dir, DELETE removes temp dir
+        const pngRes = await uploadRaw({
+          kind: "image",
+          fileName: "evil](http://x)截图.png",
+          mime: "image/png",
+          body: PNG_BYTES,
+        });
+        assert.equal(pngRes.status, 200);
+        const pngMeta = (await pngRes.json()) as {
+          uploadId: string;
+          kind: string;
+          mimeType: string;
+          sizeBytes: number;
+        };
+        assert.equal(pngMeta.kind, "image");
+        assert.equal(pngMeta.mimeType, "image/png");
+        assert.equal(pngMeta.sizeBytes, PNG_BYTES.length);
+        const pngStaged = uploadStore.get(pngMeta.uploadId)!;
+        assert.ok(pngStaged);
+        assert.equal(path.basename(pngStaged.filePath), `image-${pngMeta.uploadId}.png`);
+        const dirStat = await stat(pngStaged.dirPath);
+        assert.equal(dirStat.mode & 0o777, 0o700);
+
+        // Delete staged upload via DELETE endpoint
+        const delRes = await fetch(
+          `${bound.origin}/api/workbench/dingtalk/upload?environmentId=env-local&conversationId=cid-group-1&uploadId=${encodeURIComponent(pngMeta.uploadId)}`,
+          { method: "DELETE", headers: { origin: bound.origin, cookie: "sid=ok" } },
+        );
+        assert.equal(delRes.status, 200);
+        assert.equal(uploadStore.get(pngMeta.uploadId), null);
+        await assert.rejects(() => access(pngStaged.dirPath));
+
+        // 6. Pure image send (empty text) + conversation/kind binding check
+        const pureImgRes = await uploadRaw({
+          kind: "image",
+          fileName: "shot.webp",
+          body: WEBP_BYTES,
+        });
+        assert.equal(pureImgRes.status, 200);
+        const pureImg = (await pureImgRes.json()) as { uploadId: string; mimeType: string };
+        assert.equal(pureImg.mimeType, "image/webp");
+        const pureImgDir = uploadStore.get(pureImg.uploadId)!.dirPath;
+
+        // Wrong conversationId rejected with 400
+        const wrongConvRes = await postSend({
+          environmentId: "env-local",
+          conversationId: "cid-other",
+          text: "",
+          imageUploadIds: [pureImg.uploadId],
+        });
+        assert.equal(wrongConvRes.status, 400);
+
+        // Wrong kind (passing image uploadId in fileUploadIds) rejected with 400
+        const wrongKindRes = await postSend({
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          text: "",
+          fileUploadIds: [pureImg.uploadId],
+        });
+        assert.equal(wrongKindRes.status, 400);
+
+        // Pure image send succeeds & cleans up temp dir
+        const pureSendRes = await postSend({
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          text: "",
+          imageUploadIds: [pureImg.uploadId],
+        });
+        assert.equal(pureSendRes.status, 200);
+        const pureSendBody = (await pureSendRes.json()) as {
+          ok: boolean;
+          textSent: boolean;
+          sentImageUploadIds: string[];
+          sentFileUploadIds: string[];
+          failedItems: unknown[];
+        };
+        assert.equal(pureSendBody.ok, true);
+        assert.equal(pureSendBody.textSent, false);
+        assert.deepEqual(pureSendBody.sentImageUploadIds, [pureImg.uploadId]);
+        assert.deepEqual(pureSendBody.sentFileUploadIds, []);
+        assert.deepEqual(pureSendBody.failedItems, []);
+        await assert.rejects(() => access(pureImgDir));
+
+        const callsAfterPure = await readDwsCalls();
+        const pureSendCall = callsAfterPure.findLast(
+          (args) => args[0] === "chat" && args[1] === "message" && args[2] === "send",
+        );
+        assert.ok(pureSendCall);
+        assert.equal(pureSendCall[pureSendCall.indexOf("--timeout") + 1], "60");
+        assert.match(
+          pureSendCall[pureSendCall.indexOf("--content") + 1] ?? "",
+          /^!\[图片\]\(.+\/image-.+\.webp\)$/u,
+        );
+
+        // 7. Text + 3 inline images + @mention, and > 3 images rejected with 400
+        const threeIds: string[] = [];
+        for (const [idx, bytes] of [PNG_BYTES, JPEG_BYTES, WEBP_BYTES].entries()) {
+          const r = await uploadRaw({ kind: "image", fileName: `p${idx}.png`, body: bytes });
+          assert.equal(r.status, 200);
+          threeIds.push(((await r.json()) as { uploadId: string }).uploadId);
+        }
+        const fourthRes = await uploadRaw({ kind: "image", fileName: "p4.png", body: PNG_BYTES });
+        const fourthId = ((await fourthRes.json()) as { uploadId: string }).uploadId;
+
+        const tooManyRes = await postSend({
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          text: "超过三张",
+          imageUploadIds: [...threeIds, fourthId],
+        });
+        assert.equal(tooManyRes.status, 400);
+        const tooManyBody = (await tooManyRes.json()) as { error: { code: string } };
+        assert.equal(tooManyBody.error.code, "too_many_images");
+
+        const multiImgSendRes = await postSend({
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          text: "@张三 请看这三张截图",
+          mentions: [{ openDingTalkId: "dt-user-1", name: "张三" }],
+          imageUploadIds: threeIds,
+        });
+        assert.equal(multiImgSendRes.status, 200);
+        const callsAfterThree = await readDwsCalls();
+        const threeCall = callsAfterThree.findLast(
+          (args) => args[0] === "chat" && args[1] === "message" && args[2] === "send",
+        );
+        assert.ok(threeCall);
+        assert.equal(threeCall[threeCall.indexOf("--at-open-dingtalk-ids") + 1], "dt-user-1");
+        const threeContent = threeCall[threeCall.indexOf("--content") + 1] ?? "";
+        assert.ok(threeContent.startsWith("<@dt-user-1> 请看这三张截图\n\n"));
+        assert.equal((threeContent.match(/!\[图片\]\(/gu) ?? []).length, 3);
+
+        // 8. Mixed text + image + 2 files: partial failure preserves failed file on disk for retry
+        const goodFileRes = await uploadRaw({
+          kind: "file",
+          fileName: "需求方案.txt",
+          mime: "text/plain",
+          body: Buffer.from("需求内容"),
+        });
+        const goodFile = (await goodFileRes.json()) as { uploadId: string; name: string };
+        assert.equal(goodFile.name, "需求方案.txt");
+        const goodFileDir = uploadStore.get(goodFile.uploadId)!.dirPath;
+
+        const flakyFileRes = await uploadRaw({
+          kind: "file",
+          fileName: "flaky.pdf",
+          mime: "application/pdf",
+          body: Buffer.from("%PDF-1.7 test"),
+        });
+        const flakyFile = (await flakyFileRes.json()) as { uploadId: string; name: string };
+        const flakyFileRecord = uploadStore.get(flakyFile.uploadId)!;
+
+        const mixedRes = await postSend({
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          text: "附件请查收",
+          imageUploadIds: [fourthId],
+          fileUploadIds: [goodFile.uploadId, flakyFile.uploadId],
+        });
+        assert.equal(mixedRes.status, 200);
+        const mixedBody = (await mixedRes.json()) as {
+          ok: boolean;
+          textSent: boolean;
+          sentImageUploadIds: string[];
+          sentFileUploadIds: string[];
+          failedItems: { kind: string; uploadId?: string; name?: string; errorCode: string }[];
+        };
+        assert.equal(mixedBody.ok, false);
+        assert.equal(mixedBody.textSent, true);
+        assert.deepEqual(mixedBody.sentImageUploadIds, [fourthId]);
+        assert.deepEqual(mixedBody.sentFileUploadIds, [goodFile.uploadId]);
+        assert.equal(mixedBody.failedItems.length, 1);
+        assert.equal(mixedBody.failedItems[0]?.uploadId, flakyFile.uploadId);
+        assert.equal(mixedBody.failedItems[0]?.errorCode, "upload_timeout");
+
+        // Good file temp dir cleaned up, failed file STILL exists on disk for retry
+        await assert.rejects(() => access(goodFileDir));
+        await access(flakyFileRecord.filePath);
+
+        // Verify dws was invoked with --msg-type file --file <path-with-sanitized-basename> --timeout 300
+        const callsAfterMixed = await readDwsCalls();
+        const goodFileCall = callsAfterMixed.find(
+          (args) =>
+            args.includes("--msg-type") &&
+            args.includes("file") &&
+            args.some((arg) => arg.endsWith("/需求方案.txt")),
+        );
+        assert.ok(goodFileCall);
+        assert.equal(goodFileCall[goodFileCall.indexOf("--timeout") + 1], "300");
+
+        // Retry ONLY the failed file without re-uploading -> succeeds and deletes temp dir!
+        const retryRes = await postSend({
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          text: "",
+          fileUploadIds: [flakyFile.uploadId],
+        });
+        assert.equal(retryRes.status, 200);
+        const retryBody = (await retryRes.json()) as { ok: boolean; sentFileUploadIds: string[] };
+        assert.equal(retryBody.ok, true);
+        assert.deepEqual(retryBody.sentFileUploadIds, [flakyFile.uploadId]);
+        await assert.rejects(() => access(flakyFileRecord.dirPath));
+
+        // 9. TTL expiration sweep & dispose cleanup
+        const ttlFileRes = await uploadRaw({
+          kind: "file",
+          fileName: "ttl.txt",
+          body: Buffer.from("expire me"),
+        });
+        const ttlFileId = ((await ttlFileRes.json()) as { uploadId: string }).uploadId;
+        const ttlFileDir = uploadStore.get(ttlFileId)!.dirPath;
+        currentNow += 11 * 60_000;
+        const expiredSend = await postSend({
+          environmentId: "env-local",
+          conversationId: "cid-group-1",
+          text: "",
+          fileUploadIds: [ttlFileId],
+        });
+        assert.equal(expiredSend.status, 400);
+        await assert.rejects(() => access(ttlFileDir));
+
+        const disposeFileRes = await uploadRaw({
+          kind: "file",
+          fileName: "dispose.txt",
+          body: Buffer.from("cleanup on dispose"),
+        });
+        const disposeFileId = ((await disposeFileRes.json()) as { uploadId: string }).uploadId;
+        const disposeFileDir = uploadStore.get(disposeFileId)!.dirPath;
+        await access(disposeFileDir);
+
+        // 10. Parse verification for sent markdown-inline images & files and liveStore reconciliation
+        const parsedMediaMessages = parseMessages(
+          {
+            messages: [
+              {
+                messageId: "m-img-md",
+                conversationId: "cid-group-1",
+                sender: "测试用户",
+                createTime: 1760000100000,
+                text: "请看这张图\n\n![图片](@lADPDe7s1234567890)",
+                resourceRefs: [
+                  {
+                    resourceId: "@lADPDe7s1234567890",
+                    resourceIdType: "mediaId",
+                    contentType: "image",
+                  },
+                ],
+              },
+              {
+                messageId: "m-img-pure-mediaid",
+                conversationId: "cid-group-1",
+                sender: "测试用户",
+                createTime: 1760000090000,
+                text: "![图片](mediaid:media-999)",
+                resourceRefs: [{ resourceId: "media-999", type: "mediaId" }],
+              },
+              {
+                messageId: "m-file-sent",
+                conversationId: "cid-group-1",
+                sender: "测试用户",
+                createTime: 1760000080000,
+                text: "[文件] 需求方案.txt",
+                resourceRefs: [
+                  {
+                    resourceId: "file-node-1",
+                    resourceIdType: "fileId",
+                    contentType: "file",
+                    name: "需求方案.txt",
+                    size: 1024,
+                  },
+                ],
+              },
+            ],
+          },
+          null,
+        );
+        const byId = new Map(parsedMediaMessages.map((m) => [m.messageId, m]));
+        const imgMd = byId.get("m-img-md")!;
+        assert.equal(imgMd.text, "请看这张图");
+        assert.equal(imgMd.unsupported, false);
+        assert.equal(imgMd.resources?.length, 1);
+        assert.equal(imgMd.resources?.[0]?.kind, "image");
+        assert.equal(imgMd.resources?.[0]?.resourceId, "@lADPDe7s1234567890");
+
+        const imgPure = byId.get("m-img-pure-mediaid")!;
+        assert.equal(imgPure.text, "");
+        assert.equal(imgPure.unsupported, false);
+        assert.equal(imgPure.resources?.[0]?.kind, "image");
+        assert.equal(imgPure.resources?.[0]?.resourceId, "media-999");
+
+        const fileSentMsg = byId.get("m-file-sent")!;
+        assert.equal(fileSentMsg.text, "");
+        assert.equal(fileSentMsg.unsupported, false);
+        assert.equal(fileSentMsg.resources?.[0]?.kind, "file");
+        assert.equal(fileSentMsg.resources?.[0]?.name, "需求方案.txt");
+        assert.equal(previewOfMessage(fileSentMsg), "测试用户：[文件] 需求方案.txt");
+
+        // Reconciling real file message replaces local-send optimistic file message
+        const reconcileStore = new DingTalkLiveStore();
+        reconcileStore.applyMessages({
+          conversationId: "cid-group-1",
+          messages: [],
+          hasMore: false,
+          nextCursor: null,
+          preview: null,
+          now: 1760000080000,
+        });
+        reconcileStore.applyEvent({
+          message: {
+            messageId: "local-send:file:u-1",
+            conversationId: "cid-group-1",
+            senderName: "测试用户",
+            createdAt: 1760000082000,
+            text: "",
+            unsupported: false,
+            mine: true,
+            resources: [
+              {
+                kind: "file",
+                name: "需求方案.txt",
+                sizeBytes: 1024,
+                resourceId: "local-file:u-1",
+                resourceIdType: "local",
+              },
+            ],
+          },
+          preview: "我：[文件] 需求方案.txt",
+          title: "普通群",
+          singleChat: false,
+          atMe: false,
+          now: 1760000082000,
+        });
+        reconcileStore.applyMessages({
+          conversationId: "cid-group-1",
+          messages: [fileSentMsg],
+          hasMore: false,
+          nextCursor: null,
+          preview: previewOfMessage(fileSentMsg),
+          now: 1760000085000,
+        });
+        const reconciled = reconcileStore.messages("cid-group-1", 10, 1760000085000);
+        assert.equal(reconciled?.messages.length, 1);
+        assert.equal(reconciled?.messages[0]?.messageId, "m-file-sent");
+
+        await service.dispose();
+        await assert.rejects(() => access(disposeFileDir));
+      } finally {
+        dispatcher.dispose();
+        mentions.dispose();
+        await service.dispose();
+        await client.dispose();
+        await logger.close();
+        await bound.close();
+        await fakeT3.close();
       }
     } finally {
       await tmp.cleanup();

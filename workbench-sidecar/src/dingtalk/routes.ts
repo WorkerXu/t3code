@@ -9,6 +9,7 @@ import type { DingTalkDwsInstaller } from "./dws/install.ts";
 import type { DingTalkMentionService } from "./mentions.ts";
 import type { DingTalkService } from "./service.ts";
 import type { DingTalkConversation, DingTalkMessage } from "./types.ts";
+import { MAX_FILES_PER_SEND, MAX_IMAGES_PER_MESSAGE } from "./uploads.ts";
 
 export interface DingTalkRouteDeps {
   readonly installer: DingTalkDwsInstaller;
@@ -109,6 +110,58 @@ function optionalPositiveInt(raw: string | null, fallback: number, max: number):
     throw new SidecarError("invalid_request", "Numeric query parameter is invalid.", 400);
   }
   return num;
+}
+
+function parseUploadIdList(
+  value: unknown,
+  key: "imageUploadIds" | "fileUploadIds",
+  maxCount: number,
+): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new SidecarError("invalid_request", `"${key}" must be an array of strings.`, 400);
+  }
+  if (value.length > maxCount) {
+    throw new SidecarError(
+      key === "imageUploadIds" ? "too_many_images" : "too_many_files",
+      key === "imageUploadIds"
+        ? "单条消息最多发送 3 张图片，请分批发送。"
+        : "单次最多发送 10 个文件，请分批发送。",
+      400,
+    );
+  }
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const item of value) {
+    if (
+      typeof item !== "string" ||
+      item.trim() === "" ||
+      item.length > 128 ||
+      /[\u0000-\u001f\u007f]/u.test(item)
+    ) {
+      throw new SidecarError("invalid_request", `"${key}" contains an invalid uploadId.`, 400);
+    }
+    const trimmed = item.trim();
+    if (seen.has(trimmed)) {
+      throw new SidecarError("invalid_upload", "附件标识重复。", 400);
+    }
+    seen.add(trimmed);
+    ids.push(trimmed);
+  }
+  return ids;
+}
+
+function requireOctetStreamContentType(request: IncomingMessage): void {
+  const header = request.headers["content-type"];
+  const mediaType =
+    typeof header === "string" ? (header.split(";")[0]?.trim().toLowerCase() ?? "") : "";
+  if (mediaType !== "application/octet-stream") {
+    throw new SidecarError(
+      "unsupported_media_type",
+      "Attachment uploads must use content-type: application/octet-stream.",
+      415,
+    );
+  }
 }
 
 export async function handleDingTalkRoute(
@@ -267,6 +320,9 @@ export async function handleDingTalkRoute(
       const messageId = requireQueryString(url, "messageId");
       const resourceId = requireQueryString(url, "resourceId");
       const resourceIdType = url.searchParams.get("resourceIdType")?.trim() || "mediaId";
+      if (resourceIdType === "local") {
+        throw new SidecarError("media_not_found", "本地待同步附件暂不支持下载。", 404);
+      }
       const fileName = url.searchParams.get("name")?.trim() || undefined;
       const download = url.searchParams.get("download") === "1";
       const cacheKey = `${conversationId}\u0000${messageId}\u0000${resourceIdType}\u0000${resourceId}`;
@@ -331,6 +387,52 @@ export async function handleDingTalkRoute(
       sendJson(response, 200, await deps.service.members(conversationId));
       return;
     }
+    case "upload": {
+      if (request.method === "POST") {
+        await helpers.requireSessionScope("orchestration:operate");
+        requireOctetStreamContentType(request);
+        const environmentId = requireQueryString(url, "environmentId");
+        await helpers.requireLocalEnv(environmentId);
+        const conversationId = requireQueryString(url, "conversationId");
+        const kind = requireQueryString(url, "kind");
+        if (kind !== "image" && kind !== "file") {
+          throw new SidecarError("invalid_request", '"kind" must be "image" or "file".', 400);
+        }
+        const rawFileName =
+          typeof request.headers["x-workbench-filename"] === "string"
+            ? request.headers["x-workbench-filename"]
+            : null;
+        const declaredMime =
+          typeof request.headers["x-workbench-mime"] === "string"
+            ? request.headers["x-workbench-mime"]
+            : null;
+        const staged = await deps.service.stageUpload({
+          request,
+          environmentId,
+          conversationId,
+          kind,
+          rawFileName,
+          declaredMime,
+        });
+        sendJson(response, 200, staged);
+        return;
+      }
+      if (request.method === "DELETE") {
+        await helpers.requireSessionScope("orchestration:operate");
+        const environmentId = requireQueryString(url, "environmentId");
+        await helpers.requireLocalEnv(environmentId);
+        const conversationId = requireQueryString(url, "conversationId");
+        const uploadId = requireQueryString(url, "uploadId");
+        const deleted = await deps.service.removeUpload({
+          environmentId,
+          conversationId,
+          uploadId,
+        });
+        sendJson(response, 200, { ok: true, deleted });
+        return;
+      }
+      throw new SidecarError("method_not_allowed", "Use POST or DELETE for dingtalk upload.", 405);
+    }
     case "send": {
       if (request.method !== "POST") {
         throw new SidecarError("method_not_allowed", "Use POST for dingtalk send.", 405);
@@ -338,9 +440,29 @@ export async function handleDingTalkRoute(
       await helpers.requireSessionScope("orchestration:operate");
       helpers.requireJsonContentType(request);
       const body = await readJsonBody(request);
-      await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+      const environmentId = requireBodyString(body, "environmentId", 512);
+      await helpers.requireLocalEnv(environmentId);
       const conversationId = requireBodyString(body, "conversationId", 512);
-      const text = requireBodyString(body, "text", 4_000);
+      const rawText = body.text === undefined || body.text === null ? "" : body.text;
+      if (typeof rawText !== "string") {
+        throw new SidecarError("invalid_request", '"text" must be a string.', 400);
+      }
+      if (rawText.length > 4_000) {
+        throw new SidecarError("invalid_request", "消息内容不能超过 4000 字。", 400);
+      }
+      const imageUploadIds = parseUploadIdList(
+        body.imageUploadIds,
+        "imageUploadIds",
+        MAX_IMAGES_PER_MESSAGE,
+      );
+      const fileUploadIds = parseUploadIdList(
+        body.fileUploadIds,
+        "fileUploadIds",
+        MAX_FILES_PER_SEND,
+      );
+      if (!rawText.trim() && imageUploadIds.length === 0 && fileUploadIds.length === 0) {
+        throw new SidecarError("invalid_request", "消息内容不能为空。", 400);
+      }
       const mentions = Array.isArray(body.mentions)
         ? body.mentions
             .filter(isRecord)
@@ -353,12 +475,19 @@ export async function handleDingTalkRoute(
         : [];
       const atAll = body.atAll === true;
       const result = await deps.service.sendMessage({
+        environmentId,
         conversationId,
-        text,
+        text: rawText,
         mentions,
         atAll,
+        imageUploadIds,
+        fileUploadIds,
       });
-      if (!result.ok) {
+      const hasPartialSuccess =
+        result.textSent ||
+        result.sentImageUploadIds.length > 0 ||
+        result.sentFileUploadIds.length > 0;
+      if (!result.ok && !hasPartialSuccess) {
         throw new SidecarError(
           result.errorCode ?? "send_failed",
           "发送钉钉消息失败，请稍后重试。",

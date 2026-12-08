@@ -708,6 +708,7 @@ export class DingTalkDwsClient {
     content: string;
     atOpenDingTalkIds?: readonly string[];
     atAll?: boolean;
+    timeoutSeconds?: number;
   }): Promise<{ ok: boolean; openTaskId: string | null; errorCode: string | null }> {
     const args = ["chat", "message", "send", "--ai-tag=false"];
     if ("group" in input.target) {
@@ -719,8 +720,38 @@ export class DingTalkDwsClient {
     } else {
       args.push("--open-dingtalk-id", input.target.openDingTalkId);
     }
-    args.push("--content", input.content, "--yes");
-    const result = await this.runJson(args, 15_000);
+    args.push("--content", input.content);
+    let runTimeoutMs = 15_000;
+    if (
+      typeof input.timeoutSeconds === "number" &&
+      Number.isFinite(input.timeoutSeconds) &&
+      input.timeoutSeconds > 0
+    ) {
+      const secs = Math.floor(input.timeoutSeconds);
+      args.push("--timeout", String(secs));
+      runTimeoutMs = Math.max(15_000, (secs + 5) * 1_000);
+    }
+    args.push("--yes");
+    const result = await this.runJson(args, runTimeoutMs);
+    return {
+      ok: result.errorCode === null && result.exitCode === 0,
+      openTaskId: findString(result.value, ["openTaskId", "open_task_id", "taskId"]),
+      errorCode: result.errorCode,
+    };
+  }
+
+  async sendFileMessage(input: {
+    target: { group: string } | { openDingTalkId: string };
+    filePath: string;
+  }): Promise<{ ok: boolean; openTaskId: string | null; errorCode: string | null }> {
+    const args = ["chat", "message", "send", "--ai-tag=false"];
+    if ("group" in input.target) {
+      args.push("--conversation-id", input.target.group);
+    } else {
+      args.push("--open-dingtalk-id", input.target.openDingTalkId);
+    }
+    args.push("--msg-type", "file", "--file", input.filePath, "--timeout", "300", "--yes");
+    const result = await this.runJson(args, 310_000);
     return {
       ok: result.errorCode === null && result.exitCode === 0,
       openTaskId: findString(result.value, ["openTaskId", "open_task_id", "taskId"]),

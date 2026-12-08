@@ -1,3 +1,5 @@
+import type { IncomingMessage } from "node:http";
+
 import { SidecarError } from "../errors.ts";
 import type { Logger } from "../shared/logger.ts";
 import type { DingTalkDwsClient } from "./dws/client.ts";
@@ -14,6 +16,14 @@ import type {
   DwsEventRecord,
 } from "./types.ts";
 import { DINGTALK_LIVE_MAX_BYTES } from "./types.ts";
+import {
+  DingTalkUploadStore,
+  MAX_FILES_PER_SEND,
+  MAX_IMAGES_PER_MESSAGE,
+  type DingTalkUploadKind,
+  type StagedDingTalkUpload,
+  type StagedDingTalkUploadPublic,
+} from "./uploads.ts";
 
 const UNREAD_LIMIT = 50;
 const UNREAD_WINDOW_MS = 48 * 60 * 60_000;
@@ -53,6 +63,30 @@ export interface DingTalkMarkAllReadResult {
   readonly clearedCount: number;
   readonly errorCode: string | null;
 }
+
+export interface DingTalkSendFailedItem {
+  readonly kind: "text" | "image" | "file";
+  readonly uploadId?: string;
+  readonly name?: string;
+  readonly errorCode: string;
+}
+
+export interface DingTalkSendResult {
+  readonly ok: boolean;
+  readonly openTaskId: string | null;
+  readonly errorCode: string | null;
+  readonly textSent: boolean;
+  readonly sentImageUploadIds: readonly string[];
+  readonly sentFileUploadIds: readonly string[];
+  readonly failedItems: readonly DingTalkSendFailedItem[];
+}
+
+const FATAL_SEND_ERROR_CODES = new Set([
+  "not_installed",
+  "not_logged_in",
+  "unauthorized",
+  "dingtalk_send_not_allowed",
+]);
 
 interface MessageState {
   loading: boolean;
@@ -141,6 +175,7 @@ export class DingTalkService {
   readonly #client: DingTalkDwsClient;
   readonly #installer: DingTalkDwsInstaller;
   readonly #now: () => number;
+  readonly #uploads: DingTalkUploadStore;
   readonly #live = new DingTalkLiveStore({
     maxBytes: DINGTALK_LIVE_MAX_BYTES - SEARCH_CACHE_BYTES,
   });
@@ -173,11 +208,32 @@ export class DingTalkService {
     readonly client: DingTalkDwsClient;
     readonly installer: DingTalkDwsInstaller;
     readonly now?: () => number;
+    readonly uploadStore?: DingTalkUploadStore;
   }) {
     this.#logger = options.logger;
     this.#client = options.client;
     this.#installer = options.installer;
     this.#now = options.now ?? Date.now;
+    this.#uploads = options.uploadStore ?? new DingTalkUploadStore({ now: this.#now });
+  }
+
+  async stageUpload(input: {
+    readonly request: IncomingMessage;
+    readonly environmentId: string;
+    readonly conversationId: string;
+    readonly kind: DingTalkUploadKind;
+    readonly rawFileName?: string | null;
+    readonly declaredMime?: string | null;
+  }): Promise<StagedDingTalkUploadPublic> {
+    return await this.#uploads.stageStream(input);
+  }
+
+  async removeUpload(input: {
+    readonly uploadId: string;
+    readonly environmentId: string;
+    readonly conversationId: string;
+  }): Promise<boolean> {
+    return await this.#uploads.remove(input);
   }
 
   subscribe(listener: (event: DingTalkStreamEvent) => void): () => void {
@@ -848,92 +904,291 @@ export class DingTalkService {
   }
 
   async sendMessage(input: {
+    environmentId?: string;
     conversationId: string;
     text: string;
     mentions?: readonly { openDingTalkId: string; name: string }[];
     atAll?: boolean;
-  }): Promise<{ ok: boolean; openTaskId: string | null; errorCode: string | null }> {
+    imageUploadIds?: readonly string[];
+    fileUploadIds?: readonly string[];
+  }): Promise<DingTalkSendResult> {
     const trimmed = input.text.trim();
-    if (!trimmed) {
+    const imageUploadIds = input.imageUploadIds ?? [];
+    const fileUploadIds = input.fileUploadIds ?? [];
+
+    if (imageUploadIds.length > MAX_IMAGES_PER_MESSAGE) {
+      throw new SidecarError("too_many_images", "单条消息最多发送 3 张图片，请分批发送。", 400);
+    }
+    if (fileUploadIds.length > MAX_FILES_PER_SEND) {
+      throw new SidecarError("too_many_files", "单次最多发送 10 个文件，请分批发送。", 400);
+    }
+    if (!trimmed && imageUploadIds.length === 0 && fileUploadIds.length === 0) {
       throw new SidecarError("invalid_request", "消息内容不能为空。", 400);
     }
     if (trimmed.length > 4_000) {
       throw new SidecarError("invalid_request", "消息内容不能超过 4000 字。", 400);
     }
-    const conversation = await this.conversation(input.conversationId);
-    const singleChat = conversation?.singleChat === true;
-    let target: { group: string } | { openDingTalkId: string };
-    if (singleChat) {
-      const peerId = await this.resolveDirectPeerId(input.conversationId);
-      if (!peerId) {
-        throw new SidecarError(
-          "direct_target_not_found",
-          "暂未获取到私聊对象的钉钉身份，请先刷新会话后重试。",
-          400,
-        );
+
+    let claimedImages: StagedDingTalkUpload[] = [];
+    let claimedFiles: StagedDingTalkUpload[] = [];
+    const lockedIds = new Set<string>();
+
+    if (imageUploadIds.length > 0 || fileUploadIds.length > 0) {
+      const environmentId = input.environmentId?.trim() ?? "";
+      if (!environmentId) {
+        throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
       }
-      target = { openDingTalkId: peerId };
-    } else {
-      target = { group: input.conversationId };
+      const imageSet = new Set(imageUploadIds);
+      if (fileUploadIds.some((id) => imageSet.has(id))) {
+        throw new SidecarError("invalid_upload", "附件标识重复或类型冲突。", 400);
+      }
+      if (imageUploadIds.length > 0) {
+        claimedImages = await this.#uploads.claim({
+          uploadIds: imageUploadIds,
+          environmentId,
+          conversationId: input.conversationId,
+          kind: "image",
+        });
+        for (const item of claimedImages) lockedIds.add(item.uploadId);
+      }
+      if (fileUploadIds.length > 0) {
+        try {
+          claimedFiles = await this.#uploads.claim({
+            uploadIds: fileUploadIds,
+            environmentId,
+            conversationId: input.conversationId,
+            kind: "file",
+          });
+          for (const item of claimedFiles) lockedIds.add(item.uploadId);
+        } catch (error) {
+          this.#uploads.release([...lockedIds]);
+          throw error;
+        }
+      }
     }
 
-    let content = trimmed;
-    const atOpenDingTalkIds: string[] = [];
-    let atAll = false;
-    if (!singleChat) {
-      const seenIds = new Set<string>();
-      for (const mention of input.mentions ?? []) {
-        const id = mention.openDingTalkId.trim();
-        const name = mention.name.trim();
-        if (!id || !name || seenIds.has(id)) continue;
-        const token = `@${name}`;
-        if (!content.includes(token)) continue;
-        content = content.split(token).join(`<@${id}>`);
-        seenIds.add(id);
-        atOpenDingTalkIds.push(id);
+    try {
+      const conversation = await this.conversation(input.conversationId);
+      const singleChat = conversation?.singleChat === true;
+      let target: { group: string } | { openDingTalkId: string };
+      if (singleChat) {
+        const peerId = await this.resolveDirectPeerId(input.conversationId);
+        if (!peerId) {
+          throw new SidecarError(
+            "direct_target_not_found",
+            "暂未获取到私聊对象的钉钉身份，请先刷新会话后重试。",
+            400,
+          );
+        }
+        target = { openDingTalkId: peerId };
+      } else {
+        target = { group: input.conversationId };
       }
-      if (input.atAll === true || content.includes("@所有人")) {
-        content = content.includes("@所有人")
-          ? content.split("@所有人").join("<@all>")
-          : `<@all> ${content}`;
-        atAll = true;
+
+      await this.#client.assertCanSend(target);
+
+      let openTaskId: string | null = null;
+      let firstErrorCode: string | null = null;
+      let textSent = false;
+      const sentImageUploadIds: string[] = [];
+      const sentFileUploadIds: string[] = [];
+      const failedItems: DingTalkSendFailedItem[] = [];
+      let lastOptimisticAt = 0;
+
+      if (trimmed.length > 0 || claimedImages.length > 0) {
+        let content = trimmed;
+        const atOpenDingTalkIds: string[] = [];
+        let atAll = false;
+        if (!singleChat && content.length > 0) {
+          const seenIds = new Set<string>();
+          for (const mention of input.mentions ?? []) {
+            const id = mention.openDingTalkId.trim();
+            const name = mention.name.trim();
+            if (!id || !name || seenIds.has(id)) continue;
+            const token = `@${name}`;
+            if (!content.includes(token)) continue;
+            content = content.split(token).join(`<@${id}>`);
+            seenIds.add(id);
+            atOpenDingTalkIds.push(id);
+          }
+          if (input.atAll === true || content.includes("@所有人")) {
+            content = content.includes("@所有人")
+              ? content.split("@所有人").join("<@all>")
+              : `<@all> ${content}`;
+            atAll = true;
+          }
+        }
+
+        const imageLines = claimedImages.map((img) => `![图片](${img.filePath})`).join("\n");
+        const finalContent =
+          content && imageLines ? `${content}\n\n${imageLines}` : content || imageLines;
+
+        const sent = await this.#client.sendMessage({
+          target,
+          content: finalContent,
+          ...(atOpenDingTalkIds.length > 0 ? { atOpenDingTalkIds } : {}),
+          ...(atAll ? { atAll: true } : {}),
+          ...(claimedImages.length > 0 ? { timeoutSeconds: 60 } : {}),
+        });
+
+        if (!sent.ok) {
+          const errorCode = sent.errorCode ?? "send_failed";
+          if (trimmed.length > 0) {
+            failedItems.push({ kind: "text", errorCode });
+          }
+          for (const img of claimedImages) {
+            failedItems.push({ kind: "image", uploadId: img.uploadId, name: img.name, errorCode });
+          }
+          for (const file of claimedFiles) {
+            failedItems.push({ kind: "file", uploadId: file.uploadId, name: file.name, errorCode });
+          }
+          return {
+            ok: false,
+            openTaskId: null,
+            errorCode,
+            textSent: false,
+            sentImageUploadIds: [],
+            sentFileUploadIds: [],
+            failedItems,
+          };
+        }
+
+        textSent = trimmed.length > 0;
+        openTaskId = sent.openTaskId;
+
+        if (claimedImages.length > 0) {
+          const consumedImageIds = claimedImages.map((img) => img.uploadId);
+          await this.#uploads.consume(consumedImageIds);
+          for (const id of consumedImageIds) {
+            lockedIds.delete(id);
+            sentImageUploadIds.push(id);
+          }
+        }
+
+        const now = this.#now();
+        lastOptimisticAt = now;
+        const optimistic: DingTalkMessage = {
+          messageId: sent.openTaskId ? `local-send:${sent.openTaskId}` : `local-send:${now}`,
+          conversationId: input.conversationId,
+          senderName: this.#lastAuth?.userName?.trim() || "我",
+          createdAt: now,
+          text: trimmed,
+          unsupported: false,
+          mine: true,
+          ...(claimedImages.length > 0
+            ? {
+                resources: claimedImages.map((img) => ({
+                  kind: "image" as const,
+                  name: img.name,
+                  sizeBytes: img.sizeBytes,
+                  resourceId: `local-image:${img.uploadId}`,
+                  resourceIdType: "local",
+                })),
+              }
+            : {}),
+        };
+        this.#live.applyEvent({
+          message: optimistic,
+          preview: previewOf(optimistic),
+          title: conversation?.title ?? "",
+          singleChat,
+          atMe: false,
+          now,
+        });
+        this.#live.markViewed(input.conversationId, now, now);
+        this.#emit({ type: "message", conversationId: input.conversationId, at: now });
+        this.#emitAtMeIfChanged(now);
+      }
+
+      for (let index = 0; index < claimedFiles.length; index += 1) {
+        const file = claimedFiles[index]!;
+        const fileSent = await this.#client.sendFileMessage({
+          target,
+          filePath: file.filePath,
+        });
+        if (!fileSent.ok) {
+          const errorCode = fileSent.errorCode ?? "send_failed";
+          firstErrorCode ??= errorCode;
+          this.#uploads.release([file.uploadId]);
+          lockedIds.delete(file.uploadId);
+          failedItems.push({
+            kind: "file",
+            uploadId: file.uploadId,
+            name: file.name,
+            errorCode,
+          });
+          if (FATAL_SEND_ERROR_CODES.has(errorCode)) {
+            for (const remaining of claimedFiles.slice(index + 1)) {
+              this.#uploads.release([remaining.uploadId]);
+              lockedIds.delete(remaining.uploadId);
+              failedItems.push({
+                kind: "file",
+                uploadId: remaining.uploadId,
+                name: remaining.name,
+                errorCode,
+              });
+            }
+            break;
+          }
+          continue;
+        }
+
+        await this.#uploads.consume([file.uploadId]);
+        lockedIds.delete(file.uploadId);
+        sentFileUploadIds.push(file.uploadId);
+        openTaskId ??= fileSent.openTaskId;
+
+        const fileNow = Math.max(this.#now(), lastOptimisticAt + 1);
+        lastOptimisticAt = fileNow;
+        const optimisticFile: DingTalkMessage = {
+          messageId: `local-send:file:${file.uploadId}`,
+          conversationId: input.conversationId,
+          senderName: this.#lastAuth?.userName?.trim() || "我",
+          createdAt: fileNow,
+          text: "",
+          unsupported: false,
+          mine: true,
+          resources: [
+            {
+              kind: "file",
+              name: file.name,
+              sizeBytes: file.sizeBytes,
+              resourceId: `local-file:${file.uploadId}`,
+              resourceIdType: "local",
+            },
+          ],
+        };
+        this.#live.applyEvent({
+          message: optimisticFile,
+          preview: previewOf(optimisticFile),
+          title: conversation?.title ?? "",
+          singleChat,
+          atMe: false,
+          now: fileNow,
+        });
+        this.#live.markViewed(input.conversationId, fileNow, fileNow);
+        this.#emit({ type: "message", conversationId: input.conversationId, at: fileNow });
+        this.#emitAtMeIfChanged(fileNow);
+      }
+
+      if (textSent || sentImageUploadIds.length > 0 || sentFileUploadIds.length > 0) {
+        void this.#reconcileMessages(input.conversationId, 50);
+      }
+
+      return {
+        ok: failedItems.length === 0,
+        openTaskId,
+        errorCode: failedItems.length === 0 ? null : (firstErrorCode ?? "send_failed"),
+        textSent,
+        sentImageUploadIds,
+        sentFileUploadIds,
+        failedItems,
+      };
+    } finally {
+      if (lockedIds.size > 0) {
+        this.#uploads.release([...lockedIds]);
       }
     }
-
-    await this.#client.assertCanSend(target);
-    const sent = await this.#client.sendMessage({
-      target,
-      content,
-      ...(atOpenDingTalkIds.length > 0 ? { atOpenDingTalkIds } : {}),
-      ...(atAll ? { atAll: true } : {}),
-    });
-    if (!sent.ok) {
-      return sent;
-    }
-
-    const now = this.#now();
-    const optimistic: DingTalkMessage = {
-      messageId: sent.openTaskId ? `local-send:${sent.openTaskId}` : `local-send:${now}`,
-      conversationId: input.conversationId,
-      senderName: this.#lastAuth?.userName?.trim() || "我",
-      createdAt: now,
-      text: trimmed,
-      unsupported: false,
-      mine: true,
-    };
-    this.#live.applyEvent({
-      message: optimistic,
-      preview: previewOf(optimistic),
-      title: conversation?.title ?? "",
-      singleChat,
-      atMe: false,
-      now,
-    });
-    this.#live.markViewed(input.conversationId, now, now);
-    this.#emit({ type: "message", conversationId: input.conversationId, at: now });
-    this.#emitAtMeIfChanged(now);
-    void this.#reconcileMessages(input.conversationId, 50);
-    return sent;
   }
 
   prefetch(conversationIds: readonly string[]): { started: number } {
@@ -990,7 +1245,7 @@ export class DingTalkService {
     this.#searches.clear();
     this.#syncedReads.clear();
     this.#lastReconcileAttemptAt = null;
-    await this.#client.stopEvents();
+    await Promise.all([this.#uploads.dispose(), this.#client.stopEvents()]);
   }
 
   async #startEventsQuietly(): Promise<void> {
