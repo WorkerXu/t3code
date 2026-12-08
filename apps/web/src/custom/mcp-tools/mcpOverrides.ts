@@ -83,6 +83,82 @@ const CJK_FILLER_TOKENS: ReadonlySet<string> = new Set([
   "支持",
 ]);
 
+const ENGLISH_STOPWORDS: ReadonlySet<string> = new Set([
+  "a",
+  "an",
+  "the",
+  "to",
+  "of",
+  "in",
+  "on",
+  "at",
+  "by",
+  "for",
+  "with",
+  "from",
+  "as",
+  "is",
+  "am",
+  "are",
+  "was",
+  "were",
+  "be",
+  "been",
+  "do",
+  "does",
+  "did",
+  "me",
+  "my",
+  "we",
+  "us",
+  "our",
+  "you",
+  "your",
+  "he",
+  "him",
+  "his",
+  "she",
+  "her",
+  "it",
+  "its",
+  "they",
+  "them",
+  "or",
+  "and",
+  "but",
+  "if",
+  "so",
+  "no",
+  "not",
+  "can",
+  "will",
+  "this",
+  "that",
+  "these",
+  "those",
+  "how",
+  "what",
+  "why",
+  "when",
+  "where",
+  "who",
+  "all",
+  "any",
+  "into",
+  "onto",
+  "out",
+  "up",
+  "about",
+  "just",
+  "get",
+  "use",
+  "make",
+  "help",
+  "please",
+  "want",
+  "need",
+]);
+
 export type ProjectMcpOverrideAction =
   | { readonly kind: "toggle"; readonly name: McpServerName; readonly enabled: boolean }
   | { readonly kind: "reset"; readonly name: McpServerName };
@@ -777,10 +853,23 @@ function skillSourceLabel(skill: Pick<ServerProviderSkill, "path" | "scope">): s
   return "Skill";
 }
 
+function extractDistinctShortDescription(
+  fullDescription: string,
+  rawShortDescription: string | undefined,
+): string | undefined {
+  const shortDesc = rawShortDescription?.trim();
+  if (!shortDesc) return undefined;
+  if (fullDescription && fullDescription.toLowerCase().includes(shortDesc.toLowerCase())) {
+    return undefined;
+  }
+  return shortDesc;
+}
+
 export interface EffectiveSkillRow {
   readonly name: string;
   readonly displayName: string;
   readonly description: string;
+  readonly shortDescription?: string | undefined;
   readonly sourceLabel: string;
   readonly path: string;
   readonly builtIn: boolean;
@@ -851,10 +940,14 @@ export function deriveProviderSkillRows(input: {
       ? true
       : !isSkillDisabled(threadResolved.disabledSkills, skill.name);
 
+    const description = skill.description?.trim() || skill.shortDescription?.trim() || "";
+    const shortDescription = extractDistinctShortDescription(description, skill.shortDescription);
+
     rows.push({
       name: skill.name,
       displayName: skill.displayName?.trim() || skill.name,
-      description: skill.description?.trim() || skill.shortDescription?.trim() || "",
+      description,
+      ...(shortDescription ? { shortDescription } : {}),
       sourceLabel: builtIn ? "内置" : pluginManaged ? "插件" : skillSourceLabel(skill),
       path: skill.path,
       builtIn,
@@ -880,6 +973,7 @@ export interface ProjectSkillRow {
   readonly name: string;
   readonly displayName: string;
   readonly description: string;
+  readonly shortDescription?: string | undefined;
   readonly path?: string | undefined;
   readonly providerLabels: ReadonlyArray<string>;
   readonly providerDrivers: ReadonlyArray<ProviderDriverKind>;
@@ -912,6 +1006,7 @@ export function deriveProjectSkillRows(input: {
       name: string;
       displayName: string;
       description: string;
+      shortDescription: string | undefined;
       path: string | undefined;
       providerLabels: string[];
       providerDrivers: ProviderDriverKind[];
@@ -933,6 +1028,7 @@ export function deriveProjectSkillRows(input: {
       const key = skill.name.trim().toLowerCase();
       const existing = map.get(key);
       const description = skill.description?.trim() || skill.shortDescription?.trim() || "";
+      const rawShort = skill.shortDescription?.trim() || undefined;
       const isManualOnly =
         skill.userInvocationOnly === true ||
         (provider.driver === "codex" &&
@@ -942,6 +1038,7 @@ export function deriveProjectSkillRows(input: {
           name: skill.name,
           displayName: skill.displayName?.trim() || skill.name,
           description,
+          shortDescription: extractDistinctShortDescription(description, rawShort),
           path: skill.path || undefined,
           providerLabels: [providerLabel],
           providerDrivers: [provider.driver],
@@ -949,8 +1046,21 @@ export function deriveProjectSkillRows(input: {
           userInvocationOnly: isManualOnly,
         });
       } else {
+        const previousDescription = existing.description;
         if (description && description.length > existing.description.length) {
           existing.description = description;
+          if (!existing.shortDescription) {
+            existing.shortDescription = extractDistinctShortDescription(
+              existing.description,
+              previousDescription,
+            );
+          }
+        }
+        if (!existing.shortDescription && rawShort) {
+          existing.shortDescription = extractDistinctShortDescription(
+            existing.description,
+            rawShort,
+          );
         }
         if (!existing.path && skill.path) {
           existing.path = skill.path;
@@ -981,10 +1091,15 @@ export function deriveProjectSkillRows(input: {
   return [...map.values()]
     .map((entry): ProjectSkillRow => {
       const lower = entry.name.trim().toLowerCase();
+      const shortDescription = extractDistinctShortDescription(
+        entry.description,
+        entry.shortDescription,
+      );
       return {
         name: entry.name,
         displayName: entry.displayName,
         description: entry.description,
+        ...(shortDescription ? { shortDescription } : {}),
         ...(entry.path ? { path: entry.path } : {}),
         providerLabels: entry.providerLabels,
         providerDrivers: entry.providerDrivers,
@@ -1024,7 +1139,15 @@ function tokenizeLocal(raw: string): string[] {
   const seen = new Set<string>();
   const add = (value: string) => {
     const norm = value.trim().toLowerCase();
-    if (!norm || CJK_FILLER_TOKENS.has(norm) || /^[a-z0-9]$/u.test(norm) || seen.has(norm)) return;
+    if (
+      !norm ||
+      CJK_FILLER_TOKENS.has(norm) ||
+      ENGLISH_STOPWORDS.has(norm) ||
+      /^[a-z0-9]$/u.test(norm) ||
+      seen.has(norm)
+    ) {
+      return;
+    }
     seen.add(norm);
     tokens.push(norm);
   };

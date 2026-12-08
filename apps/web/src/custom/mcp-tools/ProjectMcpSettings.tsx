@@ -729,6 +729,7 @@ function ProjectToolsManagerDialog({
             name: row.name,
             ...(row.displayName !== row.name ? { displayName: row.displayName } : {}),
             ...(row.description ? { description: row.description } : {}),
+            ...(row.shortDescription ? { shortDescription: row.shortDescription } : {}),
             sourceLabel: row.builtIn
               ? `${row.providerLabels.join(" / ")} 内置`
               : row.providerLabels.join(" / "),
@@ -833,6 +834,7 @@ function ProjectToolsManagerDialog({
       const extraParts = [
         ...row.providerLabels,
         ...(row.builtIn ? ["内置"] : []),
+        ...(row.shortDescription ? [row.shortDescription] : []),
         ...(translated && translated !== row.description ? [translated] : []),
       ];
       localCandidates.push({

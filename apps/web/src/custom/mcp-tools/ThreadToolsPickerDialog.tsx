@@ -251,6 +251,7 @@ export function ThreadToolsPickerDialog({
             name: row.name,
             ...(row.displayName !== row.name ? { displayName: row.displayName } : {}),
             ...(row.description ? { description: row.description } : {}),
+            ...(row.shortDescription ? { shortDescription: row.shortDescription } : {}),
             sourceLabel: row.builtIn ? "内置" : row.sourceLabel,
           })),
         ])
@@ -445,6 +446,7 @@ export function ThreadToolsPickerDialog({
       const sourceLabel = row.builtIn ? "内置" : row.sourceLabel;
       const extraParts = [
         sourceLabel,
+        ...(row.shortDescription ? [row.shortDescription] : []),
         ...(translated && translated !== row.description ? [translated] : []),
       ];
       filtered.push({

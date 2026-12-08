@@ -1712,9 +1712,13 @@ describe("skill filtering, overrides, and local lexical search", () => {
     expect(codexRows.find((row) => row.name === "grill-me")?.description).toBe(
       "A relentless interview to sharpen a plan or design.",
     );
+    expect(codexRows.find((row) => row.name === "grill-me")?.shortDescription).toBe(
+      "Sharpen a plan through interview",
+    );
     expect(codexRows.find((row) => row.name === "short-only")?.description).toBe(
       "Compact fallback description",
     );
+    expect(codexRows.find((row) => row.name === "short-only")?.shortDescription).toBeUndefined();
 
     const projectRows = deriveProjectSkillRows({
       providers: [codex, claude],
@@ -1725,5 +1729,24 @@ describe("skill filtering, overrides, and local lexical search", () => {
     expect(projectRows.find((row) => row.name === "merged-skill")?.description).toBe(
       "Full SKILL.md description with design and architecture keywords",
     );
+    expect(projectRows.find((row) => row.name === "merged-skill")?.shortDescription).toBe(
+      "Brief summary",
+    );
+
+    // Local lexical fallback must ignore English stopwords like "for" and "me".
+    expect(
+      searchToolsLocalLexical(
+        [
+          {
+            id: "skill:grill-me",
+            kind: "skill",
+            name: "grill-me",
+            displayName: "Grill Me",
+            description: "A relentless interview to sharpen a plan or design.",
+          },
+        ],
+        "illustrate a watercolor postcard for me",
+      ),
+    ).toEqual([]);
   });
 });

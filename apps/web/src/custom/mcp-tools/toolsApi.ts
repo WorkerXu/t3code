@@ -29,6 +29,7 @@ export interface ToolSearchCandidatePayload {
   readonly name: string;
   readonly displayName?: string;
   readonly description?: string;
+  readonly shortDescription?: string;
   readonly transportType?: "stdio" | "http";
   readonly sourceLabel?: string;
 }
