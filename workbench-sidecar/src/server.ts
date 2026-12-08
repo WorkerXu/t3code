@@ -1095,6 +1095,10 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         if (request.method !== "POST") {
           throw new SidecarError("method_not_allowed", "Use POST for translate.", 405);
         }
+        const body = await readJsonBody(request);
+        const environmentId = requireString(body, "environmentId");
+        const localEnvironmentId = await localEnvironment.get();
+        requireLocalEnvironment(environmentId, localEnvironmentId);
         if (!modelService) {
           throw new SidecarError(
             "unavailable",
@@ -1102,7 +1106,6 @@ export function createServer(dependencies: ServerDependencies): http.Server {
             503,
           );
         }
-        const body = await readJsonBody(request);
         const source = requireString(body, "source");
         const commitSha = requireCommitSha(body.commitSha);
         const skillPath = typeof body.skillPath === "string" ? body.skillPath : "";

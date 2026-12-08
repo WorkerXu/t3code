@@ -9,6 +9,7 @@ import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
 import type { SidecarConfig } from "../src/config.ts";
 import { SidecarError } from "../src/errors.ts";
 import { createServer } from "../src/server.ts";
+import type { ModelService } from "../src/shared/modelService.ts";
 import type { Installer } from "../src/skills/installer.ts";
 import type { SkillsShService } from "../src/skills/skills-sh.ts";
 import type { ThreadLaunchRelationReader } from "../src/state/ThreadLaunchRelations.ts";
@@ -27,6 +28,7 @@ interface HarnessOptions {
   readonly environmentFails?: boolean;
   readonly skills?: Partial<SkillsShService>;
   readonly installer?: Partial<Installer>;
+  readonly modelService?: ModelService;
   readonly threadLaunchRelations?: Partial<ThreadLaunchRelationReader>;
   readonly config?: Partial<SidecarConfig>;
   readonly onAuthCheck?: (headers: Readonly<Record<string, string>>) => Response | undefined;
@@ -136,6 +138,7 @@ async function withServer(
     config,
     skills,
     installer,
+    ...(options.modelService ? { modelService: options.modelService } : {}),
     auth,
     localEnvironment,
     threadLaunchRelations,
@@ -1296,4 +1299,75 @@ test("POST /api/workbench/skills/install validates manualOnly boolean and forwar
       assert.deepEqual(seenInputs, [{ manualOnly: true }]);
     },
   );
+});
+
+test("POST /api/workbench/skills/translate enforces requireLocalEnvironment before calling Gemini", async () => {
+  let generateCalls = 0;
+  const fakeModelService = {
+    generateContent: async () => {
+      generateCalls += 1;
+      return {
+        candidates: [{ content: { parts: [{ text: "# 中文标题\n\n翻译后的内容" }] } }],
+      };
+    },
+  } as unknown as ModelService;
+
+  await withServer({ modelService: fakeModelService }, async (baseUrl) => {
+    const missingEnvRes = await fetch(
+      `${baseUrl}/api/workbench/skills/translate`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          source: "anthropics/skills",
+          commitSha: SHA,
+          skillPath: "pdf",
+          filePath: "SKILL.md",
+          content: "# English Title\n\nEnglish body text.",
+        }),
+      }),
+    );
+    assert.equal(missingEnvRes.status, 400);
+    assert.equal(generateCalls, 0);
+
+    const remoteEnvRes = await fetch(
+      `${baseUrl}/api/workbench/skills/translate`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          environmentId: "env-remote",
+          source: "anthropics/skills",
+          commitSha: SHA,
+          skillPath: "pdf",
+          filePath: "SKILL.md",
+          content: "# English Title\n\nEnglish body text.",
+        }),
+      }),
+    );
+    assert.equal(remoteEnvRes.status, 400);
+    const remoteBody = (await remoteEnvRes.json()) as { error?: { code?: string } };
+    assert.equal(remoteBody.error?.code, "not_local_environment");
+    assert.equal(generateCalls, 0);
+
+    const localEnvRes = await fetch(
+      `${baseUrl}/api/workbench/skills/translate`,
+      withCookie({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          source: "anthropics/skills",
+          commitSha: SHA,
+          skillPath: "pdf",
+          filePath: "SKILL.md",
+          content: "# English Title\n\nEnglish body text.",
+        }),
+      }),
+    );
+    assert.equal(localEnvRes.status, 200);
+    const localBody = (await localEnvRes.json()) as { translated?: string };
+    assert.equal(localBody.translated, "# 中文标题\n\n翻译后的内容");
+    assert.equal(generateCalls, 1);
+  });
 });
