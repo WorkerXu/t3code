@@ -70,14 +70,7 @@ const CJK_FILLER_TOKENS: ReadonlySet<string> = new Set([
   "能否",
   "能不能",
   "有没有",
-  "今天",
-  "明天",
-  "昨天",
-  "现在",
-  "最近",
-  "中午",
-  "晚上",
-  "早上",
+  "没有",
   "这里",
   "那里",
   "这个",
@@ -88,11 +81,6 @@ const CJK_FILLER_TOKENS: ReadonlySet<string> = new Set([
   "关于",
   "相关",
   "支持",
-  "查看",
-  "操作",
-  "处理",
-  "功能",
-  "任务",
 ]);
 
 export type ProjectMcpOverrideAction =
