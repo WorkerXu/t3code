@@ -5,10 +5,13 @@ import { isRecord } from "../util.ts";
 import {
   GEMINI_EMBEDDING_DEFAULT_MODEL,
   GeminiClient,
+  GeminiRequestError,
+  readGeminiErrorMetadata,
   type GeminiBatchEmbedInput,
   type GeminiDecisionRequest,
   type GeminiEmbedInput,
   type GeminiGenerateInput,
+  type GeminiQuotaScope,
   type ModelTestResult,
 } from "./geminiClient.ts";
 import type { Logger } from "./logger.ts";
@@ -49,15 +52,21 @@ interface StoredGeminiKeyPool {
   readonly keys: readonly StoredGeminiKey[];
 }
 
+export type GeminiCooldownSource = "server" | "fallback";
+
 export interface GeminiKeyLastTest {
   readonly ok: boolean;
   readonly latencyMs: number;
   readonly errorCode: string | null;
   readonly testedAt: string;
+  readonly retryAfterMs?: number | null;
+  readonly quotaScope?: GeminiQuotaScope | null;
 }
 
 interface KeyRuntimeState {
   cooldownUntil: number | null;
+  cooldownSource: GeminiCooldownSource | null;
+  quotaScope: GeminiQuotaScope | null;
   lastErrorCode: string | null;
   lastStatus: "ok" | "error" | null;
   lastTest: GeminiKeyLastTest | null;
@@ -69,8 +78,42 @@ export interface GeminiKeySummary {
   readonly masked: string;
   readonly isPrimary: boolean;
   readonly cooldownUntil: number | null;
+  readonly cooldownSource?: GeminiCooldownSource | null;
+  readonly quotaScope?: GeminiQuotaScope | null;
   readonly lastErrorCode: string | null;
   readonly lastTest: GeminiKeyLastTest | null;
+}
+
+type CandidateSelection =
+  | {
+      readonly kind: "candidates";
+      readonly candidates: readonly StoredGeminiKey[];
+    }
+  | {
+      readonly kind: "short_circuit";
+      readonly error: GeminiRequestError;
+    };
+
+function normalizePositiveMs(value: number | null | undefined): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return value;
+}
+
+function resolveCooldown(
+  code: string | null,
+  retryAfterMs: number | null,
+): { readonly cooldownMs: number; readonly cooldownSource: GeminiCooldownSource | null } {
+  const serverMs = normalizePositiveMs(retryAfterMs);
+  if (serverMs !== null) {
+    return { cooldownMs: serverMs, cooldownSource: "server" };
+  }
+  if (code !== null) {
+    const fallbackMs = COOLDOWN_MS_BY_CODE[code] ?? 0;
+    if (fallbackMs > 0) {
+      return { cooldownMs: fallbackMs, cooldownSource: "fallback" };
+    }
+  }
+  return { cooldownMs: 0, cooldownSource: null };
 }
 
 export interface ModelServiceStatus {
@@ -140,6 +183,7 @@ export class ModelService {
         getApiKey: async () => (await this.#loadKeys())[0]?.key ?? null,
         ...(options.getTestOrigin ? { getTestOrigin: options.getTestOrigin } : {}),
         logger: options.logger,
+        now: this.#now,
       });
   }
 
@@ -148,16 +192,16 @@ export class ModelService {
     const now = this.#now();
     const keys: GeminiKeySummary[] = storedKeys.map((entry, index) => {
       const state = this.#runtimeState.get(entry.id);
-      const cooldownUntil =
-        state && state.cooldownUntil !== null && state.cooldownUntil > now
-          ? state.cooldownUntil
-          : null;
+      const isCooling =
+        state !== undefined && state.cooldownUntil !== null && state.cooldownUntil > now;
       return {
         id: entry.id,
         label: entry.label,
         masked: maskSecret(entry.key) ?? "••••",
         isPrimary: index === 0,
-        cooldownUntil,
+        cooldownUntil: isCooling ? state.cooldownUntil : null,
+        cooldownSource: isCooling ? state.cooldownSource : null,
+        quotaScope: isCooling ? state.quotaScope : null,
         lastErrorCode: state?.lastErrorCode ?? null,
         lastTest: state?.lastTest ?? null,
       };
@@ -284,33 +328,7 @@ export class ModelService {
       rawResult.latencyMs > 0
         ? { ...rawResult, latencyMs: Math.max(0, this.#now() - started) }
         : rawResult;
-    const testedAt = new Date(this.#now()).toISOString();
-    const existing = this.#runtimeState.get(target.id);
-    if (result.ok) {
-      this.#runtimeState.set(target.id, {
-        cooldownUntil: null,
-        lastErrorCode: null,
-        lastStatus: "ok",
-        lastTest: {
-          ok: true,
-          latencyMs: result.latencyMs,
-          errorCode: null,
-          testedAt,
-        },
-      });
-    } else {
-      this.#runtimeState.set(target.id, {
-        cooldownUntil: existing?.cooldownUntil ?? null,
-        lastErrorCode: result.errorCode,
-        lastStatus: "error",
-        lastTest: {
-          ok: false,
-          latencyMs: result.latencyMs,
-          errorCode: result.errorCode,
-          testedAt,
-        },
-      });
-    }
+    this.#recordTestOutcome(target.id, result);
     return {
       keyId: target.id,
       result,
@@ -330,21 +348,74 @@ export class ModelService {
     const normalized: ModelTestResult =
       result.latencyMs > 0 ? { ...result, latencyMs: Math.max(0, this.#now() - started) } : result;
     if (primary) {
-      const testedAt = new Date(this.#now()).toISOString();
-      const existing = this.#runtimeState.get(primary.id);
-      this.#runtimeState.set(primary.id, {
-        cooldownUntil: normalized.ok ? null : (existing?.cooldownUntil ?? null),
-        lastErrorCode: normalized.ok ? null : normalized.errorCode,
-        lastStatus: normalized.ok ? "ok" : "error",
-        lastTest: {
-          ok: normalized.ok,
-          latencyMs: normalized.latencyMs,
-          errorCode: normalized.errorCode,
-          testedAt,
-        },
-      });
+      this.#recordTestOutcome(primary.id, normalized);
     }
     return normalized;
+  }
+
+  #recordTestOutcome(keyId: string, result: ModelTestResult): void {
+    const now = this.#now();
+    const testedAt = new Date(now).toISOString();
+    const existing = this.#runtimeState.get(keyId);
+    const retryAfterMs = normalizePositiveMs(result.retryAfterMs);
+    const quotaScope = result.quotaScope ?? null;
+
+    if (result.ok) {
+      this.#runtimeState.set(keyId, {
+        cooldownUntil: null,
+        cooldownSource: null,
+        quotaScope: null,
+        lastErrorCode: null,
+        lastStatus: "ok",
+        lastTest: {
+          ok: true,
+          latencyMs: result.latencyMs,
+          errorCode: null,
+          testedAt,
+          retryAfterMs: null,
+          quotaScope: null,
+        },
+      });
+      return;
+    }
+
+    const shouldUpdateCooldown =
+      result.errorCode === "rate_limited" ||
+      result.errorCode === "quota_exhausted" ||
+      (result.errorCode !== null && FAILOVER_CODES.has(result.errorCode) && retryAfterMs !== null);
+
+    let cooldownUntil: number | null;
+    let cooldownSource: GeminiCooldownSource | null;
+    let nextQuotaScope: GeminiQuotaScope | null;
+
+    if (shouldUpdateCooldown) {
+      const resolved = resolveCooldown(result.errorCode, retryAfterMs);
+      cooldownUntil = resolved.cooldownMs > 0 ? now + resolved.cooldownMs : null;
+      cooldownSource = resolved.cooldownMs > 0 ? resolved.cooldownSource : null;
+      nextQuotaScope = quotaScope;
+    } else {
+      const hasActiveExisting =
+        existing !== undefined && existing.cooldownUntil !== null && existing.cooldownUntil > now;
+      cooldownUntil = hasActiveExisting ? existing.cooldownUntil : null;
+      cooldownSource = hasActiveExisting ? existing.cooldownSource : null;
+      nextQuotaScope = hasActiveExisting ? existing.quotaScope : null;
+    }
+
+    this.#runtimeState.set(keyId, {
+      cooldownUntil,
+      cooldownSource,
+      quotaScope: nextQuotaScope,
+      lastErrorCode: result.errorCode,
+      lastStatus: "error",
+      lastTest: {
+        ok: false,
+        latencyMs: result.latencyMs,
+        errorCode: result.errorCode,
+        testedAt,
+        retryAfterMs,
+        quotaScope,
+      },
+    });
   }
 
   testStart(): ModelTestJob {
@@ -489,7 +560,11 @@ export class ModelService {
     if (keys.length === 0) {
       throw new SidecarError("missing_key", "Save a Gemini API key first.", 400);
     }
-    const candidates = this.#orderedCandidates(keys);
+    const selection = this.#selectCandidates(keys);
+    if (selection.kind === "short_circuit") {
+      throw selection.error;
+    }
+    const candidates = selection.candidates;
     const deadlineAt = this.#now() + options.totalTimeoutMs;
     const combinedSignal =
       options.signal && options.deadlineSignal
@@ -513,6 +588,8 @@ export class ModelService {
         const existing = this.#runtimeState.get(candidate.id);
         this.#runtimeState.set(candidate.id, {
           cooldownUntil: null,
+          cooldownSource: null,
+          quotaScope: null,
           lastErrorCode: null,
           lastStatus: "ok",
           lastTest: existing?.lastTest ?? null,
@@ -532,11 +609,18 @@ export class ModelService {
           throw sidecarError;
         }
 
-        const cooldownMs = COOLDOWN_MS_BY_CODE[code] ?? 0;
+        const { retryAfterMs, quotaScope } = readGeminiErrorMetadata(error);
+        const { cooldownMs, cooldownSource } = resolveCooldown(code, retryAfterMs);
+        const now = this.#now();
         const existing = this.#runtimeState.get(candidate.id);
+        const hasActiveExisting =
+          existing !== undefined && existing.cooldownUntil !== null && existing.cooldownUntil > now;
         this.#runtimeState.set(candidate.id, {
           cooldownUntil:
-            cooldownMs > 0 ? this.#now() + cooldownMs : (existing?.cooldownUntil ?? null),
+            cooldownMs > 0 ? now + cooldownMs : hasActiveExisting ? existing.cooldownUntil : null,
+          cooldownSource:
+            cooldownMs > 0 ? cooldownSource : hasActiveExisting ? existing.cooldownSource : null,
+          quotaScope: cooldownMs > 0 ? quotaScope : hasActiveExisting ? existing.quotaScope : null,
           lastErrorCode: code,
           lastStatus: "error",
           lastTest: existing?.lastTest ?? null,
@@ -545,6 +629,9 @@ export class ModelService {
           keyId: candidate.id,
           errorCode: code,
           cooldownMs,
+          cooldownSource,
+          retryAfterMs,
+          quotaScope,
         });
         lastError = sidecarError;
       }
@@ -553,20 +640,38 @@ export class ModelService {
     throw lastError ?? new SidecarError("provider_failed", "All Gemini API keys failed.", 502);
   }
 
-  #orderedCandidates(keys: readonly StoredGeminiKey[]): readonly StoredGeminiKey[] {
+  #selectCandidates(keys: readonly StoredGeminiKey[]): CandidateSelection {
     const now = this.#now();
     const available: StoredGeminiKey[] = [];
-    const cooling: Array<{
+    const retryableCooling: Array<{
       readonly entry: StoredGeminiKey;
       readonly cooldownUntil: number;
+      readonly index: number;
+    }> = [];
+    const blockedCooling: Array<{
+      readonly entry: StoredGeminiKey;
+      readonly cooldownUntil: number;
+      readonly lastErrorCode: string | null;
+      readonly quotaScope: GeminiQuotaScope | null;
       readonly index: number;
     }> = [];
 
     for (let index = 0; index < keys.length; index += 1) {
       const entry = keys[index]!;
-      const cooldownUntil = this.#runtimeState.get(entry.id)?.cooldownUntil ?? null;
+      const state = this.#runtimeState.get(entry.id);
+      const cooldownUntil = state?.cooldownUntil ?? null;
       if (cooldownUntil !== null && cooldownUntil > now) {
-        cooling.push({ entry, cooldownUntil, index });
+        if (state?.cooldownSource === "server" || state?.lastErrorCode === "quota_exhausted") {
+          blockedCooling.push({
+            entry,
+            cooldownUntil,
+            lastErrorCode: state?.lastErrorCode ?? null,
+            quotaScope: state?.quotaScope ?? null,
+            index,
+          });
+        } else {
+          retryableCooling.push({ entry, cooldownUntil, index });
+        }
       } else {
         available.push(entry);
       }
@@ -581,10 +686,39 @@ export class ModelService {
         available[i] = available[j]!;
         available[j] = current;
       }
-      return available;
+      return { kind: "candidates", candidates: available };
     }
-    cooling.sort((a, b) => a.cooldownUntil - b.cooldownUntil || a.index - b.index);
-    return cooling.map((item) => item.entry);
+
+    if (retryableCooling.length > 0) {
+      retryableCooling.sort((a, b) => a.cooldownUntil - b.cooldownUntil || a.index - b.index);
+      return { kind: "candidates", candidates: retryableCooling.map((item) => item.entry) };
+    }
+
+    blockedCooling.sort((a, b) => a.cooldownUntil - b.cooldownUntil || a.index - b.index);
+    const earliestCooldownUntil = blockedCooling[0]!.cooldownUntil;
+    const retryAfterMs = Math.max(1_000, earliestCooldownUntil - now);
+    const allQuotaExhausted = blockedCooling.every(
+      (item) => item.lastErrorCode === "quota_exhausted",
+    );
+    const allDayScope = blockedCooling.every((item) => item.quotaScope === "day");
+    const allMinuteScope = blockedCooling.every((item) => item.quotaScope === "minute");
+    const code = allQuotaExhausted ? "quota_exhausted" : "rate_limited";
+    const quotaScope: GeminiQuotaScope | null = allDayScope
+      ? "day"
+      : allMinuteScope
+        ? "minute"
+        : null;
+    const message =
+      code === "quota_exhausted"
+        ? "All Gemini API keys have exhausted their quota."
+        : "All Gemini API keys are cooling down after rate limiting.";
+    return {
+      kind: "short_circuit",
+      error: new GeminiRequestError(code, message, 502, {
+        retryAfterMs,
+        quotaScope,
+      }),
+    };
   }
 
   async #loadKeys(): Promise<readonly StoredGeminiKey[]> {

@@ -1,4 +1,4 @@
-import { SidecarError } from "../errors.ts";
+import { SidecarError, type SidecarErrorStatus } from "../errors.ts";
 import { isRecord } from "../util.ts";
 import type { Logger } from "./logger.ts";
 import { assertModelName, decodeJson, readBoundedBody, stableErrorCode } from "./sanitize.ts";
@@ -7,6 +7,57 @@ export const GEMINI_DEFAULT_ORIGIN = "https://generativelanguage.googleapis.com"
 export const GEMINI_DECISION_MODEL = "gemini-decision-1";
 export const GEMINI_EMBEDDING_DEFAULT_MODEL = "gemini-embedding-001";
 export const GEMINI_EMBEDDING_DEFAULT_DIMS = 768;
+
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+const MIN_RETRY_AFTER_MS = 1_000;
+const MAX_RETRY_AFTER_MS = 25 * 60 * 60_000;
+
+export type GeminiQuotaScope = "day" | "minute";
+
+export class GeminiRequestError extends SidecarError {
+  readonly retryAfterMs: number | null;
+  readonly quotaScope: GeminiQuotaScope | null;
+
+  constructor(
+    code: string,
+    message: string,
+    status: SidecarErrorStatus = 502,
+    options?: {
+      readonly retryAfterMs?: number | null;
+      readonly quotaScope?: GeminiQuotaScope | null;
+      readonly details?: Readonly<Record<string, unknown>>;
+    },
+  ) {
+    super(code, message, status, options?.details);
+    this.name = "GeminiRequestError";
+    this.retryAfterMs = options?.retryAfterMs ?? null;
+    this.quotaScope = options?.quotaScope ?? null;
+  }
+}
+
+export interface GeminiErrorMetadata {
+  readonly retryAfterMs: number | null;
+  readonly quotaScope: GeminiQuotaScope | null;
+}
+
+export function readGeminiErrorMetadata(error: unknown): GeminiErrorMetadata {
+  if (error instanceof GeminiRequestError) {
+    return {
+      retryAfterMs: error.retryAfterMs,
+      quotaScope: error.quotaScope,
+    };
+  }
+  if (isRecord(error)) {
+    const rawRetry = error.retryAfterMs;
+    const retryAfterMs =
+      typeof rawRetry === "number" && Number.isFinite(rawRetry) && rawRetry > 0 ? rawRetry : null;
+    const rawScope = error.quotaScope;
+    const quotaScope: GeminiQuotaScope | null =
+      rawScope === "day" || rawScope === "minute" ? rawScope : null;
+    return { retryAfterMs, quotaScope };
+  }
+  return { retryAfterMs: null, quotaScope: null };
+}
 
 export type GeminiEmbeddingTaskType = "RETRIEVAL_DOCUMENT" | "RETRIEVAL_QUERY";
 
@@ -38,6 +89,8 @@ export interface ModelTestResult {
   readonly ok: boolean;
   readonly latencyMs: number;
   readonly errorCode: string | null;
+  readonly retryAfterMs?: number | null;
+  readonly quotaScope?: GeminiQuotaScope | null;
 }
 
 export interface GeminiDecisionRequest {
@@ -68,17 +121,20 @@ export interface GeminiClientOptions {
   readonly fetchImpl?: typeof fetch;
   readonly logger?: Logger;
   readonly timeoutMs?: number;
+  readonly now?: () => number;
 }
 
 export class GeminiClient {
   readonly #options: GeminiClientOptions;
+  readonly #now: () => number;
 
   constructor(options: GeminiClientOptions) {
     this.#options = options;
+    this.#now = options.now ?? Date.now;
   }
 
   async test(timeoutMs?: number, model?: string, apiKey?: string): Promise<ModelTestResult> {
-    const started = Date.now();
+    const started = this.#now();
     try {
       const key = await this.#requireKey(apiKey);
       const targetModel = assertModelName(model, "gemini-2.5-flash-lite");
@@ -90,14 +146,30 @@ export class GeminiClient {
         timeoutMs: timeoutMs ?? this.#options.timeoutMs ?? 20_000,
         apiKey: key,
       });
-      return { ok: true, latencyMs: Date.now() - started, errorCode: null };
+      return {
+        ok: true,
+        latencyMs: Math.max(0, this.#now() - started),
+        errorCode: null,
+        retryAfterMs: null,
+        quotaScope: null,
+      };
     } catch (error) {
       const code = mapGeminiError(error);
+      const { retryAfterMs, quotaScope } = readGeminiErrorMetadata(error);
+      const latencyMs = Math.max(0, this.#now() - started);
       await this.#options.logger?.warn("gemini_test_failed", {
         errorCode: code,
-        durationMs: Date.now() - started,
+        durationMs: latencyMs,
+        retryAfterMs,
+        quotaScope,
       });
-      return { ok: false, latencyMs: Date.now() - started, errorCode: code };
+      return {
+        ok: false,
+        latencyMs,
+        errorCode: code,
+        retryAfterMs,
+        quotaScope,
+      };
     }
   }
 
@@ -234,7 +306,7 @@ export class GeminiClient {
   ): Promise<unknown> {
     const origin = (await this.#options.getTestOrigin?.()) ?? GEMINI_DEFAULT_ORIGIN;
     const fetchImpl = this.#options.fetchImpl ?? fetch;
-    const started = Date.now();
+    const started = this.#now();
     const deadline = AbortSignal.timeout(timeoutMs);
     const requestSignal = signal ? AbortSignal.any([deadline, signal]) : deadline;
     let response: Response;
@@ -258,18 +330,42 @@ export class GeminiClient {
       throw new SidecarError("redirect_rejected", "Gemini returned an unsafe redirect.", 502);
     }
     if (!response.ok) {
+      if (response.status === 429 || response.status === 402 || response.status === 503) {
+        const errorPayload = await readErrorPayload(response);
+        const parsed = parseGeminiErrorDetails(
+          errorPayload,
+          response.headers.get("retry-after"),
+          this.#now(),
+        );
+        if (response.status === 402) {
+          throw new GeminiRequestError("quota_exhausted", "Gemini quota is exhausted.", 502, {
+            retryAfterMs: parsed.retryAfterMs,
+            quotaScope: parsed.quotaScope === "day" ? "day" : null,
+          });
+        }
+        if (response.status === 429) {
+          if (parsed.isQuotaExhausted) {
+            throw new GeminiRequestError("quota_exhausted", "Gemini quota is exhausted.", 502, {
+              retryAfterMs: parsed.retryAfterMs,
+              quotaScope: parsed.quotaScope,
+            });
+          }
+          throw new GeminiRequestError("rate_limited", "Gemini rate limit reached.", 502, {
+            retryAfterMs: parsed.retryAfterMs,
+            quotaScope: parsed.quotaScope,
+          });
+        }
+        throw new GeminiRequestError("provider_failed", "Gemini returned HTTP 503.", 502, {
+          retryAfterMs: parsed.retryAfterMs,
+          quotaScope: null,
+        });
+      }
       await response.body?.cancel().catch(() => undefined);
       if (response.status === 400) {
         throw new SidecarError("invalid_params", "Gemini rejected the request parameters.", 400);
       }
       if (response.status === 401 || response.status === 403) {
         throw new SidecarError("unauthorized", "Gemini rejected the API key.", 502);
-      }
-      if (response.status === 402) {
-        throw new SidecarError("quota_exhausted", "Gemini quota is exhausted.", 502);
-      }
-      if (response.status === 429) {
-        throw new SidecarError("rate_limited", "Gemini rate limit reached.", 502);
       }
       throw new SidecarError(
         "provider_failed",
@@ -289,7 +385,7 @@ export class GeminiClient {
     await this.#options.logger?.info("gemini_request", {
       route: route.replace(/\/models\/[^/:]+/u, "/models/[model]"),
       status: response.status,
-      durationMs: Date.now() - started,
+      durationMs: Math.max(0, this.#now() - started),
     });
     return value;
   }
@@ -391,4 +487,149 @@ function mapGeminiError(error: unknown): string {
     return error.code;
   }
   return "network";
+}
+
+const DAILY_QUOTA_PATTERN = /PerDay|per\s+day|daily/iu;
+const MINUTE_QUOTA_PATTERN = /PerMinute|per\s+minute/iu;
+const ZERO_LIMIT_PATTERN = /\blimit:\s*0\b/iu;
+
+interface ParsedGeminiErrorDetails {
+  readonly retryAfterMs: number | null;
+  readonly quotaScope: GeminiQuotaScope | null;
+  readonly isQuotaExhausted: boolean;
+}
+
+async function readErrorPayload(response: Response): Promise<unknown> {
+  const bytes = await readBoundedBody(response, MAX_ERROR_BODY_BYTES).catch(() => null);
+  if (!bytes || bytes.byteLength === 0) return null;
+  try {
+    return decodeJson(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function clampRetryAfterMs(rawMs: number): number | null {
+  if (!Number.isFinite(rawMs) || rawMs <= 0) return null;
+  const roundedUpMs = Math.ceil(rawMs / 1_000) * 1_000;
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, roundedUpMs));
+}
+
+function parseDurationStringMs(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 64) return null;
+  const msOnly = /^(\d+(?:\.\d+)?)ms$/iu.exec(trimmed);
+  if (msOnly?.[1]) {
+    return clampRetryAfterMs(Number(msOnly[1]));
+  }
+  const match = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/iu.exec(trimmed);
+  if (!match || (match[1] === undefined && match[2] === undefined && match[3] === undefined)) {
+    return null;
+  }
+  const hours = match[1] ? Number(match[1]) : 0;
+  const minutes = match[2] ? Number(match[2]) : 0;
+  const seconds = match[3] ? Number(match[3]) : 0;
+  return clampRetryAfterMs((hours * 3_600 + minutes * 60 + seconds) * 1_000);
+}
+
+function parseRetryDelayValue(raw: unknown): number | null {
+  if (typeof raw === "string") {
+    return parseDurationStringMs(raw);
+  }
+  if (isRecord(raw)) {
+    const seconds =
+      typeof raw.seconds === "number"
+        ? raw.seconds
+        : typeof raw.seconds === "string" && /^\d+$/u.test(raw.seconds.trim())
+          ? Number(raw.seconds.trim())
+          : 0;
+    const nanos = typeof raw.nanos === "number" && Number.isFinite(raw.nanos) ? raw.nanos : 0;
+    return clampRetryAfterMs(seconds * 1_000 + nanos / 1_000_000);
+  }
+  return null;
+}
+
+function parseRetryDelayFromMessage(message: string): number | null {
+  const match = /Please retry in\s+((?:\d+h)?(?:\d+m)?\d+(?:\.\d+)?(?:ms|s))(?![a-z])/iu.exec(
+    message,
+  );
+  if (!match?.[1]) return null;
+  return parseDurationStringMs(match[1]);
+}
+
+function parseRetryAfterHeader(header: string | null, nowMs: number): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (trimmed.length === 0) return null;
+  if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
+    return clampRetryAfterMs(Number(trimmed) * 1_000);
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isFinite(parsedDate)) return null;
+  return clampRetryAfterMs(parsedDate - nowMs);
+}
+
+function parseGeminiErrorDetails(
+  payload: unknown,
+  retryAfterHeader: string | null,
+  nowMs: number,
+): ParsedGeminiErrorDetails {
+  const errorBody = isRecord(payload) && isRecord(payload.error) ? payload.error : null;
+  const message = errorBody && typeof errorBody.message === "string" ? errorBody.message : "";
+  const details = errorBody && Array.isArray(errorBody.details) ? errorBody.details : [];
+
+  let retryAfterMs: number | null = null;
+  let hasDaily = false;
+  let hasZeroQuota = false;
+  let hasMinute = false;
+
+  for (const detail of details) {
+    if (!isRecord(detail) || typeof detail["@type"] !== "string") continue;
+    const detailType = detail["@type"];
+    if (detailType.endsWith("/google.rpc.RetryInfo") && retryAfterMs === null) {
+      retryAfterMs = parseRetryDelayValue(detail.retryDelay);
+      continue;
+    }
+    if (detailType.endsWith("/google.rpc.QuotaFailure") && Array.isArray(detail.violations)) {
+      for (const violation of detail.violations) {
+        if (!isRecord(violation)) continue;
+        const fields = [violation.quotaId, violation.quotaMetric, violation.description];
+        for (const field of fields) {
+          if (typeof field !== "string") continue;
+          if (DAILY_QUOTA_PATTERN.test(field)) hasDaily = true;
+          if (MINUTE_QUOTA_PATTERN.test(field)) hasMinute = true;
+        }
+        if (
+          violation.quotaValue === 0 ||
+          (typeof violation.quotaValue === "string" && violation.quotaValue.trim() === "0") ||
+          (typeof violation.description === "string" &&
+            ZERO_LIMIT_PATTERN.test(violation.description))
+        ) {
+          hasZeroQuota = true;
+        }
+      }
+    }
+  }
+
+  if (message.length > 0) {
+    if (DAILY_QUOTA_PATTERN.test(message)) hasDaily = true;
+    if (MINUTE_QUOTA_PATTERN.test(message)) hasMinute = true;
+    if (ZERO_LIMIT_PATTERN.test(message)) hasZeroQuota = true;
+    if (retryAfterMs === null) {
+      retryAfterMs = parseRetryDelayFromMessage(message);
+    }
+  }
+
+  if (retryAfterMs === null) {
+    retryAfterMs = parseRetryAfterHeader(retryAfterHeader, nowMs);
+  }
+
+  const isQuotaExhausted = hasDaily || hasZeroQuota;
+  const quotaScope: GeminiQuotaScope | null = hasDaily
+    ? "day"
+    : !hasZeroQuota && hasMinute
+      ? "minute"
+      : null;
+
+  return { retryAfterMs, quotaScope, isQuotaExhausted };
 }
