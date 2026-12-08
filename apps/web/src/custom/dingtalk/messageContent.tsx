@@ -1,8 +1,20 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench page */
-import { ExternalLinkIcon, FileTextIcon, Link2Icon, ListChecksIcon } from "lucide-react";
+import {
+  ExternalLinkIcon,
+  FileSearchIcon,
+  FileTextIcon,
+  Link2Icon,
+  ListChecksIcon,
+} from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 
 import type { DingTalkMessageCardData } from "../workbench/api";
+
+export interface DingTalkScrapeLinkTarget {
+  readonly url: string;
+  readonly title: string;
+  readonly host?: string;
+}
 
 const DUPLICATE_MENTION_PATTERN = /@([^\s@，。！？,.:;；：()（）]{1,24})[（(]\1[）)]/gu;
 const MENTION_SPLIT_PATTERN = /(@[^\s@，。！？,.:;；：()（）]{1,24})/gu;
@@ -550,8 +562,54 @@ function CardKindIcon(props: { readonly kind: DingTalkMessageCardData["kind"] })
   return <FileTextIcon className="size-3.5 shrink-0" aria-hidden="true" />;
 }
 
-function DingTalkCardView(props: { readonly card: DingTalkMessageCardData }) {
-  const { card } = props;
+function hostOfSafeUrl(url: string, fallbackHost?: string): string {
+  if (fallbackHost?.trim()) return fallbackHost.trim();
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
+export function extractPrimaryDingTalkMessageLink(message: {
+  readonly card?: DingTalkMessageCardData | null | undefined;
+  readonly text: string;
+}): { readonly url: string; readonly host: string } | null {
+  if (message.card && message.card.kind !== "unsupported" && message.card.url) {
+    const safeCardUrl = resolveSafeExternalUrl(message.card.url);
+    if (safeCardUrl) {
+      return { url: safeCardUrl, host: hostOfSafeUrl(safeCardUrl, message.card.host) };
+    }
+  }
+  const text = message.text;
+  if (!text) return null;
+  let cursor = 0;
+  while (cursor < text.length) {
+    const mdLink = findMarkdownLinkMatch(text, cursor);
+    const bareUrl = findBareUrlMatch(text, cursor);
+    const next =
+      mdLink && bareUrl ? (mdLink.start <= bareUrl.start ? mdLink : bareUrl) : (mdLink ?? bareUrl);
+    if (!next) return null;
+    if (next.kind === "md-link") {
+      if (next.safeUrl) {
+        return { url: next.safeUrl, host: hostOfSafeUrl(next.safeUrl) };
+      }
+      cursor = next.end;
+      continue;
+    }
+    if (next.kind === "bare-url") {
+      return { url: next.safeUrl, host: hostOfSafeUrl(next.safeUrl) };
+    }
+    cursor = next.end;
+  }
+  return null;
+}
+
+function DingTalkCardView(props: {
+  readonly card: DingTalkMessageCardData;
+  readonly onScrapeLink?: ((target: DingTalkScrapeLinkTarget) => void) | undefined;
+}) {
+  const { card, onScrapeLink } = props;
   if (card.kind === "unsupported") {
     return <UnsupportedCardNotice />;
   }
@@ -561,13 +619,8 @@ function DingTalkCardView(props: { readonly card: DingTalkMessageCardData }) {
   const safeUrl = card.url ? resolveSafeExternalUrl(card.url) : null;
 
   if (safeUrl) {
-    return (
-      <a
-        href={safeUrl}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="block min-w-0 max-w-full rounded-lg border border-border/70 bg-muted/35 px-3 py-2.5 text-left transition-colors hover:border-primary/40 hover:bg-muted/60"
-      >
+    const linkContent = (
+      <>
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
           <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-primary">
             <CardKindIcon kind={card.kind} />
@@ -586,7 +639,49 @@ function DingTalkCardView(props: { readonly card: DingTalkMessageCardData }) {
         <div className="mt-1.5 truncate text-xs text-muted-foreground/80">
           {card.host || safeUrl}
         </div>
-      </a>
+      </>
+    );
+
+    if (!onScrapeLink) {
+      return (
+        <a
+          href={safeUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="block min-w-0 max-w-full rounded-lg border border-border/70 bg-muted/35 px-3 py-2.5 text-left transition-colors hover:border-primary/40 hover:bg-muted/60"
+        >
+          {linkContent}
+        </a>
+      );
+    }
+
+    return (
+      <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border/70 bg-muted/35 text-left transition-colors hover:border-primary/40">
+        <a
+          href={safeUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="block px-3 py-2.5 transition-colors hover:bg-muted/60"
+        >
+          {linkContent}
+        </a>
+        <div className="flex items-center justify-end border-t border-border/50 bg-muted/20 px-2.5 py-1">
+          <button
+            type="button"
+            onClick={() =>
+              onScrapeLink({
+                url: safeUrl,
+                title: card.title,
+                ...(card.host ? { host: card.host } : {}),
+              })
+            }
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <FileSearchIcon className="size-3 shrink-0" aria-hidden="true" />
+            <span>抓正文</span>
+          </button>
+        </div>
+      </div>
     );
   }
 
@@ -613,15 +708,16 @@ export function DingTalkMessageBody(props: {
   readonly cardTitle?: string | null | undefined;
   readonly text: string;
   readonly format?: "text" | "markdown" | undefined;
+  readonly onScrapeLink?: ((target: DingTalkScrapeLinkTarget) => void) | undefined;
 }) {
-  const { card, cardTitle, text, format } = props;
+  const { card, cardTitle, text, format, onScrapeLink } = props;
   const hasCard = Boolean(card);
   const legacyUnsupported =
     !hasCard && !text && Boolean(cardTitle && LEGACY_UNSUPPORTED_CARD_TITLES.has(cardTitle.trim()));
 
   return (
     <>
-      {card ? <DingTalkCardView card={card} /> : null}
+      {card ? <DingTalkCardView card={card} onScrapeLink={onScrapeLink} /> : null}
       {!hasCard && legacyUnsupported ? <UnsupportedCardNotice /> : null}
       {!hasCard && !legacyUnsupported && cardTitle ? (
         <div className="mb-1 break-words text-xs font-semibold text-primary">{cardTitle}</div>

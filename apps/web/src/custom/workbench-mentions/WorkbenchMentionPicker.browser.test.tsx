@@ -251,4 +251,133 @@ describe("WorkbenchMentionPicker", () => {
     ).toBe(true);
     expect(seenUrls.some((url) => url.includes("/api/workbench/jarvis/status"))).toBe(false);
   });
+
+  it("pre-populates URL, previews scraped webpage, handles errors, and adds webpage mention chip", async () => {
+    using env = stubFetch();
+    const scrapePayloads: Array<Record<string, unknown>> = [];
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/webpage/scrape")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        scrapePayloads.push(body);
+        if (String(body.url).includes("127.0.0.1")) {
+          return jsonResponse(
+            {
+              error: {
+                code: "blocked_target",
+                message: "出于安全限制，暂不允许抓取本机或内网地址。",
+              },
+            },
+            400,
+          );
+        }
+        return jsonResponse({
+          webpage: {
+            url: "https://docs.example.com/guide",
+            finalUrl: "https://docs.example.com/guide",
+            host: "docs.example.com",
+            title: "Firecrawl Local 文档",
+            description: "本地抓取说明",
+            markdown: "# Firecrawl Local\n\n支持静态抓取与浏览器渲染。",
+            engine: "local-browser",
+            truncated: true,
+            fetchedAt: 1760000000000,
+            cached: false,
+          },
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    const selected: WorkbenchMentionChip[] = [];
+    const onClose = vi.fn();
+    await using _screen = await render(
+      <WorkbenchMentionPicker
+        source="webpage"
+        initialQuery="https://docs.example.com/guide"
+        environmentId="env-local"
+        onSelect={(chips) => selected.push(...chips)}
+        onClose={onClose}
+      />,
+    );
+
+    const input = document.querySelector<HTMLInputElement>("input");
+    expect(input?.value).toBe("https://docs.example.com/guide");
+
+    const previewBtn = [...document.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "抓取预览",
+    );
+    expect(previewBtn).toBeDefined();
+    await act(async () => {
+      previewBtn!.click();
+    });
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Firecrawl Local 文档"));
+    expect(document.body.textContent).toContain("docs.example.com");
+    expect(document.body.textContent).toContain("浏览器渲染");
+    expect(document.body.textContent).toContain("已截断");
+    expect(document.body.textContent).toContain("支持静态抓取与浏览器渲染");
+    expect(scrapePayloads).toHaveLength(1);
+    expect(scrapePayloads[0]).toMatchObject({
+      environmentId: "env-local",
+      url: "https://docs.example.com/guide",
+    });
+
+    const addBtn = [...document.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "加入本轮引用",
+    );
+    expect(addBtn).toBeDefined();
+    await act(async () => {
+      addBtn!.click();
+    });
+
+    expect(selected).toHaveLength(1);
+    expect(selected[0]?.sourceId).toBe("webpage");
+    expect(selected[0]?.itemId.startsWith("wp:")).toBe(true);
+    expect(selected[0]?.label).toBe("Firecrawl Local 文档");
+    expect(selected[0]?.sublabel).toBe("docs.example.com");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows Chinese error banner when webpage scrape target is blocked", async () => {
+    using env = stubFetch();
+    env.fetchMock.mockImplementation(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/webpage/scrape")) {
+        return jsonResponse(
+          {
+            error: {
+              code: "blocked_target",
+              message: "出于安全限制，暂不允许抓取本机或内网地址。",
+            },
+          },
+          400,
+        );
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <WorkbenchMentionPicker
+        source="webpage"
+        initialQuery="http://127.0.0.1:3880/secret"
+        environmentId="env-local"
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const previewBtn = [...document.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "抓取预览",
+    );
+    await act(async () => {
+      previewBtn!.click();
+    });
+
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("出于安全限制，暂不允许抓取本机或内网地址。"),
+    );
+  });
 });

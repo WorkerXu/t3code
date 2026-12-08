@@ -14,9 +14,11 @@ import {
   BotIcon,
   CheckCheckIcon,
   CheckIcon,
+  CopyIcon,
   DownloadIcon,
   ExternalLinkIcon,
   FileTextIcon,
+  GlobeIcon,
   ImageIcon,
   MessageSquareIcon,
   RefreshCwIcon,
@@ -34,6 +36,7 @@ import {
   type KeyboardEvent,
   type UIEvent,
 } from "react";
+import { createPortal } from "react-dom";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
@@ -75,6 +78,7 @@ import {
   resolveWorkbenchLocalEnvironment,
   saveDingTalkAgentSetting,
   scoreDingTalkDispatch,
+  scrapeWorkbenchWebpage,
   searchDingTalk,
   sendDingTalkMessage,
   startDingTalkDwsInstall,
@@ -86,8 +90,14 @@ import {
   type DingTalkMessageData,
   type DingTalkScoreResultData,
   type DingTalkStatusData,
+  type WebpageScrapeData,
 } from "../workbench/api";
-import { DingTalkMessageBody, normalizeDuplicateMentions } from "./messageContent";
+import {
+  DingTalkMessageBody,
+  extractPrimaryDingTalkMessageLink,
+  normalizeDuplicateMentions,
+  type DingTalkScrapeLinkTarget,
+} from "./messageContent";
 import { syncDingTalkAtMeFromConversations } from "./useDingTalkAtMeBadge";
 
 const PENDING_POLL_MS = 350;
@@ -352,7 +362,18 @@ export function DingTalkPage() {
   const [directModelSelection, setDirectModelSelection] = useState<ModelSelection | null>(() =>
     readStoredModelSelection(),
   );
+  const [dispatchIncludeLinkContent, setDispatchIncludeLinkContent] = useState(false);
   const [dispatching, setDispatching] = useState(false);
+
+  // Manual link-card webpage preview modal
+  const [webpagePreview, setWebpagePreview] = useState<{
+    readonly target: DingTalkScrapeLinkTarget;
+    readonly loading: boolean;
+    readonly data: WebpageScrapeData | null;
+    readonly error: string | null;
+  } | null>(null);
+  const webpagePreviewAbortRef = useRef<AbortController | null>(null);
+  const webpagePreviewEpochRef = useRef(0);
 
   // Reply composer & @mentions
   const [replyText, setReplyText] = useState("");
@@ -994,6 +1015,7 @@ export function DingTalkPage() {
     setSelectedAgents([]);
     setAgentExtraInstructions("");
     setDirectInstructions("");
+    setDispatchIncludeLinkContent(false);
     setDirectReplyScope(selectedConversation?.singleChat ? "direct" : "group");
     const savedProjectId = readStoredString(DIRECT_PROJECT_STORAGE_KEY);
     const resolvedProjectId =
@@ -1034,9 +1056,91 @@ export function DingTalkPage() {
     );
   };
 
+  const closeWebpagePreview = () => {
+    webpagePreviewEpochRef.current += 1;
+    webpagePreviewAbortRef.current?.abort();
+    webpagePreviewAbortRef.current = null;
+    setWebpagePreview(null);
+  };
+
+  const openWebpagePreview = async (target: DingTalkScrapeLinkTarget, refresh = false) => {
+    if (!envId) return;
+    webpagePreviewEpochRef.current += 1;
+    const epoch = webpagePreviewEpochRef.current;
+    webpagePreviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    webpagePreviewAbortRef.current = controller;
+    setWebpagePreview((prev) => ({
+      target,
+      loading: true,
+      data: refresh && prev?.target.url === target.url ? prev.data : null,
+      error: null,
+    }));
+    try {
+      const res = await scrapeWorkbenchWebpage(envId, target.url, {
+        refresh,
+        signal: controller.signal,
+      });
+      if (webpagePreviewEpochRef.current !== epoch) return;
+      setWebpagePreview({
+        target,
+        loading: false,
+        data: res.webpage,
+        error: null,
+      });
+    } catch (error) {
+      if (webpagePreviewEpochRef.current !== epoch) return;
+      setWebpagePreview((prev) => ({
+        target,
+        loading: false,
+        data: prev?.target.url === target.url ? prev.data : null,
+        error:
+          error instanceof WorkbenchApiError ? error.message : "抓取网页正文失败，请稍后重试。",
+      }));
+    }
+  };
+
+  const handleCopyWebpageMarkdown = async () => {
+    const markdown = webpagePreview?.data?.markdown;
+    if (!markdown) return;
+    try {
+      await navigator.clipboard.writeText(markdown);
+      showDingTalkNotice("success", "已复制网页正文。");
+    } catch {
+      showDingTalkNotice("error", "复制失败，请手动选中复制。");
+    }
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts any in-flight webpage preview scrape when the DingTalk page unmounts
+  useEffect(() => {
+    return () => {
+      webpagePreviewAbortRef.current?.abort();
+    };
+  }, []);
+
+  const isWebpagePreviewOpen = webpagePreview !== null;
+  const closeWebpagePreviewStable = useStableCallback(closeWebpagePreview);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for window Escape key while the webpage preview dialog is open
+  useEffect(() => {
+    if (!isWebpagePreviewOpen) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeWebpagePreviewStable();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [closeWebpagePreviewStable, isWebpagePreviewOpen]);
+
+  const dispatchPrimaryLink = dispatchMessage
+    ? extractPrimaryDingTalkMessageLink(dispatchMessage)
+    : null;
+
   const handleConfirmDispatch = async () => {
     if (!envId || !dispatchMessage) return;
     const isDirect = dispatchMode === "direct";
+    const includeLinkContent = dispatchIncludeLinkContent && dispatchPrimaryLink !== null;
     if (isDirect) {
       if (!selectedDirectProject) {
         showDingTalkNotice("error", "请先选择工作项目。");
@@ -1062,6 +1166,7 @@ export function DingTalkPage() {
             dispatchMessage.messageId,
             [],
             {
+              includeLinkContent,
               directDispatch: {
                 projectId: selectedDirectProject!.id,
                 projectName: selectedDirectProject!.title,
@@ -1076,6 +1181,7 @@ export function DingTalkPage() {
             dispatchMessage.messageId,
             selectedAgents,
             {
+              includeLinkContent,
               extraInstructions: agentExtraInstructions.trim() || null,
             },
           );
@@ -2090,6 +2196,11 @@ export function DingTalkPage() {
                                           cardTitle={msg.cardTitle}
                                           text={msg.text}
                                           format={msg.format}
+                                          onScrapeLink={
+                                            envId
+                                              ? (target) => void openWebpagePreview(target, false)
+                                              : undefined
+                                          }
                                         />
                                         {imageResources.length > 0 ? (
                                           <div
@@ -2526,6 +2637,26 @@ export function DingTalkPage() {
                   </div>
                 </div>
 
+                {dispatchPrimaryLink ? (
+                  <label className="flex items-start gap-2 rounded-lg border border-border bg-background px-2.5 py-2 text-xs">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={dispatchIncludeLinkContent}
+                      disabled={dispatching}
+                      onChange={(event) => setDispatchIncludeLinkContent(event.target.checked)}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-medium text-foreground">
+                        顺带抓取链接网页正文注入上下文
+                      </div>
+                      <div className="mt-0.5 truncate text-muted-foreground">
+                        {dispatchPrimaryLink.host} · {dispatchPrimaryLink.url}
+                      </div>
+                    </div>
+                  </label>
+                ) : null}
+
                 {dispatchMode === "agent" ? (
                   <>
                     {scoring ? (
@@ -2767,6 +2898,146 @@ export function DingTalkPage() {
             </div>
           </div>
         ) : null}
+
+        {/* Webpage preview modal */}
+        {webpagePreview
+          ? createPortal(
+              <div
+                role="dialog"
+                aria-label="网页正文预览"
+                tabIndex={-1}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    closeWebpagePreview();
+                  }
+                }}
+                onClick={(event) => {
+                  if (event.target === event.currentTarget) {
+                    closeWebpagePreview();
+                  }
+                }}
+                className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-xs"
+              >
+                <div className="flex max-h-full w-full max-w-2xl flex-col rounded-xl border border-border bg-card shadow-lg">
+                  <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <GlobeIcon className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                      <h2 className="min-w-0 truncate text-sm font-semibold text-foreground">
+                        {webpagePreview.data?.title ||
+                          webpagePreview.target.title ||
+                          "网页正文预览"}
+                      </h2>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      aria-label="关闭网页预览"
+                      onClick={closeWebpagePreview}
+                    >
+                      <XIcon className="size-4" />
+                    </Button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 border-b border-border/60 bg-muted/25 px-4 py-2 text-xs text-muted-foreground">
+                    <span className="min-w-0 truncate">
+                      {webpagePreview.data?.host ||
+                        webpagePreview.target.host ||
+                        webpagePreview.target.url}
+                    </span>
+                    {webpagePreview.data?.engine ? (
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-foreground">
+                        {webpagePreview.data.engine === "local-browser"
+                          ? "浏览器渲染"
+                          : webpagePreview.data.engine === "local-fetch"
+                            ? "本地解析"
+                            : webpagePreview.data.engine}
+                      </span>
+                    ) : null}
+                    {webpagePreview.data ? (
+                      <span>{webpagePreview.data.markdown.length.toLocaleString()} 字</span>
+                    ) : null}
+                    {webpagePreview.data?.cached ? (
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-2xs">缓存</span>
+                    ) : null}
+                    {webpagePreview.data?.truncated ? (
+                      <span className="rounded bg-warning/15 px-1.5 py-0.5 text-2xs text-warning">
+                        已截断
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <div className="flex-1 space-y-3 overflow-y-auto p-4">
+                    {webpagePreview.error ? (
+                      <div
+                        role="alert"
+                        className="flex items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                      >
+                        <span>{webpagePreview.error}</span>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={webpagePreview.loading}
+                          onClick={() => void openWebpagePreview(webpagePreview.target, true)}
+                        >
+                          重试
+                        </Button>
+                      </div>
+                    ) : null}
+
+                    {webpagePreview.loading && !webpagePreview.data ? (
+                      <div className="flex items-center gap-2 py-8 text-xs text-muted-foreground">
+                        <Spinner size="xs" aria-hidden="true" />
+                        <span>正在抓取网页正文…</span>
+                      </div>
+                    ) : webpagePreview.data ? (
+                      <div className="max-h-96 overflow-y-auto rounded-lg border border-border bg-background p-3">
+                        <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-foreground">
+                          {webpagePreview.data.markdown}
+                        </pre>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3 text-xs">
+                    <div className="flex items-center gap-2">
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={webpagePreview.loading}
+                        onClick={() => void openWebpagePreview(webpagePreview.target, true)}
+                      >
+                        <RefreshCwIcon className="size-3.5" aria-hidden="true" />
+                        <span>重新抓取</span>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={!webpagePreview.data || webpagePreview.loading}
+                        onClick={() => void handleCopyWebpageMarkdown()}
+                      >
+                        <CopyIcon className="size-3.5" aria-hidden="true" />
+                        <span>复制正文</span>
+                      </Button>
+                      <a
+                        href={webpagePreview.data?.finalUrl || webpagePreview.target.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                      >
+                        <ExternalLinkIcon className="size-3.5" aria-hidden="true" />
+                        <span>新窗口打开</span>
+                      </a>
+                    </div>
+                    <Button size="xs" variant="ghost" onClick={closeWebpagePreview}>
+                      关闭
+                    </Button>
+                  </div>
+                </div>
+              </div>,
+              document.body,
+            )
+          : null}
       </div>
     </SidebarInset>
   );

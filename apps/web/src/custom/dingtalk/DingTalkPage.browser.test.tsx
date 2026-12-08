@@ -425,10 +425,14 @@ describe("DingTalkPage", () => {
       if (url.includes("/api/workbench/dingtalk/mark-read")) {
         const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         markReadPayloads.push(parsed);
+        const cid = String(parsed.conversationId ?? "");
         const mid = typeof parsed.messageId === "string" ? parsed.messageId : null;
+        if (cid !== "cid-1") {
+          currentConversations = currentConversations.filter((c) => c.conversationId !== cid);
+        }
         return jsonResponse({
           ok: true,
-          conversationId: String(parsed.conversationId ?? ""),
+          conversationId: cid,
           messageId: mid,
           mode: mid ? "mark-read" : "clear-red-point",
           deduplicated: false,
@@ -573,5 +577,229 @@ describe("DingTalkPage", () => {
     } finally {
       toastAddSpy.mockRestore();
     }
+  });
+
+  it("shows opt-in link-content checkbox unchecked by default in dispatch modal and passes includeLinkContent only when checked", async () => {
+    using env = stubFetch("env-local");
+    const preparePayloads: Array<Record<string, unknown>> = [];
+    const scrapeCalls: string[] = [];
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/webpage/scrape")) {
+        scrapeCalls.push(url);
+        return jsonResponse(
+          { error: { code: "unexpected", message: "should not auto scrape" } },
+          500,
+        );
+      }
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/dingtalk/status")) {
+        return jsonResponse({
+          dws: {
+            installed: true,
+            managed: true,
+            version: "v1.0.68",
+            expectedVersion: "v1.0.68",
+            executable: "/tmp/dws",
+            installing: false,
+            installError: null,
+            downloadedBytes: 0,
+            totalBytes: null,
+          },
+          auth: {
+            installed: true,
+            authenticated: true,
+            userId: "u-1",
+            userName: "测试用户",
+            corpName: "测试企业",
+            errorCode: null,
+          },
+          login: {
+            state: "idle",
+            userCode: null,
+            verificationUri: null,
+            expiresAt: null,
+            errorCode: null,
+          },
+          events: { running: true, pid: 200, restarts: 0 },
+        });
+      }
+      if (url.includes("/api/workbench/dingtalk/conversations")) {
+        return jsonResponse({
+          available: true,
+          pending: false,
+          errorCode: null,
+          conversations: [
+            {
+              conversationId: "cid-link",
+              title: "文档分享群",
+              singleChat: false,
+              unreadCount: 0,
+              lastMessageAt: 1760000000000,
+              muted: false,
+              preview: "[分享] API 规范",
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/workbench/dingtalk/messages")) {
+        return jsonResponse({
+          available: true,
+          pending: false,
+          errorCode: null,
+          hasMore: false,
+          nextCursor: null,
+          conversation: {
+            conversationId: "cid-link",
+            title: "文档分享群",
+            singleChat: false,
+            unreadCount: 0,
+            lastMessageAt: 1760000000000,
+            muted: false,
+          },
+          messages: [
+            {
+              messageId: "m-link-doc",
+              conversationId: "cid-link",
+              senderName: "张三",
+              senderId: "dt-1",
+              createdAt: 1760000000000,
+              text: "请参考这篇规范",
+              cardTitle: "[分享] API 规范",
+              card: {
+                kind: "link",
+                label: "分享",
+                title: "API 规范",
+                url: "https://docs.example.com/api-spec",
+                host: "docs.example.com",
+              },
+              unsupported: false,
+              mine: false,
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/workbench/dingtalk/mark-viewed")) return jsonResponse({});
+      if (url.includes("/api/workbench/dingtalk/mark-read")) {
+        return jsonResponse({
+          ok: true,
+          conversationId: "cid-link",
+          messageId: "m-link-doc",
+          mode: "mark-read",
+          deduplicated: false,
+          unreadCount: 0,
+          viewedAt: 1760000000000,
+          errorCode: null,
+        });
+      }
+      if (url.includes("/api/workbench/dingtalk/members")) {
+        return jsonResponse({ available: true, errorCode: null, members: [] });
+      }
+      if (url.includes("/api/workbench/dingtalk/prefetch")) {
+        return jsonResponse({ started: 0 });
+      }
+      if (url.includes("/api/workbench/dingtalk/dispatch/score")) {
+        return jsonResponse({
+          failed: false,
+          errorCode: null,
+          suggestedAgentId: "doc-helper",
+          candidates: [
+            {
+              agentId: "doc-helper",
+              name: "doc-helper",
+              description: "阅读文档并给出结论",
+              ready: true,
+              score: 0.92,
+              alreadyDispatched: false,
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/workbench/dingtalk/dispatch/prepare")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        preparePayloads.push(body);
+        return jsonResponse({
+          items: [{ agentId: "doc-helper", name: "doc-helper", ok: false, error: "测试拦截" }],
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <ToastProvider>
+        <DingTalkPage />
+      </ToastProvider>,
+    );
+    await vi.waitFor(() => expect(document.body.textContent).toContain("文档分享群"));
+
+    const convButton = [...document.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("文档分享群"),
+    );
+    await act(async () => {
+      convButton!.click();
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("API 规范"));
+
+    const openDispatch = async () => {
+      const dispatchBtn = [...document.querySelectorAll("button")].find(
+        (btn) => btn.getAttribute("aria-label") === "派发智能体",
+      );
+      expect(dispatchBtn).toBeDefined();
+      await act(async () => {
+        dispatchBtn!.click();
+      });
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain("顺带抓取链接网页正文注入上下文"),
+      );
+      await vi.waitFor(() => expect(document.body.textContent).toContain("doc-helper"));
+    };
+
+    const findOptInCheckbox = (): HTMLInputElement => {
+      const label = [...document.querySelectorAll("label")].find((el) =>
+        el.textContent?.includes("顺带抓取链接网页正文注入上下文"),
+      );
+      const checkbox = label?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+      expect(checkbox).not.toBeNull();
+      return checkbox!;
+    };
+
+    // 1. Default open: checkbox is unchecked; submitting omits includeLinkContent
+    await openDispatch();
+    const checkbox1 = findOptInCheckbox();
+    expect(checkbox1.checked).toBe(false);
+
+    const confirmBtn1 = [...document.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "确认派发",
+    );
+    await act(async () => {
+      confirmBtn1!.click();
+    });
+    await vi.waitFor(() => expect(preparePayloads).toHaveLength(1));
+    expect(preparePayloads[0]?.includeLinkContent).toBeUndefined();
+
+    // 2. Re-open: checkbox starts unchecked again; after checking it, prepare receives includeLinkContent: true
+    await openDispatch();
+    const checkbox2 = findOptInCheckbox();
+    expect(checkbox2.checked).toBe(false);
+    await act(async () => {
+      checkbox2.click();
+    });
+    expect(checkbox2.checked).toBe(true);
+
+    const confirmBtn2 = [...document.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "确认派发",
+    );
+    await act(async () => {
+      confirmBtn2!.click();
+    });
+    await vi.waitFor(() => expect(preparePayloads).toHaveLength(2));
+    expect(preparePayloads[1]?.includeLinkContent).toBe(true);
+
+    // Zero automatic /webpage/scrape calls throughout!
+    expect(scrapeCalls).toHaveLength(0);
   });
 });

@@ -4,6 +4,7 @@ import {
   ArrowLeftIcon,
   BugIcon,
   CheckIcon,
+  GlobeIcon,
   MessageSquareDotIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -26,6 +27,7 @@ import {
   primeDingTalkMentionMessages,
   primeJarvisBugDetail,
   rememberJarvisProject,
+  scrapeWorkbenchWebpage,
   searchDingTalk,
   startJarvisBugSearch,
   type DingTalkConversationData,
@@ -33,17 +35,20 @@ import {
   type JarvisBugData,
   type JarvisConditionData,
   type JarvisProjectData,
+  type WebpageScrapeData,
 } from "../workbench/api";
 import {
   encodeDingTalkConversationItemId,
   encodeDingTalkMessagesItemId,
   encodeJarvisBugItemId,
+  encodeWebpageMentionItemId,
 } from "./mentionItems";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
 export interface WorkbenchMentionPickerProps {
-  readonly source: "dingtalk" | "jarvis";
+  readonly source: "dingtalk" | "jarvis" | "webpage";
   readonly environmentId: string;
+  readonly initialQuery?: string | undefined;
   readonly onSelect: (chips: readonly WorkbenchMentionChip[]) => void;
   readonly onClose: () => void;
 }
@@ -58,6 +63,7 @@ function makeRequestId(): string {
 export function WorkbenchMentionPicker({
   source,
   environmentId,
+  initialQuery,
   onSelect,
   onClose,
 }: WorkbenchMentionPickerProps) {
@@ -66,6 +72,17 @@ export function WorkbenchMentionPicker({
       <DingTalkMentionPicker
         key={environmentId}
         environmentId={environmentId}
+        onSelect={onSelect}
+        onClose={onClose}
+      />
+    );
+  }
+  if (source === "webpage") {
+    return (
+      <WebpageMentionPicker
+        key={`${environmentId}:${initialQuery ?? ""}`}
+        environmentId={environmentId}
+        initialQuery={initialQuery}
         onSelect={onSelect}
         onClose={onClose}
       />
@@ -1044,6 +1061,252 @@ function JarvisMentionPicker({
             </div>
           </>
         )}
+      </div>
+    </div>
+  );
+}
+
+function normalizeClientWebpageUrl(
+  rawUrl: string,
+): { readonly url: string; readonly host: string } | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname) return null;
+    return { url: parsed.toString(), host: parsed.host };
+  } catch {
+    return null;
+  }
+}
+
+function formatScrapeEngineLabel(engine: string | null): string | null {
+  if (engine === "local-browser") return "浏览器渲染";
+  if (engine === "local-fetch") return "本地解析";
+  return engine;
+}
+
+function WebpageMentionPicker({
+  environmentId,
+  initialQuery,
+  onSelect,
+  onClose,
+}: {
+  readonly environmentId: string;
+  readonly initialQuery?: string | undefined;
+  readonly onSelect: (chips: readonly WorkbenchMentionChip[]) => void;
+  readonly onClose: () => void;
+}) {
+  const [urlInput, setUrlInput] = useState(initialQuery ?? "");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<WebpageScrapeData | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts any in-flight webpage scrape request when the picker unmounts
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const handleClose = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    onClose();
+  };
+
+  const handleScrape = async (refresh = false) => {
+    const normalized = normalizeClientWebpageUrl(urlInput);
+    if (!normalized) {
+      setError("请输入有效的 http 或 https 公开网页链接。");
+      return;
+    }
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await scrapeWorkbenchWebpage(environmentId, normalized.url, {
+        refresh,
+        signal: controller.signal,
+      });
+      if (abortRef.current !== controller) return;
+      setPreview(res.webpage);
+      setLoading(false);
+    } catch (err) {
+      if (abortRef.current !== controller) return;
+      setError(err instanceof WorkbenchApiError ? err.message : "抓取网页失败，请稍后重试。");
+      setLoading(false);
+    }
+  };
+
+  const handleAddPreviewed = () => {
+    if (!preview) return;
+    const rawTitle = preview.title.trim() || preview.host;
+    const label = rawTitle.length > 40 ? `${rawTitle.slice(0, 40)}…` : rawTitle;
+    onSelect([
+      {
+        sourceId: "webpage",
+        itemId: encodeWebpageMentionItemId(preview.url),
+        label,
+        sublabel: preview.host,
+      },
+    ]);
+    handleClose();
+  };
+
+  const handleAddDirectly = () => {
+    const normalized = normalizeClientWebpageUrl(urlInput);
+    if (!normalized) {
+      setError("请输入有效的 http 或 https 公开网页链接。");
+      return;
+    }
+    onSelect([
+      {
+        sourceId: "webpage",
+        itemId: encodeWebpageMentionItemId(normalized.url),
+        label: normalized.host,
+        sublabel: normalized.url,
+      },
+    ]);
+    handleClose();
+  };
+
+  const engineLabel = preview ? formatScrapeEngineLabel(preview.engine) : null;
+
+  return (
+    <div
+      role="dialog"
+      aria-label="抓取网页内容"
+      tabIndex={-1}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          handleClose();
+        }
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-background/70 p-4 backdrop-blur-xs"
+    >
+      <div className="flex max-h-full w-full max-w-xl flex-col rounded-xl border border-border bg-card shadow-xl">
+        <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            <GlobeIcon className="size-4 text-primary" aria-hidden="true" />
+            <span className="text-sm font-semibold">抓取网页内容</span>
+          </div>
+          <Button size="xs" variant="ghost" aria-label="关闭" onClick={handleClose}>
+            <XIcon className="size-4" />
+          </Button>
+        </div>
+
+        <div className="flex items-center gap-1.5 border-b border-border px-4 py-2.5">
+          <Input
+            autoFocus
+            value={urlInput}
+            onChange={(event) => {
+              setUrlInput(event.target.value);
+              setError(null);
+              setPreview(null);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void handleScrape(false);
+              }
+            }}
+            placeholder="https://example.com/article"
+            size="sm"
+          />
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={loading || urlInput.trim().length === 0}
+            onClick={() => void handleScrape(false)}
+          >
+            抓取预览
+          </Button>
+          {preview ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              aria-label="重新抓取"
+              disabled={loading}
+              onClick={() => void handleScrape(true)}
+            >
+              <RefreshCwIcon className="size-3.5" />
+            </Button>
+          ) : null}
+        </div>
+
+        <div className="flex-1 space-y-2.5 overflow-y-auto p-4">
+          {error ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              {error}
+            </div>
+          ) : null}
+
+          {loading ? (
+            <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground">
+              <Spinner size="xs" aria-hidden="true" />
+              <span>正在抓取网页正文…</span>
+            </div>
+          ) : preview ? (
+            <div className="space-y-2">
+              <div className="space-y-1">
+                <div className="break-words text-sm font-semibold text-foreground">
+                  {preview.title}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                  <span className="truncate">{preview.host}</span>
+                  {engineLabel ? (
+                    <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-foreground">
+                      {engineLabel}
+                    </span>
+                  ) : null}
+                  <span>{preview.markdown.length.toLocaleString()} 字</span>
+                  {preview.cached ? (
+                    <span className="rounded bg-muted px-1.5 py-0.5 text-2xs">缓存</span>
+                  ) : null}
+                  {preview.truncated ? (
+                    <span className="rounded bg-warning/15 px-1.5 py-0.5 text-2xs text-warning">
+                      已截断
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+              <div className="max-h-72 overflow-y-auto rounded-lg border border-border bg-background p-3">
+                <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-foreground">
+                  {preview.markdown}
+                </pre>
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="flex items-center justify-end gap-2 border-t border-border px-4 py-2.5 text-xs">
+          <Button size="xs" variant="ghost" onClick={handleClose}>
+            取消
+          </Button>
+          {preview ? (
+            <Button size="xs" disabled={loading} onClick={handleAddPreviewed}>
+              加入本轮引用
+            </Button>
+          ) : (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={loading || urlInput.trim().length === 0}
+              onClick={handleAddDirectly}
+            >
+              直接加入
+            </Button>
+          )}
+        </div>
       </div>
     </div>
   );

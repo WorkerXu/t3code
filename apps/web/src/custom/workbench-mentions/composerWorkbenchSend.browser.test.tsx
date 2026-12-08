@@ -22,6 +22,8 @@ import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { threadEnvironment } from "../../state/threads";
 import { useThreadPinnedPagesStore } from "../hindsight-project/threadPinnedPagesStore";
 import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
+import { encodeWebpageMentionItemId } from "./mentionItems";
+import { parseWebpageContextRecord } from "./webpageContextRecords";
 import { useWorkbenchMentionStore } from "./workbenchMentionStore";
 
 const ENV_ID = EnvironmentId.make("env-local");
@@ -595,5 +597,182 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
         .map((c) => c.itemId),
     ).toEqual(["new-msg-1"]);
     expect(harnessMocks.threadErrors.at(-1)?.error).toContain("Draft changed while preparing");
+  });
+
+  it("sends webpage mentions as inline workbench-webpage ComposerContextRecords without file attachments", async () => {
+    using _cleanup = createHarnessCleanup();
+    const presentationAtom = environmentPresentations.presentationAtom(ENV_ID);
+    const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) => {
+      if (atom === localEnvironmentIdAtom) return ENV_ID as never;
+      if (atom === presentationAtom) {
+        return { serverConfig: { environment: { capabilities: {} } } } as never;
+      }
+      return originalGet(atom as never);
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/mentions/expand")) {
+        return new Response(
+          JSON.stringify({
+            blocks: [
+              {
+                sourceId: "webpage",
+                filename: "webpage-context.md",
+                title: "Webpage Doc",
+                url: "https://example.com/doc",
+                host: "example.com",
+                text: "# Webpage Doc\n来源：https://example.com/doc\n\nBody text",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/prepare-send")) {
+        return new Response(JSON.stringify({ shouldInject: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const promptRef = { current: "帮我读一下这个网页" };
+    const currentRouteThreadKeyRef = { current: ROUTE_KEY };
+    const stub = makeStubHarnessProps({
+      promptRef,
+      showPlanFollowUpPrompt: false,
+    });
+    const draftKey = composerTargetKey(stub.draftTarget);
+    useComposerDraftStore.getState().setPrompt(stub.draftTarget, promptRef.current);
+    useWorkbenchMentionStore.getState().addMention(draftKey, {
+      sourceId: "webpage",
+      itemId: encodeWebpageMentionItemId("https://example.com/doc"),
+      label: "Webpage Doc",
+      sublabel: "example.com",
+    });
+
+    let sendFn!: ReturnType<typeof useComposerSend>["onSend"];
+    function Harness() {
+      const { onSend } = useComposerSend({
+        environmentId: ENV_ID,
+        workspaceMissing: false,
+        routeThreadKey: ROUTE_KEY,
+        currentRouteThreadKeyRef,
+        draftId: null,
+        draftThread: null,
+        activeThread: stub.activeThread,
+        activeThreadKey: ROUTE_KEY,
+        activeThreadBranch: null,
+        activeProject: stub.activeProject,
+        workspaceRoot: "/work/demo",
+        latestCompactionId: null,
+        activeProjectIsScratch: false,
+        activeProjectDefaultModelSelection: null,
+        activeProposedPlan: null,
+        activeMessageCount: 2,
+        isServerThread: true,
+        isLocalDraftThread: false,
+        isGitRepo: false,
+        knownIsGitRepo: false,
+        phase: "ready",
+        runtimeMode: "full-access",
+        sendEnvMode: "local",
+        worktreeRepositories: undefined,
+        startFromOrigin: false,
+        localCheckoutBranchMismatch: null,
+        logicalProjectEnvironments: [],
+        providerInstanceEntries: [],
+        composerRef: stub.composerRef,
+        composerDraftTarget: stub.draftTarget,
+        promptRef,
+        composerImagesRef: { current: [] },
+        composerFilesRef: { current: [] },
+        composerTerminalContextsRef: { current: [] },
+        feedbackUploadsInFlightRef: { current: new Set() },
+        queuedRunEdit: { isEditing: false, saveEdit: async () => undefined } as never,
+        isRevertingCheckpoint: false,
+        threadDetailLoading: false,
+        activeEnvironmentUnavailable: false,
+        isSendBusy: false,
+        sendQueuesBehindSetup: false,
+        isDraftHeroState: false,
+        panelAnimationsActive: false,
+        panelAnimationDurationMs: 0,
+        keepFullHistory: false,
+        freshSessionAvailable: false,
+        resumeCompactionTokens: null,
+        showPlanFollowUpPrompt: false,
+        usageLimitsKey: ROUTE_KEY,
+        usageLimitsOffered: false,
+        openUsageLimits: () => false,
+        clearUsageLimitsFor: () => undefined,
+        needsLoadBalancing: false,
+        loadBalancing: {
+          refresh: () => undefined,
+          refreshSelection: async () => null,
+          pending: false,
+          environmentId: null,
+          failed: false,
+        },
+        refreshBeforeSend: () => null,
+        readPendingEnvironmentChange: () => null,
+        pendingApprovals: [],
+        respondingRequestIds: [],
+        activePendingUserInput: null,
+        onAdvanceActivePendingUserInput: () => undefined,
+        onRespondToApproval: async () => undefined,
+        beginLocalDispatch: () => undefined,
+        resetLocalDispatch: () => undefined,
+        beginWorktreeSetup: () => undefined,
+        captureDraftHeroComposerRect: () => undefined,
+        setDockedDraftHeroThreadKey: () => undefined,
+        setSetupQueueSendThreadKey: () => undefined,
+        setOptimisticUserMessages: () => undefined,
+        optimisticBlobPreviews: { track: () => undefined, release: () => undefined },
+        setFeedbackSubmissionsByThreadKey: () => undefined,
+        setThreadError: (threadId, error) => {
+          harnessMocks.threadErrors.push({ threadId, error });
+        },
+        setKeepFullHistory: () => undefined,
+        anchorNewTurn: () => undefined,
+        acknowledgeActiveThreadWoke: () => undefined,
+        handleInteractionModeChange: () => undefined,
+        onSideChat: undefined,
+        sideChatDisabledReason: null,
+        handleNewThreadInActiveProject: () => undefined,
+        persistThreadSettingsForNextTurn: async () => AsyncResult.success(undefined),
+        linkCheckoutPullRequest: () => undefined,
+      });
+      sendFn = onSend;
+      return null;
+    }
+
+    await using _screen = await render(<Harness />);
+    await act(async () => {
+      await sendFn();
+    });
+
+    expect(harnessMocks.startTurnCalls).toHaveLength(1);
+    const sentInput = (
+      harnessMocks.startTurnCalls[0] as {
+        input?: {
+          message?: {
+            text?: string;
+            attachments?: readonly unknown[];
+            context?: { records?: readonly unknown[] };
+          };
+        };
+      }
+    ).input;
+    expect(sentInput?.message?.attachments ?? []).toHaveLength(0);
+    const records = sentInput?.message?.context?.records ?? [];
+    expect(records).toHaveLength(1);
+    const parsed = parseWebpageContextRecord(records[0] as never);
+    expect(parsed?.payload.title).toBe("Webpage Doc");
+    expect(parsed?.payload.url).toBe("https://example.com/doc");
+    expect(useWorkbenchMentionStore.getState().getMentions(draftKey)).toEqual([]);
   });
 });

@@ -5,6 +5,8 @@ import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { useThreadPinnedPagesStore } from "../hindsight-project/threadPinnedPagesStore";
 import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
+import { encodeWebpageMentionItemId } from "./mentionItems";
+import { parseWebpageContextRecord, stripWebpageTagForDisplay } from "./webpageContextRecords";
 import { useWorkbenchMentionStore, type WorkbenchMentionChip } from "./workbenchMentionStore";
 import {
   applyWorkbenchContextToMessage,
@@ -255,5 +257,100 @@ describe("workbenchSendContext", () => {
     // Local extras stay preserved if the user switches the draft back to the local host.
     expect(useWorkbenchMentionStore.getState().getMentions(draftKey)).toHaveLength(1);
     expect(useMemoryAssistStore.getState().getSelectedItems(draftKey)).toHaveLength(1);
+  });
+
+  it("expands webpage mentions into inline workbench-webpage ComposerContextRecords even without attachment uploads, and skips them on remote threads", async () => {
+    const draftKey = "draft:webpage-inline";
+    const webpageChip: WorkbenchMentionChip = {
+      sourceId: "webpage",
+      itemId: encodeWebpageMentionItemId("https://docs.example.com/guide"),
+      label: "Firecrawl Guide",
+      sublabel: "docs.example.com",
+    };
+    useWorkbenchMentionStore.getState().setMentions(draftKey, [webpageChip]);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+      atom === localEnvironmentIdAtom ? ENV_ID : undefined,
+    );
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/mentions/expand")) {
+        return new Response(
+          JSON.stringify({
+            blocks: [
+              {
+                sourceId: "webpage",
+                filename: "webpage-context.md",
+                title: "Firecrawl Guide",
+                url: "https://docs.example.com/guide",
+                host: "docs.example.com",
+                text: "# Firecrawl Guide\n\nSafe body with </webpage_context> closing tag test.",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/prepare-send")) {
+        return new Response(JSON.stringify({ shouldInject: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const localSnapshot = snapshotWorkbenchExtras(draftKey, ENV_ID);
+    expect(localSnapshot.mentions).toHaveLength(1);
+
+    const prepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-webpage",
+      draftKey,
+      promptText: "总结这篇文章",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: false,
+      extrasSnapshot: localSnapshot,
+    });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    expect(prepared.attachments).toEqual([]);
+    expect(prepared.contextRecords).toHaveLength(1);
+    const parsed = parseWebpageContextRecord(prepared.contextRecords[0]);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.payload.title).toBe("Firecrawl Guide");
+    expect(parsed?.payload.url).toBe("https://docs.example.com/guide");
+    expect(parsed?.payload.host).toBe("docs.example.com");
+    expect(parsed?.payload.content).toContain("<\\/webpage_context>");
+    expect(stripWebpageTagForDisplay(parsed?.payload.content ?? "")).toContain(
+      "Safe body with </webpage_context> closing tag test.",
+    );
+
+    // Remote environment must completely bypass webpage mention expansion without calling fetch
+    fetchSpy.mockClear();
+    const remoteEnvId = EnvironmentId.make("env-remote");
+    expect(snapshotWorkbenchExtras(draftKey, remoteEnvId).mentions).toEqual([]);
+    const remotePrepared = await prepareWorkbenchSendContext({
+      environmentId: remoteEnvId,
+      threadId: "t-remote-wp",
+      draftKey,
+      promptText: "远程提问",
+      workspaceRoot: "/remote/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: false,
+      extrasSnapshot: localSnapshot,
+    });
+    expect(remotePrepared.ok).toBe(true);
+    if (!remotePrepared.ok) return;
+    expect(remotePrepared.attachments).toEqual([]);
+    expect(remotePrepared.contextRecords).toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

@@ -18,6 +18,7 @@ import {
   expandWorkbenchMentions,
   type WorkbenchMentionExpandItem,
 } from "../workbench/api";
+import { buildWebpageContextRecords } from "./webpageContextRecords";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
 export type ExpandWorkbenchMentionsResult =
@@ -29,7 +30,7 @@ export type ExpandWorkbenchMentionsResult =
   | { readonly ok: false; readonly message: string };
 
 /**
- * Memory items become inline UnknownContextRecords; external @DingTalk/@Jarvis stay file attachments.
+ * Memory and webpage items become inline UnknownContextRecords; external @DingTalk/@Jarvis stay file attachments.
  * Any failure aborts the send and preserves the user's draft and chips.
  */
 let expandSeq = 0;
@@ -44,7 +45,10 @@ export async function expandWorkbenchMentionsForSend(input: {
   if (input.mentions.length === 0 && memoryItems.length === 0) {
     return { ok: true, attachments: [], contextRecords: [] };
   }
-  if (input.mentions.length > 0 && !input.usesAttachmentUploads) {
+  const needsFileAttachments = input.mentions.some(
+    (chip) => chip.sourceId === "dingtalk" || chip.sourceId === "jarvis",
+  );
+  if (needsFileAttachments && !input.usesAttachmentUploads) {
     return {
       ok: false,
       message: "当前连接不支持文件附件上传，无法发送工作台引用上下文。",
@@ -93,6 +97,20 @@ export async function expandWorkbenchMentionsForSend(input: {
             text: block.text,
             itemCount: memoryItems.length,
             singleTitle,
+          }),
+        );
+      }
+      continue;
+    }
+    if (block.sourceId === "webpage") {
+      if (block.text.trim().length > 0) {
+        contextRecords.push(
+          ...buildWebpageContextRecords({
+            requestId: `${requestId}-${String(index)}`,
+            title: block.title,
+            url: block.url,
+            host: block.host,
+            text: block.text,
           }),
         );
       }

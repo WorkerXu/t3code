@@ -27,15 +27,38 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function stubConversationWithMessages(messages: readonly DingTalkMessageData[]) {
+function stubConversationWithMessages(
+  messages: readonly DingTalkMessageData[],
+  options: {
+    readonly onScrape?: (body: Record<string, unknown>) => Response;
+  } = {},
+) {
   mockLocalEnvironmentId = "env-local";
   resetWorkbenchHealthCache();
   const fetchMock = vi.fn<typeof fetch>();
   vi.stubGlobal("fetch", fetchMock);
 
-  fetchMock.mockImplementation(async (input) => {
+  fetchMock.mockImplementation(async (input, init) => {
     const url =
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/api/workbench/webpage/scrape")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (options.onScrape) return options.onScrape(body);
+      return jsonResponse({
+        webpage: {
+          url: String(body.url ?? ""),
+          finalUrl: String(body.url ?? ""),
+          host: "activity.aihuishou.com",
+          title: "爱回收活动详情",
+          description: null,
+          markdown: "# 爱回收活动详情\n\n这是手动抓取后的正文内容。",
+          engine: "local-fetch",
+          truncated: false,
+          fetchedAt: 1760000100000,
+          cached: false,
+        },
+      });
+    }
     if (url.includes("/api/workbench/health")) {
       return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
     }
@@ -352,5 +375,126 @@ describe("DingTalkPage card, link & markdown rendering", () => {
     expect(document.body.textContent).toContain(
       '{"requestId":"req-1","categoryId":576,"brandName":"RIMOWA"}',
     );
+  });
+
+  it("renders sibling manual '抓正文' button on safe link cards with zero auto-fetch and opens webpage preview modal on click", async () => {
+    const scrapeCalls: Array<Record<string, unknown>> = [];
+    const sampleMessages: DingTalkMessageData[] = [
+      {
+        messageId: "m-share-scrape",
+        conversationId: "cid-cards",
+        senderName: "张三",
+        senderId: "dt-1",
+        createdAt: 1760000010000,
+        text: "",
+        cardTitle: "[分享] 爱回收",
+        card: {
+          kind: "link",
+          label: "分享",
+          title: "爱回收",
+          url: "https://activity.aihuishou.com/n/minions-download",
+          host: "activity.aihuishou.com",
+        },
+        unsupported: false,
+        mine: false,
+      },
+      {
+        messageId: "m-unsafe-no-scrape",
+        conversationId: "cid-cards",
+        senderName: "测试丙",
+        senderId: "dt-4",
+        createdAt: 1760000005000,
+        text: "",
+        cardTitle: "[分享] 危险链接",
+        card: {
+          kind: "link",
+          label: "分享",
+          title: "危险链接",
+          url: "javascript:alert(1)",
+        },
+        unsupported: false,
+        mine: false,
+      },
+    ];
+
+    using _env = stubConversationWithMessages(sampleMessages, {
+      onScrape: (body) => {
+        scrapeCalls.push(body);
+        return jsonResponse({
+          webpage: {
+            url: String(body.url ?? ""),
+            finalUrl: String(body.url ?? ""),
+            host: "activity.aihuishou.com",
+            title: body.refresh ? "爱回收活动详情（已刷新）" : "爱回收活动详情",
+            description: null,
+            markdown: body.refresh
+              ? "# 刷新后的正文"
+              : "# 爱回收活动详情\n\n这是手动抓取后的正文内容。",
+            engine: "local-fetch",
+            truncated: false,
+            fetchedAt: 1760000100000,
+            cached: false,
+          },
+        });
+      },
+    });
+
+    await using _screen = await render(
+      <ToastProvider>
+        <DingTalkPage />
+      </ToastProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("卡片渲染验证群"));
+    const convButton = [...document.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("卡片渲染验证群"),
+    );
+    await act(async () => {
+      convButton!.click();
+    });
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("爱回收"));
+
+    // Zero auto-fetch on render!
+    expect(scrapeCalls).toHaveLength(0);
+
+    // Exactly 1 "抓正文" button (for safe link card only, NOT for javascript: card), and NEVER nested inside <a>
+    const scrapeButtons = [...document.querySelectorAll("button")].filter(
+      (btn) => btn.textContent?.trim() === "抓正文",
+    );
+    expect(scrapeButtons).toHaveLength(1);
+    expect(scrapeButtons[0]?.closest("a")).toBeNull();
+
+    // Click "抓正文" -> scrapes on demand and opens preview modal
+    await act(async () => {
+      scrapeButtons[0]!.click();
+    });
+
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("这是手动抓取后的正文内容。"),
+    );
+    expect(scrapeCalls).toHaveLength(1);
+    expect(scrapeCalls[0]).toMatchObject({
+      environmentId: "env-local",
+      url: "https://activity.aihuishou.com/n/minions-download",
+    });
+    expect(scrapeCalls[0]?.refresh).toBeUndefined();
+    expect(document.body.textContent).toContain("本地解析");
+
+    // Click "重新抓取" -> sends refresh: true
+    const refreshBtn = [...document.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "重新抓取",
+    );
+    expect(refreshBtn).toBeDefined();
+    await act(async () => {
+      refreshBtn!.click();
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("刷新后的正文"));
+    expect(scrapeCalls).toHaveLength(2);
+    expect(scrapeCalls[1]).toMatchObject({
+      environmentId: "env-local",
+      url: "https://activity.aihuishou.com/n/minions-download",
+      refresh: true,
+    });
   });
 });

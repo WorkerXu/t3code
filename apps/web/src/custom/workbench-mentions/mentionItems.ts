@@ -25,6 +25,10 @@ export function encodeJarvisBugItemId(projectId: number, bugId: number): string 
   return `jv:${toBase64Url(JSON.stringify({ kind: "bug", projectId, bugId }))}`;
 }
 
+export function encodeWebpageMentionItemId(url: string): string {
+  return `wp:${toBase64Url(JSON.stringify({ url }))}`;
+}
+
 export type WorkbenchMentionCommandItem = Extract<
   ComposerCommandItem,
   { type: "workbench-mention" }
@@ -33,6 +37,7 @@ export type WorkbenchMentionCommandItem = Extract<
 const DINGTALK_KEYWORDS = ["钉钉", "dingtalk", "dt", "群", "消息"];
 const JARVIS_KEYWORDS = ["jarvis", "bug", "jv", "缺陷", "问题"];
 const MEMORY_KEYWORDS = ["记忆", "memory", "hindsight", "hs", "reflect", "反思", "做法", "经验"];
+const WEBPAGE_KEYWORDS = ["网页", "链接", "url", "web", "firecrawl", "抓取", "http", "https"];
 
 export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionCommandItem[] {
   const needle = query.trim().toLocaleLowerCase();
@@ -71,6 +76,20 @@ export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionC
       source: "jarvis",
       label: "Jarvis Bug",
       description: "按项目和自然语言条件检索并引用 Jarvis Bug",
+    });
+  }
+  if (
+    needle.length === 0 ||
+    needle.startsWith("http://") ||
+    needle.startsWith("https://") ||
+    WEBPAGE_KEYWORDS.some((kw) => kw.includes(needle) || needle.includes(kw))
+  ) {
+    items.push({
+      id: "workbench-mention:webpage",
+      type: "workbench-mention",
+      source: "webpage",
+      label: "抓取网页内容",
+      description: "通过 Firecrawl Local 抓取公开网页并注入本轮上下文",
     });
   }
   return items;

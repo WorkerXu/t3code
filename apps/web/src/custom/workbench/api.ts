@@ -114,6 +114,16 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
       return "Gemini 模型名称格式无效。";
     case "invalid_setting":
       return fallback ?? "配置项格式无效，请检查后重试。";
+    case "firecrawl_not_installed":
+      return fallback ?? "本机未安装 firecrawl-local，请先安装后再抓取网页。";
+    case "blocked_target":
+      return fallback ?? "出于安全限制，暂不允许抓取本机或内网地址。";
+    case "empty_webpage":
+      return fallback ?? "未能从该网页提取到有效正文内容。";
+    case "scrape_failed":
+      return fallback ?? "抓取网页失败，请确认链接可公开访问后重试。";
+    case "invalid_url":
+      return fallback ?? "请输入有效的 http 或 https 公开网页链接。";
     default:
       return fallback ?? `请求失败（${code}）。`;
   }
@@ -1069,6 +1079,7 @@ export async function prepareDingTalkDispatch(
   options: {
     readonly extraInstructions?: string | null;
     readonly directDispatch?: DirectDispatchRequest | null;
+    readonly includeLinkContent?: boolean;
   } = {},
 ): Promise<{ items: readonly PreparedDispatchItemData[] }> {
   return requestJson("/dingtalk/dispatch/prepare", {
@@ -1077,6 +1088,7 @@ export async function prepareDingTalkDispatch(
       environmentId,
       conversationId,
       messageId,
+      ...(options.includeLinkContent === true ? { includeLinkContent: true } : {}),
       ...(options.directDispatch
         ? { directDispatch: options.directDispatch }
         : {
@@ -1108,16 +1120,53 @@ export async function trackDingTalkDispatch(
   });
 }
 
+export interface WebpageScrapeData {
+  readonly url: string;
+  readonly finalUrl: string;
+  readonly host: string;
+  readonly title: string;
+  readonly description: string | null;
+  readonly markdown: string;
+  readonly engine: string | null;
+  readonly truncated: boolean;
+  readonly fetchedAt: number;
+  readonly cached: boolean;
+}
+
+export async function scrapeWorkbenchWebpage(
+  environmentId: string,
+  url: string,
+  options: {
+    readonly refresh?: boolean;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  } = {},
+): Promise<{ readonly webpage: WebpageScrapeData }> {
+  return requestJson("/webpage/scrape", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      url,
+      ...(options.refresh === true ? { refresh: true } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    }),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+}
+
 export interface WorkbenchMentionExpandItem {
-  readonly sourceId: "dingtalk" | "jarvis" | "memory";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage";
   readonly itemId: string;
   readonly label?: string;
 }
 
 export interface ExpandedMentionBlockData {
-  readonly sourceId: "dingtalk" | "jarvis" | "memory";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage";
   readonly filename: string;
   readonly text: string;
+  readonly title?: string;
+  readonly url?: string;
+  readonly host?: string;
 }
 
 export async function expandWorkbenchMentions(

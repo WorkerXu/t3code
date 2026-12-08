@@ -1221,9 +1221,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     readonly request: SkillSearchRequest;
     readonly query: string;
   } | null>(null);
-  const [workbenchMentionPicker, setWorkbenchMentionPicker] = useState<
-    "dingtalk" | "jarvis" | null
-  >(null);
+  const [workbenchMentionPicker, setWorkbenchMentionPicker] = useState<{
+    readonly source: "dingtalk" | "jarvis" | "webpage";
+    readonly initialQuery?: string;
+  } | null>(null);
   const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);
   const [pageSearchOpen, setPageSearchOpen] = useState(false);
   const isLocalWorkbenchEnv = useWorkbenchLocalEnvironment(environmentId);
@@ -2281,7 +2282,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return;
     }
     if (item.type === "workbench-mention") {
-      if (trigger.kind !== "path") return;
+      if (trigger.kind !== "path" || !isLocalWorkbenchEnv) return;
+      const typedQuery = trigger.query.trim();
       applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
         expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
       });
@@ -2290,7 +2292,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       if (item.source === "memory") {
         setMemoryPickerOpen(true);
       } else {
-        setWorkbenchMentionPicker(item.source);
+        setWorkbenchMentionPicker({
+          source: item.source,
+          ...(item.source === "webpage" && /^https?:\/\//iu.test(typedQuery)
+            ? { initialQuery: typedQuery }
+            : {}),
+        });
       }
       return;
     }
@@ -4847,7 +4854,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       )}
       {!isLocalWorkbenchEnv || workbenchMentionPicker === null ? null : (
         <WorkbenchMentionPicker
-          source={workbenchMentionPicker}
+          source={workbenchMentionPicker.source}
+          initialQuery={workbenchMentionPicker.initialQuery}
           environmentId={environmentId}
           onClose={() => setWorkbenchMentionPicker(null)}
           onSelect={(chips) => {

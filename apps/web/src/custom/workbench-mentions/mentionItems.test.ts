@@ -4,6 +4,7 @@ import {
   encodeDingTalkConversationItemId,
   encodeDingTalkMessagesItemId,
   encodeJarvisBugItemId,
+  encodeWebpageMentionItemId,
   matchWorkbenchMentionMenuItems,
 } from "./mentionItems";
 import {
@@ -21,17 +22,26 @@ describe("workbench mention items & store", () => {
 
     const bugId = encodeJarvisBugItemId(101, 202);
     expect(bugId.startsWith("jv:")).toBe(true);
+
+    const webpageId = encodeWebpageMentionItemId("https://example.com/article");
+    expect(webpageId.startsWith("wp:")).toBe(true);
   });
 
-  it("matches @ menu items by Chinese and English keywords", () => {
+  it("matches @ menu items by Chinese, English, and URL keywords", () => {
     expect(matchWorkbenchMentionMenuItems("").map((i) => i.source)).toEqual([
       "memory",
       "dingtalk",
       "jarvis",
+      "webpage",
     ]);
     expect(matchWorkbenchMentionMenuItems("记忆").map((i) => i.source)).toEqual(["memory"]);
     expect(matchWorkbenchMentionMenuItems("钉钉").map((i) => i.source)).toEqual(["dingtalk"]);
     expect(matchWorkbenchMentionMenuItems("jarvis").map((i) => i.source)).toEqual(["jarvis"]);
+    expect(matchWorkbenchMentionMenuItems("网页").map((i) => i.source)).toEqual(["webpage"]);
+    expect(matchWorkbenchMentionMenuItems("firecrawl").map((i) => i.source)).toEqual(["webpage"]);
+    expect(
+      matchWorkbenchMentionMenuItems("https://docs.example.com/guide").map((i) => i.source),
+    ).toEqual(["webpage"]);
     expect(matchWorkbenchMentionMenuItems("unrelated-xyz")).toEqual([]);
   });
 
