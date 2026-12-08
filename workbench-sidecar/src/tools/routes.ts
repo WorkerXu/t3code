@@ -49,7 +49,7 @@ function parseSearchCandidates(raw: unknown): ToolSearchCandidate[] {
         : undefined;
     const description =
       typeof entry.description === "string" && entry.description.trim()
-        ? entry.description.trim().slice(0, 1200)
+        ? entry.description.trim().slice(0, 800)
         : undefined;
     const shortDescription =
       typeof entry.shortDescription === "string" && entry.shortDescription.trim()
