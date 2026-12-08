@@ -8,6 +8,11 @@ import {
   type FirecrawlService,
 } from "../firecrawl/service.ts";
 import type { JarvisMentionService } from "../jarvis/mentions.ts";
+import {
+  LIBRARY_MENTION_MAX_ITEM_ID_LENGTH,
+  LIBRARY_MENTION_MAX_ITEMS,
+  type LibraryMentionService,
+} from "../library/mentions.ts";
 import type { MemoryService } from "../memory/service.ts";
 import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
 import {
@@ -25,6 +30,7 @@ export interface MentionRouteDeps {
   readonly jarvis?: JarvisMentionService;
   readonly memory?: MemoryService;
   readonly firecrawl?: FirecrawlService;
+  readonly library?: LibraryMentionService;
 }
 
 export interface MentionRouteHelpers {
@@ -36,7 +42,7 @@ export interface MentionRouteHelpers {
 }
 
 export interface ExpandedMentionBlock {
-  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage" | "library";
   readonly delivery?: "inline" | "attachment";
   readonly filename: string;
   readonly text: string;
@@ -184,7 +190,8 @@ function parseMentions(value: unknown): MentionInput[] {
       sourceId !== "dingtalk" &&
       sourceId !== "jarvis" &&
       sourceId !== "memory" &&
-      sourceId !== "webpage"
+      sourceId !== "webpage" &&
+      sourceId !== "library"
     ) {
       throw new SidecarError(
         "invalid_request",
@@ -193,7 +200,11 @@ function parseMentions(value: unknown): MentionInput[] {
       );
     }
     const maxItemIdLength =
-      sourceId === "webpage" ? WEBPAGE_MENTION_MAX_ITEM_ID_LENGTH : MENTION_MAX_ITEM_ID_LENGTH;
+      sourceId === "webpage"
+        ? WEBPAGE_MENTION_MAX_ITEM_ID_LENGTH
+        : sourceId === "library"
+          ? LIBRARY_MENTION_MAX_ITEM_ID_LENGTH
+          : MENTION_MAX_ITEM_ID_LENGTH;
     if (!itemId || itemId.length > maxItemIdLength) {
       throw new SidecarError("invalid_request", "Invalid mention itemId.", 400);
     }
@@ -202,12 +213,22 @@ function parseMentions(value: unknown): MentionInput[] {
       unique.set(key, { sourceId, itemId, ...(label ? { label: label.slice(0, 256) } : {}) });
     }
   }
-  const externalCount = [...unique.values()].filter((m) => m.sourceId !== "memory").length;
+  const externalCount = [...unique.values()].filter(
+    (m) => m.sourceId !== "memory" && m.sourceId !== "library",
+  ).length;
+  const libraryCount = [...unique.values()].filter((m) => m.sourceId === "library").length;
   const memoryCount = [...unique.values()].filter((m) => m.sourceId === "memory").length;
   if (externalCount > MENTION_MAX_ITEMS) {
     throw new SidecarError(
       "mention_limit_exceeded",
       `单轮最多引用 ${MENTION_MAX_ITEMS} 条钉钉/Jarvis/网页上下文，请减少引用后重试。`,
+      400,
+    );
+  }
+  if (libraryCount > LIBRARY_MENTION_MAX_ITEMS) {
+    throw new SidecarError(
+      "mention_limit_exceeded",
+      `单轮最多引用 ${LIBRARY_MENTION_MAX_ITEMS} 条本地资料，请减少引用后重试。`,
       400,
     );
   }
@@ -267,6 +288,7 @@ export async function handleMentionRoute(
       const jarvisMentions = mentions.filter((m) => m.sourceId === "jarvis");
       const memoryMentions = mentions.filter((m) => m.sourceId === "memory");
       const webpageMentions = mentions.filter((m) => m.sourceId === "webpage");
+      const libraryMentions = mentions.filter((m) => m.sourceId === "library");
 
       const tasks: Promise<readonly ExpandedMentionBlock[]>[] = [];
       if (memoryMentions.length > 0) {
@@ -328,6 +350,16 @@ export async function handleMentionRoute(
         tasks.push(
           deps.firecrawl.expandMentions(webpageMentions, {
             signal: webpageSignal,
+          }),
+        );
+      }
+      if (libraryMentions.length > 0) {
+        if (!deps.library) {
+          throw new SidecarError("service_unavailable", "本地资料库服务未启用。", 503);
+        }
+        tasks.push(
+          deps.library.expandMentions(libraryMentions, {
+            signal,
           }),
         );
       }

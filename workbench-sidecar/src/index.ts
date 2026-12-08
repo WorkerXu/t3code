@@ -15,6 +15,10 @@ import { HostDiskService } from "./host-disk/service.ts";
 import { JarvisMentionService } from "./jarvis/mentions.ts";
 import { JarvisPickerStore } from "./jarvis/pickerStore.ts";
 import { JarvisService } from "./jarvis/service.ts";
+import { LibraryCrawlService } from "./library/crawlService.ts";
+import { LibraryMentionService } from "./library/mentions.ts";
+import { LibraryStorage } from "./library/storage.ts";
+import { ZvecLibraryRunner } from "./library/zvecRunner.ts";
 import { MagpieClient, SerialQueue, readMagpieWebKey } from "./magpie.ts";
 import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
 import { HindsightClient } from "./memory/hindsightClient.ts";
@@ -240,6 +244,28 @@ const dingtalkAgentCatalog = new DingTalkAgentCatalog({
 const firecrawlService = new FirecrawlService({
   homeDir: config.homeDir,
 });
+const libraryStorage = new LibraryStorage({
+  libraryDir: config.libraryDir ?? path.join(config.workbenchDataDir, "library"),
+  t3StateDir: config.t3StateDir,
+  t3DatabasePath: config.t3DatabasePath,
+});
+let libraryCrawlService: LibraryCrawlService | null = null;
+const libraryRunner = new ZvecLibraryRunner({
+  storage: libraryStorage,
+  workbenchDataDir: config.workbenchDataDir,
+  homeDir: config.homeDir,
+  ...(config.zgBin !== undefined ? { zgBin: config.zgBin } : {}),
+  ...(config.libraryEmbeddingModel ? { defaultEmbeddingModel: config.libraryEmbeddingModel } : {}),
+  getActiveCrawlJobs: () => libraryCrawlService?.activeJobCount() ?? 0,
+});
+libraryCrawlService = new LibraryCrawlService({
+  storage: libraryStorage,
+  runner: libraryRunner,
+  firecrawl: firecrawlService,
+});
+const libraryMentions = new LibraryMentionService({
+  storage: libraryStorage,
+});
 const dingtalkDispatcher = new DingTalkDispatcher({
   service: dingtalkService,
   settings: dingtalkAgentSettings,
@@ -352,6 +378,12 @@ const server = createServer({
   worktreeSafety: worktreeSafetyService,
   fsPicker: fsPickerService,
   firecrawl: firecrawlService,
+  library: {
+    storage: libraryStorage,
+    runner: libraryRunner,
+    crawl: libraryCrawlService,
+    mentions: libraryMentions,
+  },
   hostDisk: hostDiskService,
   promptPredict: promptPredictService,
   tools: {
@@ -379,6 +411,8 @@ const shutdown = (signal: NodeJS.Signals) => {
   jarvisService.dispose();
   dingtalkMentions.dispose();
   dingtalkDispatcher.dispose();
+  libraryCrawlService.dispose();
+  libraryRunner.dispose();
   promptHistoryService.close();
   server.close(async () => {
     await Promise.all([

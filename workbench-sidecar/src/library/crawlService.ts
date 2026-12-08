@@ -1,0 +1,526 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { SidecarError } from "../errors.ts";
+import {
+  type FirecrawlScrapeResult,
+  type FirecrawlService,
+  validatePublicWebpageUrl,
+} from "../firecrawl/service.ts";
+import { LibraryStorage, validateLibraryRelativePath } from "./storage.ts";
+import type {
+  LibraryCrawlJob,
+  LibraryCrawlJobStatus,
+  LibraryCrawlMode,
+  LibraryEntry,
+} from "./types.ts";
+import type { ZvecLibraryRunner } from "./zvecRunner.ts";
+
+export const DEFAULT_CRAWL_LIMIT = 50;
+export const MIN_CRAWL_LIMIT = 1;
+export const MAX_CRAWL_LIMIT = 200;
+export const DEFAULT_CRAWL_MAX_DEPTH = 2;
+export const MIN_CRAWL_MAX_DEPTH = 1;
+export const MAX_CRAWL_MAX_DEPTH = 5;
+const MAX_TRACKED_JOBS = 20;
+const MAX_STDERR_BYTES = 64 * 1024;
+
+export interface CrawlExitResult {
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly stderr: string;
+  readonly errorCode?: string;
+}
+
+export interface CrawlProcessHandle {
+  readonly pid?: number;
+  readonly exited: Promise<CrawlExitResult>;
+  readonly cancel: () => void;
+}
+
+export interface CrawlSpawnInput {
+  readonly executable: string;
+  readonly args: readonly string[];
+  readonly outDir: string;
+}
+
+export type CrawlSpawner = (input: CrawlSpawnInput) => CrawlProcessHandle;
+
+export interface LibraryCrawlServiceOptions {
+  readonly storage: LibraryStorage;
+  readonly runner: Pick<ZvecLibraryRunner, "triggerIndex">;
+  readonly firecrawl: Pick<FirecrawlService, "scrape" | "resolveExecutable">;
+  readonly spawnCrawl?: CrawlSpawner;
+  readonly now?: () => number;
+}
+
+function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(raw)));
+}
+
+function signalProcessGroup(pid: number, signal: NodeJS.Signals): void {
+  try {
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone Node sidecar outside Effect runtime
+    if (os.platform() !== "win32") {
+      process.kill(-pid, signal);
+      return;
+    }
+  } catch {
+    // Fall back to signaling the direct child PID.
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Already exited.
+  }
+}
+
+export function defaultSpawnCrawl(input: CrawlSpawnInput): CrawlProcessHandle {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone Node sidecar outside Effect runtime
+  const detached = os.platform() !== "win32";
+  const child = spawn(input.executable, [...input.args], {
+    shell: false,
+    detached,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  const stderrChunks: Buffer[] = [];
+  let stderrBytes = 0;
+  let closed = false;
+  let forceKillTimer: NodeJS.Timeout | undefined;
+
+  // Drain stdout so the child process never blocks on a full pipe buffer.
+  child.stdout.resume();
+  child.stderr.on("data", (chunk: Buffer) => {
+    if (stderrBytes >= MAX_STDERR_BYTES) return;
+    const remaining = MAX_STDERR_BYTES - stderrBytes;
+    const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+    stderrBytes += slice.byteLength;
+    stderrChunks.push(slice);
+  });
+
+  const exited = new Promise<CrawlExitResult>((resolve) => {
+    let settled = false;
+    const finish = (result: CrawlExitResult) => {
+      if (settled) return;
+      settled = true;
+      closed = true;
+      clearTimeout(forceKillTimer);
+      resolve(result);
+    };
+
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      finish({
+        exitCode: null,
+        signal: null,
+        stderr: error.message,
+        ...(error.code ? { errorCode: error.code } : {}),
+      });
+    });
+
+    child.once("close", (code, signal) => {
+      finish({
+        exitCode: code,
+        signal,
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+      });
+    });
+  });
+
+  const cancel = () => {
+    if (closed) return;
+    const pid = child.pid;
+    if (pid === undefined) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Already exited.
+      }
+      return;
+    }
+    signalProcessGroup(pid, "SIGTERM");
+    if (!forceKillTimer) {
+      forceKillTimer = setTimeout(() => {
+        if (!closed) signalProcessGroup(pid, "SIGKILL");
+      }, 750);
+      forceKillTimer.unref();
+    }
+  };
+
+  return {
+    ...(child.pid !== undefined ? { pid: child.pid } : {}),
+    exited,
+    cancel,
+  };
+}
+
+function escapeYamlString(value: string): string {
+  return JSON.stringify(value.replace(/[\u0000-\u001f\u007f]+/gu, " ").trim());
+}
+
+function safeTitleFileName(title: string, fallbackUrl: URL): string {
+  const raw = title.trim() || `${fallbackUrl.hostname}${fallbackUrl.pathname}`;
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]+/gu, " ")
+    .replace(/\s+/gu, "-")
+    .replace(/-+/gu, "-")
+    .replace(/^[-.]+|[-.]+$/gu, "");
+  let clipped = "";
+  for (const ch of cleaned) {
+    if (Buffer.byteLength(clipped + ch, "utf8") > 96) break;
+    clipped += ch;
+  }
+  const stem = clipped.replace(/^[-.]+|[-.]+$/gu, "") || "webpage";
+  return stem.toLowerCase().endsWith(".md") ? stem : `${stem}.md`;
+}
+
+function defaultCrawlFolderForUrl(parsedUrl: URL): string {
+  const hostSlug = parsedUrl.hostname
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/gu, "-")
+    .replace(/-+/gu, "-")
+    .replace(/^-+|-+$/gu, "")
+    .slice(0, 64);
+  return `web/${hostSlug || "site"}`;
+}
+
+function formatScrapedMarkdown(result: FirecrawlScrapeResult, fetchedAtIso: string): string {
+  const frontmatter = [
+    "---",
+    `title: ${escapeYamlString(result.title)}`,
+    `source_url: ${escapeYamlString(result.finalUrl)}`,
+    `fetched_at: ${escapeYamlString(fetchedAtIso)}`,
+    ...(result.description ? [`description: ${escapeYamlString(result.description)}`] : []),
+    "---",
+    "",
+  ];
+  const body = result.markdown.trim();
+  const hasTopHeading = /^#\s+/u.test(body);
+  if (!hasTopHeading) {
+    frontmatter.push(`# ${result.title}`, "");
+  }
+  frontmatter.push(body, "");
+  return frontmatter.join("\n");
+}
+
+async function listMarkdownRelativePaths(
+  absDir: string,
+  libraryRelPrefix: string,
+): Promise<string[]> {
+  const results: string[] = [];
+  const walk = async (dir: string, relPrefix: string): Promise<void> => {
+    const dirents = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const dirent of dirents) {
+      if (dirent.name.startsWith(".") || dirent.isSymbolicLink()) continue;
+      const childAbs = path.join(dir, dirent.name);
+      const childRel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+      if (dirent.isDirectory()) {
+        await walk(childAbs, childRel);
+      } else if (dirent.isFile() && dirent.name.toLowerCase().endsWith(".md")) {
+        results.push(childRel);
+      }
+    }
+  };
+  await walk(absDir, libraryRelPrefix);
+  results.sort((a, b) => a.localeCompare(b, "zh-CN"));
+  return results;
+}
+
+interface InternalCrawlJob {
+  readonly jobId: string;
+  readonly mode: LibraryCrawlMode;
+  readonly url: string;
+  readonly folder: string;
+  readonly outDir: string;
+  readonly limit: number;
+  readonly maxDepth: number;
+  readonly startedAt: number;
+  readonly preExistingFiles: ReadonlySet<string>;
+  status: LibraryCrawlJobStatus;
+  savedCount: number;
+  savedFiles: readonly string[];
+  finishedAt: number | null;
+  error: string | null;
+  cancelRequested: boolean;
+  handle: CrawlProcessHandle | null;
+}
+
+function toPublicJob(job: InternalCrawlJob): LibraryCrawlJob {
+  return {
+    jobId: job.jobId,
+    mode: job.mode,
+    url: job.url,
+    folder: job.folder,
+    status: job.status,
+    limit: job.limit,
+    maxDepth: job.maxDepth,
+    savedCount: job.savedCount,
+    savedFiles: job.savedFiles,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+    error: job.error,
+  };
+}
+
+export class LibraryCrawlService {
+  readonly #storage: LibraryStorage;
+  readonly #runner: Pick<ZvecLibraryRunner, "triggerIndex">;
+  readonly #firecrawl: Pick<FirecrawlService, "scrape" | "resolveExecutable">;
+  readonly #spawnCrawl: CrawlSpawner;
+  readonly #now: () => number;
+  readonly #jobs = new Map<string, InternalCrawlJob>();
+  #disposed = false;
+
+  constructor(options: LibraryCrawlServiceOptions) {
+    this.#storage = options.storage;
+    this.#runner = options.runner;
+    this.#firecrawl = options.firecrawl;
+    this.#spawnCrawl = options.spawnCrawl ?? defaultSpawnCrawl;
+    this.#now = options.now ?? Date.now;
+  }
+
+  activeJobCount(): number {
+    let count = 0;
+    for (const job of this.#jobs.values()) {
+      if (job.status === "running") count += 1;
+    }
+    return count;
+  }
+
+  async start(input: {
+    readonly url: string;
+    readonly mode: LibraryCrawlMode;
+    readonly folder?: string;
+    readonly limit?: number;
+    readonly maxDepth?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<{ readonly job: LibraryCrawlJob; readonly file?: LibraryEntry }> {
+    if (this.#disposed) {
+      throw new SidecarError("service_unavailable", "本地资料库抓取服务正在关闭。", 503);
+    }
+    if (input.mode !== "scrape" && input.mode !== "crawl") {
+      throw new SidecarError("invalid_request", '"mode" must be "scrape" or "crawl".', 400);
+    }
+
+    // Strict SSRF check before any folder creation or process spawn.
+    const parsedUrl = validatePublicWebpageUrl(input.url);
+    const normalizedUrl = parsedUrl.toString();
+
+    if (input.mode === "scrape") {
+      return this.#runSingleScrape({
+        parsedUrl,
+        normalizedUrl,
+        folder: validateLibraryRelativePath(input.folder ?? "", { allowEmpty: true }),
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+    }
+
+    const limit = clampInt(input.limit, DEFAULT_CRAWL_LIMIT, MIN_CRAWL_LIMIT, MAX_CRAWL_LIMIT);
+    const maxDepth = clampInt(
+      input.maxDepth,
+      DEFAULT_CRAWL_MAX_DEPTH,
+      MIN_CRAWL_MAX_DEPTH,
+      MAX_CRAWL_MAX_DEPTH,
+    );
+    const requestedFolder = validateLibraryRelativePath(input.folder ?? "", { allowEmpty: true });
+    const targetFolderRel = requestedFolder || defaultCrawlFolderForUrl(parsedUrl);
+    const ensured = await this.#storage.ensureFolder(targetFolderRel);
+    const existingFiles = new Set(
+      await listMarkdownRelativePaths(ensured.absPath, ensured.relPath),
+    );
+
+    const executable = await this.#firecrawl.resolveExecutable();
+    const args = [
+      "crawl",
+      normalizedUrl,
+      "--public-only",
+      "--limit",
+      String(limit),
+      "--max-depth",
+      String(maxDepth),
+      "-o",
+      ensured.absPath,
+    ] as const;
+
+    const jobId = randomUUID();
+    const internal: InternalCrawlJob = {
+      jobId,
+      mode: "crawl",
+      url: normalizedUrl,
+      folder: ensured.relPath,
+      outDir: ensured.absPath,
+      limit,
+      maxDepth,
+      startedAt: this.#now(),
+      preExistingFiles: existingFiles,
+      status: "running",
+      savedCount: 0,
+      savedFiles: [],
+      finishedAt: null,
+      error: null,
+      cancelRequested: false,
+      handle: null,
+    };
+
+    const handle = this.#spawnCrawl({
+      executable,
+      args,
+      outDir: ensured.absPath,
+    });
+    internal.handle = handle;
+
+    this.#jobs.set(jobId, internal);
+    this.#pruneJobs();
+
+    void handle.exited.then(async (result) => {
+      internal.handle = null;
+      await this.#refreshCrawlProgress(internal);
+      internal.finishedAt = this.#now();
+
+      if (internal.cancelRequested || internal.status === "cancelled") {
+        internal.status = "cancelled";
+      } else if (result.errorCode === "ENOENT") {
+        internal.status = "failed";
+        internal.error = "本机未安装 firecrawl-local，请先安装后再抓取整站。";
+      } else if (result.exitCode === 0) {
+        internal.status = "completed";
+      } else {
+        internal.status = "failed";
+        const firstErr = result.stderr
+          .split(/\r?\n/u)
+          .map((line) => line.trim())
+          .find((line) => line.length > 0);
+        internal.error = firstErr ? firstErr.slice(0, 240) : "整站抓取失败，请检查链接后重试。";
+      }
+
+      if (!this.#disposed && (internal.status === "completed" || internal.savedCount > 0)) {
+        void this.#runner.triggerIndex().catch(() => undefined);
+      }
+    });
+
+    return { job: toPublicJob(internal) };
+  }
+
+  async #runSingleScrape(input: {
+    readonly parsedUrl: URL;
+    readonly normalizedUrl: string;
+    readonly folder: string;
+    readonly signal?: AbortSignal;
+  }): Promise<{ readonly job: LibraryCrawlJob; readonly file: LibraryEntry }> {
+    const jobId = randomUUID();
+    const startedAt = this.#now();
+    const ensured = await this.#storage.ensureFolder(input.folder);
+    const internal: InternalCrawlJob = {
+      jobId,
+      mode: "scrape",
+      url: input.normalizedUrl,
+      folder: ensured.relPath,
+      outDir: ensured.absPath,
+      limit: 1,
+      maxDepth: 0,
+      startedAt,
+      preExistingFiles: new Set(),
+      status: "running",
+      savedCount: 0,
+      savedFiles: [],
+      finishedAt: null,
+      error: null,
+      cancelRequested: false,
+      handle: null,
+    };
+    this.#jobs.set(jobId, internal);
+    this.#pruneJobs();
+
+    try {
+      const scraped = await this.#firecrawl.scrape(
+        input.normalizedUrl,
+        input.signal ? { signal: input.signal } : {},
+      );
+      const fileName = safeTitleFileName(scraped.title, input.parsedUrl);
+      const markdown = formatScrapedMarkdown(scraped, new Date(this.#now()).toISOString());
+      const saved = await this.#storage.saveTextFile({
+        fileName,
+        content: markdown,
+        folder: ensured.relPath,
+        overwrite: false,
+      });
+
+      internal.status = "completed";
+      internal.savedCount = 1;
+      internal.savedFiles = [saved.file.path];
+      internal.finishedAt = this.#now();
+
+      if (!this.#disposed) {
+        void this.#runner.triggerIndex().catch(() => undefined);
+      }
+      return { job: toPublicJob(internal), file: saved.file };
+    } catch (error) {
+      internal.status = "failed";
+      internal.finishedAt = this.#now();
+      internal.error = error instanceof Error ? error.message.slice(0, 240) : "单页抓取失败。";
+      throw error;
+    }
+  }
+
+  async listJobs(): Promise<readonly LibraryCrawlJob[]> {
+    const running = [...this.#jobs.values()].filter(
+      (job) => job.status === "running" && job.mode === "crawl",
+    );
+    await Promise.all(running.map((job) => this.#refreshCrawlProgress(job)));
+    return [...this.#jobs.values()].sort((a, b) => b.startedAt - a.startedAt).map(toPublicJob);
+  }
+
+  async cancelJob(
+    jobId: string,
+  ): Promise<{ readonly cancelled: boolean; readonly job: LibraryCrawlJob }> {
+    const trimmed = jobId.trim();
+    const internal = this.#jobs.get(trimmed);
+    if (!internal) {
+      throw new SidecarError("not_found", "未找到对应的抓取任务。", 404);
+    }
+    if (internal.status === "running") {
+      internal.cancelRequested = true;
+      internal.status = "cancelled";
+      internal.finishedAt = this.#now();
+      internal.handle?.cancel();
+      await this.#refreshCrawlProgress(internal);
+      return { cancelled: true, job: toPublicJob(internal) };
+    }
+    return { cancelled: false, job: toPublicJob(internal) };
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    for (const job of this.#jobs.values()) {
+      if (job.status === "running") {
+        job.cancelRequested = true;
+        job.status = "cancelled";
+        job.finishedAt = this.#now();
+        job.handle?.cancel();
+      }
+    }
+  }
+
+  async #refreshCrawlProgress(job: InternalCrawlJob): Promise<void> {
+    if (job.mode !== "crawl") return;
+    const allMd = await listMarkdownRelativePaths(job.outDir, job.folder);
+    const created = allMd.filter((rel) => !job.preExistingFiles.has(rel));
+    job.savedFiles = created;
+    job.savedCount = created.length;
+  }
+
+  #pruneJobs(): void {
+    if (this.#jobs.size <= MAX_TRACKED_JOBS) return;
+    const sorted = [...this.#jobs.values()].sort((a, b) => a.startedAt - b.startedAt);
+    for (const candidate of sorted) {
+      if (this.#jobs.size <= MAX_TRACKED_JOBS) break;
+      if (candidate.status === "running") continue;
+      this.#jobs.delete(candidate.jobId);
+    }
+  }
+}

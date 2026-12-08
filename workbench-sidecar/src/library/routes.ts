@@ -1,0 +1,611 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
+
+import { SidecarError } from "../errors.ts";
+import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
+import type { LibraryCrawlService } from "./crawlService.ts";
+import type { LibraryMentionService } from "./mentions.ts";
+import type { LibraryStorage } from "./storage.ts";
+import type {
+  LibraryCrawlJob,
+  LibraryCrawlMode,
+  LibraryEntry,
+  LibraryFilePreview,
+  LibrarySearchMode,
+  LibraryStatusResponse,
+} from "./types.ts";
+import type { ZvecLibraryRunner } from "./zvecRunner.ts";
+
+function serializeFolderEntry(entry: LibraryEntry) {
+  return {
+    path: entry.path,
+    name: entry.name,
+    parentPath: entry.parentPath,
+    fileCount: entry.fileCount ?? 0,
+    updatedAt: Math.round(entry.mtimeMs),
+  };
+}
+
+function serializeFileEntry(entry: LibraryEntry) {
+  return {
+    path: entry.path,
+    name: entry.name,
+    folder: entry.parentPath,
+    extension: entry.ext ?? "",
+    sizeBytes: entry.sizeBytes,
+    updatedAt: Math.round(entry.mtimeMs),
+  };
+}
+
+function serializeFileFromPreview(preview: LibraryFilePreview) {
+  const dir = path.posix.dirname(preview.path);
+  return {
+    path: preview.path,
+    name: preview.name,
+    folder: dir === "." ? "" : dir,
+    extension: preview.ext,
+    sizeBytes: preview.sizeBytes,
+    updatedAt: Math.round(preview.mtimeMs),
+  };
+}
+
+function serializeStatus(status: LibraryStatusResponse, activeCrawlJobs: number) {
+  return {
+    available: status.engine.available,
+    errorCode: status.engine.available ? null : "zg_unavailable",
+    errorMessage: status.engine.error ?? null,
+    zgExecutable: status.engine.binary,
+    zgVersion: status.engine.version,
+    libraryDir: status.storage.rootDir,
+    embeddingModel: status.index.embeddingModel,
+    availableModels: status.models,
+    index: {
+      state: status.index.state === "not_indexed" ? "stale" : status.index.state,
+      indexedFiles: status.index.indexedFiles,
+      totalFiles: status.index.totalFiles,
+      activeModel: status.index.activeEmbeddingModel,
+      ftsInfo: status.index.fts,
+      lastIndexedAt: status.index.lastIndexedAt,
+      lastError: status.index.lastError,
+    },
+    activeCrawlJobs,
+  };
+}
+
+function safeHostFromUrl(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function serializeCrawlJob(job: LibraryCrawlJob) {
+  const state =
+    job.status === "completed" ? "done" : job.status === "failed" ? "error" : job.status;
+  return {
+    jobId: job.jobId,
+    url: job.url,
+    host: safeHostFromUrl(job.url),
+    mode: job.mode,
+    folder: job.folder,
+    limit: job.limit,
+    maxDepth: job.maxDepth,
+    state,
+    savedFiles: job.savedCount,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+    error: job.error,
+  };
+}
+
+function parseTimestampMs(raw: string | null): number | null {
+  if (!raw) return null;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export interface LibraryRouteDeps {
+  readonly storage: LibraryStorage;
+  readonly runner: ZvecLibraryRunner;
+  readonly crawl: LibraryCrawlService;
+  readonly mentions: LibraryMentionService;
+}
+
+export interface LibraryRouteHelpers {
+  readonly requireSessionScope: (
+    scope: "orchestration:read" | "orchestration:operate",
+  ) => Promise<string | null>;
+  readonly requireLocalEnv: (environmentId: string) => Promise<void>;
+  readonly requireJsonContentType: (request: IncomingMessage) => void;
+}
+
+function requireQueryString(url: URL, key: string): string {
+  const value = url.searchParams.get(key) ?? "";
+  if (value.trim() === "" || value.length > 512 || /[\u0000-\u001f\u007f]/u.test(value)) {
+    throw new SidecarError("invalid_request", `"${key}" is required.`, 400);
+  }
+  return value;
+}
+
+function requireBodyString(
+  source: Readonly<Record<string, unknown>>,
+  key: string,
+  maxLength = 2_048,
+): string {
+  const value = readString(source, key);
+  if (value === null || value.length > maxLength) {
+    throw new SidecarError("invalid_request", `"${key}" is required.`, 400);
+  }
+  return value;
+}
+
+function optionalBodyString(
+  source: Readonly<Record<string, unknown>>,
+  key: string,
+  maxLength = 2_048,
+): string | undefined {
+  const raw = source[key];
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string" || raw.length > maxLength) {
+    throw new SidecarError("invalid_request", `"${key}" must be a valid string.`, 400);
+  }
+  return raw;
+}
+
+function optionalBodyBoolean(
+  source: Readonly<Record<string, unknown>>,
+  key: string,
+): boolean | undefined {
+  const raw = source[key];
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "boolean") {
+    throw new SidecarError("invalid_request", `"${key}" must be a boolean.`, 400);
+  }
+  return raw;
+}
+
+function optionalBodyNumber(
+  source: Readonly<Record<string, unknown>>,
+  key: string,
+): number | undefined {
+  const raw = source[key];
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    throw new SidecarError("invalid_request", `"${key}" must be a finite number.`, 400);
+  }
+  return raw;
+}
+
+function requireOctetStreamContentType(request: IncomingMessage): void {
+  const header = request.headers["content-type"];
+  const mediaType =
+    typeof header === "string" ? (header.split(";")[0]?.trim().toLowerCase() ?? "") : "";
+  if (mediaType !== "application/octet-stream") {
+    throw new SidecarError(
+      "unsupported_media_type",
+      "Library uploads must use content-type: application/octet-stream.",
+      415,
+    );
+  }
+}
+
+function decodeJobId(raw: string): string {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    throw new SidecarError("invalid_request", "Invalid crawl jobId.", 400);
+  }
+  if (decoded.trim() === "" || decoded.length > 128 || /[\u0000-\u001f\u007f/\\]/u.test(decoded)) {
+    throw new SidecarError("invalid_request", "Invalid crawl jobId.", 400);
+  }
+  return decoded;
+}
+
+function triggerBackgroundIndex(runner: ZvecLibraryRunner): boolean {
+  void runner.triggerIndex().catch(() => undefined);
+  return true;
+}
+
+export async function handleLibraryRoute(
+  action: string,
+  request: IncomingMessage,
+  response: ServerResponse,
+  url: URL,
+  deps: LibraryRouteDeps,
+  helpers: LibraryRouteHelpers,
+): Promise<void> {
+  if (action === "status") {
+    if (request.method !== "GET") {
+      throw new SidecarError("method_not_allowed", "Use GET for library status.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+    const status = await deps.runner.getStatus();
+    sendJson(response, 200, serializeStatus(status, deps.crawl.activeJobCount()));
+    return;
+  }
+
+  if (action === "tree") {
+    if (request.method !== "GET") {
+      throw new SidecarError("method_not_allowed", "Use GET for library tree.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+    const folder = url.searchParams.get("folder") ?? "";
+    sendJson(response, 200, await deps.storage.listRecursiveTree(folder));
+    return;
+  }
+
+  if (action === "folders") {
+    if (request.method === "POST") {
+      await helpers.requireSessionScope("orchestration:operate");
+      helpers.requireJsonContentType(request);
+      const body = await readJsonBody(request);
+      await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+      const folderPath = requireBodyString(body, "path", 512);
+      const folder = await deps.storage.createFolder(folderPath);
+      sendJson(response, 200, { ok: true, folder: serializeFolderEntry(folder) });
+      return;
+    }
+    if (request.method === "DELETE") {
+      await helpers.requireSessionScope("orchestration:operate");
+      await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+      const folderPath = url.searchParams.get("path") ?? "";
+      const deleted = await deps.storage.deleteFolder(folderPath);
+      const indexingTriggered = triggerBackgroundIndex(deps.runner);
+      sendJson(response, 200, {
+        ok: true,
+        deleted: true,
+        deletedPath: deleted.path,
+        path: deleted.path,
+        indexingTriggered,
+      });
+      return;
+    }
+    throw new SidecarError("method_not_allowed", "Use POST or DELETE for library folders.", 405);
+  }
+
+  if (action === "upload") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for library upload.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    requireOctetStreamContentType(request);
+    await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+    const folder = url.searchParams.get("folder") ?? "";
+    const rawOverwrite = url.searchParams.get("overwrite");
+    const overwrite = rawOverwrite === "1" || rawOverwrite === "true";
+    const rawFileName =
+      typeof request.headers["x-workbench-filename"] === "string"
+        ? request.headers["x-workbench-filename"]
+        : null;
+    if (!rawFileName) {
+      throw new SidecarError("invalid_filename", "缺少 X-Workbench-Filename 请求头。", 400);
+    }
+    const saved = await deps.storage.saveUploadedStream({
+      request,
+      rawFileName,
+      folder,
+      overwrite,
+    });
+    const indexingTriggered = triggerBackgroundIndex(deps.runner);
+    sendJson(response, 200, {
+      ok: true,
+      file: serializeFileEntry(saved.file),
+      overwritten: saved.overwritten,
+      indexingTriggered,
+    });
+    return;
+  }
+
+  if (action === "file") {
+    if (request.method === "GET") {
+      await helpers.requireSessionScope("orchestration:read");
+      await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+      const relPath = requireQueryString(url, "path");
+      const rawMaxChars = url.searchParams.get("maxChars");
+      let maxChars: number | undefined;
+      if (rawMaxChars !== null && rawMaxChars.trim() !== "") {
+        const parsed = Number(rawMaxChars);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          throw new SidecarError("invalid_request", '"maxChars" must be a positive number.', 400);
+        }
+        maxChars = parsed;
+      }
+      const file = await deps.storage.readFilePreview(relPath, maxChars);
+      sendJson(response, 200, {
+        ok: true,
+        file: serializeFileFromPreview(file),
+        content: file.content,
+        truncated: file.truncated,
+        totalChars: file.totalChars,
+      });
+      return;
+    }
+    if (request.method === "PATCH") {
+      await helpers.requireSessionScope("orchestration:operate");
+      helpers.requireJsonContentType(request);
+      const body = await readJsonBody(request);
+      await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+      const relPath = requireBodyString(body, "path", 512);
+      const nextPath = requireBodyString(body, "nextPath", 512);
+      const file = await deps.storage.renameOrMoveFile(relPath, nextPath);
+      const indexingTriggered = triggerBackgroundIndex(deps.runner);
+      sendJson(response, 200, {
+        ok: true,
+        file: serializeFileEntry(file),
+        previousPath: relPath,
+        indexingTriggered,
+      });
+      return;
+    }
+    if (request.method === "DELETE") {
+      await helpers.requireSessionScope("orchestration:operate");
+      await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+      const relPath = requireQueryString(url, "path");
+      const deleted = await deps.storage.deleteFile(relPath);
+      const indexingTriggered = triggerBackgroundIndex(deps.runner);
+      sendJson(response, 200, {
+        ok: true,
+        deleted: true,
+        deletedPath: deleted.path,
+        path: deleted.path,
+        indexingTriggered,
+      });
+      return;
+    }
+    throw new SidecarError(
+      "method_not_allowed",
+      "Use GET, PATCH, or DELETE for library file.",
+      405,
+    );
+  }
+
+  if (action === "search") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for library search.", 405);
+    }
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!response.writableFinished) controller.abort();
+    };
+    if (response.destroyed || response.writableEnded) {
+      controller.abort();
+    } else {
+      response.once("close", onClose);
+    }
+    try {
+      await helpers.requireSessionScope("orchestration:read");
+      helpers.requireJsonContentType(request);
+      const body = await readJsonBody(request);
+      await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+      const query = requireBodyString(body, "query", 1_000);
+      const folder = optionalBodyString(body, "folder", 512);
+      const limit = optionalBodyNumber(body, "limit");
+      const rawMode = optionalBodyString(body, "mode", 32);
+      let mode: LibrarySearchMode = "hybrid";
+      if (rawMode !== undefined) {
+        if (rawMode !== "hybrid" && rawMode !== "vector" && rawMode !== "fts") {
+          throw new SidecarError("invalid_request", '"mode" must be hybrid, vector, or fts.', 400);
+        }
+        mode = rawMode;
+      }
+      if (controller.signal.aborted) return;
+      const result = await deps.runner.search({
+        query,
+        ...(folder !== undefined ? { folder } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        mode,
+        signal: controller.signal,
+      });
+      if (!response.writableEnded && !response.destroyed) {
+        sendJson(response, 200, {
+          query: result.query,
+          mode: result.mode,
+          embeddingModel: result.embeddingModel,
+          durationMs: result.durationMs,
+          hits: result.hits.map((hit) => {
+            const dir = path.posix.dirname(hit.path);
+            return {
+              id: `${hit.path}:${String(hit.startLine)}-${String(hit.endLine)}`,
+              path: hit.path,
+              fileName: path.posix.basename(hit.path),
+              folder: dir === "." ? "" : dir,
+              rank: hit.rank,
+              score: hit.score,
+              kind: hit.kind ?? hit.entityType ?? "text",
+              heading: hit.heading,
+              scope: hit.scope,
+              startLine: hit.startLine,
+              endLine: hit.endLine,
+              snippet: hit.snippet,
+              mentionItemId: hit.mentionItemId,
+            };
+          }),
+        });
+      }
+    } catch (error) {
+      if (controller.signal.aborted && (response.destroyed || response.writableEnded)) {
+        return;
+      }
+      throw error;
+    } finally {
+      response.off("close", onClose);
+    }
+    return;
+  }
+
+  if (action === "reindex") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for library reindex.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+    const rebuild = optionalBodyBoolean(body, "rebuild");
+    const wait = optionalBodyBoolean(body, "wait");
+    const embeddingModel = optionalBodyString(body, "embeddingModel", 128);
+    const outcome = await deps.runner.triggerIndex({
+      ...(rebuild !== undefined ? { rebuild } : {}),
+      ...(embeddingModel !== undefined ? { embeddingModel } : {}),
+      ...(wait !== undefined ? { wait } : {}),
+    });
+    const status = await deps.runner.getStatus();
+    const serialized = serializeStatus(status, deps.crawl.activeJobCount());
+    sendJson(response, 200, {
+      ok: true,
+      started: outcome.started,
+      waited: outcome.waited,
+      index: serialized.index,
+      status: serialized,
+    });
+    return;
+  }
+
+  if (action === "crawl") {
+    if (request.method === "GET") {
+      await helpers.requireSessionScope("orchestration:read");
+      await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+      const jobs = await deps.crawl.listJobs();
+      sendJson(response, 200, { jobs: jobs.map(serializeCrawlJob) });
+      return;
+    }
+    if (request.method === "POST") {
+      const controller = new AbortController();
+      const onClose = () => {
+        if (!response.writableFinished) controller.abort();
+      };
+      if (response.destroyed || response.writableEnded) {
+        controller.abort();
+      } else {
+        response.once("close", onClose);
+      }
+      try {
+        await helpers.requireSessionScope("orchestration:operate");
+        helpers.requireJsonContentType(request);
+        const body = await readJsonBody(request);
+        await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+        const targetUrl = requireBodyString(body, "url", 2_048);
+        const rawMode = requireBodyString(body, "mode", 32);
+        if (rawMode !== "scrape" && rawMode !== "crawl") {
+          throw new SidecarError("invalid_request", '"mode" must be "scrape" or "crawl".', 400);
+        }
+        const mode: LibraryCrawlMode = rawMode;
+        const folder = optionalBodyString(body, "folder", 512);
+        const limit = optionalBodyNumber(body, "limit");
+        const maxDepth = optionalBodyNumber(body, "maxDepth");
+        if (controller.signal.aborted) return;
+        const result = await deps.crawl.start({
+          url: targetUrl,
+          mode,
+          ...(folder !== undefined ? { folder } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          ...(maxDepth !== undefined ? { maxDepth } : {}),
+          ...(mode === "scrape" ? { signal: controller.signal } : {}),
+        });
+        if (!response.writableEnded && !response.destroyed) {
+          sendJson(response, 200, {
+            ok: true,
+            job: serializeCrawlJob(result.job),
+            ...(result.file ? { file: serializeFileEntry(result.file) } : {}),
+          });
+        }
+      } catch (error) {
+        if (controller.signal.aborted && (response.destroyed || response.writableEnded)) {
+          return;
+        }
+        throw error;
+      } finally {
+        response.off("close", onClose);
+      }
+      return;
+    }
+    throw new SidecarError("method_not_allowed", "Use GET or POST for library crawl.", 405);
+  }
+
+  const crawlJobMatch = /^crawl\/([^/]+)$/u.exec(action);
+  if (crawlJobMatch) {
+    if (request.method !== "DELETE") {
+      throw new SidecarError("method_not_allowed", "Use DELETE to cancel a crawl job.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+    const jobId = decodeJobId(crawlJobMatch[1]!);
+    const result = await deps.crawl.cancelJob(jobId);
+    sendJson(response, 200, {
+      ok: true,
+      cancelled: result.cancelled,
+      job: serializeCrawlJob(result.job),
+    });
+    return;
+  }
+
+  if (action === "attachments") {
+    if (request.method !== "GET") {
+      throw new SidecarError("method_not_allowed", "Use GET for library attachments.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+    const attachments = await deps.storage.listHistoricalAttachments();
+    sendJson(response, 200, {
+      items: attachments.map((item) => ({
+        attachmentId: item.attachmentId,
+        fileName: item.name,
+        extension: item.ext,
+        sizeBytes: item.sizeBytes,
+        threadTitle: item.threadTitle,
+        createdAt: parseTimestampMs(item.createdAt) ?? Math.round(item.mtimeMs),
+      })),
+    });
+    return;
+  }
+
+  if (action === "import-attachments") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for library import-attachments.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+    if (
+      !Array.isArray(body.attachmentIds) ||
+      !body.attachmentIds.every((id) => typeof id === "string")
+    ) {
+      throw new SidecarError(
+        "invalid_request",
+        '"attachmentIds" must be an array of strings.',
+        400,
+      );
+    }
+    const folder = optionalBodyString(body, "folder", 512);
+    let nameOverrides: Record<string, string> | undefined;
+    if (isRecord(body.nameOverrides)) {
+      nameOverrides = {};
+      for (const [key, value] of Object.entries(body.nameOverrides)) {
+        if (typeof value === "string" && value.trim().length > 0 && value.length <= 255) {
+          nameOverrides[key] = value.trim();
+        }
+      }
+    }
+    const result = await deps.storage.importHistoricalAttachments({
+      attachmentIds: body.attachmentIds,
+      ...(folder !== undefined ? { folder } : {}),
+      ...(nameOverrides ? { nameOverrides } : {}),
+    });
+    const indexingTriggered =
+      result.imported.length > 0 ? triggerBackgroundIndex(deps.runner) : false;
+    sendJson(response, 200, {
+      ok: true,
+      imported: result.imported.map(serializeFileEntry),
+      skipped: result.skipped,
+      indexingTriggered,
+    });
+    return;
+  }
+
+  throw new SidecarError("not_found", "Unknown library route.", 404);
+}

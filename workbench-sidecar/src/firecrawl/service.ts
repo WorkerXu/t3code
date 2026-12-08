@@ -550,6 +550,10 @@ export class FirecrawlService {
     this.#cache.clear();
   }
 
+  resolveExecutable(): Promise<string> {
+    return this.#resolveExecutable();
+  }
+
   async #resolveExecutable(): Promise<string> {
     if (this.#executableOption) return this.#executableOption;
     const envBin = process.env.FIRECRAWL_LOCAL_BIN?.trim();

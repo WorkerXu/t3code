@@ -20,6 +20,7 @@ import type { FsPickerService } from "./fs-picker/service.ts";
 import { HostDiskService, type HostDiskServiceLike } from "./host-disk/service.ts";
 import type { JarvisRouteDeps } from "./jarvis/routes.ts";
 import { handleJarvisRoute } from "./jarvis/routes.ts";
+import { handleLibraryRoute, type LibraryRouteDeps } from "./library/routes.ts";
 import { handleMemoryRoute } from "./memory/routes.ts";
 import { HindsightPageDraftStore } from "./memory/pageDrafts.ts";
 import type { ProjectMemoryService } from "./memory/projectMemory.ts";
@@ -76,6 +77,7 @@ export interface ServerDependencies {
   readonly worktreeSafety?: WorktreeSafetyService;
   readonly fsPicker?: FsPickerService;
   readonly firecrawl?: FirecrawlService;
+  readonly library?: LibraryRouteDeps;
   readonly hostDisk?: HostDiskServiceLike;
   readonly promptPredict?: PromptPredictServiceLike;
   readonly tools?: ToolsRouteDeps;
@@ -111,6 +113,7 @@ const HINDSIGHT_PREFIX = "/api/workbench/hindsight/";
 const REPOS_PREFIX = "/api/workbench/repos/";
 const WORKTREE_PREFIX = "/api/workbench/worktree/";
 const FS_PICKER_PREFIX = "/api/workbench/fs-picker/";
+const LIBRARY_PREFIX = "/api/workbench/library/";
 const WEBPAGE_SCRAPE_PATH = "/api/workbench/webpage/scrape";
 const MENTIONS_PREFIX = "/api/workbench/mentions/";
 const TOOLS_PREFIX = "/api/workbench/tools/";
@@ -988,6 +991,27 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       return;
     }
 
+    if (pathname.startsWith(LIBRARY_PREFIX)) {
+      if (!dependencies.library) {
+        throw new SidecarError("service_unavailable", "Library module is not configured.", 503);
+      }
+      await handleLibraryRoute(
+        pathname.slice(LIBRARY_PREFIX.length),
+        request,
+        response,
+        url,
+        dependencies.library,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
+      );
+      return;
+    }
+
     if (pathname.startsWith(TOOLS_PREFIX)) {
       await handleToolsRoute(
         pathname.slice(TOOLS_PREFIX.length),
@@ -1063,6 +1087,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
           ...(dependencies.dingtalk ? { dingtalk: dependencies.dingtalk.mentions } : {}),
           ...(dependencies.jarvis ? { jarvis: dependencies.jarvis.mentions } : {}),
           ...(dependencies.memory ? { memory: dependencies.memory } : {}),
+          ...(dependencies.library ? { library: dependencies.library.mentions } : {}),
           firecrawl,
         },
         mentionController,

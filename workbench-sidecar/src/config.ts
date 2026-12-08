@@ -36,6 +36,9 @@ export interface SidecarConfig {
   readonly siliconflowBaseUrl?: string | null;
   readonly siliconflowEmbeddingModel?: string | null;
   readonly siliconflowRerankModel?: string | null;
+  readonly libraryDir?: string;
+  readonly zgBin?: string | null;
+  readonly libraryEmbeddingModel?: string;
   readonly fetchTimeoutMs: number;
 }
 
@@ -128,6 +131,12 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     : null;
   const siliconflowEmbeddingModel = env.SILICONFLOW_EMBEDDING_MODEL?.trim() || null;
   const siliconflowRerankModel = env.SILICONFLOW_RERANK_MODEL?.trim() || null;
+  const libraryDir = (
+    env.WORKBENCH_LIBRARY_DIR?.trim() || path.join(workbenchDataDir, "library")
+  ).replace(/\/+$/u, "");
+  const zgBin = env.WORKBENCH_ZG_BIN?.trim() || null;
+  const libraryEmbeddingModel =
+    env.WORKBENCH_LIBRARY_EMBEDDING_MODEL?.trim() || "local/qwen3-embedding-0.6b";
 
   return {
     host: env.HOST?.trim() || "127.0.0.1",
@@ -153,6 +162,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     siliconflowBaseUrl,
     siliconflowEmbeddingModel,
     siliconflowRerankModel,
+    libraryDir,
+    zgBin,
+    libraryEmbeddingModel,
     fetchTimeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 15000,
   };
 }
