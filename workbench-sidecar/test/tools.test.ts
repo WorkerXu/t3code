@@ -285,7 +285,7 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
         batchEmbedContents: async ({ items }) => {
           batchCalls += 1;
           return items.map((item) => {
-            if (item.text.includes("quarkclouddrive")) return [0, 0.9, 0.1, 0];
+            if (item.text.includes("夸克网盘")) return [0, 0.9, 0.1, 0];
             if (item.text.includes("tencent-zhihu")) return [0.9, 0, 0.1, 0];
             return [0.1, 0.1, 0.9, 0];
           });
@@ -444,9 +444,9 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
         },
         batchEmbedContents: async ({ items }) =>
           items.map((item) => {
-            if (item.text.includes("hindsight-mem-page")) return [0.95, 0.2, 0.2, 0];
-            if (item.text.includes("brainstorming")) return [0.2, 0.96, 0, 0];
-            if (item.text.includes("quarkclouddrive")) return [0.5, 0.4, 0.7, 0];
+            if (item.text.includes("Hindsight custom knowledge pages")) return [0.95, 0.2, 0.2, 0];
+            if (item.text.includes("creating features")) return [0.2, 0.96, 0, 0];
+            if (item.text.includes("夸克网盘")) return [0.5, 0.4, 0.7, 0];
             return [0.1, 0.1, 0.1, 0.1];
           }),
         generateContent: async ({ prompt }) => {
@@ -697,28 +697,28 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
         batchEmbedContents: async ({ items }) => {
           if (failSfEmbed) throw new Error("network");
           return items.map((item) => {
-            if (item.text.includes("quarkclouddrive")) return [0.95, 0.1, 0, 0.3];
-            if (item.text.includes("brainstorming")) return [0.1, 0.95, 0.1, 0.25];
+            if (item.text.includes("夸克网盘")) return [0.95, 0.1, 0, 0.3];
+            if (item.text.includes("creating features")) return [0.1, 0.95, 0.1, 0.25];
             return [0.1, 0.1, 0.95, 0.25];
           });
         },
         rerank: async ({ query, documents }) => {
           rerankCalls += 1;
-          const idxOf = (name: string) => documents.findIndex((doc) => doc.startsWith(name));
+          const idxOf = (substr: string) => documents.findIndex((doc) => doc.includes(substr));
           if (query === "上传文件") {
             return [
-              { index: idxOf("quarkclouddrive"), score: 0.2 },
-              { index: idxOf("brainstorming"), score: 0.008 },
+              { index: idxOf("夸克网盘"), score: 0.2 },
+              { index: idxOf("creating features"), score: 0.008 },
             ].filter((x) => x.index >= 0);
           }
           if (query === "整理产品思路") {
-            // Uncertain cross-encoder (< 0.05): should keep dense >= 0.50 hits and let rerank order brainstorming #1.
+            // Uncertain cross-encoder (< 0.05) with non-vetoed support (>= 0.005): keeps dense >= 0.50 hits and orders brainstorming #1.
             return [
-              { index: idxOf("brainstorming"), score: 0.037 },
-              { index: idxOf("hindsight-mem-page"), score: 0.002 },
+              { index: idxOf("creating features"), score: 0.037 },
+              { index: idxOf("knowledge pages"), score: 0.006 },
             ].filter((x) => x.index >= 0);
           }
-          return documents.map((_, index) => ({ index, score: 0.002 }));
+          return documents.map((_, index) => ({ index, score: 0.0005 }));
         },
       };
 
@@ -730,7 +730,7 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
         },
         batchEmbedContents: async ({ items }) =>
           items.map((item) =>
-            item.text.includes("brainstorming") ? [0, 0.95, 0.1, 0] : [0.95, 0, 0, 0],
+            item.text.includes("creating features") ? [0, 0.95, 0.1, 0] : [0.95, 0, 0, 0],
           ),
       };
 
@@ -778,8 +778,8 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
     }
   });
 
-  it("deduplicates alias displayNames, preserves shortDescription, blocks prose-only/stopword false positives, and avoids Stage-2 pool starvation", async () => {
-    const root = makeTempDir("t3-tools-generalization-");
+  it("enforces strict direct-name matching, capability-only clause reranking, and unified neural admission", async () => {
+    const root = makeTempDir("t3-tools-capability-plan-");
     try {
       const t3Dir = path.join(root, "t3");
       const dataDir = path.join(root, "wb");
@@ -791,9 +791,9 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
         workbenchDataDir: dataDir,
       });
 
-      // 1. English stopwords ("for", "me") must not falsely trigger hyphenated skill names like "grill-me",
-      //    while explicit name/displayName lookup still exact-matches.
-      const enCandidates: readonly ToolSearchCandidate[] = [
+      // 1. Strict direct-name matching: whole-query aliases & single-identifier prefixes match directly,
+      //    while casual words inside natural-language sentences ("grill", "review", "me") do NOT.
+      const nameTestCandidates: readonly ToolSearchCandidate[] = [
         {
           id: "skill:grill-me",
           kind: "skill",
@@ -802,16 +802,36 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
           description: "A relentless interview to sharpen a plan or design.",
           shortDescription: "Sharpen a plan through interview",
         },
+        {
+          id: "skill:code-review",
+          kind: "skill",
+          name: "code-review",
+          description: "Review the current diff for correctness bugs. Do not use for cooking.",
+        },
       ];
+      assert.equal(scoreToolsLexical(nameTestCandidates, "Grill Me")[0]?.exact, true);
+      assert.equal(scoreToolsLexical(nameTestCandidates, "grill me")[0]?.exact, true);
+      assert.equal(scoreToolsLexical(nameTestCandidates, "grill")[0]?.directNameMatch, true);
       assert.equal(
-        scoreToolsLexical(enCandidates, "illustrate a watercolor postcard for me").length,
+        scoreToolsLexical(nameTestCandidates, "illustrate a watercolor postcard for me").length,
         0,
       );
-      assert.equal(scoreToolsLexical(enCandidates, "grill-me")[0]?.exact, true);
-      assert.equal(scoreToolsLexical(enCandidates, "Grill Me")[0]?.exact, true);
+      const zucchiniLex = scoreToolsLexical(
+        nameTestCandidates,
+        "please grill the zucchini for dinner",
+      );
+      assert.equal(
+        zucchiniLex.some((hit) => hit.directNameMatch || hit.strongMatch),
+        false,
+      );
+      const soupLex = scoreToolsLexical(nameTestCandidates, "review the seasoning of this soup");
+      assert.equal(
+        soupLex.some((hit) => hit.directNameMatch || hit.strongMatch),
+        false,
+      );
 
-      // 2. Prose-only coincidental multi-term overlap ("合并" + "页码" inside long description) must NOT
-      //    override both BGE-M3 (<0.50) and BGE-Reranker (<0.05) once the cross-encoder evaluates the pool.
+      // 2. Prose-only coincidental multi-term overlap ("合并" + "页码" inside long description) has
+      //    directNameMatch: false and must NOT override capability reranking.
       const proseCandidate: ToolSearchCandidate = {
         id: "mcp:gh-reader",
         kind: "mcp",
@@ -819,11 +839,12 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
         description: "支持批量合并站点标签，并按页码分页返回列表",
       };
       const proseLex = scoreToolsLexical([proseCandidate], "把两个 PDF 合并后加页码");
-      assert.equal(proseLex[0]?.identityMatch, false);
+      assert.equal(proseLex[0]?.directNameMatch, false);
       assert.equal(proseLex[0]?.strongMatch, true);
 
-      // 3. Expanded 32-item Stage-2 pool admits a global #13 hit without 8+8 starvation,
-      //    deduplicates alias displayName ("Grill Me" === "grill-me"), and preserves distinct shortDescription.
+      // 3. Capability-only reranking omits tool names, strips "Do not use..." clauses, vetoes
+      //    homonym traps even if vector >= 0.50 when rerank < 0.002, and admits strong capability
+      //    matches even when whole-doc vector is moderate (0.487).
       const embeddedDocs: string[] = [];
       const seenRerankDocsByQuery = new Map<string, readonly string[]>();
       const stressCandidates: ToolSearchCandidate[] = [];
@@ -836,7 +857,7 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
           sourceLabel: "Claude 内置",
         });
       }
-      for (let i = 1; i <= 10; i += 1) {
+      for (let i = 1; i <= 8; i += 1) {
         stressCandidates.push({
           id: `skill:user-item-${String(i)}`,
           kind: "skill",
@@ -851,9 +872,17 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
           kind: "skill",
           name: "grill-me",
           displayName: "Grill Me",
-          description: "A relentless interview to sharpen a plan or design.",
+          description:
+            "A relentless interview to sharpen a plan or design. Do not use when cooking vegetables.",
           shortDescription: "Stress-test assumptions round by round",
           sourceLabel: "Claude / Codex",
+        },
+        {
+          id: "skill:code-review",
+          kind: "skill",
+          name: "code-review",
+          description: "Review the current diff for correctness bugs.",
+          sourceLabel: "Claude 内置",
         },
         proseCandidate,
       );
@@ -864,27 +893,37 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
         getRerankModel: () => "BAAI/bge-reranker-v2-m3",
         embedContent: async ({ text }) => {
           if (text === "把两个 PDF 合并后加页码") return [0, 0, 0.45, 0.89];
+          if (text === "please grill the zucchini for dinner") return [0.96, 0.28, 0, 0];
+          if (text === "沿着我的回答追问计划里的假设") return [0.9, 0.43, 0, 0];
           return [1, 0, 0, 0];
         },
         batchEmbedContents: async ({ items }) => {
           for (const item of items) embeddedDocs.push(item.text);
           return items.map((item) => {
-            if (item.text.startsWith("gh-reader")) return [0, 0, 1, 0];
-            if (item.text.startsWith("builtin-item-")) return [0.57, 0.82, 0, 0];
-            if (item.text.startsWith("user-item-")) return [0.46, 0.89, 0, 0];
-            return [0.54, 0.84, 0, 0];
+            if (item.text.includes("站点标签")) return [0, 0, 1, 0];
+            if (item.text.includes("Built-in helper")) return [0.57, 0.82, 0, 0];
+            if (item.text.includes("User helper")) return [0.44, 0.89, 0, 0];
+            if (item.text.includes("correctness bugs")) return [0.35, 0.93, 0, 0];
+            if (item.text === "Stress-test assumptions round by round") return [0.65, 0.76, 0, 0];
+            // grill-me whole capability doc: dot with [1,0,0,0]=0.54, with zucchini=0.52, with 追问=0.49
+            return [0.54, 0.01, 0, 0.84];
           });
         },
         rerank: async ({ query, documents }) => {
           seenRerankDocsByQuery.set(query, documents);
           if (query === "把两个 PDF 合并后加页码") {
-            return documents.map((_, index) => ({ index, score: 0.01 }));
+            return documents.map((_, index) => ({ index, score: 0.0005 }));
           }
-          if (query === "逐轮追问我") {
-            const idx = documents.findIndex((doc) => doc.startsWith("grill-me"));
-            return idx >= 0 ? [{ index: idx, score: 0.82 }] : [];
+          if (query === "please grill the zucchini for dinner") {
+            return documents.map((_, index) => ({ index, score: 0.0005 }));
           }
-          return documents.map((_, index) => ({ index, score: 0.01 }));
+          if (query === "沿着我的回答追问计划里的假设") {
+            const idx = documents.findIndex(
+              (doc) => doc.includes("Stress-test assumptions") || doc.includes("sharpen a plan"),
+            );
+            return idx >= 0 ? [{ index: idx, score: 0.14 }] : [];
+          }
+          return documents.map((_, index) => ({ index, score: 0.005 }));
         },
       };
 
@@ -895,17 +934,35 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
         embeddingDims: 4,
       });
 
-      // A. Alias displayName "Grill Me" is not duplicated, while distinct shortDescription is included.
-      const rerankWin = await service.search({ query: "逐轮追问我", candidates: stressCandidates });
+      // A. Capability rerank omits tool name ("grill-me" / "Grill Me"), strips negative clause
+      //    ("Do not use when cooking vegetables"), and admits strong capability hit at #1.
+      const followUpRes = await service.search({
+        query: "沿着我的回答追问计划里的假设",
+        candidates: stressCandidates,
+      });
       assert.deepEqual(
-        rerankWin.items.map((item) => item.name),
+        followUpRes.items.map((item) => item.name),
         ["grill-me"],
       );
-      const grillDoc = embeddedDocs.find((doc) => doc.startsWith("grill-me")) ?? "";
-      assert.equal(grillDoc.includes("Grill Me"), false);
-      assert.equal(grillDoc.includes("Stress-test assumptions round by round"), true);
+      const followUpDocs = seenRerankDocsByQuery.get("沿着我的回答追问计划里的假设") ?? [];
+      assert.equal(
+        followUpDocs.some((doc) => doc.includes("grill-me") || doc.includes("Grill Me")),
+        false,
+      );
+      assert.equal(
+        embeddedDocs.some((doc) => doc.includes("Do not use when cooking vegetables")),
+        false,
+      );
 
-      // B. Stage-1 fallback partitions user & built-in display caps cleanly (6 built-in + grill-me).
+      // B. Homonym trap ("please grill the zucchini for dinner") is VETOED even when vector >= 0.50
+      //    because capability rerank score is 0.0005 (< 0.002) and directNameMatch is false.
+      const zucchiniRes = await service.search({
+        query: "please grill the zucchini for dinner",
+        candidates: stressCandidates,
+      });
+      assert.equal(zucchiniRes.items.length, 0);
+
+      // C. Broad abstract query ("设计需求") keeps non-vetoed dense hits partitioned cleanly (6 built-in + grill-me).
       const denseRes = await service.search({ query: "设计需求", candidates: stressCandidates });
       assert.ok(denseRes.items.some((item) => item.name === "grill-me"));
       assert.equal(
@@ -913,16 +970,14 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
         6,
       );
 
-      // C. Prose-only lexical coincidence ("合并" + "页码") does not override BGE-M3 + BGE-Reranker.
+      // D. Prose-only lexical coincidence ("合并" + "页码") does not override BGE-M3 + BGE-Reranker.
       const pdfNeg = await service.search({
         query: "把两个 PDF 合并后加页码",
         candidates: stressCandidates,
       });
       assert.equal(pdfNeg.items.length, 0);
       assert.ok(
-        seenRerankDocsByQuery
-          .get("把两个 PDF 合并后加页码")
-          ?.some((d) => d.startsWith("gh-reader")),
+        seenRerankDocsByQuery.get("把两个 PDF 合并后加页码")?.some((d) => d.includes("站点标签")),
       );
     } finally {
       rmSync(root, { recursive: true, force: true });

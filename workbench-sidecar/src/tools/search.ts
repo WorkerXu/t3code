@@ -30,9 +30,10 @@ import type {
 } from "./types.ts";
 
 const VECTOR_CACHE_FILENAME = "tool-vector-index.json";
-const EXTRACTOR_VERSION = "v4";
-const EMBED_BATCH_SIZE = 24;
-const MAX_CACHED_VECTORS = 500;
+const EXTRACTOR_VERSION = "v5";
+const EMBED_BATCH_SIZE = 32;
+const EMBED_MAX_CONCURRENCY = 3;
+const MAX_CACHED_VECTORS = 1000;
 const QUERY_VECTOR_CACHE_TTL_MS = 5 * 60_000;
 const MAX_QUERY_VECTOR_CACHE = 64;
 const RERANK_CACHE_TTL_MS = 5 * 60_000;
@@ -40,8 +41,8 @@ const MAX_RERANK_CACHE = 128;
 const RRF_K = 40;
 
 /**
- * Calibrated Stage-1 dense floors per embedding model family:
- * - BAAI/bge-m3 (1024d): unrelated queries sit <= 0.46 while real semantic intent matches score >= 0.50.
+ * Calibrated Stage-1 whole-capability-document floors per embedding model family:
+ * - BAAI/bge-m3 (1024d): unrelated & homonym-trap queries sit < 0.50 while true semantic hits >= 0.50.
  * - gemini-embedding-001 (768d): unrelated queries sit around 0.45-0.61 while matches score >= 0.63.
  */
 export const DEFAULT_BGE_MIN_VECTOR_SIMILARITY = 0.5;
@@ -52,14 +53,15 @@ const MAX_STAGE1_USER_SEMANTIC_HITS = 6;
 const MAX_STAGE1_BUILTIN_SEMANTIC_HITS = 6;
 
 const BGE_STAGE1_RELATIVE_TRIGGER = 0.56;
-const BGE_EARLY_EXIT_TOP_SIM = 0.42;
-const BGE_RERANK_POOL_MIN_SIM = 0.4;
+const BGE_RERANK_POOL_MIN_SIM = 0.34;
+const BGE_CONFIDENT_RERANK_MIN_WV = 0.42;
+const BGE_HIGH_CONFIDENT_RERANK = 0.2;
+const BGE_SEMANTIC_RERANK_SUPPORT_FLOOR = 0.001;
 
 const GEMINI_STAGE1_RELATIVE_TRIGGER = 0.66;
-const GEMINI_EARLY_EXIT_TOP_SIM = 0.56;
-const GEMINI_RERANK_POOL_MIN_SIM = 0.54;
+const GEMINI_RERANK_POOL_MIN_SIM = 0.52;
 
-const SILICONFLOW_RERANK_MAX_VECTOR = 30;
+const SILICONFLOW_RERANK_MAX_VECTOR = 28;
 const SILICONFLOW_RERANK_MAX_LEXICAL = 6;
 const SILICONFLOW_RERANK_MAX_POOL = 32;
 const CROSS_ENCODER_CONFIDENT_FLOOR = 0.05;
@@ -72,13 +74,14 @@ const GEMINI_RERANK_MIN_SCORE = 55;
 const GEMINI_RERANK_RELATIVE_DROP = 25;
 const GEMINI_RERANK_RELATIVE_TRIGGER = 85;
 
-const DEFAULT_RERANK_TIMEOUT_MS = 4_000;
+const DEFAULT_RERANK_TIMEOUT_MS = 4_500;
 const RERANK_BACKOFF_MS = 30_000;
 
 const SHORT_ASCII_RE = /^[a-z0-9]{1,3}$/u;
 const PURE_ASCII_IDENTIFIER_RE = /^[a-z0-9][a-z0-9._:/-]*$/iu;
+const NEGATIVE_CAPABILITY_CLAUSE_RE =
+  /^(?:do not use\b|don't use\b|not for\b|it is not for\b|avoid using\b|never use\b|不要用于|不适用于|请勿用于)/iu;
 const MAX_DOC_TEXT_CHARS = 2400;
-const MAX_CROSS_ENCODER_DOC_CHARS = 900;
 const MAX_LLM_RERANK_SUMMARY_CHARS = 320;
 const MAX_SNIPPET_CHARS = 120;
 
@@ -295,7 +298,6 @@ interface ActiveEmbedProfile {
   readonly dims: number;
   readonly minVectorSimilarity: number;
   readonly relativeTrigger: number;
-  readonly earlyExitSim: number;
   readonly poolMinSim: number;
 }
 
@@ -304,14 +306,14 @@ interface EnrichedCandidate {
   readonly mcpMeta: McpServerMetadata | null;
   readonly zhDescription: string | null;
   readonly docText: string;
-  readonly crossEncoderDoc: string;
+  readonly capabilitySummary: string;
   readonly llmRerankSummary: string;
 }
 
 export interface LexicalScoredCandidate {
   readonly candidate: ToolSearchCandidate;
   readonly exact: boolean;
-  readonly identityMatch: boolean;
+  readonly directNameMatch: boolean;
   readonly strongMatch: boolean;
   readonly score: number;
   readonly snippet: string;
@@ -354,6 +356,19 @@ function clipSnippet(raw: string): string {
   const cleaned = normalizeWhitespace(raw);
   if (cleaned.length <= MAX_SNIPPET_CHARS) return cleaned;
   return `${cleaned.slice(0, MAX_SNIPPET_CHARS - 1).trimEnd()}…`;
+}
+
+function normalizeIdentifier(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s._:/-]+/gu, "");
+}
+
+function isNormalizedAlias(left: string, right: string): boolean {
+  const normLeft = normalizeIdentifier(left);
+  const normRight = normalizeIdentifier(right);
+  return normLeft.length > 0 && normLeft === normRight;
 }
 
 function extractQueryTokens(raw: string): ExtractedQueryTokens {
@@ -480,18 +495,6 @@ function mcpSummaryTranslationKey(mcpMeta: McpServerMetadata | null): string | n
   return null;
 }
 
-function isNormalizedAlias(left: string, right: string): boolean {
-  const normLeft = left
-    .trim()
-    .toLowerCase()
-    .replace(/[\s._:/-]+/gu, "");
-  const normRight = right
-    .trim()
-    .toLowerCase()
-    .replace(/[\s._:/-]+/gu, "");
-  return normLeft.length > 0 && normLeft === normRight;
-}
-
 function distinctShortDescription(candidate: ToolSearchCandidate): string | null {
   const shortDesc = candidate.shortDescription?.trim();
   if (!shortDesc) return null;
@@ -500,6 +503,17 @@ function distinctShortDescription(candidate: ToolSearchCandidate): string | null
     return null;
   }
   return shortDesc;
+}
+
+function splitPositiveCapabilitySentences(raw: string): string[] {
+  const normalized = normalizeWhitespace(raw);
+  if (!normalized) return [];
+  const rawParts = normalized
+    .split(/(?<=[.!?。！？;；])\s*/u)
+    .map((part) => part.trim())
+    .filter((part) => part.length >= 4 && !NEGATIVE_CAPABILITY_CLAUSE_RE.test(part));
+  if (rawParts.length > 0) return rawParts;
+  return NEGATIVE_CAPABILITY_CLAUSE_RE.test(normalized) ? [] : [normalized];
 }
 
 function buildSafeDocumentText(
@@ -512,83 +526,90 @@ function buildSafeDocumentText(
   if (candidate.displayName && !isNormalizedAlias(candidate.displayName, candidate.name)) {
     lines.push(candidate.displayName);
   }
-  if (candidate.kind === "mcp") {
-    if (mcpMeta?.note) {
-      lines.push(mcpMeta.note);
-    }
-    if (zhDescription && zhDescription !== mcpMeta?.note) {
-      lines.push(zhDescription);
-    }
-    if (mcpMeta?.instructions) {
-      lines.push(mcpMeta.instructions.slice(0, 320));
-    }
-    if (mcpMeta && mcpMeta.tools.length > 0) {
-      for (const tool of mcpMeta.tools.slice(0, 20)) {
-        const desc = tool.description ? `: ${tool.description.slice(0, 200)}` : "";
-        lines.push(`${tool.name}${desc}`);
-      }
-    } else if (candidate.description && candidate.description !== zhDescription) {
-      lines.push(candidate.description);
-    }
-  } else {
-    const shortDesc = distinctShortDescription(candidate);
-    if (zhDescription) {
-      lines.push(zhDescription);
-    }
-    if (zhShortDescription && zhShortDescription !== zhDescription) {
-      lines.push(zhShortDescription);
-    }
-    if (candidate.description && candidate.description !== zhDescription) {
-      lines.push(candidate.description);
-    }
-    if (shortDesc && shortDesc !== zhShortDescription && shortDesc !== zhDescription) {
-      lines.push(shortDesc);
-    }
+  const capabilityText = buildCapabilitySummaryText(
+    candidate,
+    mcpMeta,
+    zhDescription,
+    zhShortDescription,
+    { singleLanguageForHan: null },
+  );
+  if (capabilityText) {
+    lines.push(capabilityText);
   }
   return lines.join("\n").slice(0, MAX_DOC_TEXT_CHARS);
 }
 
-function buildCrossEncoderDocument(
+/**
+ * Builds capability-only summary text (omitting tool names so homonyms in identifiers like "grill"
+ * or "review" cannot double-score in Stage-2 reranking, and excluding "Do not use..." clauses).
+ * When `singleLanguageForHan` is set (Stage-2 reranking), avoids duplicating both languages when
+ * the query's own language already has full capability text, preventing cross-encoder dilution.
+ */
+function buildCapabilitySummaryText(
   candidate: ToolSearchCandidate,
   mcpMeta: McpServerMetadata | null,
   zhDescription: string | null,
   zhShortDescription: string | null,
+  options: { readonly singleLanguageForHan: boolean | null } = { singleLanguageForHan: null },
 ): string {
-  const lines: string[] = [candidate.name];
-  if (candidate.displayName && !isNormalizedAlias(candidate.displayName, candidate.name)) {
-    lines.push(candidate.displayName);
-  }
+  const zhLines: string[] = [];
+  const otherLines: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (text: string) => {
+    const clean = normalizeWhitespace(text);
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    if (containsHan(clean)) zhLines.push(clean);
+    else otherLines.push(clean);
+  };
+
   if (candidate.kind === "mcp") {
-    if (mcpMeta?.note) lines.push(normalizeWhitespace(mcpMeta.note));
-    if (zhDescription && zhDescription !== mcpMeta?.note) {
-      lines.push(normalizeWhitespace(zhDescription));
+    if (mcpMeta?.note) pushUnique(mcpMeta.note);
+    if (zhDescription && zhDescription !== mcpMeta?.note) pushUnique(zhDescription);
+    if (mcpMeta?.instructions) {
+      const positiveInst = splitPositiveCapabilitySentences(
+        mcpMeta.instructions.slice(0, 320),
+      ).join(" ");
+      if (positiveInst) pushUnique(positiveInst);
     }
     if (mcpMeta && mcpMeta.tools.length > 0) {
-      const toolSummaries = mcpMeta.tools
-        .slice(0, 10)
-        .map((tool) => {
-          const desc = normalizeWhitespace(tool.description).slice(0, 120);
-          return desc ? `${tool.name}: ${desc}` : tool.name;
-        })
-        .join("; ");
-      lines.push(toolSummaries);
+      for (const tool of mcpMeta.tools.slice(0, 12)) {
+        const desc = tool.description
+          ? splitPositiveCapabilitySentences(tool.description.slice(0, 180)).join(" ")
+          : "";
+        if (desc) pushUnique(desc);
+        else pushUnique(tool.name);
+      }
     } else if (candidate.description && candidate.description !== zhDescription) {
-      lines.push(normalizeWhitespace(candidate.description));
+      pushUnique(candidate.description);
     }
   } else {
     const shortDesc = distinctShortDescription(candidate);
-    if (zhDescription) lines.push(normalizeWhitespace(zhDescription));
+    if (zhDescription) {
+      const posZh = splitPositiveCapabilitySentences(zhDescription).join(" ");
+      if (posZh) pushUnique(posZh);
+    }
     if (zhShortDescription && zhShortDescription !== zhDescription) {
-      lines.push(normalizeWhitespace(zhShortDescription));
+      pushUnique(zhShortDescription);
     }
     if (candidate.description && candidate.description !== zhDescription) {
-      lines.push(normalizeWhitespace(candidate.description).slice(0, 520));
+      const posEn = splitPositiveCapabilitySentences(candidate.description).join(" ");
+      if (posEn) pushUnique(posEn);
     }
     if (shortDesc && shortDesc !== zhShortDescription && shortDesc !== zhDescription) {
-      lines.push(normalizeWhitespace(shortDesc));
+      pushUnique(shortDesc);
     }
   }
-  return lines.join("\n").slice(0, MAX_CROSS_ENCODER_DOC_CHARS);
+
+  let selected: readonly string[];
+  if (options.singleLanguageForHan === true && zhLines.length > 0) {
+    selected = zhLines;
+  } else if (options.singleLanguageForHan === false && otherLines.length > 0) {
+    selected = otherLines;
+  } else {
+    selected = [...zhLines, ...otherLines];
+  }
+  return selected.join("\n").slice(0, 900);
 }
 
 function buildLlmRerankSummary(
@@ -625,6 +646,10 @@ function buildLlmRerankSummary(
     .map((p) => normalizeWhitespace(p))
     .filter((p, idx, arr) => p.length > 0 && arr.indexOf(p) === idx);
   return pieces.join(" | ").slice(0, MAX_LLM_RERANK_SUMMARY_CHARS);
+}
+
+function containsHan(text: string): boolean {
+  return /\p{Script=Han}/u.test(text);
 }
 
 function isBuiltInCandidate(candidate: ToolSearchCandidate): boolean {
@@ -753,6 +778,8 @@ export function scoreToolsLexical(
   const trimmed = query.trim();
   if (!trimmed) return [];
   const lowerQuery = trimmed.toLowerCase();
+  const normalizedQuery = normalizeIdentifier(trimmed);
+  const isSingleIdentifierQuery = PURE_ASCII_IDENTIFIER_RE.test(trimmed);
   const extracted = extractQueryTokens(trimmed);
   const { primary: primaryTokens, secondary: secondaryTokens, all: tokens } = extracted;
 
@@ -796,7 +823,8 @@ export function scoreToolsLexical(
       .toLowerCase();
     const lowerSource = (candidate.sourceLabel ?? "").toLowerCase();
     const lowerNote = (meta?.note ?? "").toLowerCase();
-    const lowerToolNames = (meta?.tools.map((t) => t.name).join(" ") ?? "").toLowerCase();
+    const mcpToolNames = meta?.tools.map((t) => t.name) ?? [];
+    const lowerToolNames = mcpToolNames.join(" ").toLowerCase();
     const lowerToolDescs = [
       meta?.instructions ?? "",
       ...(meta?.tools.map((t) => t.description) ?? []),
@@ -804,41 +832,63 @@ export function scoreToolsLexical(
       .join(" ")
       .toLowerCase();
 
+    // Direct-name matching applies ONLY to whole-query matches (allowing case/space/hyphen/underscore
+    // normalization) or single-identifier prefix/substring completion — NEVER to a casual word inside
+    // a natural-language sentence (e.g. "grill" in "please grill the zucchini").
     const exact =
-      lowerName === lowerQuery || (lowerDisplay.length > 0 && lowerDisplay === lowerQuery);
+      lowerName === lowerQuery ||
+      (lowerDisplay.length > 0 && lowerDisplay === lowerQuery) ||
+      isNormalizedAlias(candidate.name, trimmed) ||
+      (candidate.displayName ? isNormalizedAlias(candidate.displayName, trimmed) : false) ||
+      mcpToolNames.some((toolName) => isNormalizedAlias(toolName, trimmed));
+
+    const namePrefixCompletion =
+      isSingleIdentifierQuery &&
+      lowerQuery.length >= 2 &&
+      (lowerName.startsWith(lowerQuery) ||
+        (lowerDisplay.length > 0 && lowerDisplay.startsWith(lowerQuery)) ||
+        (normalizedQuery.length >= 2 &&
+          normalizeIdentifier(candidate.name).startsWith(normalizedQuery)) ||
+        mcpToolNames.some((toolName) => toolName.toLowerCase().startsWith(lowerQuery)));
+
+    const nameSubstringCompletion =
+      isSingleIdentifierQuery &&
+      lowerQuery.length >= 4 &&
+      (lowerName.includes(lowerQuery) ||
+        (lowerDisplay.length > 0 && lowerDisplay.includes(lowerQuery)) ||
+        mcpToolNames.some((toolName) => toolName.toLowerCase().includes(lowerQuery)));
+
+    const directNameMatch = exact || namePrefixCompletion || nameSubstringCompletion;
+
     let score = 0;
     let strongSignal = false;
-    let directIdentitySignal = false;
 
     if (exact) {
       score += 1000;
       strongSignal = true;
-      directIdentitySignal = true;
     } else if (
+      namePrefixCompletion ||
       lowerName.startsWith(lowerQuery) ||
       (lowerDisplay && lowerDisplay.startsWith(lowerQuery))
     ) {
       score += 400;
       strongSignal = true;
-      directIdentitySignal = true;
     } else if (
+      nameSubstringCompletion ||
       lowerName.includes(lowerQuery) ||
       (lowerDisplay && lowerDisplay.includes(lowerQuery))
     ) {
       score += 240;
       strongSignal = true;
-      directIdentitySignal = true;
     }
 
     if (lowerToolNames.includes(lowerQuery)) {
       score += 180;
       strongSignal = true;
-      directIdentitySignal = true;
     }
     if (lowerNote.includes(lowerQuery)) {
       score += 160;
       strongSignal = true;
-      directIdentitySignal = true;
     }
     if (lowerDesc.includes(lowerQuery)) {
       score += 120;
@@ -917,16 +967,19 @@ export function scoreToolsLexical(
 
     if (score <= 0) continue;
 
-    const identityMatch = directIdentitySignal || matchedIdentityCount > 0;
+    // For multi-word queries, a lone incidental word hitting a tool name (e.g. "grill" in
+    // "please grill the zucchini") is only a Stage-1 recall candidate, NOT a strongMatch.
     const strongMatch =
+      directNameMatch ||
       strongSignal ||
-      identityMatch ||
-      (primaryTokens.length <= 1 ? matchedPrimaryCount >= 1 : matchedPrimaryCount >= 2);
+      (primaryTokens.length <= 1
+        ? matchedPrimaryCount >= 1 || matchedIdentityCount > 0
+        : matchedPrimaryCount >= 2);
 
     scored.push({
       candidate,
       exact,
-      identityMatch,
+      directNameMatch,
       strongMatch,
       score,
       snippet: pickBestMatchedSnippet(candidate, meta, lowerQuery, tokens),
@@ -936,13 +989,14 @@ export function scoreToolsLexical(
   scored.sort(
     (a, b) =>
       Number(b.exact) - Number(a.exact) ||
+      Number(b.directNameMatch) - Number(a.directNameMatch) ||
       Number(b.strongMatch) - Number(a.strongMatch) ||
       b.score - a.score ||
       a.candidate.name.localeCompare(b.candidate.name),
   );
 
-  // When strong lexical hits exist (exact/identity/full-phrase or multi-term match), drop weak
-  // single-term partial tails. When none exist, keep partial hits so pure-lexical fallback retains recall.
+  // When strong lexical hits exist (direct name, full phrase, or multi-term match), drop weak
+  // single-term partial tails. When none exist, keep partial hits for recall & pure-lexical fallback.
   if (scored.some((hit) => hit.strongMatch)) {
     return scored.filter((hit) => hit.strongMatch);
   }
@@ -956,6 +1010,29 @@ function dotProduct(a: readonly number[], b: readonly number[]): number {
     sum += a[i]! * b[i]!;
   }
   return sum;
+}
+
+function capSemanticDisplayBuckets<T extends { readonly item: ToolSearchResultItem }>(
+  entries: readonly T[],
+  enrichedById: ReadonlyMap<string, EnrichedCandidate>,
+): ToolSearchResultItem[] {
+  const result: ToolSearchResultItem[] = [];
+  let userSemanticCount = 0;
+  let builtInSemanticCount = 0;
+  for (const entry of entries) {
+    if (entry.item.matchKind === "semantic") {
+      const candidate = enrichedById.get(entry.item.id)?.candidate;
+      if (candidate && isBuiltInCandidate(candidate)) {
+        if (builtInSemanticCount >= MAX_STAGE1_BUILTIN_SEMANTIC_HITS) continue;
+        builtInSemanticCount += 1;
+      } else {
+        if (userSemanticCount >= MAX_STAGE1_USER_SEMANTIC_HITS) continue;
+        userSemanticCount += 1;
+      }
+    }
+    result.push(entry.item);
+  }
+  return result;
 }
 
 export class ToolSearchService {
@@ -1004,7 +1081,6 @@ export class ToolSearchService {
         dims: this.#overrideEmbeddingDims ?? spec.dims,
         minVectorSimilarity: this.#overrideMinVectorSimilarity ?? DEFAULT_BGE_MIN_VECTOR_SIMILARITY,
         relativeTrigger: BGE_STAGE1_RELATIVE_TRIGGER,
-        earlyExitSim: BGE_EARLY_EXIT_TOP_SIM,
         poolMinSim: BGE_RERANK_POOL_MIN_SIM,
       });
     }
@@ -1015,7 +1091,6 @@ export class ToolSearchService {
         dims: this.#overrideEmbeddingDims ?? GEMINI_EMBEDDING_DEFAULT_DIMS,
         minVectorSimilarity: this.#overrideMinVectorSimilarity ?? DEFAULT_MIN_VECTOR_SIMILARITY,
         relativeTrigger: GEMINI_STAGE1_RELATIVE_TRIGGER,
-        earlyExitSim: GEMINI_EARLY_EXIT_TOP_SIM,
         poolMinSim: GEMINI_RERANK_POOL_MIN_SIM,
       });
     }
@@ -1074,10 +1149,10 @@ export class ToolSearchService {
     }
   }
 
-  #hashDocument(docText: string, profile: ActiveEmbedProfile): string {
+  #hashText(text: string, profile: ActiveEmbedProfile): string {
     return createHash("sha256")
       .update(
-        `${EXTRACTOR_VERSION}\0${profile.provider}\0${profile.model}\0${String(profile.dims)}\0RETRIEVAL_DOCUMENT\0${docText}`,
+        `${EXTRACTOR_VERSION}\0${profile.provider}\0${profile.model}\0${String(profile.dims)}\0RETRIEVAL_DOCUMENT\0${text}`,
       )
       .digest("hex")
       .slice(0, 32);
@@ -1125,71 +1200,66 @@ export class ToolSearchService {
     return vector;
   }
 
-  async #ensureDocVectors(
-    enriched: readonly EnrichedCandidate[],
+  async #ensureTextVectors(
+    texts: readonly string[],
     profile: ActiveEmbedProfile,
     signal?: AbortSignal,
-  ): Promise<{
-    readonly vectors: Map<string, readonly number[]>;
-    readonly hashById: Map<string, string>;
-  }> {
+  ): Promise<Map<string, readonly number[]>> {
     this.#ensureLoaded(profile);
     const vectors = new Map<string, readonly number[]>();
-    const hashById = new Map<string, string>();
-    const hashedItems = enriched.map((entry) => {
-      const hash = this.#hashDocument(entry.docText, profile);
-      hashById.set(entry.candidate.id, hash);
-      return { entry, hash };
-    });
-
-    const toFetch: Array<{ readonly entry: EnrichedCandidate; readonly hash: string }> = [];
+    const toFetch: Array<{ readonly text: string; readonly hash: string }> = [];
     const pendingWaits: Array<{
       readonly hash: string;
       readonly promise: Promise<readonly number[] | null>;
     }> = [];
-    const seenMissing = new Set<string>();
+    const seen = new Set<string>();
 
-    for (const item of hashedItems) {
-      const cached = this.#vectorCache[item.hash];
+    for (const text of texts) {
+      if (!text) continue;
+      const hash = this.#hashText(text, profile);
+      if (seen.has(hash)) continue;
+      seen.add(hash);
+
+      const cached = this.#vectorCache[hash];
       if (cached) {
-        vectors.set(item.hash, cached.values);
+        vectors.set(hash, cached.values);
         continue;
       }
-      const inFlight = this.#inFlightDocEmbeds.get(item.hash);
+      const inFlight = this.#inFlightDocEmbeds.get(hash);
       if (inFlight) {
-        if (!seenMissing.has(item.hash)) {
-          seenMissing.add(item.hash);
-          pendingWaits.push({ hash: item.hash, promise: inFlight });
-        }
+        pendingWaits.push({ hash, promise: inFlight });
         continue;
       }
-      if (!seenMissing.has(item.hash)) {
-        seenMissing.add(item.hash);
-        toFetch.push(item);
-      }
+      toFetch.push({ text, hash });
     }
 
     let cacheMutated = false;
 
     if (toFetch.length > 0) {
+      const batches: Array<Array<{ readonly text: string; readonly hash: string }>> = [];
       for (let start = 0; start < toFetch.length; start += EMBED_BATCH_SIZE) {
-        const batch = toFetch.slice(start, start + EMBED_BATCH_SIZE);
+        batches.push(toFetch.slice(start, start + EMBED_BATCH_SIZE));
+      }
+
+      const runBatch = async (
+        batch: readonly { readonly text: string; readonly hash: string }[],
+      ): Promise<void> => {
         const batchPromise =
           profile.provider === "siliconflow"
             ? this.#siliconflow!.batchEmbedContents({
                 model: profile.model,
-                items: batch.map((item) => ({ text: item.entry.docText })),
-                timeoutMs: 10_000,
+                items: batch.map((item) => ({ text: item.text })),
+                timeoutMs: 12_000,
                 ...(signal ? { signal } : {}),
               })
             : this.#modelService!.batchEmbedContents({
                 model: profile.model,
                 items: batch.map((item) => ({
-                  text: item.entry.docText,
+                  text: item.text,
                   taskType: "RETRIEVAL_DOCUMENT" as const,
                   outputDimensionality: profile.dims,
                 })),
-                timeoutMs: 10_000,
+                timeoutMs: 12_000,
                 ...(signal ? { signal } : {}),
               });
 
@@ -1218,6 +1288,10 @@ export class ToolSearchService {
             this.#inFlightDocEmbeds.delete(item.hash);
           }
         }
+      };
+
+      for (let i = 0; i < batches.length; i += EMBED_MAX_CONCURRENCY) {
+        await Promise.all(batches.slice(i, i + EMBED_MAX_CONCURRENCY).map((b) => runBatch(b)));
       }
     }
 
@@ -1233,13 +1307,16 @@ export class ToolSearchService {
       this.#persistVectorCache(profile);
     }
 
-    return { vectors, hashById };
+    return vectors;
   }
 
   async #rerankWithSiliconFlow(
     query: string,
-    pool: readonly EnrichedCandidate[],
-    hashById: ReadonlyMap<string, string>,
+    pool: readonly {
+      readonly entry: EnrichedCandidate;
+      readonly capabilityDoc: string;
+      readonly docHash: string;
+    }[],
     signal?: AbortSignal,
   ): Promise<readonly RerankScoreEntry[] | null> {
     if (!this.#enableRerank || !this.#siliconflow?.isConfigured() || pool.length === 0) {
@@ -1247,7 +1324,7 @@ export class ToolSearchService {
     }
     const rerankModel = this.#siliconflow.getRerankModel();
     const poolSignature = pool
-      .map((entry) => `${entry.candidate.id}:${hashById.get(entry.candidate.id) ?? ""}`)
+      .map((item) => `${item.entry.candidate.id}:${item.docHash}`)
       .sort()
       .join("|");
     const cacheKey = `sf\0${rerankModel}\0${query.toLowerCase()}\0${poolSignature}`;
@@ -1260,16 +1337,16 @@ export class ToolSearchService {
     try {
       const hits = await this.#siliconflow.rerank({
         query,
-        documents: pool.map((entry) => entry.crossEncoderDoc),
+        documents: pool.map((item) => item.capabilityDoc),
         model: rerankModel,
         timeoutMs: this.#rerankTimeoutMs,
         ...(signal ? { signal } : {}),
       });
       const scores: RerankScoreEntry[] = [];
       for (const hit of hits) {
-        const entry = pool[hit.index];
-        if (!entry) continue;
-        scores.push({ id: entry.candidate.id, score: hit.score });
+        const item = pool[hit.index];
+        if (!item) continue;
+        scores.push({ id: item.entry.candidate.id, score: hit.score });
       }
       scores.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
 
@@ -1395,21 +1472,30 @@ export class ToolSearchService {
     >;
     readonly allVectorScored: readonly {
       readonly enriched: EnrichedCandidate;
-      readonly similarity: number;
+      readonly wholeSimilarity: number;
     }[];
-    readonly similarityById: ReadonlyMap<string, number>;
+    readonly wholeSimById: ReadonlyMap<string, number>;
+    readonly rerankScoreById?: ReadonlyMap<string, number>;
     readonly rerankRankById?: ReadonlyMap<string, number>;
     readonly rerankerEvaluated?: boolean;
   }): readonly ToolSearchResultItem[] {
-    const vectorHits = input.allVectorScored.filter(
-      (hit) => hit.similarity >= input.profile.minVectorSimilarity,
-    );
-    const topVectorSim = vectorHits[0]?.similarity ?? 0;
+    const vectorHits = input.allVectorScored.filter((hit) => {
+      if (hit.wholeSimilarity < input.profile.minVectorSimilarity) return false;
+      if (input.rerankerEvaluated) {
+        const rr = input.rerankScoreById?.get(hit.enriched.candidate.id) ?? 0;
+        if (rr < BGE_SEMANTIC_RERANK_SUPPORT_FLOOR) return false;
+      }
+      return true;
+    });
+
+    const topVectorSim = vectorHits[0]?.wholeSimilarity ?? 0;
     const effectiveSemanticFloor =
       topVectorSim >= input.profile.relativeTrigger
         ? Math.max(input.profile.minVectorSimilarity, topVectorSim - SEMANTIC_RELATIVE_DROP)
         : input.profile.minVectorSimilarity;
-    const prunedVectorHits = vectorHits.filter((hit) => hit.similarity >= effectiveSemanticFloor);
+    const prunedVectorHits = vectorHits.filter(
+      (hit) => hit.wholeSimilarity >= effectiveSemanticFloor,
+    );
     const vectorRankById = new Map<
       string,
       { readonly rank: number; readonly similarity: number }
@@ -1417,17 +1503,17 @@ export class ToolSearchService {
     prunedVectorHits.forEach((hit, index) => {
       vectorRankById.set(hit.enriched.candidate.id, {
         rank: index + 1,
-        similarity: hit.similarity,
+        similarity: hit.wholeSimilarity,
       });
     });
 
-    // Only vector-qualified hits or explicit identity matches survive without vector support once
-    // the cross-encoder has already evaluated and scored the pool low. Pure description-prose word
-    // overlaps cannot override both BGE-M3 and BGE-Reranker.
+    // When the cross-encoder has evaluated the pool, only direct-name matches (whole-query exact/alias
+    // or single-identifier prefix completion) bypass neural admission; casual words in natural-language
+    // sentences cannot override capability reranking.
     const survivingIds = new Set<string>(vectorRankById.keys());
     for (const [id, entry] of input.lexicalById) {
       if (input.rerankerEvaluated) {
-        if (entry.item.identityMatch) {
+        if (entry.item.directNameMatch) {
           survivingIds.add(id);
         }
       } else if (entry.item.strongMatch) {
@@ -1438,6 +1524,7 @@ export class ToolSearchService {
     const fused: Array<{
       readonly item: ToolSearchResultItem;
       readonly exact: boolean;
+      readonly directName: boolean;
       readonly rrfScore: number;
       readonly rawSimilarity: number;
       readonly lexicalScore: number;
@@ -1450,12 +1537,13 @@ export class ToolSearchService {
       const vec = vectorRankById.get(id);
       const rerankRank = input.rerankRankById?.get(id);
       const exact = lex?.item.exact === true;
+      const directName = lex?.item.directNameMatch === true;
       const strongLexical = lex?.item.strongMatch === true;
 
       let matchKind: ToolSearchMatchKind;
       if (exact) {
         matchKind = "exact";
-      } else if (strongLexical && vec) {
+      } else if ((directName || strongLexical) && vec) {
         matchKind = "hybrid";
       } else if (vec) {
         matchKind = "semantic";
@@ -1463,18 +1551,20 @@ export class ToolSearchService {
         matchKind = "lexical";
       }
 
-      const rawSimilarity = input.similarityById.get(id) ?? 0;
+      const rawSimilarity = input.wholeSimById.get(id) ?? 0;
       const hasSemanticDeficit = topVectorSim > 0 && topVectorSim - rawSimilarity >= 0.04;
       const lexWeight =
         lex === undefined
           ? 0
           : exact
             ? 2.0
-            : strongLexical && !hasSemanticDeficit
-              ? 1.0
-              : strongLexical
-                ? 0.45
-                : 0.2;
+            : directName
+              ? 1.5
+              : strongLexical && !hasSemanticDeficit
+                ? 1.0
+                : strongLexical
+                  ? 0.45
+                  : 0.2;
       const vecWeight = vec
         ? vec.similarity >= topVectorSim - 0.015
           ? 1.6
@@ -1482,7 +1572,7 @@ export class ToolSearchService {
             ? 1.35
             : 1.05
         : 0;
-      const rerankTieBreak = rerankRank !== undefined ? 0.35 / (RRF_K + rerankRank) : 0;
+      const rerankTieBreak = rerankRank !== undefined ? 0.5 / (RRF_K + rerankRank) : 0;
       const rrfScore =
         (lex ? lexWeight / (RRF_K + lex.rank) : 0) +
         (vec ? vecWeight / (RRF_K + vec.rank) : 0) +
@@ -1491,6 +1581,7 @@ export class ToolSearchService {
 
       fused.push({
         exact,
+        directName,
         rrfScore,
         rawSimilarity,
         lexicalScore: lex?.item.score ?? 0,
@@ -1508,29 +1599,14 @@ export class ToolSearchService {
     fused.sort(
       (a, b) =>
         Number(b.exact) - Number(a.exact) ||
+        Number(b.directName) - Number(a.directName) ||
         b.rrfScore - a.rrfScore ||
         b.rawSimilarity - a.rawSimilarity ||
         b.lexicalScore - a.lexicalScore ||
         a.item.name.localeCompare(b.item.name),
     );
 
-    const result: ToolSearchResultItem[] = [];
-    let userSemanticCount = 0;
-    let builtInSemanticCount = 0;
-    for (const entry of fused) {
-      if (entry.item.matchKind === "semantic") {
-        const candidate = input.enrichedById.get(entry.item.id)?.candidate;
-        if (candidate && isBuiltInCandidate(candidate)) {
-          if (builtInSemanticCount >= MAX_STAGE1_BUILTIN_SEMANTIC_HITS) continue;
-          builtInSemanticCount += 1;
-        } else {
-          if (userSemanticCount >= MAX_STAGE1_USER_SEMANTIC_HITS) continue;
-          userSemanticCount += 1;
-        }
-      }
-      result.push(entry.item);
-    }
-    return result;
+    return capSemanticDisplayBuckets(fused, input.enrichedById);
   }
 
   async search(input: {
@@ -1584,12 +1660,12 @@ export class ToolSearchService {
         zhDescriptionById.set(candidate.id, combinedZh);
       }
       const docText = buildSafeDocumentText(candidate, mcpMeta, zhDescription, zhShortDescription);
-      const crossEncoderDoc = buildCrossEncoderDocument(
-        candidate,
-        mcpMeta,
-        zhDescription,
-        zhShortDescription,
-      );
+      const capabilitySummary =
+        buildCapabilitySummaryText(candidate, mcpMeta, zhDescription, zhShortDescription, {
+          singleLanguageForHan: containsHan(query),
+        }) ||
+        candidate.displayName ||
+        candidate.name;
       const llmRerankSummary = buildLlmRerankSummary(
         candidate,
         mcpMeta,
@@ -1601,7 +1677,7 @@ export class ToolSearchService {
         mcpMeta,
         zhDescription,
         docText,
-        crossEncoderDoc,
+        capabilitySummary,
         llmRerankSummary,
       };
     });
@@ -1640,20 +1716,19 @@ export class ToolSearchService {
 
     let activeProfile: ActiveEmbedProfile | null = null;
     let queryVector: readonly number[] | null = null;
-    let docVectors: Map<string, readonly number[]> | null = null;
-    let hashById: Map<string, string> | null = null;
+    let vectorMap: Map<string, readonly number[]> | null = null;
 
     for (const profile of embedProfiles) {
+      const textsToEmbed: string[] = enriched.map((entry) => entry.docText);
       try {
-        const [qVec, docResult] = await Promise.all([
+        const [qVec, vecs] = await Promise.all([
           this.#embedQuery(query, profile, input.signal),
-          this.#ensureDocVectors(enriched, profile, input.signal),
+          this.#ensureTextVectors(textsToEmbed, profile, input.signal),
         ]);
         if (qVec) {
           activeProfile = profile;
           queryVector = qVec;
-          docVectors = docResult.vectors;
-          hashById = docResult.hashById;
+          vectorMap = vecs;
           break;
         }
       } catch (error) {
@@ -1665,7 +1740,7 @@ export class ToolSearchService {
       }
     }
 
-    if (!activeProfile || !queryVector || !docVectors || !hashById) {
+    if (!activeProfile || !queryVector || !vectorMap) {
       return {
         query,
         mode: "lexical",
@@ -1685,65 +1760,58 @@ export class ToolSearchService {
     const enrichedById = new Map<string, EnrichedCandidate>(
       enriched.map((item) => [item.candidate.id, item]),
     );
+    const hashById = new Map<string, string>();
     const allVectorScored: Array<{
       readonly enriched: EnrichedCandidate;
-      readonly similarity: number;
+      readonly wholeSimilarity: number;
     }> = [];
-    const similarityById = new Map<string, number>();
+    const wholeSimById = new Map<string, number>();
 
     for (const item of enriched) {
-      const hash = hashById.get(item.candidate.id);
-      const vec = hash ? docVectors.get(hash) : undefined;
-      if (!vec) continue;
-      const sim = dotProduct(queryVector, vec);
-      similarityById.set(item.candidate.id, sim);
-      allVectorScored.push({ enriched: item, similarity: sim });
+      const docHash = this.#hashText(item.docText, activeProfile);
+      hashById.set(item.candidate.id, docHash);
+      const wholeVec = vectorMap.get(docHash);
+      if (!wholeVec) continue;
+      const wholeSim = dotProduct(queryVector, wholeVec);
+      wholeSimById.set(item.candidate.id, wholeSim);
+
+      allVectorScored.push({
+        enriched: item,
+        wholeSimilarity: wholeSim,
+      });
     }
+
     allVectorScored.sort(
       (a, b) =>
-        b.similarity - a.similarity ||
+        b.wholeSimilarity - a.wholeSimilarity ||
         a.enriched.candidate.name.localeCompare(b.enriched.candidate.name),
     );
 
-    const topVectorSim = allVectorScored[0]?.similarity ?? 0;
-    const strongLexicalHits = lexicalResults.filter((hit) => hit.strongMatch);
-    const hasExactMatch = strongLexicalHits.some((hit) => hit.exact);
-    const isClearIdentifierLookup =
-      PURE_ASCII_IDENTIFIER_RE.test(query) &&
-      strongLexicalHits.length > 0 &&
-      strongLexicalHits[0]!.score >= 240;
+    const directNameHits = lexicalResults.filter((hit) => hit.directNameMatch);
+    const hasExactMatch = directNameHits.some((hit) => hit.exact);
+    const isSingleIdentifierCompletion =
+      PURE_ASCII_IDENTIFIER_RE.test(query) && directNameHits.length > 0;
+    const extractedTokens = extractQueryTokens(query);
 
-    // Fast path: obvious negative queries (low vector ceiling + zero strong lexical hits).
-    if (
-      !hasExactMatch &&
-      strongLexicalHits.length === 0 &&
-      topVectorSim < Math.min(activeProfile.minVectorSimilarity, activeProfile.earlyExitSim)
-    ) {
-      return {
-        query,
-        mode: "hybrid",
-        degraded: false,
-        items: [],
-        probingMcpNames: metadata.probingMcpNames,
-      };
-    }
-
-    const canUseSiliconFlowRerank = Boolean(this.#siliconflow?.isConfigured());
+    const canUseSiliconFlowRerank =
+      activeProfile.provider === "siliconflow" && Boolean(this.#siliconflow?.isConfigured());
     const canUseGeminiRerank = Boolean(this.#modelService?.generateContent);
 
-    // Skip Stage-2 reranking only when disabled, unavailable, exact name match, or direct ASCII identifier lookup.
+    // Direct tool-name lookups (exact/normalized alias or single-identifier prefix completion)
+    // bypass natural-language capability reranking and return immediately.
     if (
       !this.#enableRerank ||
       (!canUseSiliconFlowRerank && !canUseGeminiRerank) ||
       hasExactMatch ||
-      isClearIdentifierLookup
+      isSingleIdentifierCompletion ||
+      extractedTokens.primary.length === 0
     ) {
       const items = this.#buildStage1FallbackItems({
         profile: activeProfile,
         enrichedById,
         lexicalById,
         allVectorScored,
-        similarityById,
+        wholeSimById,
       });
       return {
         query,
@@ -1754,6 +1822,8 @@ export class ToolSearchService {
       };
     }
 
+    // Build broad Stage-2 recall pool from both vector and lexical hits without prematurely
+    // dropping natural-language queries before reranking.
     const maxPool = canUseSiliconFlowRerank ? SILICONFLOW_RERANK_MAX_POOL : GEMINI_RERANK_MAX_POOL;
     const maxVector = canUseSiliconFlowRerank
       ? SILICONFLOW_RERANK_MAX_VECTOR
@@ -1763,42 +1833,78 @@ export class ToolSearchService {
       : GEMINI_RERANK_MAX_LEXICAL;
 
     const poolIds = new Set<string>();
-    const rerankPool: EnrichedCandidate[] = [];
-    const pushToPool = (entry: EnrichedCandidate | undefined) => {
-      if (!entry || poolIds.has(entry.candidate.id) || rerankPool.length >= maxPool) {
-        return;
-      }
-      poolIds.add(entry.candidate.id);
-      rerankPool.push(entry);
+    const rerankPool: Array<{
+      readonly entry: EnrichedCandidate;
+      readonly capabilityDoc: string;
+      readonly docHash: string;
+    }> = [];
+    const pushToPool = (id: string) => {
+      if (poolIds.has(id) || rerankPool.length >= maxPool) return;
+      const entry = enrichedById.get(id);
+      if (!entry) return;
+      poolIds.add(id);
+      rerankPool.push({
+        entry,
+        capabilityDoc: entry.capabilitySummary,
+        docHash: hashById.get(id) ?? "",
+      });
     };
 
     const poolMinSim = Math.min(activeProfile.minVectorSimilarity, activeProfile.poolMinSim);
     for (const hit of allVectorScored) {
-      if (hit.similarity < poolMinSim) break;
-      pushToPool(hit.enriched);
+      if (hit.wholeSimilarity < poolMinSim) break;
+      pushToPool(hit.enriched.candidate.id);
       if (rerankPool.length >= maxVector) break;
     }
     for (const lex of lexicalResults.slice(0, maxLexical)) {
-      pushToPool(enrichedById.get(lex.candidate.id));
+      pushToPool(lex.candidate.id);
     }
 
-    // Primary Stage-2 path: SiliconFlow cross-encoder (BAAI/bge-reranker-v2-m3).
+    if (rerankPool.length === 0) {
+      return {
+        query,
+        mode: "hybrid",
+        degraded: false,
+        items: [],
+        probingMcpNames: metadata.probingMcpNames,
+      };
+    }
+
+    // Primary Stage-2 path: SiliconFlow capability cross-encoder (BAAI/bge-reranker-v2-m3).
     if (canUseSiliconFlowRerank) {
-      const reranked = await this.#rerankWithSiliconFlow(query, rerankPool, hashById, input.signal);
+      const reranked = await this.#rerankWithSiliconFlow(query, rerankPool, input.signal);
       if (reranked !== null) {
-        const topRerank = reranked[0]?.score ?? 0;
-        if (topRerank >= CROSS_ENCODER_CONFIDENT_FLOOR) {
+        const rerankScoreById = new Map<string, number>();
+        const rerankRankById = new Map<string, number>();
+        reranked.forEach((entry, index) => {
+          rerankScoreById.set(entry.id, entry.score);
+          rerankRankById.set(entry.id, index + 1);
+        });
+
+        // Per-candidate confident capability admission: require either overwhelming cross-encoder
+        // score (>= 0.20) or confident cross-encoder score (>= 0.05) backed by whole-doc topical
+        // alignment (>= 0.42) so spurious rerank spikes cannot slip through on unrelated queries.
+        const confident = reranked.filter((entry) => {
+          const wv = wholeSimById.get(entry.id) ?? 0;
+          return (
+            entry.score >= BGE_HIGH_CONFIDENT_RERANK ||
+            (entry.score >= CROSS_ENCODER_CONFIDENT_FLOOR && wv >= BGE_CONFIDENT_RERANK_MIN_WV)
+          );
+        });
+
+        if (confident.length > 0) {
+          const topConfident = confident[0]!.score;
           const effectiveFloor = Math.max(
             CROSS_ENCODER_CONFIDENT_FLOOR,
-            topRerank * CROSS_ENCODER_RELATIVE_RATIO,
+            topConfident * CROSS_ENCODER_RELATIVE_RATIO,
           );
-          const kept = reranked.filter((entry) => entry.score >= effectiveFloor);
+          const kept = confident.filter((entry) => entry.score >= effectiveFloor);
           const items: ToolSearchResultItem[] = [];
           for (const entry of kept) {
             const candidateEntry = enrichedById.get(entry.id);
             if (!candidateEntry) continue;
             const lex = lexicalById.get(entry.id);
-            const vecSim = similarityById.get(entry.id) ?? 0;
+            const vecSim = wholeSimById.get(entry.id) ?? 0;
             const matchKind: ToolSearchMatchKind =
               lex?.item.exact === true ? "exact" : lex?.item.strongMatch ? "hybrid" : "semantic";
             const snippet =
@@ -1823,18 +1929,16 @@ export class ToolSearchService {
           };
         }
 
-        // Cross-encoder saw no confident direct match (abstract intent or negative query):
-        // fall back to calibrated dense vector + strong lexical RRF, using cross-encoder order as tie-breaker.
-        const rerankRankById = new Map<string, number>();
-        reranked.forEach((entry, index) => {
-          rerankRankById.set(entry.id, index + 1);
-        });
+        // Broad/paraphrased intent or negative query: admit only candidates with BOTH whole-doc
+        // semantic alignment (>= 0.50) AND non-vetoed capability rerank support (>= 0.001), plus
+        // any direct-name match. Homonym traps and unrelated queries cleanly return empty.
         const items = this.#buildStage1FallbackItems({
           profile: activeProfile,
           enrichedById,
           lexicalById,
           allVectorScored,
-          similarityById,
+          wholeSimById,
+          rerankScoreById,
           rerankRankById,
           rerankerEvaluated: true,
         });
@@ -1850,7 +1954,12 @@ export class ToolSearchService {
 
     // Fallback Stage-2 path: Gemini structured JSON reranker (when SiliconFlow is unconfigured).
     if (!canUseSiliconFlowRerank && canUseGeminiRerank) {
-      const reranked = await this.#rerankWithGemini(query, rerankPool, hashById, input.signal);
+      const reranked = await this.#rerankWithGemini(
+        query,
+        rerankPool.map((item) => item.entry),
+        hashById,
+        input.signal,
+      );
       if (reranked !== null) {
         const topRerankScore = reranked[0]?.score ?? 0;
         const effectiveRerankFloor =
@@ -1892,7 +2001,7 @@ export class ToolSearchService {
       enrichedById,
       lexicalById,
       allVectorScored,
-      similarityById,
+      wholeSimById,
     });
     return {
       query,
