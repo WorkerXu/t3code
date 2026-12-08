@@ -777,6 +777,86 @@ describe("ToolSearchService lexical and hybrid vector search", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("prevents large built-in skill catalogs from crowding out user skills in Stage-1 caps and Stage-2 rerank pool", async () => {
+    const root = makeTempDir("t3-tools-builtin-partition-");
+    try {
+      const t3Dir = path.join(root, "t3");
+      const dataDir = path.join(root, "wb");
+      mkdirSync(t3Dir, { recursive: true });
+      writeFileSync(path.join(t3Dir, "settings.json"), JSON.stringify({ mcpServers: {} }));
+
+      const mcpSchemas = new McpSchemaService({
+        t3StateDir: t3Dir,
+        workbenchDataDir: dataDir,
+      });
+
+      const mixedCandidates: ToolSearchCandidate[] = [];
+      for (let i = 1; i <= 18; i += 1) {
+        mixedCandidates.push({
+          id: `skill:builtin-design-${String(i)}`,
+          kind: "skill",
+          name: `builtin-design-${String(i)}`,
+          description: `Built-in design helper ${String(i)}`,
+          sourceLabel: "Claude 内置",
+        });
+      }
+      mixedCandidates.push(
+        {
+          id: "skill:brainstorming",
+          kind: "skill",
+          name: "brainstorming",
+          description: "Creative planning before work",
+          sourceLabel: "Claude / Codex",
+        },
+        {
+          id: "skill:grill-me",
+          kind: "skill",
+          name: "grill-me",
+          description: "A relentless interview to sharpen a plan or design.",
+          sourceLabel: "Claude / Codex",
+        },
+      );
+
+      let seenRerankDocs: readonly string[] = [];
+      const mockSf: ToolSiliconFlowClient = {
+        isConfigured: () => true,
+        getEmbeddingSpec: () => ({ model: "BAAI/bge-m3", dims: 2 }),
+        getRerankModel: () => "BAAI/bge-reranker-v2-m3",
+        embedContent: async () => [1, 0],
+        batchEmbedContents: async ({ items }) =>
+          items.map((item) => {
+            if (item.text.startsWith("builtin-design-")) return [0.57, 0.82];
+            if (item.text.startsWith("brainstorming")) return [0.56, 0.83];
+            return [0.54, 0.84];
+          }),
+        rerank: async ({ documents }) => {
+          seenRerankDocs = documents;
+          // Uncertain cross-encoder -> falls back to Stage-1 dense where user & built-in caps are partitioned.
+          return documents.map((_, index) => ({ index, score: 0.01 }));
+        },
+      };
+
+      const service = new ToolSearchService({
+        workbenchDataDir: dataDir,
+        mcpSchemas,
+        siliconflow: mockSf,
+        embeddingDims: 2,
+      });
+
+      const res = await service.search({ query: "设计需求", candidates: mixedCandidates });
+      // Both user skills must enter Stage-2 rerank pool despite 18 higher-scoring built-in skills.
+      assert.ok(seenRerankDocs.some((doc) => doc.startsWith("grill-me")));
+      assert.ok(seenRerankDocs.some((doc) => doc.startsWith("brainstorming")));
+      // Stage-1 fallback keeps up to 6 user skills + up to 6 built-in skills independently.
+      const names = res.items.map((item) => item.name);
+      assert.ok(names.includes("brainstorming"));
+      assert.ok(names.includes("grill-me"));
+      assert.equal(res.items.filter((item) => item.name.startsWith("builtin-design-")).length, 6);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("LocalSkillDetailService (safe SKILL.md read + detail & batch description translation)", () => {

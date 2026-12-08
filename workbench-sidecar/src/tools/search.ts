@@ -48,7 +48,8 @@ export const DEFAULT_BGE_MIN_VECTOR_SIMILARITY = 0.5;
 export const DEFAULT_MIN_VECTOR_SIMILARITY = 0.63;
 
 const SEMANTIC_RELATIVE_DROP = 0.055;
-const MAX_STAGE1_SEMANTIC_ONLY_HITS = 5;
+const MAX_STAGE1_USER_SEMANTIC_HITS = 6;
+const MAX_STAGE1_BUILTIN_SEMANTIC_HITS = 6;
 
 const BGE_STAGE1_RELATIVE_TRIGGER = 0.56;
 const BGE_EARLY_EXIT_TOP_SIM = 0.42;
@@ -499,6 +500,10 @@ function buildLlmRerankSummary(
   }
   const primaryText = zhDescription || candidate.description || "";
   return normalizeWhitespace(primaryText).slice(0, MAX_LLM_RERANK_SUMMARY_CHARS);
+}
+
+function isBuiltInCandidate(candidate: ToolSearchCandidate): boolean {
+  return candidate.kind === "skill" && Boolean(candidate.sourceLabel?.includes("内置"));
 }
 
 function defaultSnippetFor(
@@ -1368,11 +1373,18 @@ export class ToolSearchService {
     );
 
     const result: ToolSearchResultItem[] = [];
-    let semanticOnlyCount = 0;
+    let userSemanticCount = 0;
+    let builtInSemanticCount = 0;
     for (const entry of fused) {
       if (entry.item.matchKind === "semantic") {
-        if (semanticOnlyCount >= MAX_STAGE1_SEMANTIC_ONLY_HITS) continue;
-        semanticOnlyCount += 1;
+        const candidate = input.enrichedById.get(entry.item.id)?.candidate;
+        if (candidate && isBuiltInCandidate(candidate)) {
+          if (builtInSemanticCount >= MAX_STAGE1_BUILTIN_SEMANTIC_HITS) continue;
+          builtInSemanticCount += 1;
+        } else {
+          if (userSemanticCount >= MAX_STAGE1_USER_SEMANTIC_HITS) continue;
+          userSemanticCount += 1;
+        }
       }
       result.push(entry.item);
     }
@@ -1603,10 +1615,28 @@ export class ToolSearchService {
     };
 
     const poolMinSim = Math.min(activeProfile.minVectorSimilarity, activeProfile.poolMinSim);
-    for (const hit of allVectorScored) {
-      if (hit.similarity < poolMinSim) break;
-      pushToPool(hit.enriched);
+    const eligibleVectorHits = allVectorScored.filter((hit) => hit.similarity >= poolMinSim);
+    const userVectorHits = eligibleVectorHits.filter(
+      (hit) => !isBuiltInCandidate(hit.enriched.candidate),
+    );
+    const builtInVectorHits = eligibleVectorHits.filter((hit) =>
+      isBuiltInCandidate(hit.enriched.candidate),
+    );
+
+    // Reserve balanced vector slots when both user tools and large built-in catalogs coexist
+    // so built-in skills cannot crowd user-installed tools out of Stage-2 cross-encoder evaluation.
+    if (userVectorHits.length > 0 && builtInVectorHits.length > 0) {
+      const perBucketReserve = Math.floor(maxVector / 2);
+      for (const hit of userVectorHits.slice(0, perBucketReserve)) {
+        pushToPool(hit.enriched);
+      }
+      for (const hit of builtInVectorHits.slice(0, perBucketReserve)) {
+        pushToPool(hit.enriched);
+      }
+    }
+    for (const hit of eligibleVectorHits) {
       if (rerankPool.length >= maxVector) break;
+      pushToPool(hit.enriched);
     }
     for (const lex of lexicalResults.slice(0, maxLexical)) {
       pushToPool(enrichedById.get(lex.candidate.id));
