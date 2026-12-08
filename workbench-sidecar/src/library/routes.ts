@@ -3,7 +3,13 @@ import path from "node:path";
 
 import { SidecarError } from "../errors.ts";
 import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
-import type { LibraryCrawlService } from "./crawlService.ts";
+import {
+  type LibraryCrawlService,
+  validateCrawlBooleanOption,
+  validateCrawlBrowserMode,
+  validateCrawlConcurrency,
+  validateCrawlPathPatterns,
+} from "./crawlService.ts";
 import type { LibraryMentionService } from "./mentions.ts";
 import type { LibraryStorage } from "./storage.ts";
 import type {
@@ -91,6 +97,12 @@ function serializeCrawlJob(job: LibraryCrawlJob) {
     folder: job.folder,
     limit: job.limit,
     maxDepth: job.maxDepth,
+    browser: job.browser,
+    entireDomain: job.entireDomain,
+    includePaths: [...job.includePaths],
+    excludePaths: [...job.excludePaths],
+    concurrency: job.concurrency,
+    ignoreRobots: job.ignoreRobots,
     state,
     savedFiles: job.savedCount,
     startedAt: job.startedAt,
@@ -497,6 +509,24 @@ export async function handleLibraryRoute(
         const folder = optionalBodyString(body, "folder", 512);
         const limit = optionalBodyNumber(body, "limit");
         const maxDepth = optionalBodyNumber(body, "maxDepth");
+        const browser = mode === "crawl" ? validateCrawlBrowserMode(body.browser) : undefined;
+        const entireDomain =
+          mode === "crawl"
+            ? validateCrawlBooleanOption(body.entireDomain, "「跟随整个域名」")
+            : undefined;
+        const includePaths =
+          mode === "crawl"
+            ? validateCrawlPathPatterns(body.includePaths, "包含路径规则")
+            : undefined;
+        const excludePaths =
+          mode === "crawl"
+            ? validateCrawlPathPatterns(body.excludePaths, "排除路径规则")
+            : undefined;
+        const concurrency = mode === "crawl" ? validateCrawlConcurrency(body.concurrency) : null;
+        const ignoreRobots =
+          mode === "crawl"
+            ? validateCrawlBooleanOption(body.ignoreRobots, "「忽略 robots.txt」")
+            : undefined;
         if (controller.signal.aborted) return;
         const result = await deps.crawl.start({
           url: targetUrl,
@@ -504,6 +534,12 @@ export async function handleLibraryRoute(
           ...(folder !== undefined ? { folder } : {}),
           ...(limit !== undefined ? { limit } : {}),
           ...(maxDepth !== undefined ? { maxDepth } : {}),
+          ...(browser !== undefined ? { browser } : {}),
+          ...(entireDomain !== undefined ? { entireDomain } : {}),
+          ...(includePaths !== undefined ? { includePaths } : {}),
+          ...(excludePaths !== undefined ? { excludePaths } : {}),
+          ...(concurrency !== null ? { concurrency } : {}),
+          ...(ignoreRobots !== undefined ? { ignoreRobots } : {}),
           ...(mode === "scrape" ? { signal: controller.signal } : {}),
         });
         if (!response.writableEnded && !response.destroyed) {

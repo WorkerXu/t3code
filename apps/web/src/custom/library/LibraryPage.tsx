@@ -103,6 +103,19 @@ function crawlStateBadge(state: LibraryCrawlJobData["state"]): {
   }
 }
 
+function formatCrawlJobOptionTags(job: LibraryCrawlJobData): readonly string[] {
+  if (job.mode !== "crawl") return [];
+  const tags: string[] = [];
+  if (job.browser === "never") tags.push("禁用 Chrome");
+  if (job.browser === "always") tags.push("强制渲染");
+  if (job.entireDomain) tags.push("全域名");
+  if (job.concurrency !== null) tags.push(`并发 ${job.concurrency}`);
+  if (job.includePaths.length > 0) tags.push(`包含 ${job.includePaths.length} 条`);
+  if (job.excludePaths.length > 0) tags.push(`排除 ${job.excludePaths.length} 条`);
+  if (job.ignoreRobots) tags.push("忽略 robots");
+  return tags;
+}
+
 function renderIndexStatusPill(status: LibraryStatusData | null) {
   if (!status) return null;
   if (!status.available || status.index.state === "unavailable") {
@@ -1420,6 +1433,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                       {visibleCrawlJobs.map((job) => {
                         const badge = crawlStateBadge(job.state);
                         const active = job.state === "running" || job.state === "indexing";
+                        const optionTags = formatCrawlJobOptionTags(job);
                         return (
                           <div
                             key={job.jobId}
@@ -1442,6 +1456,14 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                               {job.folder ? (
                                 <span className="text-muted-foreground">合集：{job.folder}</span>
                               ) : null}
+                              {optionTags.map((tag) => (
+                                <span
+                                  key={tag}
+                                  className="rounded bg-muted/70 px-1.5 py-0.5 text-2xs text-muted-foreground"
+                                >
+                                  {tag}
+                                </span>
+                              ))}
                               {job.error ? (
                                 <span className="text-destructive">{job.error}</span>
                               ) : null}

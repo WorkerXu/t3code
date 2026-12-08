@@ -10,7 +10,11 @@ import { describe, test } from "node:test";
 import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
 import { readConfig, type SidecarConfig } from "../src/config.ts";
 import { SidecarError } from "../src/errors.ts";
-import { FirecrawlService, type FirecrawlCliOutput } from "../src/firecrawl/service.ts";
+import {
+  FirecrawlService,
+  type FirecrawlCliOutput,
+  type FirecrawlScrapeRunInput,
+} from "../src/firecrawl/service.ts";
 import {
   LibraryCrawlService,
   type CrawlExitResult,
@@ -758,10 +762,17 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
           return { started: true, waited: false };
         },
       };
+      const scrapeInputs: FirecrawlScrapeRunInput[] = [];
       const firecrawl = new FirecrawlService({
         executable: "/fake/firecrawl-local",
-        runScrape: async (input) =>
-          makeFirecrawlScrapeOutput(input.args[1]!, "## 部署步骤\n先构建再同步。", "部署指南"),
+        runScrape: async (input) => {
+          scrapeInputs.push(input);
+          return makeFirecrawlScrapeOutput(
+            input.args[1]!,
+            "## 部署步骤\n先构建再同步。",
+            "部署指南",
+          );
+        },
       });
 
       const spawnInputs: CrawlSpawnInput[] = [];
@@ -810,32 +821,40 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
       assert.equal(scrapeRes.job.savedCount, 1);
       assert.equal(scrapeRes.file?.path, "web/部署指南.md");
       assert.equal(indexTriggers, 1);
+      assert.equal(scrapeInputs[0]?.timeoutMs, 45_000);
+      assert.ok(scrapeInputs[0]?.args.includes("45000"));
 
       const scrapedFile = await storage.readFilePreview("web/部署指南.md");
       assert.match(scrapedFile.content, /source_url: "https:\/\/example\.com\/deploy"/u);
       assert.match(scrapedFile.content, /# 部署指南/u);
       assert.match(scrapedFile.content, /先构建再同步/u);
 
-      // Whole-site crawl clamps limit (999 -> 200) and maxDepth (9 -> 5) and tracks progress
+      // Whole-site crawl clamps limit (999 -> 500) and maxDepth (15 -> 10), preserves default CLI args, and tracks progress
       const crawlRes = await crawlService.start({
         url: "https://docs.example.com/guide",
         mode: "crawl",
         folder: "sites/example",
         limit: 999,
-        maxDepth: 9,
+        maxDepth: 15,
       });
       assert.equal(crawlRes.job.status, "running");
-      assert.equal(crawlRes.job.limit, 200);
-      assert.equal(crawlRes.job.maxDepth, 5);
+      assert.equal(crawlRes.job.limit, 500);
+      assert.equal(crawlRes.job.maxDepth, 10);
+      assert.equal(crawlRes.job.browser, "auto");
+      assert.equal(crawlRes.job.entireDomain, false);
+      assert.deepEqual(crawlRes.job.includePaths, []);
+      assert.deepEqual(crawlRes.job.excludePaths, []);
+      assert.equal(crawlRes.job.concurrency, null);
+      assert.equal(crawlRes.job.ignoreRobots, false);
       assert.equal(spawnInputs.length, 1);
       assert.deepEqual(spawnInputs[0]!.args, [
         "crawl",
         "https://docs.example.com/guide",
         "--public-only",
         "--limit",
-        "200",
+        "500",
         "--max-depth",
-        "5",
+        "10",
         "-o",
         spawnInputs[0]!.outDir,
       ]);
@@ -869,6 +888,190 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
       }
       const cappedJobs = await crawlService.listJobs();
       assert.equal(cappedJobs.length, 20);
+
+      crawlService.dispose();
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("forwards all 6 advanced crawl flags safely with --public-only, accepts limit=500/maxDepth=10, and validates bad options", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-crawl-adv-"));
+    try {
+      const storage = new LibraryStorage({ libraryDir: path.join(tmp, "library") });
+      const runnerStub = {
+        triggerIndex: async () => ({ started: true, waited: false }),
+      };
+      const firecrawl = new FirecrawlService({
+        executable: "/fake/firecrawl-local",
+        runScrape: async (input) => makeFirecrawlScrapeOutput(input.args[1]!, "# Stub", "Stub"),
+      });
+
+      const spawnInputs: CrawlSpawnInput[] = [];
+      const crawlService = new LibraryCrawlService({
+        storage,
+        runner: runnerStub,
+        firecrawl,
+        spawnCrawl: (input) => {
+          spawnInputs.push(input);
+          return {
+            pid: 88888,
+            exited: Promise.resolve({ exitCode: 0, signal: null, stderr: "" }),
+            cancel: () => undefined,
+          };
+        },
+      });
+
+      // 1. All 6 advanced flags + limit 500 + maxDepth 10 + leading-dash regex safely passed with `=`
+      const advRes = await crawlService.start({
+        url: "https://docs.example.com/start",
+        mode: "crawl",
+        folder: "sites/adv",
+        limit: 500,
+        maxDepth: 10,
+        browser: "never",
+        entireDomain: true,
+        includePaths: ["  ^/docs/  ", "", "-foo"],
+        excludePaths: ["^/blog/", "  "],
+        concurrency: 8,
+        ignoreRobots: true,
+      });
+      assert.equal(advRes.job.limit, 500);
+      assert.equal(advRes.job.maxDepth, 10);
+      assert.equal(advRes.job.browser, "never");
+      assert.equal(advRes.job.entireDomain, true);
+      assert.deepEqual(advRes.job.includePaths, ["^/docs/", "-foo"]);
+      assert.deepEqual(advRes.job.excludePaths, ["^/blog/"]);
+      assert.equal(advRes.job.concurrency, 8);
+      assert.equal(advRes.job.ignoreRobots, true);
+
+      assert.equal(spawnInputs.length, 1);
+      assert.deepEqual(spawnInputs[0]!.args, [
+        "crawl",
+        "https://docs.example.com/start",
+        "--public-only",
+        "--limit",
+        "500",
+        "--max-depth",
+        "10",
+        "-o",
+        spawnInputs[0]!.outDir,
+        "--browser=never",
+        "--entire-domain",
+        "--include=^/docs/",
+        "--include=-foo",
+        "--exclude=^/blog/",
+        "--concurrency=8",
+        "--ignore-robots",
+      ]);
+
+      // 2. browser: "always" passes --browser=always; browser: "auto" omits --browser
+      await crawlService.start({
+        url: "https://docs.example.com/spa",
+        mode: "crawl",
+        browser: "always",
+      });
+      assert.ok(spawnInputs[1]!.args.includes("--public-only"));
+      assert.ok(spawnInputs[1]!.args.includes("--browser=always"));
+
+      await crawlService.start({
+        url: "https://docs.example.com/default",
+        mode: "crawl",
+        browser: "auto",
+      });
+      assert.deepEqual(spawnInputs[2]!.args, [
+        "crawl",
+        "https://docs.example.com/default",
+        "--public-only",
+        "--limit",
+        "50",
+        "--max-depth",
+        "2",
+        "-o",
+        spawnInputs[2]!.outDir,
+      ]);
+
+      // 3. Invalid options throw HTTP 400 SidecarError without spawning
+      const beforeInvalidCount = spawnInputs.length;
+      await assert.rejects(
+        () =>
+          crawlService.start({
+            url: "https://docs.example.com/",
+            mode: "crawl",
+            browser: "chrome" as never,
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+      await assert.rejects(
+        () =>
+          crawlService.start({
+            url: "https://docs.example.com/",
+            mode: "crawl",
+            concurrency: 0,
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+      await assert.rejects(
+        () =>
+          crawlService.start({
+            url: "https://docs.example.com/",
+            mode: "crawl",
+            concurrency: 17,
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+      await assert.rejects(
+        () =>
+          crawlService.start({
+            url: "https://docs.example.com/",
+            mode: "crawl",
+            concurrency: 2.5,
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+      await assert.rejects(
+        () =>
+          crawlService.start({
+            url: "https://docs.example.com/",
+            mode: "crawl",
+            includePaths: ["[unclosed"],
+          }),
+        (err: unknown) =>
+          err instanceof SidecarError &&
+          err.status === 400 &&
+          err.message.includes("包含路径规则不是有效的正则表达式"),
+      );
+      await assert.rejects(
+        () =>
+          crawlService.start({
+            url: "https://docs.example.com/",
+            mode: "crawl",
+            excludePaths: ["(bad"],
+          }),
+        (err: unknown) =>
+          err instanceof SidecarError &&
+          err.status === 400 &&
+          err.message.includes("排除路径规则不是有效的正则表达式"),
+      );
+      await assert.rejects(
+        () =>
+          crawlService.start({
+            url: "https://docs.example.com/",
+            mode: "crawl",
+            includePaths: Array.from({ length: 21 }, (_, idx) => `^/p${String(idx)}/`),
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+      await assert.rejects(
+        () =>
+          crawlService.start({
+            url: "https://docs.example.com/",
+            mode: "crawl",
+            includePaths: ["a".repeat(257)],
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+      assert.equal(spawnInputs.length, beforeInvalidCount);
 
       crawlService.dispose();
     } finally {
@@ -1021,11 +1224,13 @@ describe("End-to-end HTTP routes via createServer", () => {
       runScrape: async (input) =>
         makeFirecrawlScrapeOutput(input.args[1]!, "# Web Note\nHello from web", "Web Note"),
     });
+    const crawlSpawnInputs: CrawlSpawnInput[] = [];
     const crawl = new LibraryCrawlService({
       storage,
       runner,
       firecrawl,
       spawnCrawl: (input) => {
+        crawlSpawnInputs.push(input);
         const done = deferred<CrawlExitResult>();
         void fs
           .writeFile(path.join(input.outDir, "page-1.md"), "# Page 1", "utf8")
@@ -1286,6 +1491,80 @@ describe("End-to-end HTTP routes via createServer", () => {
         { method: "DELETE", headers: cookieHeaders },
       );
       assert.equal(cancelDoneRes.status, 200);
+
+      // 10b. Whole-site crawl HTTP endpoint with all 6 advanced options + 400 validation checks
+      const crawlAdvHttpRes = await fetch(`${baseUrl}/api/workbench/library/crawl`, {
+        method: "POST",
+        headers: { ...cookieHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          url: "https://docs.example.com/start",
+          mode: "crawl",
+          folder: "web/adv",
+          limit: 500,
+          maxDepth: 10,
+          browser: "always",
+          entireDomain: true,
+          includePaths: ["^/docs/", "-foo"],
+          excludePaths: ["^/blog/"],
+          concurrency: 4,
+          ignoreRobots: true,
+        }),
+      });
+      assert.equal(crawlAdvHttpRes.status, 200);
+      const crawlAdvHttpBody = (await crawlAdvHttpRes.json()) as {
+        job: {
+          limit: number;
+          maxDepth: number;
+          browser: string;
+          entireDomain: boolean;
+          includePaths: string[];
+          excludePaths: string[];
+          concurrency: number | null;
+          ignoreRobots: boolean;
+        };
+      };
+      assert.equal(crawlAdvHttpBody.job.limit, 500);
+      assert.equal(crawlAdvHttpBody.job.maxDepth, 10);
+      assert.equal(crawlAdvHttpBody.job.browser, "always");
+      assert.equal(crawlAdvHttpBody.job.entireDomain, true);
+      assert.deepEqual(crawlAdvHttpBody.job.includePaths, ["^/docs/", "-foo"]);
+      assert.deepEqual(crawlAdvHttpBody.job.excludePaths, ["^/blog/"]);
+      assert.equal(crawlAdvHttpBody.job.concurrency, 4);
+      assert.equal(crawlAdvHttpBody.job.ignoreRobots, true);
+      assert.equal(crawlSpawnInputs.length, 1);
+      assert.ok(crawlSpawnInputs[0]!.args.includes("--public-only"));
+      assert.ok(crawlSpawnInputs[0]!.args.includes("--browser=always"));
+      assert.ok(crawlSpawnInputs[0]!.args.includes("--entire-domain"));
+      assert.ok(crawlSpawnInputs[0]!.args.includes("--include=-foo"));
+      assert.ok(crawlSpawnInputs[0]!.args.includes("--exclude=^/blog/"));
+      assert.ok(crawlSpawnInputs[0]!.args.includes("--concurrency=4"));
+      assert.ok(crawlSpawnInputs[0]!.args.includes("--ignore-robots"));
+
+      const invalidHttpPayloads = [
+        { browser: "chromium" },
+        { concurrency: 0 },
+        { concurrency: 17 },
+        { concurrency: 2.5 },
+        { includePaths: ["[invalid"] },
+        { excludePaths: ["(invalid"] },
+        { includePaths: Array.from({ length: 21 }, (_, idx) => `^/p${String(idx)}`) },
+        { entireDomain: "yes" },
+        { ignoreRobots: 1 },
+      ];
+      for (const badFields of invalidHttpPayloads) {
+        const badRes = await fetch(`${baseUrl}/api/workbench/library/crawl`, {
+          method: "POST",
+          headers: { ...cookieHeaders, "content-type": "application/json" },
+          body: JSON.stringify({
+            environmentId: "env-local",
+            url: "https://docs.example.com/start",
+            mode: "crawl",
+            ...badFields,
+          }),
+        });
+        assert.equal(badRes.status, 400, `Expected HTTP 400 for ${JSON.stringify(badFields)}`);
+      }
 
       // 11. Historical attachments list & import
       const attListRes = await fetch(

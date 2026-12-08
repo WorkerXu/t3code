@@ -1,9 +1,11 @@
-import { ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import { EnvironmentId } from "@t3tools/contracts";
+import { ArrowUpCircleIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { act, render } from "../../../test/render";
+import { SidebarChromeFooter } from "../../components/sidebar/SidebarChrome";
 import { SharedTooltipProvider } from "../../components/ui/shared-tooltip";
 import {
   SidebarMenu,
@@ -11,12 +13,70 @@ import {
   SidebarMenuItem,
   SidebarProvider,
 } from "../../components/ui/sidebar";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { resetWorkbenchHealthCache } from "../skill-search/api";
-import { SidebarDingTalkUtilityItem } from "./SidebarDingTalkUtilityItem";
+import { SidebarWorkbenchLauncher } from "../workbench/SidebarWorkbenchLauncher";
 import {
   resetDingTalkAtMeBadgeStoreForTests,
   syncDingTalkAtMeFromConversations,
 } from "./useDingTalkAtMeBadge";
+
+const LOCAL_ENV_ID = EnvironmentId.make("env-local");
+
+const footerMocks = vi.hoisted(() => ({
+  localEnvId: "env-local" as string | null,
+  pullRequestsSupported: true,
+  issuesSupported: true,
+  showUpdatePill: true,
+}));
+
+vi.mock("@effect/atom-react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@effect/atom-react")>();
+  return {
+    ...actual,
+    useAtomValue: (atom: unknown) =>
+      atom === localEnvironmentIdAtom
+        ? (footerMocks.localEnvId as never)
+        : actual.useAtomValue(atom as never),
+  };
+});
+
+vi.mock("../../state/environments", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../state/environments")>();
+  return {
+    ...actual,
+    usePullRequestsSupported: () => footerMocks.pullRequestsSupported,
+    useIssuesSupported: () => footerMocks.issuesSupported,
+  };
+});
+
+vi.mock("../../components/sidebar/SidebarHostPressureWarning", () => ({
+  SidebarHostPressureWarning: () => null,
+}));
+
+vi.mock("../../components/sidebar/SidebarProviderUpdatePill", () => ({
+  SidebarProviderUpdatePill: () => null,
+}));
+
+vi.mock("../../components/sidebar/SidebarThreadUndoNotice", () => ({
+  SidebarThreadUndoNotice: () => null,
+}));
+
+vi.mock("../../components/sidebar/SidebarUpdatePill", () => ({
+  SidebarUpdateArchitectureWarning: () => null,
+  SidebarUpdatePill: () =>
+    footerMocks.showUpdatePill ? (
+      <SidebarMenuItem className="ml-auto shrink-0">
+        <button
+          aria-label="Check for updates"
+          className="inline-flex size-8 items-center justify-center rounded-full"
+          type="button"
+        >
+          <ArrowUpCircleIcon className="size-4" />
+        </button>
+      </SidebarMenuItem>
+    ) : null,
+}));
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -79,15 +139,15 @@ function setVisibilityState(state: "visible" | "hidden") {
 
 function renderUtilityBar(options: {
   readonly environmentId?: string;
-  readonly onClick?: () => void;
+  readonly onNavigate?: () => void;
+  readonly router?: string;
 }) {
   const environmentId = options.environmentId ?? "env-local";
-  const onClick = options.onClick ?? (() => undefined);
   return render(
     <SharedTooltipProvider>
       <SidebarProvider>
         <div className="bg-sidebar p-2">
-          <SidebarMenu className="flex-row items-center">
+          <SidebarMenu className="min-w-0 flex-row flex-wrap items-center">
             <SidebarMenuItem className="shrink-0">
               <SidebarMenuButton aria-label="Settings" size="icon">
                 <SettingsIcon />
@@ -98,16 +158,24 @@ function renderUtilityBar(options: {
                 <ChartNoAxesColumnIcon />
               </SidebarMenuButton>
             </SidebarMenuItem>
-            <SidebarDingTalkUtilityItem environmentId={environmentId} onClick={onClick} />
+            <SidebarWorkbenchLauncher
+              environmentId={environmentId}
+              {...(options.onNavigate ? { onNavigate: options.onNavigate } : {})}
+            />
           </SidebarMenu>
         </div>
       </SidebarProvider>
     </SharedTooltipProvider>,
+    { router: options.router ?? "/" },
   );
 }
 
 function setupBrowserHarness(fetchImpl: typeof fetch) {
   FakeEventSource.instances = [];
+  footerMocks.localEnvId = LOCAL_ENV_ID;
+  footerMocks.pullRequestsSupported = true;
+  footerMocks.issuesSupported = true;
+  footerMocks.showUpdatePill = true;
   resetDingTalkAtMeBadgeStoreForTests();
   resetWorkbenchHealthCache();
   Object.defineProperty(document, "visibilityState", {
@@ -131,8 +199,8 @@ function setupBrowserHarness(fetchImpl: typeof fetch) {
   };
 }
 
-describe("SidebarDingTalkUtilityItem", () => {
-  it("renders no badge when count is 0, updates live on SSE at-me events (including 9+ and tooltip), and clears on count 0", async () => {
+describe("SidebarWorkbenchLauncher & DingTalk badge", () => {
+  it("renders aggregated DingTalk badge on workbench trigger, updates live on SSE (including 9+ and tooltip), and clears on count 0", async () => {
     using _env = setupBrowserHarness(async (input) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -147,22 +215,24 @@ describe("SidebarDingTalkUtilityItem", () => {
       return jsonResponse({ error: { code: "not_found", message: url } }, 404);
     });
 
-    const onClick = vi.fn();
-    await using _screen = await renderUtilityBar({ onClick });
+    await using _screen = await renderUtilityBar({});
 
     await vi.waitFor(() => expect(FakeEventSource.instances.length).toBe(1));
     const source = FakeEventSource.instances[0]!;
     expect(source.url).toContain("/api/workbench/dingtalk/stream?environmentId=env-local");
 
-    // 1. Initial count === 0: clean icon, no badge, tooltip is "钉钉"
+    // 1. Initial count === 0: clean icon, no badge, label is "工作台"
     await act(async () => {
       source.emit("ready", {
         atMe: { authenticated: true, count: 0, conversations: [] },
       });
     });
 
-    const dingtalkButton = document.querySelector<HTMLButtonElement>('button[aria-label="钉钉"]');
-    expect(dingtalkButton).not.toBeNull();
+    const launcherButton = document.querySelector<HTMLButtonElement>(
+      'button[data-workbench-launcher-trigger][aria-label="工作台"]',
+    );
+    expect(launcherButton).not.toBeNull();
+    expect(document.querySelector("[data-workbench-badge]")).toBeNull();
     expect(document.querySelector("[data-dingtalk-at-me-badge]")).toBeNull();
 
     // Pixel alignment matches adjacent Settings and Usage buttons
@@ -172,12 +242,12 @@ describe("SidebarDingTalkUtilityItem", () => {
     const usageButton = document.querySelector<HTMLButtonElement>('button[aria-label="Usage"]')!;
     const settingsRect = settingsButton.getBoundingClientRect();
     const usageRect = usageButton.getBoundingClientRect();
-    const dingtalkRect = dingtalkButton!.getBoundingClientRect();
-    expect(dingtalkRect.width).toBe(settingsRect.width);
-    expect(dingtalkRect.height).toBe(settingsRect.height);
-    expect(Math.abs(dingtalkRect.top - usageRect.top)).toBeLessThanOrEqual(1);
+    const launcherRect = launcherButton!.getBoundingClientRect();
+    expect(launcherRect.width).toBe(settingsRect.width);
+    expect(launcherRect.height).toBe(settingsRect.height);
+    expect(Math.abs(launcherRect.top - usageRect.top)).toBeLessThanOrEqual(1);
 
-    // 2. SSE pushes 2 unread @me conversations -> red badge "2" and tooltip with titles
+    // 2. SSE pushes 2 unread @me conversations -> red badge "2" and tooltip with workbench + DingTalk titles
     await act(async () => {
       source.emit("at-me", {
         authenticated: true,
@@ -202,17 +272,20 @@ describe("SidebarDingTalkUtilityItem", () => {
     const badge = document.querySelector<HTMLElement>("[data-dingtalk-at-me-badge]");
     expect(badge).not.toBeNull();
     expect(badge?.textContent).toBe("2");
+    expect(badge?.getAttribute("data-workbench-badge")).toBe("2");
     expect(badge?.getAttribute("data-dingtalk-at-me-badge")).toBe("2");
     expect(badge?.getAttribute("aria-label")).toBe("2 个会话 @了你");
-    expect(dingtalkButton?.getAttribute("aria-label")).toBe(
-      "钉钉 · 2 个会话 @了你：研发群、产品讨论",
+    expect(launcherButton?.getAttribute("aria-label")).toBe(
+      "工作台 · 钉钉 · 2 个会话 @了你：研发群、产品讨论",
     );
 
-    // Keyboard focus reveals shared tooltip with exact conversation titles
+    // Keyboard focus reveals shared tooltip with exact aggregated summary
     await userEvent.tab();
     await userEvent.tab();
     await userEvent.tab();
-    await expect.element(page.getByText("钉钉 · 2 个会话 @了你：研发群、产品讨论")).toBeVisible();
+    await expect
+      .element(page.getByText("工作台 · 钉钉 · 2 个会话 @了你：研发群、产品讨论"))
+      .toBeVisible();
 
     // 3. SSE pushes 12 unread @me conversations -> badge displays "9+" and tooltip lists top 3 + "等 12 个会话"
     await act(async () => {
@@ -228,14 +301,11 @@ describe("SidebarDingTalkUtilityItem", () => {
       });
     });
     expect(badge?.textContent).toBe("9+");
+    expect(badge?.getAttribute("data-workbench-badge")).toBe("12");
     expect(badge?.getAttribute("data-dingtalk-at-me-badge")).toBe("12");
-    expect(dingtalkButton?.getAttribute("aria-label")).toBe(
-      "钉钉 · 12 个会话 @了你：研发群、产品讨论、运维告警 等 12 个会话",
+    expect(launcherButton?.getAttribute("aria-label")).toBe(
+      "工作台 · 钉钉 · 12 个会话 @了你：研发群、产品讨论、运维告警 等 12 个会话",
     );
-
-    // Clicking button triggers navigation callback
-    await userEvent.click(dingtalkButton!);
-    expect(onClick).toHaveBeenCalledTimes(1);
 
     // 4. SSE pushes count === 0 -> badge disappears immediately
     await act(async () => {
@@ -245,8 +315,153 @@ describe("SidebarDingTalkUtilityItem", () => {
         conversations: [],
       });
     });
+    expect(document.querySelector("[data-workbench-badge]")).toBeNull();
     expect(document.querySelector("[data-dingtalk-at-me-badge]")).toBeNull();
-    expect(dingtalkButton?.getAttribute("aria-label")).toBe("钉钉");
+    expect(launcherButton?.getAttribute("aria-label")).toBe("工作台");
+  });
+
+  it("opens workbench popover with DingTalk (including badge) and local library, navigates & closes on click, and closes on Escape", async () => {
+    using _env = setupBrowserHarness(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({
+          ok: true,
+          pid: 100,
+          uptimeMs: 100,
+          localEnvironmentId: "env-local",
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    const onNavigate = vi.fn();
+    await using screen = await renderUtilityBar({ onNavigate, router: "/" });
+
+    await vi.waitFor(() => expect(FakeEventSource.instances.length).toBe(1));
+    const source = FakeEventSource.instances[0]!;
+    await act(async () => {
+      source.emit("at-me", {
+        authenticated: true,
+        count: 3,
+        conversations: [
+          { conversationId: "cid-1", title: "研发群", unreadCount: 3, lastMessageAt: 10_000 },
+        ],
+      });
+    });
+
+    const trigger = document.querySelector<HTMLButtonElement>(
+      "button[data-workbench-launcher-trigger]",
+    )!;
+    expect(trigger.getAttribute("data-active")).toBe("false");
+
+    // Open popover by clicking trigger
+    await userEvent.click(trigger);
+    await expect.element(page.getByText("2 个应用")).toBeVisible();
+    expect(trigger.getAttribute("data-active")).toBe("true");
+
+    const dingtalkItem = document.querySelector<HTMLButtonElement>(
+      'button[data-workbench-app-id="dingtalk"]',
+    );
+    const libraryItem = document.querySelector<HTMLButtonElement>(
+      'button[data-workbench-app-id="library"]',
+    );
+    expect(dingtalkItem).not.toBeNull();
+    expect(libraryItem).not.toBeNull();
+    expect(dingtalkItem?.textContent).toContain("钉钉");
+    expect(dingtalkItem?.querySelector("[data-workbench-app-badge]")?.textContent).toBe("3");
+    expect(libraryItem?.textContent).toContain("本地资料库");
+
+    // Pressing Escape closes the popover
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() =>
+      expect(document.querySelector("[data-workbench-launcher-popover]")).toBeNull(),
+    );
+    expect(trigger.getAttribute("data-active")).toBe("false");
+
+    // Reopen and navigate to local library
+    await userEvent.click(trigger);
+    await vi.waitFor(() =>
+      expect(document.querySelector('button[data-workbench-app-id="library"]')).not.toBeNull(),
+    );
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('button[data-workbench-app-id="library"]')!,
+    );
+
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() =>
+      expect(document.querySelector("[data-workbench-launcher-popover]")).toBeNull(),
+    );
+    await vi.waitFor(() => expect(screen.router?.state.location.pathname).toBe("/library"));
+    // Trigger remains highlighted while on a workbench subpage
+    expect(trigger.getAttribute("data-active")).toBe("true");
+
+    // Opening popover on /library marks 本地资料库 as current page and clicking 钉钉 navigates to /dingtalk
+    await userEvent.click(trigger);
+    await vi.waitFor(() =>
+      expect(
+        document
+          .querySelector('button[data-workbench-app-id="library"]')
+          ?.getAttribute("aria-current"),
+      ).toBe("page"),
+    );
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('button[data-workbench-app-id="dingtalk"]')!,
+    );
+    expect(onNavigate).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(screen.router?.state.location.pathname).toBe("/dingtalk"));
+  });
+
+  it("renders full 6-icon SidebarChromeFooter inside a 210px narrow sidebar container with zero horizontal overflow", async () => {
+    using _env = setupBrowserHarness(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({
+          ok: true,
+          pid: 100,
+          uptimeMs: 100,
+          localEnvironmentId: "env-local",
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <SharedTooltipProvider>
+        <SidebarProvider defaultOpen>
+          <div
+            className="box-border overflow-hidden border-r bg-sidebar"
+            data-testid="narrow-sidebar"
+            style={{ width: "210px" }}
+          >
+            <SidebarChromeFooter />
+          </div>
+        </SidebarProvider>
+      </SharedTooltipProvider>,
+      { router: "/" },
+    );
+
+    // Wait for health probe so the workbench launcher mounts alongside all 5 other icons (6 total)
+    await vi.waitFor(() => {
+      const container = document.querySelector<HTMLElement>('[data-testid="narrow-sidebar"]')!;
+      const buttons = container.querySelectorAll("button");
+      expect(buttons.length).toBe(6);
+    });
+
+    const container = document.querySelector<HTMLElement>('[data-testid="narrow-sidebar"]')!;
+    const menu = container.querySelector<HTMLElement>('[data-slot="sidebar-menu"]')!;
+    expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
+    expect(menu.scrollWidth).toBeLessThanOrEqual(menu.clientWidth);
+
+    const containerRect = container.getBoundingClientRect();
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>("button")];
+    expect(buttons.length).toBe(6);
+    for (const button of buttons) {
+      const rect = button.getBoundingClientRect();
+      expect(rect.left).toBeGreaterThanOrEqual(containerRect.left - 0.5);
+      expect(rect.right).toBeLessThanOrEqual(containerRect.right + 0.5);
+    }
   });
 
   it("closes SSE on hidden, reconnects on visible, and triggers throttled reconcile=1 only when count > 0", async () => {
@@ -363,9 +578,9 @@ describe("SidebarDingTalkUtilityItem", () => {
     await using _screen = await render(
       <SharedTooltipProvider>
         <SidebarProvider>
-          <SidebarMenu className="flex-row items-center">
-            <SidebarDingTalkUtilityItem environmentId="env-local" onClick={() => undefined} />
-            <SidebarDingTalkUtilityItem environmentId="env-local" onClick={() => undefined} />
+          <SidebarMenu className="min-w-0 flex-row flex-wrap items-center">
+            <SidebarWorkbenchLauncher environmentId="env-local" />
+            <SidebarWorkbenchLauncher environmentId="env-local" />
           </SidebarMenu>
         </SidebarProvider>
       </SharedTooltipProvider>,
@@ -475,7 +690,7 @@ describe("SidebarDingTalkUtilityItem", () => {
     expect(badge?.textContent).toBe("2");
     expect(badge?.getAttribute("aria-label")).toBe("2 个未读单聊");
     const button = document.querySelector<HTMLButtonElement>(
-      'button[aria-label="钉钉 · 2 个未读单聊：张三、李四"]',
+      'button[aria-label="工作台 · 钉钉 · 2 个未读单聊：张三、李四"]',
     );
     expect(button).not.toBeNull();
 
@@ -532,7 +747,7 @@ describe("SidebarDingTalkUtilityItem", () => {
     expect(badge?.textContent).toBe("3");
     expect(badge?.getAttribute("aria-label")).toBe("2 个单聊、1 个 @了你");
     expect(button?.getAttribute("aria-label")).toBe(
-      "钉钉 · 2 个单聊、1 个 @了你：张三、研发群、李四",
+      "工作台 · 钉钉 · 2 个单聊、1 个 @了你：张三、研发群、李四",
     );
 
     // 3. Reading the direct chats leaves only the 1 @me group
@@ -570,6 +785,6 @@ describe("SidebarDingTalkUtilityItem", () => {
     });
     expect(badge?.textContent).toBe("1");
     expect(badge?.getAttribute("aria-label")).toBe("1 个会话 @了你");
-    expect(button?.getAttribute("aria-label")).toBe("钉钉 · 1 个会话 @了你：研发群");
+    expect(button?.getAttribute("aria-label")).toBe("工作台 · 钉钉 · 1 个会话 @了你：研发群");
   });
 });

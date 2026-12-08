@@ -55,8 +55,8 @@ vi.mock("../../components/sidebar/SidebarUpdatePill", () => ({
   SidebarUpdatePill: () => null,
 }));
 
-vi.mock("../dingtalk/SidebarDingTalkUtilityItem", () => ({
-  SidebarDingTalkUtilityItem: () => <div data-testid="dingtalk-utility-item">钉钉</div>,
+vi.mock("../workbench/SidebarWorkbenchLauncher", () => ({
+  SidebarWorkbenchLauncher: () => <div data-testid="workbench-launcher-item">工作台</div>,
 }));
 
 function htmlFallbackResponse(): Response {
@@ -107,7 +107,7 @@ describe("workbench health probe and direct-T3 graceful degradation", () => {
     });
   });
 
-  it("hides workbench settings nav and DingTalk sidebar entry on HTML 200 fallback, and shows them when Sidecar JSON health matches", async () => {
+  it("hides workbench settings nav and workbench sidebar launcher on HTML 200 fallback, and shows them when Sidecar JSON health matches", async () => {
     using _scope = createHealthScope();
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => htmlFallbackResponse());
 
@@ -132,7 +132,7 @@ describe("workbench health probe and direct-T3 graceful degradation", () => {
       { router: "/" },
     );
     await vi.waitFor(() => {
-      expect(document.querySelector('[data-testid="dingtalk-utility-item"]')).toBeNull();
+      expect(document.querySelector('[data-testid="workbench-launcher-item"]')).toBeNull();
     });
     await sidebarDirect.unmount();
 
@@ -156,7 +156,7 @@ describe("workbench health probe and direct-T3 graceful degradation", () => {
       </SidebarProvider>,
       { router: "/" },
     );
-    await expect.element(page.getByTestId("dingtalk-utility-item")).toBeVisible();
+    await expect.element(page.getByTestId("workbench-launcher-item")).toBeVisible();
     await sidebarProxy.unmount();
   });
 });

@@ -94,7 +94,7 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
     case "rate_limited":
       return "Gemini 请求过于频繁，请稍后重试。";
     case "timeout":
-      return "请求超时，请检查网络连接后重试。";
+      return fallback ?? "请求超时，请检查网络连接后重试。";
     case "network":
     case "workbench_unreachable":
       return "无法连接本机工作台服务，请确认 Sidecar 正在运行。";
@@ -146,6 +146,51 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
   }
 }
 
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function fallbackHttpStatusMessage(status: number): string {
+  return status >= 500
+    ? `服务暂时不可用（HTTP ${status}），请确认本机服务正常运行后重试。`
+    : `请求被拒绝或返回异常（HTTP ${status}），请稍后重试。`;
+}
+
+async function parseWorkbenchErrorResponse(response: Response): Promise<WorkbenchApiError> {
+  let code = "workbench_error";
+  let message: string | undefined;
+  try {
+    const body: unknown = await response.json();
+    if (typeof body === "object" && body !== null) {
+      const record = body as { code?: unknown; error?: unknown; message?: unknown };
+      if (typeof record.error === "object" && record.error !== null) {
+        const err = record.error as { code?: unknown; message?: unknown };
+        const errCode = readNonEmptyString(err.code);
+        if (errCode) code = errCode;
+        message = readNonEmptyString(err.message);
+      } else {
+        const errText = readNonEmptyString(record.error);
+        if (errText) message = errText;
+      }
+      if (!message) {
+        message = readNonEmptyString(record.message);
+      }
+      if (code === "workbench_error") {
+        const topCode = readNonEmptyString(record.code);
+        if (topCode) code = topCode;
+      }
+    }
+    if (!message && code === "workbench_error") {
+      message = fallbackHttpStatusMessage(response.status);
+    }
+  } catch {
+    message = fallbackHttpStatusMessage(response.status);
+  }
+  return new WorkbenchApiError(code, describeWorkbenchError(code, message), response.status);
+}
+
 async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   let response: Response;
   try {
@@ -166,24 +211,7 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
     );
   }
   if (!response.ok) {
-    let code = "workbench_error";
-    let message: string | undefined;
-    try {
-      const body: unknown = await response.json();
-      if (typeof body === "object" && body !== null && "error" in body) {
-        const err = (body as { error?: unknown }).error;
-        if (typeof err === "object" && err !== null) {
-          const rec = err as { code?: unknown; message?: unknown };
-          if (typeof rec.code === "string") code = rec.code;
-          if (typeof rec.message === "string") message = rec.message;
-        }
-      }
-    } catch {
-      if (response.status >= 500) {
-        message = `服务暂时不可用（HTTP ${response.status}），请确认本机服务正常运行后重试。`;
-      }
-    }
-    throw new WorkbenchApiError(code, describeWorkbenchError(code, message), response.status);
+    throw await parseWorkbenchErrorResponse(response);
   }
   try {
     return (await response.json()) as T;
@@ -1024,24 +1052,7 @@ export async function uploadDingTalkAttachment(
     );
   }
   if (!response.ok) {
-    let code = "workbench_error";
-    let message: string | undefined;
-    try {
-      const body: unknown = await response.json();
-      if (typeof body === "object" && body !== null && "error" in body) {
-        const err = (body as { error?: unknown }).error;
-        if (typeof err === "object" && err !== null) {
-          const rec = err as { code?: unknown; message?: unknown };
-          if (typeof rec.code === "string") code = rec.code;
-          if (typeof rec.message === "string") message = rec.message;
-        }
-      }
-    } catch {
-      if (response.status >= 500) {
-        message = `服务暂时不可用（HTTP ${response.status}），请确认本机服务正常运行后重试。`;
-      }
-    }
-    throw new WorkbenchApiError(code, describeWorkbenchError(code, message), response.status);
+    throw await parseWorkbenchErrorResponse(response);
   }
   try {
     return (await response.json()) as DingTalkUploadedAttachmentData;
@@ -1730,6 +1741,8 @@ export interface LibrarySearchResponse {
   readonly hits: readonly LibrarySearchHitData[];
 }
 
+export type LibraryCrawlBrowserMode = "auto" | "never" | "always";
+
 export interface LibraryCrawlJobData {
   readonly jobId: string;
   readonly url: string;
@@ -1738,6 +1751,12 @@ export interface LibraryCrawlJobData {
   readonly folder: string;
   readonly limit: number;
   readonly maxDepth: number;
+  readonly browser: LibraryCrawlBrowserMode;
+  readonly entireDomain: boolean;
+  readonly includePaths: readonly string[];
+  readonly excludePaths: readonly string[];
+  readonly concurrency: number | null;
+  readonly ignoreRobots: boolean;
   readonly state: "running" | "indexing" | "done" | "error" | "cancelled";
   readonly savedFiles: number;
   readonly startedAt: number;
@@ -1924,6 +1943,20 @@ function normalizeLibraryCrawlJob(raw: unknown): LibraryCrawlJobData {
         : Array.isArray(rec.savedFiles)
           ? rec.savedFiles.length
           : 0;
+  const browser: LibraryCrawlBrowserMode =
+    rec.browser === "never" || rec.browser === "always" ? rec.browser : "auto";
+  const entireDomain = rec.entireDomain === true;
+  const includePaths = Array.isArray(rec.includePaths)
+    ? rec.includePaths.filter((item): item is string => typeof item === "string" && item.length > 0)
+    : [];
+  const excludePaths = Array.isArray(rec.excludePaths)
+    ? rec.excludePaths.filter((item): item is string => typeof item === "string" && item.length > 0)
+    : [];
+  const concurrency =
+    typeof rec.concurrency === "number" && Number.isInteger(rec.concurrency)
+      ? rec.concurrency
+      : null;
+  const ignoreRobots = rec.ignoreRobots === true;
   return {
     jobId: typeof rec.jobId === "string" ? rec.jobId : "",
     url,
@@ -1932,6 +1965,12 @@ function normalizeLibraryCrawlJob(raw: unknown): LibraryCrawlJobData {
     folder: typeof rec.folder === "string" ? rec.folder : "",
     limit: typeof rec.limit === "number" ? rec.limit : 50,
     maxDepth: typeof rec.maxDepth === "number" ? rec.maxDepth : 2,
+    browser,
+    entireDomain,
+    includePaths,
+    excludePaths,
+    concurrency,
+    ignoreRobots,
     state,
     savedFiles,
     startedAt: typeof rec.startedAt === "number" ? rec.startedAt : 0,
@@ -2146,24 +2185,7 @@ export async function uploadLibraryFile(
     );
   }
   if (!response.ok) {
-    let code = "workbench_error";
-    let message: string | undefined;
-    try {
-      const body: unknown = await response.json();
-      if (typeof body === "object" && body !== null && "error" in body) {
-        const err = (body as { error?: unknown }).error;
-        if (typeof err === "object" && err !== null) {
-          const rec = err as { code?: unknown; message?: unknown };
-          if (typeof rec.code === "string") code = rec.code;
-          if (typeof rec.message === "string") message = rec.message;
-        }
-      }
-    } catch {
-      if (response.status >= 500) {
-        message = `服务暂时不可用（HTTP ${response.status}），请确认本机服务正常运行后重试。`;
-      }
-    }
-    throw new WorkbenchApiError(code, describeWorkbenchError(code, message), response.status);
+    throw await parseWorkbenchErrorResponse(response);
   }
   try {
     const raw = (await response.json()) as Record<string, unknown>;
@@ -2336,6 +2358,12 @@ export async function startLibraryCrawl(
     readonly folder?: string;
     readonly limit?: number;
     readonly maxDepth?: number;
+    readonly browser?: LibraryCrawlBrowserMode;
+    readonly entireDomain?: boolean;
+    readonly includePaths?: readonly string[];
+    readonly excludePaths?: readonly string[];
+    readonly concurrency?: number;
+    readonly ignoreRobots?: boolean;
   },
   signal?: AbortSignal,
 ): Promise<{ readonly ok: true; readonly job: LibraryCrawlJobData }> {
@@ -2348,6 +2376,12 @@ export async function startLibraryCrawl(
       ...(input.folder ? { folder: input.folder } : {}),
       ...(input.limit !== undefined ? { limit: input.limit } : {}),
       ...(input.maxDepth !== undefined ? { maxDepth: input.maxDepth } : {}),
+      ...(input.browser !== undefined ? { browser: input.browser } : {}),
+      ...(input.entireDomain !== undefined ? { entireDomain: input.entireDomain } : {}),
+      ...(input.includePaths !== undefined ? { includePaths: [...input.includePaths] } : {}),
+      ...(input.excludePaths !== undefined ? { excludePaths: [...input.excludePaths] } : {}),
+      ...(input.concurrency !== undefined ? { concurrency: input.concurrency } : {}),
+      ...(input.ignoreRobots !== undefined ? { ignoreRobots: input.ignoreRobots } : {}),
     }),
     ...(signal ? { signal } : {}),
   });

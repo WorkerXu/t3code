@@ -169,6 +169,7 @@ export interface ParsedZgStatus {
 }
 
 export type LibraryCrawlMode = "scrape" | "crawl";
+export type LibraryCrawlBrowserMode = "auto" | "never" | "always";
 export type LibraryCrawlJobStatus = "running" | "completed" | "failed" | "cancelled";
 
 export interface LibraryCrawlJob {
@@ -179,6 +180,12 @@ export interface LibraryCrawlJob {
   readonly status: LibraryCrawlJobStatus;
   readonly limit: number;
   readonly maxDepth: number;
+  readonly browser: LibraryCrawlBrowserMode;
+  readonly entireDomain: boolean;
+  readonly includePaths: readonly string[];
+  readonly excludePaths: readonly string[];
+  readonly concurrency: number | null;
+  readonly ignoreRobots: boolean;
   readonly savedCount: number;
   readonly savedFiles: readonly string[];
   readonly startedAt: number;

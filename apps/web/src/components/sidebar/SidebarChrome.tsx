@@ -1,10 +1,4 @@
-import {
-  ArrowLeftIcon,
-  ArrowRightIcon,
-  ChartNoAxesColumnIcon,
-  LibraryBigIcon,
-  SettingsIcon,
-} from "lucide-react";
+import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -49,7 +43,7 @@ import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
 import { SidebarHostPressureWarning } from "./SidebarHostPressureWarning";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
-import { SidebarDingTalkUtilityItem } from "../../custom/dingtalk/SidebarDingTalkUtilityItem";
+import { SidebarWorkbenchLauncher } from "../../custom/workbench/SidebarWorkbenchLauncher";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -276,23 +270,13 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
     void navigate({ to: "/usage" });
   };
 
-  const handleDingTalkClick = () => {
-    closeMobileSidebar();
-    void navigate({ to: "/dingtalk" });
-  };
-
-  const handleLibraryClick = () => {
-    closeMobileSidebar();
-    void navigate({ to: "/library" });
-  };
-
   const handleBackClick = () => {
     closeMobileSidebar();
     void navigateToMainApp();
   };
 
   return (
-    <SidebarMenu className="flex-row items-center">
+    <SidebarMenu className="min-w-0 flex-row flex-wrap items-center">
       {isOnUtilityPage ? (
         <SidebarMenuItem className="min-w-0 flex-1">
           <SidebarMenuButton onClick={handleBackClick}>
@@ -331,18 +315,10 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             />
           ) : null}
           {localEnvironmentId !== null && isLocalWorkbenchReachable ? (
-            <>
-              <SidebarDingTalkUtilityItem
-                environmentId={localEnvironmentId}
-                onClick={handleDingTalkClick}
-              />
-              <SidebarUtilityItem
-                icon={<LibraryBigIcon />}
-                // oxlint-disable-next-line t3code/no-untranslated-copy -- Chinese-only custom workbench sidebar entry
-                label="资料库"
-                onClick={handleLibraryClick}
-              />
-            </>
+            <SidebarWorkbenchLauncher
+              environmentId={localEnvironmentId}
+              onNavigate={closeMobileSidebar}
+            />
           ) : null}
         </>
       )}

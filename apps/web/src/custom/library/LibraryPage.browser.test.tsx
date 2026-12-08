@@ -6,12 +6,17 @@ import { SidebarProvider } from "../../components/ui/sidebar";
 import { ToastProvider } from "../../components/ui/toast";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { resetWorkbenchHealthCache } from "../skill-search/api";
-import type {
-  LibraryCrawlJobData,
-  LibraryFileEntry,
-  LibraryFolderEntry,
-  LibraryHistoricalAttachmentData,
-  LibraryStatusData,
+import {
+  WorkbenchApiError,
+  describeWorkbenchError,
+  startLibraryCrawl,
+  uploadDingTalkAttachment,
+  uploadLibraryFile,
+  type LibraryCrawlJobData,
+  type LibraryFileEntry,
+  type LibraryFolderEntry,
+  type LibraryHistoricalAttachmentData,
+  type LibraryStatusData,
 } from "../workbench/api";
 import { LibraryPage } from "./LibraryPage";
 import { SaveAttachmentToLibraryButton } from "./SaveAttachmentToLibraryButton";
@@ -402,6 +407,12 @@ describe("LibraryPage", () => {
             folder?: string;
             limit?: number;
             maxDepth?: number;
+            browser?: "auto" | "never" | "always";
+            entireDomain?: boolean;
+            includePaths?: readonly string[];
+            excludePaths?: readonly string[];
+            concurrency?: number;
+            ignoreRobots?: boolean;
           };
           crawlJob = {
             jobId: "job-crawl-1",
@@ -411,6 +422,12 @@ describe("LibraryPage", () => {
             folder: body.folder ?? "web/docs.example.com",
             limit: body.limit ?? 50,
             maxDepth: body.maxDepth ?? 2,
+            browser: body.browser ?? "auto",
+            entireDomain: body.entireDomain ?? false,
+            includePaths: body.includePaths ?? [],
+            excludePaths: body.excludePaths ?? [],
+            concurrency: body.concurrency ?? null,
+            ignoreRobots: body.ignoreRobots ?? false,
             state: "running",
             savedFiles: 1,
             startedAt: 1760000000000,
@@ -786,6 +803,219 @@ describe("LibraryPage", () => {
     await vi.waitFor(() => expect(document.body.textContent).toContain("本地资料库暂无文档"));
   });
 
+  it("collapses advanced crawl options by default, validates invalid regex client-side, and posts all 6 advanced crawl parameters", async () => {
+    using env = stubFetch("env-local");
+    const crawlPayloads: Array<Record<string, unknown>> = [];
+    let latestCrawlJob: LibraryCrawlJobData | null = null;
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/library/status")) {
+        return jsonResponse(makeStatus());
+      }
+      if (url.includes("/api/workbench/library/tree")) {
+        return jsonResponse({ folders: [], files: [], totalFiles: 0, totalSizeBytes: 0 });
+      }
+      if (url.includes("/api/workbench/library/crawl") && method === "GET") {
+        return jsonResponse({ jobs: latestCrawlJob ? [latestCrawlJob] : [] });
+      }
+      if (url.includes("/api/workbench/library/crawl") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        crawlPayloads.push(body);
+        latestCrawlJob = {
+          jobId: "job-adv-1",
+          url: String(body.url ?? ""),
+          host: "docs.example.com",
+          mode: body.mode === "crawl" ? "crawl" : "scrape",
+          folder: typeof body.folder === "string" ? body.folder : "web/docs.example.com",
+          limit: typeof body.limit === "number" ? body.limit : 50,
+          maxDepth: typeof body.maxDepth === "number" ? body.maxDepth : 2,
+          browser: body.browser === "never" || body.browser === "always" ? body.browser : "auto",
+          entireDomain: body.entireDomain === true,
+          includePaths: Array.isArray(body.includePaths)
+            ? body.includePaths.filter((item): item is string => typeof item === "string")
+            : [],
+          excludePaths: Array.isArray(body.excludePaths)
+            ? body.excludePaths.filter((item): item is string => typeof item === "string")
+            : [],
+          concurrency: typeof body.concurrency === "number" ? body.concurrency : null,
+          ignoreRobots: body.ignoreRobots === true,
+          state: "done",
+          savedFiles: 3,
+          startedAt: 1760000000000,
+          finishedAt: 1760000001000,
+          error: null,
+        };
+        return jsonResponse({ ok: true, job: latestCrawlJob });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <SidebarProvider defaultOpen>
+        <ToastProvider>
+          <LibraryPage />
+        </ToastProvider>
+      </SidebarProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("本地资料库"));
+
+    // Open crawl dialog
+    const openCrawlBtn = [...document.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("抓取入库"),
+    );
+    expect(openCrawlBtn).toBeDefined();
+    await act(async () => {
+      openCrawlBtn!.click();
+    });
+
+    await vi.waitFor(() =>
+      expect(
+        document.body.querySelector('div[role="dialog"][aria-label="抓取网页或整站入库"]'),
+      ).not.toBeNull(),
+    );
+
+    // Single-page mode hides advanced crawl options
+    expect(
+      document.querySelector('button[aria-controls="library-crawl-advanced-panel"]'),
+    ).toBeNull();
+
+    // Switch to whole-site crawl mode
+    const crawlModeBtn = [...document.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("整站抓取"),
+    );
+    await act(async () => {
+      crawlModeBtn!.click();
+    });
+
+    // Verify relaxed limits & collapsed-by-default advanced toggle
+    const limitInput = document.querySelector<HTMLInputElement>("#library-crawl-limit");
+    const depthInput = document.querySelector<HTMLInputElement>("#library-crawl-depth");
+    expect(limitInput?.max).toBe("500");
+    expect(depthInput?.max).toBe("10");
+
+    const advancedToggle = document.querySelector<HTMLButtonElement>(
+      'button[aria-controls="library-crawl-advanced-panel"]',
+    );
+    expect(advancedToggle).not.toBeNull();
+    expect(advancedToggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector("#library-crawl-advanced-panel")).toBeNull();
+
+    // Expand advanced panel and verify all 6 controls are present
+    await act(async () => {
+      advancedToggle!.click();
+    });
+    expect(advancedToggle?.getAttribute("aria-expanded")).toBe("true");
+    const panel = document.querySelector("#library-crawl-advanced-panel");
+    expect(panel).not.toBeNull();
+
+    const browserGroup = panel!.querySelector('[role="group"][aria-label="浏览器渲染策略"]');
+    expect(browserGroup).not.toBeNull();
+    const browserButtons = [...browserGroup!.querySelectorAll("button")];
+    expect(browserButtons.map((btn) => btn.textContent?.trim())).toEqual([
+      "自动",
+      "禁用 Chrome",
+      "强制渲染",
+    ]);
+
+    const concurrencyInput = panel!.querySelector<HTMLInputElement>("#library-crawl-concurrency");
+    const includeTextarea = panel!.querySelector<HTMLTextAreaElement>(
+      "#library-crawl-include-paths",
+    );
+    const excludeTextarea = panel!.querySelector<HTMLTextAreaElement>(
+      "#library-crawl-exclude-paths",
+    );
+    const entireDomainCheckbox = panel!.querySelector<HTMLInputElement>(
+      "#library-crawl-entire-domain",
+    );
+    const ignoreRobotsCheckbox = panel!.querySelector<HTMLInputElement>(
+      "#library-crawl-ignore-robots",
+    );
+    expect(concurrencyInput).not.toBeNull();
+    expect(includeTextarea).not.toBeNull();
+    expect(excludeTextarea).not.toBeNull();
+    expect(entireDomainCheckbox).not.toBeNull();
+    expect(ignoreRobotsCheckbox).not.toBeNull();
+
+    // Fill URL and an invalid include regex -> client blocks submit without issuing fetch
+    const urlInput = document.querySelector<HTMLInputElement>("#library-crawl-url")!;
+    await userEvent.fill(urlInput, "https://docs.example.com/start");
+    await userEvent.fill(includeTextarea!, "[unclosed");
+
+    const submitBtn = [...document.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "开始整站抓取",
+    )!;
+    // Expanded dialog stays inside viewport and footer submit button stays visible without scrolling
+    const dialogCard = document.body.querySelector<HTMLElement>(
+      'div[role="dialog"][aria-label="抓取网页或整站入库"] > div',
+    )!;
+    expect(dialogCard.getBoundingClientRect().bottom).toBeLessThanOrEqual(window.innerHeight);
+    expect(submitBtn.getBoundingClientRect().bottom).toBeLessThanOrEqual(window.innerHeight);
+
+    await act(async () => {
+      submitBtn.click();
+    });
+
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("包含路径规则不是有效的正则表达式"),
+    );
+    expect(crawlPayloads).toHaveLength(0);
+
+    // Fix regex & configure all 6 advanced parameters + relaxed limit/depth
+    await userEvent.fill(limitInput!, "500");
+    await userEvent.fill(depthInput!, "10");
+
+    const neverBrowserBtn = browserButtons.find(
+      (btn) => btn.textContent?.trim() === "禁用 Chrome",
+    )!;
+    await act(async () => {
+      neverBrowserBtn.click();
+    });
+    expect(neverBrowserBtn.getAttribute("aria-pressed")).toBe("true");
+
+    await userEvent.fill(concurrencyInput!, "6");
+    await userEvent.fill(includeTextarea!, "^/docs/\n-foo");
+    await userEvent.fill(excludeTextarea!, "^/blog/\n^/changelog/");
+    await userEvent.click(entireDomainCheckbox!);
+    await userEvent.click(ignoreRobotsCheckbox!);
+
+    // Badge on toggle reflects 6 configured items
+    expect(advancedToggle?.textContent).toContain("已配置 6 项");
+
+    // Submit and verify exact POST JSON payload
+    await act(async () => {
+      submitBtn.click();
+    });
+
+    await vi.waitFor(() => expect(crawlPayloads).toHaveLength(1));
+    expect(crawlPayloads[0]).toEqual({
+      environmentId: "env-local",
+      url: "https://docs.example.com/start",
+      mode: "crawl",
+      limit: 500,
+      maxDepth: 10,
+      browser: "never",
+      entireDomain: true,
+      includePaths: ["^/docs/", "-foo"],
+      excludePaths: ["^/blog/", "^/changelog/"],
+      concurrency: 6,
+      ignoreRobots: true,
+    });
+
+    // Verify configured tags display cleanly on the crawl job banner
+    await vi.waitFor(() => expect(document.body.textContent).toContain("禁用 Chrome"));
+    expect(document.body.textContent).toContain("全域名");
+    expect(document.body.textContent).toContain("并发 6");
+    expect(document.body.textContent).toContain("忽略 robots");
+  });
+
   it("renders quick save-to-library button only for supported non-library text attachments and imports into 对话导入", async () => {
     mockLocalEnvironmentId = "env-local";
     resetWorkbenchHealthCache();
@@ -882,5 +1112,120 @@ describe("LibraryPage", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("preserves backend timeout messages and formats non-JSON 403/504 and flat JSON errors cleanly across workbench APIs", async () => {
+    expect(describeWorkbenchError("timeout", "抓取网页超时，请稍后重试。")).toBe(
+      "抓取网页超时，请稍后重试。",
+    );
+    expect(describeWorkbenchError("timeout")).toBe("请求超时，请检查网络连接后重试。");
+
+    using env = stubFetch("env-local");
+
+    // 1. JSON timeout preserves Sidecar message
+    env.fetchMock.mockResolvedValueOnce(
+      jsonResponse({ error: { code: "timeout", message: "抓取网页超时，请稍后重试。" } }, 504),
+    );
+    await expect(
+      startLibraryCrawl("env-local", { url: "https://example.com/slow", mode: "scrape" }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof WorkbenchApiError &&
+        error.code === "timeout" &&
+        error.status === 504 &&
+        error.message === "抓取网页超时，请稍后重试。",
+    );
+
+    // 2. Non-JSON 403 HTML error page never falls back to 请求失败（workbench_error）。
+    env.fetchMock.mockResolvedValueOnce(
+      new Response("<html><body>403 Forbidden</body></html>", {
+        status: 403,
+        headers: { "content-type": "text/html" },
+      }),
+    );
+    await expect(
+      startLibraryCrawl("env-local", { url: "https://example.com/blocked", mode: "scrape" }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof WorkbenchApiError &&
+        error.status === 403 &&
+        error.message === "请求被拒绝或返回异常（HTTP 403），请稍后重试。" &&
+        !error.message.includes("workbench_error"),
+    );
+
+    // 3. Non-JSON 504 HTML gateway timeout error page
+    env.fetchMock.mockResolvedValueOnce(
+      new Response("<html><body>504 Gateway Time-out</body></html>", {
+        status: 504,
+        headers: { "content-type": "text/html" },
+      }),
+    );
+    await expect(
+      startLibraryCrawl("env-local", { url: "https://example.com/gateway", mode: "scrape" }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof WorkbenchApiError &&
+        error.status === 504 &&
+        error.message === "服务暂时不可用（HTTP 504），请确认本机服务正常运行后重试。" &&
+        !error.message.includes("workbench_error"),
+    );
+
+    // 4. Flat JSON string error and top-level message
+    env.fetchMock.mockResolvedValueOnce(jsonResponse({ error: "上游访问受限" }, 403));
+    await expect(
+      startLibraryCrawl("env-local", { url: "https://example.com/flat-error", mode: "scrape" }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof WorkbenchApiError &&
+        error.status === 403 &&
+        error.message === "上游访问受限",
+    );
+
+    env.fetchMock.mockResolvedValueOnce(jsonResponse({ message: "会话已过期，请重新登录" }, 401));
+    await expect(
+      startLibraryCrawl("env-local", { url: "https://example.com/top-msg", mode: "scrape" }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof WorkbenchApiError &&
+        error.status === 401 &&
+        error.message === "会话已过期，请重新登录",
+    );
+
+    // 5. Upload endpoints reuse the same non-JSON 403/504 error formatting
+    env.fetchMock.mockResolvedValueOnce(
+      new Response("<html><body>403 Forbidden</body></html>", {
+        status: 403,
+        headers: { "content-type": "text/html" },
+      }),
+    );
+    await expect(
+      uploadLibraryFile("env-local", {
+        file: new File(["# hi"], "hi.md", { type: "text/markdown" }),
+      }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof WorkbenchApiError &&
+        error.status === 403 &&
+        error.message === "请求被拒绝或返回异常（HTTP 403），请稍后重试。",
+    );
+
+    env.fetchMock.mockResolvedValueOnce(
+      new Response("<html><body>504 Gateway Time-out</body></html>", {
+        status: 504,
+        headers: { "content-type": "text/html" },
+      }),
+    );
+    await expect(
+      uploadDingTalkAttachment("env-local", {
+        conversationId: "cid-1",
+        kind: "file",
+        file: new File(["hello"], "note.txt", { type: "text/plain" }),
+      }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof WorkbenchApiError &&
+        error.status === 504 &&
+        error.message === "服务暂时不可用（HTTP 504），请确认本机服务正常运行后重试。",
+    );
   });
 });
