@@ -55,6 +55,23 @@ export interface HindsightBankOptionsResponse {
   readonly mentalModels: readonly HindsightMentalModelSummary[];
 }
 
+export interface HindsightReflectChangedFile {
+  readonly path: string;
+  readonly kind?: string;
+  readonly additions?: number;
+  readonly deletions?: number;
+}
+
+export interface HindsightReflectTurnContext {
+  readonly contextLabel?: string;
+  readonly userPrompt?: string;
+  readonly userFollowUps?: readonly string[];
+  readonly assistantAnswer?: string;
+  readonly changedFiles?: readonly HindsightReflectChangedFile[];
+  readonly interrupted?: boolean;
+  readonly incomplete?: boolean;
+}
+
 export interface HindsightReflectRequest {
   readonly bankId: string;
   readonly query: string;
@@ -68,6 +85,7 @@ export interface HindsightReflectRequest {
   readonly excludeMentalModels?: boolean;
   readonly excludeMentalModelIds?: readonly string[];
   readonly responseSchema?: Readonly<Record<string, unknown>> | null;
+  readonly turnContext?: HindsightReflectTurnContext;
 }
 
 export interface HindsightReflectMemoryItem {
@@ -117,6 +135,7 @@ export interface HindsightReflectResponse {
   readonly reflectId: string;
   readonly bankId: string;
   readonly query: string;
+  readonly contextLabel?: string | null;
   readonly text: string;
   readonly basedOn: {
     readonly memories: readonly HindsightReflectMemoryItem[];

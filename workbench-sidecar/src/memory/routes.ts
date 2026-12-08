@@ -3,7 +3,20 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { SidecarError } from "../errors.ts";
 import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
 import { isValidBudget, isValidFactType, isValidTagsMatch, type MemoryService } from "./service.ts";
-import type { HindsightFactType } from "./types.ts";
+import type {
+  HindsightFactType,
+  HindsightReflectChangedFile,
+  HindsightReflectTurnContext,
+} from "./types.ts";
+
+const TURN_CONTEXT_MAX_LABEL_LEN = 200;
+const TURN_CONTEXT_MAX_USER_PROMPT_LEN = 12_000;
+const TURN_CONTEXT_MAX_FOLLOW_UPS_COUNT = 20;
+const TURN_CONTEXT_MAX_FOLLOW_UP_LEN = 4_000;
+const TURN_CONTEXT_MAX_ASSISTANT_ANSWER_LEN = 24_000;
+const TURN_CONTEXT_MAX_CHANGED_FILES_COUNT = 50;
+const TURN_CONTEXT_MAX_FILE_PATH_LEN = 512;
+const TURN_CONTEXT_MAX_FILE_KIND_LEN = 64;
 
 export interface MemoryRouteHelpers {
   readonly requireSessionScope: (
@@ -65,6 +78,165 @@ function readOptionalBoolean(body: Record<string, unknown>, key: string): boolea
     throw new SidecarError("invalid_request", `"${key}" must be a boolean.`, 400);
   }
   return value;
+}
+
+function readOptionalBoundedString(
+  source: Readonly<Record<string, unknown>>,
+  key: string,
+  maxLength: number,
+): string | undefined {
+  const value = source[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new SidecarError("invalid_request", `"turnContext.${key}" must be a string.`, 400);
+  }
+  if (value.length > maxLength) {
+    throw new SidecarError(
+      "invalid_request",
+      `"turnContext.${key}" exceeds maximum length (${String(maxLength)}).`,
+      400,
+    );
+  }
+  return value;
+}
+
+function readOptionalNonNegativeInt(
+  source: Readonly<Record<string, unknown>>,
+  key: string,
+): number | undefined {
+  const value = source[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new SidecarError("invalid_request", `"${key}" must be a non-negative integer.`, 400);
+  }
+  return value;
+}
+
+function readOptionalTurnContext(
+  body: Record<string, unknown>,
+): HindsightReflectTurnContext | undefined {
+  const raw = body.turnContext;
+  if (raw === undefined || raw === null) return undefined;
+  if (!isRecord(raw)) {
+    throw new SidecarError("invalid_request", '"turnContext" must be a JSON object.', 400);
+  }
+
+  const contextLabel = readOptionalBoundedString(raw, "contextLabel", TURN_CONTEXT_MAX_LABEL_LEN);
+  const userPrompt = readOptionalBoundedString(raw, "userPrompt", TURN_CONTEXT_MAX_USER_PROMPT_LEN);
+  const assistantAnswer = readOptionalBoundedString(
+    raw,
+    "assistantAnswer",
+    TURN_CONTEXT_MAX_ASSISTANT_ANSWER_LEN,
+  );
+
+  let userFollowUps: string[] | undefined;
+  if (raw.userFollowUps !== undefined && raw.userFollowUps !== null) {
+    if (!Array.isArray(raw.userFollowUps)) {
+      throw new SidecarError(
+        "invalid_request",
+        '"turnContext.userFollowUps" must be an array of strings.',
+        400,
+      );
+    }
+    if (raw.userFollowUps.length > TURN_CONTEXT_MAX_FOLLOW_UPS_COUNT) {
+      throw new SidecarError(
+        "invalid_request",
+        `"turnContext.userFollowUps" cannot exceed ${String(TURN_CONTEXT_MAX_FOLLOW_UPS_COUNT)} entries.`,
+        400,
+      );
+    }
+    userFollowUps = [];
+    for (const entry of raw.userFollowUps) {
+      if (typeof entry !== "string") {
+        throw new SidecarError(
+          "invalid_request",
+          '"turnContext.userFollowUps" must contain only strings.',
+          400,
+        );
+      }
+      if (entry.length > TURN_CONTEXT_MAX_FOLLOW_UP_LEN) {
+        throw new SidecarError(
+          "invalid_request",
+          `"turnContext.userFollowUps" item exceeds maximum length (${String(TURN_CONTEXT_MAX_FOLLOW_UP_LEN)}).`,
+          400,
+        );
+      }
+      userFollowUps.push(entry);
+    }
+  }
+
+  let changedFiles: HindsightReflectChangedFile[] | undefined;
+  if (raw.changedFiles !== undefined && raw.changedFiles !== null) {
+    if (!Array.isArray(raw.changedFiles)) {
+      throw new SidecarError(
+        "invalid_request",
+        '"turnContext.changedFiles" must be an array.',
+        400,
+      );
+    }
+    if (raw.changedFiles.length > TURN_CONTEXT_MAX_CHANGED_FILES_COUNT) {
+      throw new SidecarError(
+        "invalid_request",
+        `"turnContext.changedFiles" cannot exceed ${String(TURN_CONTEXT_MAX_CHANGED_FILES_COUNT)} entries.`,
+        400,
+      );
+    }
+    changedFiles = [];
+    for (const entry of raw.changedFiles) {
+      if (!isRecord(entry)) {
+        throw new SidecarError(
+          "invalid_request",
+          '"turnContext.changedFiles" items must be objects.',
+          400,
+        );
+      }
+      const rawPath = entry.path;
+      if (
+        typeof rawPath !== "string" ||
+        rawPath.trim().length === 0 ||
+        rawPath.length > TURN_CONTEXT_MAX_FILE_PATH_LEN
+      ) {
+        throw new SidecarError(
+          "invalid_request",
+          `"turnContext.changedFiles[].path" must be a non-empty string up to ${String(TURN_CONTEXT_MAX_FILE_PATH_LEN)} chars.`,
+          400,
+        );
+      }
+      const rawKind = entry.kind;
+      if (
+        rawKind !== undefined &&
+        rawKind !== null &&
+        (typeof rawKind !== "string" || rawKind.length > TURN_CONTEXT_MAX_FILE_KIND_LEN)
+      ) {
+        throw new SidecarError(
+          "invalid_request",
+          `"turnContext.changedFiles[].kind" must be a string up to ${String(TURN_CONTEXT_MAX_FILE_KIND_LEN)} chars.`,
+          400,
+        );
+      }
+      const additions = readOptionalNonNegativeInt(entry, "additions");
+      const deletions = readOptionalNonNegativeInt(entry, "deletions");
+      changedFiles.push({
+        path: rawPath.trim(),
+        ...(typeof rawKind === "string" && rawKind.trim() ? { kind: rawKind.trim() } : {}),
+        ...(additions !== undefined ? { additions } : {}),
+        ...(deletions !== undefined ? { deletions } : {}),
+      });
+    }
+  }
+
+  const interrupted = readOptionalBoolean(raw as Record<string, unknown>, "interrupted");
+  const incomplete = readOptionalBoolean(raw as Record<string, unknown>, "incomplete");
+
+  return {
+    ...(contextLabel !== undefined ? { contextLabel } : {}),
+    ...(userPrompt !== undefined ? { userPrompt } : {}),
+    ...(userFollowUps !== undefined ? { userFollowUps } : {}),
+    ...(assistantAnswer !== undefined ? { assistantAnswer } : {}),
+    ...(changedFiles !== undefined ? { changedFiles } : {}),
+    ...(interrupted !== undefined ? { interrupted } : {}),
+    ...(incomplete !== undefined ? { incomplete } : {}),
+  };
 }
 
 function watchDisconnect(response: ServerResponse): {
@@ -203,6 +375,7 @@ export async function handleMemoryRoute(
   }
   const excludeMentalModels = readOptionalBoolean(body, "excludeMentalModels");
   const excludeMentalModelIds = readOptionalStringArray(body, "excludeMentalModelIds");
+  const turnContext = readOptionalTurnContext(body);
   const rawResponseSchema = body.responseSchema;
   let responseSchema: Readonly<Record<string, unknown>> | null | undefined;
   if (rawResponseSchema !== undefined) {
@@ -235,6 +408,7 @@ export async function handleMemoryRoute(
         ...(excludeMentalModels !== undefined ? { excludeMentalModels } : {}),
         ...(excludeMentalModelIds !== undefined ? { excludeMentalModelIds } : {}),
         ...(responseSchema !== undefined ? { responseSchema } : {}),
+        ...(turnContext !== undefined ? { turnContext } : {}),
       },
       disconnect.signal,
     );

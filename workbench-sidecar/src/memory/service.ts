@@ -7,6 +7,7 @@ import { isRecord } from "../util.ts";
 import type { HindsightClient } from "./hindsightClient.ts";
 import { buildHindsightMemoryInjection } from "./memoryPrompt.ts";
 import { isReservedCustomPageName } from "./projectMemory.ts";
+import { buildTurnContextReflectPrompt } from "./turnContextPrompt.ts";
 import {
   HINDSIGHT_BUDGETS,
   HINDSIGHT_FACT_TYPES,
@@ -50,6 +51,7 @@ interface CachedReflectEntry {
   readonly reflectId: string;
   readonly bankId: string;
   readonly query: string;
+  readonly contextLabel: string | null;
   readonly text: string;
   readonly at: number;
 }
@@ -488,11 +490,12 @@ export class MemoryService {
 
     const tags = normalizeStringList(input.tags);
     const excludeMentalModelIds = normalizeStringList(input.excludeMentalModelIds);
+    const builtPrompt = buildTurnContextReflectPrompt(query, input.turnContext);
 
     const res = await this.#hindsight.reflect(
       {
         bankId,
-        query,
+        query: builtPrompt.hindsightQuery,
         ...(input.budget !== undefined ? { budget: input.budget } : {}),
         ...(input.factTypes !== undefined ? { factTypes: input.factTypes } : {}),
         ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
@@ -518,6 +521,7 @@ export class MemoryService {
       reflectId,
       bankId,
       query,
+      contextLabel: builtPrompt.contextLabel,
       text: res.text,
     });
 
@@ -537,12 +541,16 @@ export class MemoryService {
       memoriesCount: res.basedOn.memories.length,
       mentalModelsCount: res.basedOn.mentalModels.length,
       textChars: res.text.length,
+      hasTurnContext: builtPrompt.hasTurnContext,
+      hindsightQueryLength: builtPrompt.hindsightQuery.length,
+      changedFileCount: builtPrompt.changedFileCount,
     });
 
     return {
       reflectId,
       bankId,
       query,
+      contextLabel: builtPrompt.contextLabel,
       text: res.text,
       basedOn: res.basedOn,
       usage: res.usage,
@@ -636,8 +644,11 @@ export class MemoryService {
           }
           continue;
         }
+        const questionHeading = cached.contextLabel
+          ? `问题：${cached.query}（${cached.contextLabel}）`
+          : `问题：${cached.query}`;
         blocks.push({
-          heading: `[反思 · ${ref.bankId}] 问题：${cached.query}`,
+          heading: `[反思 · ${ref.bankId}] ${questionHeading}`,
           body: cached.text,
         });
         continue;

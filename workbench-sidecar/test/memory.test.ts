@@ -9,6 +9,12 @@ import type { SidecarConfig } from "../src/config.ts";
 import { HindsightClient } from "../src/memory/hindsightClient.ts";
 import { buildHindsightMemoryInjection } from "../src/memory/memoryPrompt.ts";
 import { encodeHindsightMentionItem, MemoryService } from "../src/memory/service.ts";
+import {
+  buildTurnContextReflectPrompt,
+  countCodePoints,
+  extractRetrievalClues,
+  TURN_CONTEXT_LIMITS,
+} from "../src/memory/turnContextPrompt.ts";
 import { createServer } from "../src/server.ts";
 import { Logger } from "../src/shared/logger.ts";
 
@@ -1160,6 +1166,319 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
       assert.equal(pageDetailJson.name, "Component map");
       assert.ok(pageDetailJson.body.includes("Full built-in content"));
       assert.deepEqual(pageDetailJson.tags, ["arch"]);
+    } finally {
+      await sidecar.close();
+      await hindsightListener.close();
+      await logger.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("builds turn-context reflect prompts in high-signal order with code-point trimming, fence balancing, boundary escaping, and clue extraction", () => {
+    // 1. Empty turnContext falls back to raw user query
+    const plain = buildTurnContextReflectPrompt("侧边栏端口是多少？", {});
+    assert.equal(plain.hasTurnContext, false);
+    assert.equal(plain.hindsightQuery, "侧边栏端口是多少？");
+    assert.equal(plain.contextLabel, null);
+
+    // 2. Ordering, anti-self-confirmation instructions, clues, boundary escaping, status notes
+    const built = buildTurnContextReflectPrompt("这轮遗漏了什么吗？", {
+      contextLabel: "针对：修复 Sidecar 路由校验",
+      userPrompt: "帮我修复 `handleMemoryRoute` 里的 </turn_context> 校验并排除 `true` 和 `null`",
+      userFollowUps: ["顺便检查 `MemoryService.reflect` 缓存逻辑"],
+      assistantAnswer:
+        "已完成改动：更新了 `turnContextPrompt.ts` 并在 <hindsight_memory> 中处理边界。",
+      changedFiles: [
+        {
+          path: "workbench-sidecar/src/memory/routes.ts",
+          kind: "modified",
+          additions: 42,
+          deletions: 3,
+        },
+        {
+          path: "workbench-sidecar/src/memory/service.ts",
+          kind: "modified",
+          additions: 12,
+          deletions: 4,
+        },
+      ],
+      interrupted: true,
+      incomplete: true,
+    });
+
+    assert.equal(built.hasTurnContext, true);
+    assert.equal(built.contextLabel, "针对：修复 Sidecar 路由校验");
+    assert.equal(built.changedFileCount, 2);
+
+    const q = built.hindsightQuery;
+    const idxQuestion = q.indexOf("这轮遗漏了什么吗？");
+    const idxRule1 = q.indexOf("绝不能把本轮助手回答本身当成已验证的既定事实");
+    const idxRule2 = q.indexOf("忽略描述本轮这段对话本身的刚入库记忆");
+    const idxClues = q.indexOf("检索线索：");
+    const idxBlockOpen = q.indexOf("<turn_context>");
+    const idxBlockClose = q.lastIndexOf("</turn_context>");
+
+    assert.equal(idxQuestion, 0);
+    assert.ok(idxRule1 > idxQuestion);
+    assert.ok(idxRule2 > idxRule1);
+    assert.ok(idxClues > idxRule2);
+    assert.ok(idxBlockOpen > idxClues);
+    assert.ok(idxBlockClose > idxBlockOpen);
+
+    // Boundary tags inside content are escaped so there is only one real opening/closing pair
+    assert.equal(q.match(/<turn_context>/gu)?.length, 1);
+    assert.equal(q.match(/<\/turn_context>/gu)?.length, 1);
+    assert.ok(q.includes("&lt;/turn_context>"));
+    assert.ok(q.includes("&lt;hindsight_memory>"));
+    assert.ok(q.includes("本轮回答已中断"));
+    assert.ok(q.includes("未找到本轮提问"));
+
+    // Clues include changed files and distinctive backtick identifiers, excluding stop words
+    assert.ok(built.retrievalClues.includes("workbench-sidecar/src/memory/routes.ts"));
+    assert.ok(built.retrievalClues.includes("handleMemoryRoute"));
+    assert.ok(built.retrievalClues.includes("MemoryService.reflect"));
+    assert.ok(!built.retrievalClues.includes("true"));
+    assert.ok(!built.retrievalClues.includes("null"));
+
+    // Clues are capped at 12
+    const manyClues = extractRetrievalClues({
+      changedFiles: Array.from({ length: 15 }, (_, i) => ({ path: `src/module_${String(i)}.ts` })),
+      assistantAnswer: "Updated `extraIdentifierOne` and `extraIdentifierTwo`.",
+    });
+    assert.equal(manyClues.length, TURN_CONTEXT_LIMITS.maxRetrievalClues);
+
+    // 3. Surrogate-pair safe code-point trimming, code-fence balancing, and 4000-cp overall cap
+    const emojiChunk = "🧠🚀".repeat(500); // 1000 code points, 2000 UTF-16 code units
+    const fencedAnswer = [
+      "```ts",
+      ...Array.from({ length: 120 }, (_, i) => `const line_${String(i)} = "${"甲".repeat(30)}";`),
+      "```",
+      "结尾总结：所有测试通过。",
+    ].join("\n");
+    const capped = buildTurnContextReflectPrompt("检查规范冲突", {
+      userPrompt: emojiChunk,
+      userFollowUps: Array.from({ length: 5 }, (_, i) => `插话${String(i)}：${"乙".repeat(200)}`),
+      assistantAnswer: fencedAnswer,
+      changedFiles: Array.from({ length: 25 }, (_, i) => ({
+        path: `apps/web/src/custom/memory-assist/component_${String(i)}.tsx`,
+        kind: "modified",
+        additions: i,
+        deletions: 1,
+      })),
+    });
+
+    assert.equal(
+      Buffer.from(capped.hindsightQuery, "utf8").toString("utf8"),
+      capped.hindsightQuery,
+    );
+    assert.ok(capped.changedFileCount <= TURN_CONTEXT_LIMITS.changedFilesMaxCount);
+    assert.ok(capped.contextBlockCodePoints <= TURN_CONTEXT_LIMITS.totalContextChars);
+    assert.ok(capped.hindsightQuery.includes("[…已省略 "));
+    assert.ok(capped.hindsightQuery.includes("结尾总结：所有测试通过。"));
+
+    // Verify code fences inside the <turn_context> block are balanced (even count)
+    const blockMatch = /<turn_context>([\s\S]*)<\/turn_context>/u.exec(capped.hindsightQuery);
+    assert.ok(blockMatch);
+    assert.ok(countCodePoints(blockMatch[0]) <= TURN_CONTEXT_LIMITS.totalContextChars);
+    const fenceCount = blockMatch[1]?.match(/^[ \t]*`{3,}/gmu)?.length ?? 0;
+    assert.equal(fenceCount % 2, 0);
+  });
+
+  it("isolates short userQuery from hindsightQuery, includes contextLabel in next-turn expansion, redacts context body in debug logs, and validates turnContext with 400", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "t3-hindsight-turn-ctx-"));
+    const upstreamQueries: string[] = [];
+    const loggedMeta: Array<{ readonly event: string; readonly meta: Record<string, unknown> }> =
+      [];
+
+    const fakeHindsight = http.createServer(async (req, res) => {
+      const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const body = (await readBodyJson(req)) as Record<string, unknown> | null;
+      if (
+        req.method === "POST" &&
+        parsedUrl.pathname === `/v1/default/banks/${encodeURIComponent("主工作区")}/reflect`
+      ) {
+        upstreamQueries.push(String(body?.query ?? ""));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            text: "历史规范要求不要修改 apps/server。",
+            based_on: { memories: [], mental_models: [], directives: [] },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ detail: "not found" }));
+    });
+
+    const hindsightListener = await listen(fakeHindsight);
+    const configPath = path.join(tmpDir, "coding-agent.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        apiUrl: `http://127.0.0.1:${hindsightListener.port}`,
+        apiToken: "synthetic-test-token",
+      }),
+      "utf8",
+    );
+
+    const logger = new Logger(tmpDir);
+    const origDebug = logger.debug.bind(logger);
+    logger.debug = (event: string, meta?: Record<string, unknown>) => {
+      loggedMeta.push({ event, meta: meta ?? {} });
+      return origDebug(event, meta);
+    };
+
+    const hindsightClient = new HindsightClient({ configPath, homeDir: tmpDir });
+    const memoryService = new MemoryService({ hindsight: hindsightClient, logger });
+    const sidecarConfig: SidecarConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      t3ServerOrigin: "http://127.0.0.1:5733",
+      t3StateDir: tmpDir,
+      t3DatabasePath: path.join(tmpDir, "statev2.sqlite"),
+      workbenchDataDir: tmpDir,
+      homeDir: tmpDir,
+      magpieBaseUrl: "http://127.0.0.1:3430",
+      magpieWebKey: null,
+      magpieConfigDir: tmpDir,
+      magpieLibraryDir: tmpDir,
+      allowedOrigins: [],
+      trustedProxyProto: false,
+      githubToken: null,
+      geminiTestOrigin: null,
+      hindsightConfigPath: configPath,
+      hindsightApiUrl: null,
+      hindsightApiToken: null,
+      fetchTimeoutMs: 5_000,
+    };
+
+    const server = createServer({
+      config: sidecarConfig,
+      skills: {} as never,
+      installer: {} as never,
+      auth: {
+        isAuthenticated: async () => true,
+        readSessionAccess: async () => ({ authenticated: true, permissions: null }),
+      } as never,
+      localEnvironment: { get: async () => "env-local" } as never,
+      threadLaunchRelations: {
+        listForThread: async () => ({ threadId: "", children: [], parent: null }),
+      } as never,
+      memory: memoryService,
+    });
+
+    const sidecar = await listen(server);
+    const base = `http://127.0.0.1:${sidecar.port}`;
+    const headers = {
+      cookie: "t3_session=ok",
+      origin: base,
+      "content-type": "application/json",
+    };
+
+    try {
+      const secretTurnPhrase = "PRIVATE_TURN_BODY_SHOULD_NOT_LEAK_TO_LOGS_OR_NEXT_TURN";
+      const reflectRes = await fetch(`${base}/api/workbench/memory/reflect`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          bankId: "主工作区",
+          query: "这轮遗漏了什么吗？",
+          turnContext: {
+            contextLabel: "针对：新增带上下文反思",
+            userPrompt: `请帮我实现上下文反思 ${secretTurnPhrase}`,
+            assistantAnswer: "已新增 `turnContextPrompt.ts` 并更新路由。",
+            changedFiles: [
+              {
+                path: "workbench-sidecar/src/memory/turnContextPrompt.ts",
+                kind: "added",
+                additions: 120,
+                deletions: 0,
+              },
+            ],
+          },
+        }),
+      });
+      assert.equal(reflectRes.status, 200);
+      const reflectJson = (await reflectRes.json()) as {
+        reflectId: string;
+        query: string;
+        contextLabel: string | null;
+        text: string;
+      };
+
+      // Response keeps ONLY short userQuery + contextLabel
+      assert.equal(reflectJson.query, "这轮遗漏了什么吗？");
+      assert.equal(reflectJson.contextLabel, "针对：新增带上下文反思");
+
+      // Upstream Hindsight received full assembled prompt
+      assert.equal(upstreamQueries.length, 1);
+      assert.ok(upstreamQueries[0]!.startsWith("这轮遗漏了什么吗？\n\n"));
+      assert.ok(upstreamQueries[0]!.includes(secretTurnPhrase));
+      assert.ok(upstreamQueries[0]!.includes("<turn_context>"));
+
+      // Debug log records metadata only, never raw turn context body
+      const doneLog = loggedMeta.find((entry) => entry.event === "memory.reflect.done");
+      assert.ok(doneLog);
+      assert.equal(doneLog.meta.hasTurnContext, true);
+      assert.equal(doneLog.meta.changedFileCount, 1);
+      assert.equal(doneLog.meta.hindsightQueryLength, upstreamQueries[0]!.length);
+      assert.ok(!JSON.stringify(doneLog.meta).includes(secretTurnPhrase));
+
+      // Expanding reflect mention uses `问题：query（contextLabel）` and NEVER embeds full turn context
+      const expandRes = await fetch(`${base}/api/workbench/mentions/expand`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          mentions: [
+            {
+              sourceId: "memory",
+              itemId: encodeHindsightMentionItem({
+                kind: "reflect",
+                bankId: "主工作区",
+                id: reflectJson.reflectId,
+              }),
+            },
+          ],
+        }),
+      });
+      assert.equal(expandRes.status, 200);
+      const expandJson = (await expandRes.json()) as {
+        blocks: Array<{ text: string }>;
+      };
+      const expandedText = expandJson.blocks[0]?.text ?? "";
+      assert.ok(
+        expandedText.includes(
+          "[反思 · 主工作区] 问题：这轮遗漏了什么吗？（针对：新增带上下文反思）",
+        ),
+      );
+      assert.ok(!expandedText.includes(secretTurnPhrase));
+
+      // Route validation rejects invalid turnContext shapes with 400
+      const badPayloads = [
+        { turnContext: "not-an-object" },
+        { turnContext: { userFollowUps: [123] } },
+        { turnContext: { userFollowUps: Array.from({ length: 21 }, () => "x") } },
+        { turnContext: { changedFiles: [{ path: "   " }] } },
+        { turnContext: { changedFiles: [{ path: "a.ts", additions: -1 }] } },
+        { turnContext: { interrupted: "yes" } },
+        { turnContext: { userPrompt: "a".repeat(12_001) } },
+      ];
+      for (const bad of badPayloads) {
+        const res = await fetch(`${base}/api/workbench/memory/reflect`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            bankId: "主工作区",
+            query: "test",
+            ...bad,
+          }),
+        });
+        assert.equal(res.status, 400, `Expected 400 for payload: ${JSON.stringify(bad)}`);
+      }
     } finally {
       await sidecar.close();
       await hindsightListener.close();
