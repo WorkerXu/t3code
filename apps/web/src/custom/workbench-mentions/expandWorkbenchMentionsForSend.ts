@@ -18,7 +18,6 @@ import {
   expandWorkbenchMentions,
   type WorkbenchMentionExpandItem,
 } from "../workbench/api";
-import { buildWebpageContextRecords } from "./webpageContextRecords";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
 export type ExpandWorkbenchMentionsResult =
@@ -30,10 +29,40 @@ export type ExpandWorkbenchMentionsResult =
   | { readonly ok: false; readonly message: string };
 
 /**
- * Memory and webpage items become inline UnknownContextRecords; external @DingTalk/@Jarvis stay file attachments.
+ * Memory items become inline UnknownContextRecords; external @DingTalk/@Jarvis/@Webpage become file attachments.
  * Any failure aborts the send and preserves the user's draft and chips.
  */
 let expandSeq = 0;
+
+function buildWebpageAttachmentFilename(
+  block: {
+    readonly filename: string;
+    readonly title?: string | undefined;
+    readonly host?: string | undefined;
+  },
+  usedNames: Set<string>,
+): string {
+  const rawBase = (block.title?.trim() || block.host?.trim() || "").replace(
+    /[\\/:*?"<>|\u0000-\u001f\u007f]+/gu,
+    " ",
+  );
+  const compact = rawBase
+    .replace(/\s+/gu, "-")
+    .replace(/^\.+|\.+$/gu, "")
+    .replace(/^-+|-+$/gu, "")
+    .slice(0, 48)
+    .replace(/[-.]+$/gu, "");
+  const fallbackBase = block.filename.replace(/\.md$/iu, "").trim() || "webpage-context";
+  const stem = compact ? `webpage-${compact}` : fallbackBase;
+  let candidate = `${stem}.md`;
+  let suffix = 2;
+  while (usedNames.has(candidate.toLowerCase())) {
+    candidate = `${stem}-${String(suffix)}.md`;
+    suffix += 1;
+  }
+  usedNames.add(candidate.toLowerCase());
+  return candidate;
+}
 
 export async function expandWorkbenchMentionsForSend(input: {
   readonly environmentId: EnvironmentId;
@@ -46,7 +75,8 @@ export async function expandWorkbenchMentionsForSend(input: {
     return { ok: true, attachments: [], contextRecords: [] };
   }
   const needsFileAttachments = input.mentions.some(
-    (chip) => chip.sourceId === "dingtalk" || chip.sourceId === "jarvis",
+    (chip) =>
+      chip.sourceId === "dingtalk" || chip.sourceId === "jarvis" || chip.sourceId === "webpage",
   );
   if (needsFileAttachments && !input.usesAttachmentUploads) {
     return {
@@ -86,6 +116,7 @@ export async function expandWorkbenchMentionsForSend(input: {
 
   const contextRecords: ComposerContextRecord[] = [];
   const attachments: ComposerFileAttachment[] = [];
+  const usedAttachmentNames = new Set<string>();
 
   for (const [index, block] of blocks.entries()) {
     if (block.sourceId === "memory") {
@@ -103,19 +134,20 @@ export async function expandWorkbenchMentionsForSend(input: {
       continue;
     }
     if (block.sourceId === "webpage") {
-      if (block.text.trim().length > 0) {
-        contextRecords.push(
-          ...buildWebpageContextRecords({
-            requestId: `${requestId}-${String(index)}`,
-            title: block.title,
-            url: block.url,
-            host: block.host,
-            text: block.text,
-          }),
-        );
-      }
+      if (block.text.trim().length === 0) continue;
+      const filename = buildWebpageAttachmentFilename(block, usedAttachmentNames);
+      const file = new File([block.text], filename, { type: "text/markdown;charset=utf-8" });
+      attachments.push({
+        type: "file",
+        id: `wb-mention-${requestId}-${index}`,
+        name: filename,
+        mimeType: "text/markdown",
+        sizeBytes: file.size,
+        file,
+      });
       continue;
     }
+    usedAttachmentNames.add(block.filename.toLowerCase());
     const file = new File([block.text], block.filename, { type: "text/plain;charset=utf-8" });
     attachments.push({
       type: "file",

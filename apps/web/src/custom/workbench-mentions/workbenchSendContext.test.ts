@@ -1,13 +1,40 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
+import type { ComposerFileAttachment } from "../../composerDraftStore";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { useThreadPinnedPagesStore } from "../hindsight-project/threadPinnedPagesStore";
 import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
 import { encodeWebpageMentionItemId } from "./mentionItems";
-import { parseWebpageContextRecord, stripWebpageTagForDisplay } from "./webpageContextRecords";
 import { useWorkbenchMentionStore, type WorkbenchMentionChip } from "./workbenchMentionStore";
+
+const uploadMocks = vi.hoisted(() => ({
+  started: [] as ComposerFileAttachment[],
+  released: [] as string[],
+}));
+
+vi.mock(import("../../lib/attachmentUploadQueue"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    startAttachmentUpload: ((input: { image: ComposerFileAttachment }) => {
+      uploadMocks.started.push(input.image);
+    }) as never,
+    awaitAttachmentUploads: (async () => undefined) as never,
+    getUploadedAttachments: ((input: { images: readonly ComposerFileAttachment[] }) =>
+      input.images.map((image, idx) => ({
+        type: "file" as const,
+        id: `uploaded-${String(idx)}`,
+        name: image.name,
+        mimeType: image.mimeType,
+        sizeBytes: image.sizeBytes,
+      }))) as never,
+    releaseAttachmentUpload: ((id: string) => {
+      uploadMocks.released.push(id);
+    }) as never,
+  };
+});
 import {
   applyWorkbenchContextToMessage,
   commitWorkbenchSendPostEffects,
@@ -50,6 +77,8 @@ afterEach(() => {
     autoSearchEnabledByDraft: {},
     autoSearchRevisionByDraft: {},
   });
+  uploadMocks.started.length = 0;
+  uploadMocks.released.length = 0;
   vi.restoreAllMocks();
 });
 
@@ -259,15 +288,21 @@ describe("workbenchSendContext", () => {
     expect(useMemoryAssistStore.getState().getSelectedItems(draftKey)).toHaveLength(1);
   });
 
-  it("expands webpage mentions into inline workbench-webpage ComposerContextRecords even without attachment uploads, and skips them on remote threads", async () => {
-    const draftKey = "draft:webpage-inline";
-    const webpageChip: WorkbenchMentionChip = {
+  it("uploads webpage mentions as markdown file attachments (with deduplicated filenames), requires attachment uploads, and skips remote threads", async () => {
+    const draftKey = "draft:webpage-attachment";
+    const firstChip: WorkbenchMentionChip = {
       sourceId: "webpage",
       itemId: encodeWebpageMentionItemId("https://docs.example.com/guide"),
       label: "Firecrawl Guide",
       sublabel: "docs.example.com",
     };
-    useWorkbenchMentionStore.getState().setMentions(draftKey, [webpageChip]);
+    const secondChip: WorkbenchMentionChip = {
+      sourceId: "webpage",
+      itemId: encodeWebpageMentionItemId("https://docs.example.com/guide-v2"),
+      label: "Firecrawl Guide",
+      sublabel: "docs.example.com",
+    };
+    useWorkbenchMentionStore.getState().setMentions(draftKey, [firstChip, secondChip]);
     vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
       atom === localEnvironmentIdAtom ? ENV_ID : undefined,
     );
@@ -284,7 +319,15 @@ describe("workbenchSendContext", () => {
                 title: "Firecrawl Guide",
                 url: "https://docs.example.com/guide",
                 host: "docs.example.com",
-                text: "# Firecrawl Guide\n\nSafe body with </webpage_context> closing tag test.",
+                text: "# Firecrawl Guide\n来源：https://docs.example.com/guide\n\nBody one.",
+              },
+              {
+                sourceId: "webpage",
+                filename: "webpage-context.md",
+                title: "Firecrawl Guide",
+                url: "https://docs.example.com/guide-v2",
+                host: "docs.example.com",
+                text: "# Firecrawl Guide\n来源：https://docs.example.com/guide-v2\n\nBody two.",
               },
             ],
           }),
@@ -301,13 +344,14 @@ describe("workbenchSendContext", () => {
     });
 
     const localSnapshot = snapshotWorkbenchExtras(draftKey, ENV_ID);
-    expect(localSnapshot.mentions).toHaveLength(1);
+    expect(localSnapshot.mentions).toHaveLength(2);
 
-    const prepared = await prepareWorkbenchSendContext({
+    // Fails closed when the connection does not support file attachment uploads
+    const rejected = await prepareWorkbenchSendContext({
       environmentId: ENV_ID,
       threadId: "t-webpage",
       draftKey,
-      promptText: "总结这篇文章",
+      promptText: "总结这两篇文章",
       workspaceRoot: "/work/proj",
       latestCompactionId: null,
       providerInstanceId: "codex",
@@ -316,19 +360,38 @@ describe("workbenchSendContext", () => {
       usesAttachmentUploads: false,
       extrasSnapshot: localSnapshot,
     });
+    expect(rejected).toEqual({
+      ok: false,
+      message: "当前连接不支持文件附件上传，无法发送工作台引用上下文。",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Uploads as native text/markdown file attachments with deduplicated filenames
+    const prepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-webpage",
+      draftKey,
+      promptText: "总结这两篇文章",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: true,
+      extrasSnapshot: localSnapshot,
+    });
     expect(prepared.ok).toBe(true);
     if (!prepared.ok) return;
-    expect(prepared.attachments).toEqual([]);
-    expect(prepared.contextRecords).toHaveLength(1);
-    const parsed = parseWebpageContextRecord(prepared.contextRecords[0]);
-    expect(parsed).not.toBeNull();
-    expect(parsed?.payload.title).toBe("Firecrawl Guide");
-    expect(parsed?.payload.url).toBe("https://docs.example.com/guide");
-    expect(parsed?.payload.host).toBe("docs.example.com");
-    expect(parsed?.payload.content).toContain("<\\/webpage_context>");
-    expect(stripWebpageTagForDisplay(parsed?.payload.content ?? "")).toContain(
-      "Safe body with </webpage_context> closing tag test.",
-    );
+    expect(prepared.contextRecords).toEqual([]);
+    expect(prepared.attachments).toHaveLength(2);
+    expect(prepared.attachments.map((item) => item.name)).toEqual([
+      "webpage-Firecrawl-Guide.md",
+      "webpage-Firecrawl-Guide-2.md",
+    ]);
+    expect(prepared.attachments.every((item) => item.mimeType === "text/markdown")).toBe(true);
+    expect(await prepared.attachments[0]?.file?.text()).toContain("Body one.");
+    expect(await prepared.attachments[1]?.file?.text()).toContain("Body two.");
+    expect(uploadMocks.started).toHaveLength(2);
 
     // Remote environment must completely bypass webpage mention expansion without calling fetch
     fetchSpy.mockClear();
@@ -344,7 +407,7 @@ describe("workbenchSendContext", () => {
       providerInstanceId: "codex",
       freshSession: true,
       isFirstTurn: true,
-      usesAttachmentUploads: false,
+      usesAttachmentUploads: true,
       extrasSnapshot: localSnapshot,
     });
     expect(remotePrepared.ok).toBe(true);

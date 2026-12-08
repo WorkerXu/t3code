@@ -89,7 +89,7 @@ export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionC
       type: "workbench-mention",
       source: "webpage",
       label: "抓取网页内容",
-      description: "通过 Firecrawl Local 抓取公开网页并注入本轮上下文",
+      description: "通过 Firecrawl Local 抓取公开网页并作为附件添加到本轮",
     });
   }
   return items;

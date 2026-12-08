@@ -14,7 +14,11 @@ import { act, render } from "../../../test/render";
 import { useComposerSend } from "../../components/chat/useComposerSend";
 import { useImplementPlanInNewThread } from "../../components/chat/useProposedPlanSend";
 import type { SideChatMessage } from "../../components/chat/useSideChat";
-import { composerTargetKey, useComposerDraftStore } from "../../composerDraftStore";
+import {
+  composerTargetKey,
+  useComposerDraftStore,
+  type ComposerFileAttachment,
+} from "../../composerDraftStore";
 import type { ComposerHandleRef } from "../../composerHandleContext";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { environmentPresentations } from "../../state/presentation";
@@ -23,7 +27,6 @@ import { threadEnvironment } from "../../state/threads";
 import { useThreadPinnedPagesStore } from "../hindsight-project/threadPinnedPagesStore";
 import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
 import { encodeWebpageMentionItemId } from "./mentionItems";
-import { parseWebpageContextRecord } from "./webpageContextRecords";
 import { useWorkbenchMentionStore } from "./workbenchMentionStore";
 
 const ENV_ID = EnvironmentId.make("env-local");
@@ -39,7 +42,29 @@ const harnessMocks = vi.hoisted(() => ({
   sideChatMessages: [] as Array<SideChatMessage | undefined>,
   threadErrors: [] as Array<{ threadId: string | null; error: string | null }>,
   navigateCalls: [] as unknown[],
+  uploadedAttachments: [] as ComposerFileAttachment[],
 }));
+
+vi.mock(import("../../lib/attachmentUploadQueue"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    startAttachmentUpload: ((input: { image: ComposerFileAttachment }) => {
+      harnessMocks.uploadedAttachments.push(input.image);
+    }) as never,
+    awaitAttachmentUploads: (async () => undefined) as never,
+    refreshExpiredAttachmentUploads: (async () => undefined) as never,
+    getUploadedAttachments: ((input: { images: readonly ComposerFileAttachment[] }) =>
+      input.images.map((image, idx) => ({
+        type: "file" as const,
+        id: `uploaded-wb-${String(idx)}`,
+        name: image.name,
+        mimeType: image.mimeType,
+        sizeBytes: image.sizeBytes,
+      }))) as never,
+    releaseAttachmentUpload: (() => undefined) as never,
+  };
+});
 
 vi.mock("@tanstack/react-router", async (original) => ({
   ...(await original<typeof import("@tanstack/react-router")>()),
@@ -181,12 +206,14 @@ function createHarnessCleanup(): Disposable {
 describe("composer workbench send integration (Items 4 & 8)", () => {
   it("attaches workbench memories + pinned pages on Plan Implement (empty text + memory), Plan Refine, Implement in new thread, and /side", async () => {
     using _cleanup = createHarnessCleanup();
-    const presentationAtom = environmentPresentations.presentationAtom(ENV_ID);
+    const presentationsAtom = environmentPresentations.presentationsAtom;
     const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
     vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) => {
       if (atom === localEnvironmentIdAtom) return ENV_ID as never;
-      if (atom === presentationAtom) {
-        return { serverConfig: { environment: { capabilities: {} } } } as never;
+      if (atom === presentationsAtom) {
+        return new Map([
+          [ENV_ID, { serverConfig: { environment: { capabilities: {} } } }],
+        ]) as never;
       }
       return originalGet(atom as never);
     });
@@ -435,12 +462,14 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
 
   it("aborts and preserves newly typed draft and newly added mention if user edits while Sidecar preparation is in flight", async () => {
     using _cleanup = createHarnessCleanup();
-    const presentationAtom = environmentPresentations.presentationAtom(ENV_ID);
+    const presentationsAtom = environmentPresentations.presentationsAtom;
     const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
     vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) => {
       if (atom === localEnvironmentIdAtom) return ENV_ID as never;
-      if (atom === presentationAtom) {
-        return { serverConfig: { environment: { capabilities: {} } } } as never;
+      if (atom === presentationsAtom) {
+        return new Map([
+          [ENV_ID, { serverConfig: { environment: { capabilities: {} } } }],
+        ]) as never;
       }
       return originalGet(atom as never);
     });
@@ -599,14 +628,17 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
     expect(harnessMocks.threadErrors.at(-1)?.error).toContain("Draft changed while preparing");
   });
 
-  it("sends webpage mentions as inline workbench-webpage ComposerContextRecords without file attachments", async () => {
+  it("sends webpage mentions as uploaded markdown file attachments without inline context records", async () => {
     using _cleanup = createHarnessCleanup();
-    const presentationAtom = environmentPresentations.presentationAtom(ENV_ID);
+    harnessMocks.uploadedAttachments.length = 0;
+    const presentationsAtom = environmentPresentations.presentationsAtom;
     const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
     vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) => {
       if (atom === localEnvironmentIdAtom) return ENV_ID as never;
-      if (atom === presentationAtom) {
-        return { serverConfig: { environment: { capabilities: {} } } } as never;
+      if (atom === presentationsAtom) {
+        return new Map([
+          [ENV_ID, { serverConfig: { environment: { capabilities: {} } } }],
+        ]) as never;
       }
       return originalGet(atom as never);
     });
@@ -767,12 +799,17 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
         };
       }
     ).input;
-    expect(sentInput?.message?.attachments ?? []).toHaveLength(0);
-    const records = sentInput?.message?.context?.records ?? [];
-    expect(records).toHaveLength(1);
-    const parsed = parseWebpageContextRecord(records[0] as never);
-    expect(parsed?.payload.title).toBe("Webpage Doc");
-    expect(parsed?.payload.url).toBe("https://example.com/doc");
+    const attachments = sentInput?.message?.attachments ?? [];
+    expect(attachments).toHaveLength(1);
+    expect(attachments[0]).toMatchObject({
+      type: "file",
+      name: "webpage-Webpage-Doc.md",
+      mimeType: "text/markdown",
+    });
+    expect(sentInput?.message?.context?.records ?? []).toEqual([]);
+    expect(harnessMocks.uploadedAttachments.map((file) => file.name)).toContain(
+      "webpage-Webpage-Doc.md",
+    );
     expect(useWorkbenchMentionStore.getState().getMentions(draftKey)).toEqual([]);
   });
 });

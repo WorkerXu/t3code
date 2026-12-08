@@ -458,7 +458,36 @@ describe("DingTalkPage card, link & markdown rendering", () => {
     // Zero auto-fetch on render!
     expect(scrapeCalls).toHaveLength(0);
 
-    // Exactly 1 "抓正文" button (for safe link card only, NOT for javascript: card), and NEVER nested inside <a>
+    // Exactly 1 "复制链接" button and 1 "抓正文" button (for safe link card only, NOT for javascript: card), and NEVER nested inside <a>
+    const copyButtons = [...document.querySelectorAll("button")].filter(
+      (btn) => btn.textContent?.trim() === "复制链接",
+    );
+    expect(copyButtons).toHaveLength(1);
+    expect(copyButtons[0]?.closest("a")).toBeNull();
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+    try {
+      await act(async () => {
+        copyButtons[0]!.click();
+      });
+      await vi.waitFor(() =>
+        expect(writeTextMock).toHaveBeenCalledWith(
+          "https://activity.aihuishou.com/n/minions-download",
+        ),
+      );
+      await vi.waitFor(() => expect(copyButtons[0]?.textContent?.trim()).toBe("已复制"));
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+
     const scrapeButtons = [...document.querySelectorAll("button")].filter(
       (btn) => btn.textContent?.trim() === "抓正文",
     );

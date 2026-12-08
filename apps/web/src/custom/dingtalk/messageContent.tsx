@@ -1,5 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench page */
 import {
+  CheckIcon,
+  CopyIcon,
   ExternalLinkIcon,
   FileSearchIcon,
   FileTextIcon,
@@ -8,6 +10,7 @@ import {
 } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 
+import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import type { DingTalkMessageCardData } from "../workbench/api";
 
 export interface DingTalkScrapeLinkTarget {
@@ -610,6 +613,7 @@ function DingTalkCardView(props: {
   readonly onScrapeLink?: ((target: DingTalkScrapeLinkTarget) => void) | undefined;
 }) {
   const { card, onScrapeLink } = props;
+  const { copyToClipboard, isCopied } = useCopyToClipboard();
   if (card.kind === "unsupported") {
     return <UnsupportedCardNotice />;
   }
@@ -642,19 +646,6 @@ function DingTalkCardView(props: {
       </>
     );
 
-    if (!onScrapeLink) {
-      return (
-        <a
-          href={safeUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="block min-w-0 max-w-full rounded-lg border border-border/70 bg-muted/35 px-3 py-2.5 text-left transition-colors hover:border-primary/40 hover:bg-muted/60"
-        >
-          {linkContent}
-        </a>
-      );
-    }
-
     return (
       <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border/70 bg-muted/35 text-left transition-colors hover:border-primary/40">
         <a
@@ -665,21 +656,40 @@ function DingTalkCardView(props: {
         >
           {linkContent}
         </a>
-        <div className="flex items-center justify-end border-t border-border/50 bg-muted/20 px-2.5 py-1">
+        <div className="flex items-center justify-end gap-1 border-t border-border/50 bg-muted/20 px-2.5 py-1">
           <button
             type="button"
-            onClick={() =>
-              onScrapeLink({
-                url: safeUrl,
-                title: card.title,
-                ...(card.host ? { host: card.host } : {}),
-              })
-            }
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            onClick={() => copyToClipboard(safeUrl, undefined)}
+            className="inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
-            <FileSearchIcon className="size-3 shrink-0" aria-hidden="true" />
-            <span>抓正文</span>
+            {isCopied ? (
+              <>
+                <CheckIcon className="size-3 shrink-0 text-primary" aria-hidden="true" />
+                <span className="text-primary">已复制</span>
+              </>
+            ) : (
+              <>
+                <CopyIcon className="size-3 shrink-0" aria-hidden="true" />
+                <span>复制链接</span>
+              </>
+            )}
           </button>
+          {onScrapeLink ? (
+            <button
+              type="button"
+              onClick={() =>
+                onScrapeLink({
+                  url: safeUrl,
+                  title: card.title,
+                  ...(card.host ? { host: card.host } : {}),
+                })
+              }
+              className="inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <FileSearchIcon className="size-3 shrink-0" aria-hidden="true" />
+              <span>抓正文</span>
+            </button>
+          ) : null}
         </div>
       </div>
     );
