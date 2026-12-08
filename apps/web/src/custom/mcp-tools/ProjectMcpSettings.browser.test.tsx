@@ -1495,4 +1495,79 @@ describe("ProjectMcpSettings", () => {
     ).toBe(0);
     vi.restoreAllMocks();
   });
+
+  it("detects Codex manual-only skills via Sidecar skill-policies endpoint inside project tools modal", async () => {
+    const manualPath = "/home/u/.codex/skills/hindsight-mem-page/SKILL.md";
+    const autoPath = "/home/u/.codex/skills/brainstorming/SKILL.md";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/skill-policies")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              policiesByPath: {
+                [manualPath]: { disableModelInvocation: true, codexManualOnly: true },
+                [autoPath]: { disableModelInvocation: false, codexManualOnly: false },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, data: { translations: {}, degraded: false } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const codexProvider = makeProvider("codex", [
+      {
+        name: "hindsight-mem-page",
+        path: manualPath,
+        description: "维护 Hindsight 知识页",
+        scope: "user",
+      },
+      {
+        name: "brainstorming",
+        path: autoPath,
+        description: "头脑风暴",
+        scope: "user",
+      },
+    ]);
+
+    using ctx = setup([
+      {
+        environmentId: envLocal,
+        label: "本机",
+        settings: DEFAULT_SERVER_SETTINGS,
+        providers: [codexProvider],
+        scopes: [AuthSettingsWriteScope],
+      },
+    ]);
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <ProjectMcpSettings members={[makeMember(envLocal, projLocal, "本机", "/local/repo")]} />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await page.getByRole("button", { name: "管理默认工具" }).click();
+    await vi.waitFor(() => {
+      expect(
+        document.querySelector(
+          '[data-project-skill-row="hindsight-mem-page"] [data-project-skill-manual-only="true"]',
+        )?.textContent,
+      ).toBe("仅手动");
+    });
+    expect(
+      document.querySelector(
+        '[data-project-skill-row="brainstorming"] [data-project-skill-manual-only="true"]',
+      ),
+    ).toBeNull();
+    vi.restoreAllMocks();
+  });
 });

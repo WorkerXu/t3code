@@ -696,7 +696,7 @@ export function ThreadToolsPickerDialog({
                   }
                 />
                 <TooltipPopup side="top">
-                  不会自动注入模型上下文，仅在手动输入 /技能名 时触发
+                  不会自动注入模型上下文，仅在手动输入 / 或 $ 技能名时触发
                 </TooltipPopup>
               </Tooltip>
             ) : null}

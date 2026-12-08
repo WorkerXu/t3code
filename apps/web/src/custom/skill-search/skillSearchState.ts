@@ -12,6 +12,7 @@ export interface SkillInstallPayload {
   readonly name: string;
   readonly commitSha: string;
   readonly targetMode: WorkbenchTargetMode;
+  readonly manualOnly: boolean;
 }
 
 export type FrozenInstallRequest = SkillInstallPayload;
@@ -32,6 +33,7 @@ export function freezeInstallPayload(input: SkillInstallPayload): Readonly<Skill
     name: input.name,
     commitSha: input.commitSha,
     targetMode: input.targetMode,
+    manualOnly: input.manualOnly,
   });
 }
 

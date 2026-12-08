@@ -46,6 +46,7 @@ import {
   buildProjectSkillOverridePatch,
   deriveGlobalMcpRows,
   deriveProjectSkillRows,
+  resolveEffectiveProviderSkillsForCwd,
   searchToolsLocalLexical,
   type GlobalMcpRow,
   type LocalToolSearchCandidate,
@@ -58,6 +59,7 @@ import {
   type ToolSearchCandidatePayload,
   type ToolSearchResultItemData,
 } from "./toolsApi";
+import { useLocalSkillPolicies } from "./useLocalSkillPolicies";
 import {
   useToolDescriptionTranslations,
   type TranslatableDescriptionItem,
@@ -361,6 +363,26 @@ function MemberProjectToolSummaryRow({
   const nextActionIdRef = useRef(0);
   const openerButtonRef = useRef<HTMLButtonElement | null>(null);
 
+  const codexSkillPaths: string[] = [];
+  const codexRefreshParts: string[] = [];
+  for (const provider of providers) {
+    if (!provider.enabled || provider.driver !== "codex") continue;
+    const wsCheckedAt =
+      provider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === member.workspaceRoot)
+        ?.checkedAt ?? "";
+    codexRefreshParts.push(`${provider.instanceId}:${provider.checkedAt ?? ""}:${wsCheckedAt}`);
+    for (const skill of resolveEffectiveProviderSkillsForCwd(provider, member.workspaceRoot)) {
+      if (!skill.enabled || skill.userInvocable === false || !skill.path.trim()) continue;
+      codexSkillPaths.push(skill.path);
+    }
+  }
+  const codexManualOnlyPaths = useLocalSkillPolicies({
+    environmentId,
+    enabled: isLocalWorkbench && dialogOpen && codexSkillPaths.length > 0,
+    skillPaths: codexSkillPaths,
+    refreshKey: codexRefreshParts.join("|"),
+  });
+
   if (settings === null) return null;
 
   const confirmedSettings =
@@ -386,6 +408,7 @@ function MemberProjectToolSummaryRow({
     cwd: member.workspaceRoot,
     settings: effectiveSettings,
     projectId,
+    codexManualOnlyPaths,
   });
 
   if (mcpRows.length === 0 && skillRows.length === 0) return null;
@@ -1623,7 +1646,7 @@ function ProjectSkillListItem({
                 }
               />
               <TooltipPopup side="top">
-                不会自动注入模型上下文，仅在手动输入 /技能名 时触发
+                不会自动注入模型上下文，仅在手动输入 / 或 $ 技能名时触发
               </TooltipPopup>
             </Tooltip>
           ) : null}

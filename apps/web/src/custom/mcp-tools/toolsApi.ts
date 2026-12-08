@@ -197,6 +197,30 @@ export interface ToolDescriptionTranslateData {
   readonly translatedCount: number;
 }
 
+export interface LocalSkillManualPolicyData {
+  readonly disableModelInvocation: boolean;
+  readonly codexManualOnly: boolean;
+}
+
+export interface LocalSkillPoliciesResponseData {
+  readonly policiesByPath: Readonly<Record<string, LocalSkillManualPolicyData>>;
+}
+
+export async function fetchLocalSkillPolicies(input: {
+  readonly environmentId: string;
+  readonly skillPaths: readonly string[];
+  readonly signal?: AbortSignal;
+}): Promise<LocalSkillPoliciesResponseData> {
+  return requestToolsJson<LocalSkillPoliciesResponseData>("/skill-policies", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      skillPaths: input.skillPaths,
+    }),
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+}
+
 export async function fetchLocalSkillDetail(input: {
   readonly environmentId: string;
   readonly skillPath: string;

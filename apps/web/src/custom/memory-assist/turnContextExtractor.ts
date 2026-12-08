@@ -322,6 +322,7 @@ function mergeAssistantSegments(
 function extractCheckpointChangedFiles(
   runId: OrchestrationV2TurnItem["runId"],
   checkpoints: ReadonlyArray<ThreadCheckpointSummary> | undefined,
+  hasFileEditEvidence: boolean,
 ): {
   readonly changedFiles: readonly TurnReflectChangedFile[];
   readonly filesIncomplete: boolean;
@@ -335,32 +336,67 @@ function extractCheckpointChangedFiles(
   }
 
   let filesIncomplete = false;
+  let hasMissingOrErrorCheckpoint = false;
   const byPath = new Map<string, TurnReflectChangedFile>();
+  const addFile = (
+    rawPath: string,
+    file: { readonly kind: string; readonly additions: number; readonly deletions: number },
+  ) => {
+    const trimmedPath = rawPath.trim();
+    if (!trimmedPath) return;
+    const safePath =
+      countCodePoints(trimmedPath) <= MAX_CHANGED_FILE_PATH_CODE_POINTS
+        ? trimmedPath
+        : Array.from(trimmedPath).slice(0, MAX_CHANGED_FILE_PATH_CODE_POINTS).join("");
+    byPath.set(safePath, {
+      path: safePath,
+      ...(file.kind.trim() ? { kind: file.kind.trim() } : {}),
+      additions: file.additions,
+      deletions: file.deletions,
+    });
+  };
+
   for (const checkpoint of matching) {
+    if (checkpoint.status === "missing" || checkpoint.status === "error") {
+      hasMissingOrErrorCheckpoint = true;
+    }
     if (
-      checkpoint.status === "missing" ||
-      (checkpoint.filesTotal !== undefined && checkpoint.filesTotal.count > checkpoint.files.length)
+      checkpoint.filesTotal !== undefined &&
+      checkpoint.filesTotal.count > checkpoint.files.length
     ) {
       filesIncomplete = true;
     }
     for (const file of checkpoint.files) {
-      const trimmedPath = file.path.trim();
-      if (!trimmedPath) continue;
-      const safePath =
-        countCodePoints(trimmedPath) <= MAX_CHANGED_FILE_PATH_CODE_POINTS
-          ? trimmedPath
-          : Array.from(trimmedPath).slice(0, MAX_CHANGED_FILE_PATH_CODE_POINTS).join("");
-      byPath.set(safePath, {
-        path: safePath,
-        ...(file.kind.trim() ? { kind: file.kind.trim() } : {}),
-        additions: file.additions,
-        deletions: file.deletions,
-      });
+      addFile(file.path, file);
+    }
+    for (const repo of checkpoint.repositories ?? []) {
+      if (
+        repo.baselineMissing ||
+        (repo.filesTotal !== undefined && repo.filesTotal.count > repo.files.length)
+      ) {
+        filesIncomplete = true;
+      }
+      const prefix =
+        repo.relativePath !== undefined
+          ? repo.relativePath === "" || repo.relativePath === "."
+            ? ""
+            : `${repo.relativePath}/`
+          : repo.name
+            ? `${repo.name}/`
+            : "";
+      for (const file of repo.files) {
+        const trimmed = file.path.trim();
+        if (!trimmed) continue;
+        addFile(`${prefix}${trimmed}`, file);
+      }
     }
   }
 
   const allFiles = Array.from(byPath.values());
   if (allFiles.length > MAX_CHANGED_FILES_COUNT) {
+    filesIncomplete = true;
+  }
+  if (hasMissingOrErrorCheckpoint && allFiles.length === 0 && hasFileEditEvidence) {
     filesIncomplete = true;
   }
   return {
@@ -428,6 +464,7 @@ export function extractTurnReflectSnapshot(
   const followUpTexts: string[] = [];
   const assistantSegments: AssistantMessageTurnItem[] = [];
   let matchedRun: RunLike | undefined;
+  let hasFileEditEvidence = false;
 
   if (anchorItem.runId !== null) {
     const targetRunId = anchorItem.runId;
@@ -450,7 +487,7 @@ export function extractTurnReflectSnapshot(
         continue;
       }
 
-      if (item.runId !== targetRunId || !isUsableAssistantItem(item)) continue;
+      if (item.runId !== targetRunId) continue;
       const itemAttempt = resolveAttempt(item);
       if (anchorAttempt !== undefined) {
         if (itemAttempt !== undefined && itemAttempt.id !== anchorAttempt.id) {
@@ -459,6 +496,15 @@ export function extractTurnReflectSnapshot(
       } else if (itemAttempt?.status === "superseded") {
         continue;
       }
+
+      if (item.type === "file_change") {
+        if (item.status !== "failed" && item.status !== "cancelled") {
+          hasFileEditEvidence = true;
+        }
+        continue;
+      }
+
+      if (!isUsableAssistantItem(item)) continue;
       assistantSegments.push(item);
     }
 
@@ -538,6 +584,7 @@ export function extractTurnReflectSnapshot(
   const { changedFiles, filesIncomplete } = extractCheckpointChangedFiles(
     anchorItem.runId,
     input.checkpoints,
+    hasFileEditEvidence,
   );
 
   const turnStartedAt = earliestIsoTimestamp([

@@ -1553,4 +1553,100 @@ describe("skill filtering, overrides, and local lexical search", () => {
     expect(rows[0]?.providerLabels).toEqual(["Claude Personal", "Claude Work", "My Custom Codex"]);
     expect(rows[0]?.providerDrivers).toEqual(["claudeAgent", "codex"]);
   });
+
+  it("applies codexManualOnlyPaths to Codex skills only in deriveProviderSkillRows and deriveProjectSkillRows", () => {
+    const codexSkillPath = "/u/.codex/skills/hindsight-mem-page/SKILL.md";
+    const codexBuiltInManualPath = "/u/.codex/skills/.system/create-statusline/SKILL.md";
+    const claudeSkillPath = "/u/.claude/skills/plain-claude/SKILL.md";
+
+    const codex = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: "codex",
+      displayName: "Codex",
+      enabled: true,
+      skills: [
+        {
+          name: "hindsight-mem-page",
+          path: codexSkillPath,
+          description: "Manage Hindsight pages",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "create-statusline",
+          path: codexBuiltInManualPath,
+          description: "Statusline helper",
+          scope: "system",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const claude = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: "claudeAgent",
+      displayName: "Claude",
+      enabled: true,
+      skills: [
+        {
+          name: "plain-claude",
+          path: claudeSkillPath,
+          description: "Regular Claude skill",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const codexManualOnlyPaths = new Set([codexSkillPath, codexBuiltInManualPath, claudeSkillPath]);
+
+    const codexRows = deriveProviderSkillRows({
+      provider: codex,
+      cwd: null,
+      settings: makeSettings(),
+      projectId,
+      codexManualOnlyPaths,
+    });
+    expect(
+      codexRows.map((row) => ({
+        name: row.name,
+        builtIn: row.builtIn,
+        userInvocationOnly: row.userInvocationOnly,
+      })),
+    ).toEqual([
+      { name: "create-statusline", builtIn: true, userInvocationOnly: true },
+      { name: "hindsight-mem-page", builtIn: false, userInvocationOnly: true },
+    ]);
+
+    // Claude skills must NOT be marked manual-only from codexManualOnlyPaths.
+    const claudeRows = deriveProviderSkillRows({
+      provider: claude,
+      cwd: null,
+      settings: makeSettings(),
+      projectId,
+      codexManualOnlyPaths,
+    });
+    expect(
+      claudeRows.map((row) => ({ name: row.name, userInvocationOnly: row.userInvocationOnly })),
+    ).toEqual([{ name: "plain-claude", userInvocationOnly: false }]);
+
+    const projectRows = deriveProjectSkillRows({
+      providers: [claude, codex],
+      cwd: null,
+      settings: makeSettings(),
+      projectId,
+      codexManualOnlyPaths,
+    });
+    expect(
+      projectRows.map((row) => ({ name: row.name, userInvocationOnly: row.userInvocationOnly })),
+    ).toEqual([
+      { name: "create-statusline", userInvocationOnly: true },
+      { name: "hindsight-mem-page", userInvocationOnly: true },
+      { name: "plain-claude", userInvocationOnly: false },
+    ]);
+  });
 });

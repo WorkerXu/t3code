@@ -86,6 +86,7 @@ export interface WorkbenchInstallResult {
   readonly targetMode: WorkbenchTargetMode;
   /** Null when Magpie installed from the repository HEAD instead of our pin. */
   readonly commitSha: string | null;
+  readonly manualOnly?: boolean | undefined;
 }
 
 export class WorkbenchRequestError extends Error {
@@ -369,6 +370,7 @@ export async function installWorkbenchSkill(input: {
   readonly skillId: string;
   readonly commitSha: string;
   readonly resolution: WorkbenchResolution;
+  readonly manualOnly?: boolean | undefined;
 }): Promise<WorkbenchInstallResult> {
   return requestJson<WorkbenchInstallResult>(
     "/skills/install",
@@ -382,6 +384,7 @@ export async function installWorkbenchSkill(input: {
         skillId: input.skillId,
         commitSha: input.commitSha,
         resolution: input.resolution,
+        ...(input.manualOnly === undefined ? {} : { manualOnly: input.manualOnly }),
       }),
     },
     INSTALL_REQUEST_TIMEOUT_MS,

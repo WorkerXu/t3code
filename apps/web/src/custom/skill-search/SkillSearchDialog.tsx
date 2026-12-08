@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom manual-only skill option copy without modifying upstream i18n catalogs */
 import type { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { DownloadIcon, FileTextIcon, LanguagesIcon } from "lucide-react";
@@ -85,6 +86,19 @@ function describeError(error: unknown): string {
   return "";
 }
 
+function isTruthyYamlBoolean(rawValue: string): boolean {
+  const withoutComment = rawValue.replace(/[ \t]+#.*$/u, "").trim();
+  const unquoted =
+    (withoutComment.startsWith('"') &&
+      withoutComment.endsWith('"') &&
+      withoutComment.length >= 2) ||
+    (withoutComment.startsWith("'") && withoutComment.endsWith("'") && withoutComment.length >= 2)
+      ? withoutComment.slice(1, -1).trim()
+      : withoutComment;
+  const normalized = unquoted.toLowerCase();
+  return normalized === "true" || normalized === "yes" || normalized === "on" || normalized === "1";
+}
+
 export function SkillSearchDialog(props: {
   readonly environmentId: EnvironmentId;
   readonly instanceId: ProviderInstanceId | null;
@@ -118,6 +132,7 @@ export function SkillSearchDialog(props: {
   } | null>(null);
   const [targetsRequestSeq, setTargetsRequestSeq] = useState(0);
   const [useMagpie, setUseMagpie] = useState(false);
+  const [manualOnly, setManualOnly] = useState(false);
   const [selected, setSelected] = useState<WorkbenchSearchItem | null>(null);
   const [preview, setPreview] = useState<WorkbenchPreview | null>(null);
   const [previewing, setPreviewing] = useState(false);
@@ -360,6 +375,12 @@ export function SkillSearchDialog(props: {
     targetMode === "magpie" && magpie?.libraryDir !== undefined
       ? `${magpie.libraryDir}/skills`
       : (targets?.agentSkillsDir ?? null);
+  const previewAlreadyManualOnly =
+    preview?.frontmatter?.some(
+      (entry) =>
+        entry.key.trim().toLowerCase() === "disable-model-invocation" &&
+        isTruthyYamlBoolean(entry.value),
+    ) ?? false;
 
   const choose = async (item: WorkbenchSearchItem) => {
     const token = previewRequests.current.begin();
@@ -545,6 +566,7 @@ export function SkillSearchDialog(props: {
         skillId: payload.skillId,
         commitSha: payload.commitSha,
         resolution,
+        manualOnly: payload.manualOnly,
       });
       if (actionSeqRef.current !== seq) return;
       setConflict(null);
@@ -592,6 +614,7 @@ export function SkillSearchDialog(props: {
       name: preview.name,
       commitSha: preview.commitSha,
       targetMode,
+      manualOnly,
     });
     const seq = actionSeqRef.current;
     const controller = new AbortController();
@@ -709,6 +732,22 @@ export function SkillSearchDialog(props: {
                   />
                 </label>
               ) : null}
+              <label className="flex items-center justify-between gap-3 pt-1">
+                <span className="flex min-w-0 flex-col">
+                  <span className="text-foreground">仅手动调用</span>
+                  <span className="text-muted-foreground">
+                    {previewAlreadyManualOnly
+                      ? "原 Skill 已配置仅手动，开启后将同时补齐 Codex 配置"
+                      : "自动写入 SKILL.md 与 Codex openai.yaml，仅在输入 / 或 $ 时触发"}
+                  </span>
+                </span>
+                <Switch
+                  checked={manualOnly}
+                  onCheckedChange={(checked) => setManualOnly(checked)}
+                  aria-label="仅手动调用"
+                  data-skill-search-manual-only="true"
+                />
+              </label>
             </div>
 
             {!searchActive ? null : (
@@ -955,6 +994,7 @@ export function SkillSearchDialog(props: {
         <SkillConflictDialog
           conflict={conflict}
           targetMode={pendingInstall?.targetMode ?? targetMode}
+          manualOnly={pendingInstall?.manualOnly ?? manualOnly}
           busy={busy}
           onChoose={handleConflictChoice}
         />

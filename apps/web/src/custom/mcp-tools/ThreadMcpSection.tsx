@@ -32,6 +32,7 @@ import {
   deriveGlobalMcpRows,
   deriveProviderSkillRows,
   getThreadMcpEditability,
+  resolveEffectiveProviderSkillsForCwd,
   type EffectiveSkillRow,
   type GlobalMcpRow,
   type ThreadToolOverridesDelta,
@@ -42,6 +43,7 @@ import {
 } from "./ThreadToolsPickerDialog";
 import { LocalSkillDetailDialog, type LocalSkillDetailTarget } from "./LocalSkillDetailDialog";
 import { fetchToolsMetadata, type McpServerMetadataData } from "./toolsApi";
+import { useLocalSkillPolicies } from "./useLocalSkillPolicies";
 
 const THREAD_TOOLS_DEFAULT_VISIBLE = 3;
 
@@ -177,6 +179,31 @@ export function ThreadMcpSection({
   const pickerOpen = pickerContextKey === contextKey;
   const metadataKey = isLocalWorkbench ? `${environmentId}\0${projectId}` : null;
 
+  const codexSkillPaths =
+    activeProvider?.driver === "codex"
+      ? resolveEffectiveProviderSkillsForCwd(activeProvider, effectiveCwd)
+          .filter(
+            (skill) =>
+              skill.enabled && skill.userInvocable !== false && skill.path.trim().length > 0,
+          )
+          .map((skill) => skill.path)
+      : [];
+  const codexRefreshKey =
+    activeProvider?.driver === "codex"
+      ? `${activeProvider.checkedAt ?? ""}|${
+          (effectiveCwd
+            ? activeProvider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === effectiveCwd)
+                ?.checkedAt
+            : undefined) ?? ""
+        }`
+      : "";
+  const codexManualOnlyPaths = useLocalSkillPolicies({
+    environmentId,
+    enabled: isLocalWorkbench && codexSkillPaths.length > 0,
+    skillPaths: codexSkillPaths,
+    refreshKey: codexRefreshKey,
+  });
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads cached MCP tool metadata and triggers background auto-probe when local workbench metadata is needed
   useEffect(() => {
     if (!metadataKey) return;
@@ -243,6 +270,7 @@ export function ThreadMcpSection({
     settings,
     projectId,
     threadToolOverrides: effectiveOverrides,
+    codexManualOnlyPaths,
   });
 
   const hasAnyTools = mcpRows.length > 0 || skillRows.length > 0 || snapshotRefresh.scanning;
@@ -546,6 +574,16 @@ export function ThreadMcpSection({
                                 {row.badge}
                               </Badge>
                             ) : null}
+                            {row.skillRow.userInvocationOnly ? (
+                              <Badge
+                                variant="outline"
+                                size="sm"
+                                data-thread-tool-manual-only="true"
+                                className="shrink-0"
+                              >
+                                仅手动
+                              </Badge>
+                            ) : null}
                           </button>
                         ) : (
                           <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -569,6 +607,11 @@ export function ThreadMcpSection({
                       <span className="block font-medium">
                         {row.kind === "mcp" ? `MCP · ${row.name}` : `Skill · ${row.name}`}
                       </span>
+                      {row.kind === "skill" && row.skillRow.userInvocationOnly ? (
+                        <span className="block text-muted-foreground">
+                          仅手动调用，不自动注入模型上下文
+                        </span>
+                      ) : null}
                       <span className="block whitespace-pre-wrap text-muted-foreground">
                         {row.tooltip}
                       </span>

@@ -185,6 +185,39 @@ function makeNotificationRow(id: string, runId: string | null): OrchestrationV2P
   };
 }
 
+function makeFileChangeRow(input: {
+  readonly id: string;
+  readonly runId: string | null;
+  readonly fileName: string;
+  readonly status?: "completed" | "failed" | "cancelled" | "interrupted";
+}): OrchestrationV2ProjectedTurnItem {
+  const itemId = TurnItemId.make(input.id);
+  return {
+    position: 2,
+    visibility: "local",
+    sourceThreadId: THREAD_MAIN,
+    sourceItemId: itemId,
+    item: {
+      type: "file_change",
+      id: itemId,
+      threadId: THREAD_MAIN,
+      runId: input.runId ? RunId.make(input.runId) : null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      status: input.status ?? "completed",
+      title: null,
+      startedAt: utc("2026-12-08T01:00:02Z"),
+      completedAt: utc("2026-12-08T01:00:03Z"),
+      updatedAt: utc("2026-12-08T01:00:03Z"),
+      fileName: input.fileName,
+    },
+  };
+}
+
 function makeCheckpoint(input: {
   readonly runId: string;
   readonly status?: "ready" | "missing" | "error" | "stale";
@@ -447,17 +480,95 @@ describe("extractTurnReflectSnapshot", () => {
     expect(gappedUnkeyed.assistantAnswer).toBe("无 phase 的第一段回答\n\n无 phase 的第二段回答");
   });
 
-  it("marks filesIncomplete on missing checkpoint or truncated filesTotal, caps changedFiles at 20, and pre-trims text well below 64 KiB", () => {
-    const missingSnap = extractTurnReflectSnapshot({
+  it("avoids false-positive filesIncomplete on non-git-root Q&A turns, flags missing checkpoints with file edits or truncated totals, caps changedFiles at 20, and pre-trims text well below 64 KiB", () => {
+    // Non-Git-root pure Q&A turn (status: "missing", files: [], no file_change items) -> filesIncomplete: false
+    const pureQaMissingSnap = extractTurnReflectSnapshot({
+      visibleTurnItems: [
+        makeUserRow({ id: "u-qa", runId: "run-qa", text: "解释一下 Hindsight 记忆库映射逻辑" }),
+        makeAssistantRow({ id: "a-qa", runId: "run-qa", text: "根据当前工作区路径匹配记忆库。" }),
+      ],
+      anchorSourceThreadId: THREAD_MAIN,
+      anchorSourceItemId: TurnItemId.make("a-qa"),
+      checkpoints: [makeCheckpoint({ runId: "run-qa", status: "missing", files: [] })],
+    });
+    expect(pureQaMissingSnap.changedFiles).toEqual([]);
+    expect(pureQaMissingSnap.filesIncomplete).toBe(false);
+
+    // Failed/cancelled file_change items do not count as file edits
+    const failedEditSnap = extractTurnReflectSnapshot({
+      visibleTurnItems: [
+        makeUserRow({ id: "u-deny", runId: "run-deny", text: "修改只读文件" }),
+        makeFileChangeRow({
+          id: "fc-deny",
+          runId: "run-deny",
+          fileName: "notes.md",
+          status: "failed",
+        }),
+        makeAssistantRow({ id: "a-deny", runId: "run-deny", text: "写入被拒绝，未修改文件。" }),
+      ],
+      anchorSourceThreadId: THREAD_MAIN,
+      anchorSourceItemId: TurnItemId.make("a-deny"),
+      checkpoints: [makeCheckpoint({ runId: "run-deny", status: "missing", files: [] })],
+    });
+    expect(failedEditSnap.filesIncomplete).toBe(false);
+
+    // Missing checkpoint WITH completed file_change evidence -> filesIncomplete: true
+    const missingWithEditsSnap = extractTurnReflectSnapshot({
       visibleTurnItems: [
         makeUserRow({ id: "u-m", runId: "run-m", text: "改几个文件" }),
+        makeFileChangeRow({ id: "fc-1", runId: "run-m", fileName: "notes.md" }),
         makeAssistantRow({ id: "a-m", runId: "run-m", text: "改完了" }),
       ],
       anchorSourceThreadId: THREAD_MAIN,
       anchorSourceItemId: TurnItemId.make("a-m"),
       checkpoints: [makeCheckpoint({ runId: "run-m", status: "missing", files: [] })],
     });
-    expect(missingSnap.filesIncomplete).toBe(true);
+    expect(missingWithEditsSnap.filesIncomplete).toBe(true);
+
+    // Missing checkpoint WITH filesTotal.count > 0 -> filesIncomplete: true
+    const missingWithTotalSnap = extractTurnReflectSnapshot({
+      visibleTurnItems: [
+        makeUserRow({ id: "u-mt", runId: "run-mt", text: "改了文件" }),
+        makeAssistantRow({ id: "a-mt", runId: "run-mt", text: "完成" }),
+      ],
+      anchorSourceThreadId: THREAD_MAIN,
+      anchorSourceItemId: TurnItemId.make("a-mt"),
+      checkpoints: [
+        makeCheckpoint({ runId: "run-mt", status: "missing", files: [], filesTotalCount: 3 }),
+      ],
+    });
+    expect(missingWithTotalSnap.filesIncomplete).toBe(true);
+
+    // Non-Git-root workspace where a tracked sub-repository captured edits cleanly -> files populated, filesIncomplete: false
+    const subRepoCleanSnap = extractTurnReflectSnapshot({
+      visibleTurnItems: [
+        makeUserRow({ id: "u-sub", runId: "run-sub", text: "修改子仓库代码" }),
+        makeFileChangeRow({ id: "fc-sub", runId: "run-sub", fileName: "t3code/src/a.ts" }),
+        makeAssistantRow({ id: "a-sub", runId: "run-sub", text: "已修改" }),
+      ],
+      anchorSourceThreadId: THREAD_MAIN,
+      anchorSourceItemId: TurnItemId.make("a-sub"),
+      checkpoints: [
+        {
+          ...makeCheckpoint({ runId: "run-sub", status: "missing", files: [] }),
+          repositories: [
+            {
+              scopeId: "scope-sub" as never,
+              name: "t3code",
+              repositoryPath: "/workspace/t3code",
+              cwd: "/workspace/t3code",
+              relativePath: "t3code",
+              files: [{ path: "src/a.ts", kind: "modified", additions: 5, deletions: 1 }],
+              baselineMissing: false,
+            },
+          ],
+        },
+      ],
+    });
+    expect(subRepoCleanSnap.changedFiles).toEqual([
+      { path: "t3code/src/a.ts", kind: "modified", additions: 5, deletions: 1 },
+    ]);
+    expect(subRepoCleanSnap.filesIncomplete).toBe(false);
 
     const longAnswer = [
       "```ts",

@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom manual-only reuse hint copy without modifying upstream i18n catalogs */
 import { useGT } from "gt-react";
 
 import { Button } from "../../components/ui/button";
@@ -17,6 +18,7 @@ export type SkillConflictChoice = "reuse" | "overwrite" | "cancel";
 export function SkillConflictDialog(props: {
   readonly conflict: WorkbenchConflict;
   readonly targetMode: WorkbenchTargetMode;
+  readonly manualOnly?: boolean | undefined;
   readonly busy: boolean;
   readonly onChoose: (choice: SkillConflictChoice) => void;
 }) {
@@ -46,6 +48,11 @@ export function SkillConflictDialog(props: {
             <p className="text-muted-foreground">
               {gt`保留本机现有的 Skill 内容，不下载、不覆盖；如果目标在 Magpie 资源库，会同时把它分发给当前智能体。`}
             </p>
+            {props.manualOnly ? (
+              <p className="mt-1 text-muted-foreground" data-skill-conflict-manual-only-note="true">
+                已开启「仅手动调用」，复用本地时仍会补齐仅手动配置。
+              </p>
+            ) : null}
           </div>
           <div className="rounded-lg border border-border bg-muted/40 p-3 text-sm leading-relaxed">
             <p className="font-medium">{gt`覆盖安装`}</p>

@@ -39,6 +39,7 @@ describe("freezeInstallPayload", () => {
       name: "pdf",
       commitSha: "a".repeat(40),
       targetMode: "agent",
+      manualOnly: true,
     });
     expect(payload).toEqual({
       environmentId: "env-local",
@@ -50,6 +51,7 @@ describe("freezeInstallPayload", () => {
       name: "pdf",
       commitSha: "a".repeat(40),
       targetMode: "agent",
+      manualOnly: true,
     });
     expect(Object.isFrozen(payload)).toBe(true);
     expect(() => {
@@ -68,6 +70,7 @@ describe("freezeInstallPayload", () => {
       name: "pdf",
       commitSha: "a".repeat(40),
       targetMode: "agent",
+      manualOnly: false,
     });
     expect(
       installPayloadMatchesContext(payload, {

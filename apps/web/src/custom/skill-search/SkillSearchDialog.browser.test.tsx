@@ -750,3 +750,111 @@ it("translates both frontmatter description and markdown body when toggling Chin
     expect(document.body.textContent).toContain("Automate release notes from git commits"),
   );
 });
+
+it("supports manual-only install toggle, preserves toggle across selections, shows hint for pre-configured skills, and notes manual backfill on reuse conflict", async () => {
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/home/tester/.codex/skills",
+    magpie: { available: false },
+  });
+  api.search.mockReset().mockResolvedValue({ query: "pdf", items });
+  api.preview.mockReset().mockImplementation(async ({ skillId }: { skillId: string }) =>
+    skillId === "alpha"
+      ? {
+          ...previewFor("Alpha", "a".repeat(40)),
+          frontmatter: [
+            { key: "name", value: "alpha" },
+            { key: "disable-model-invocation", value: "true" },
+          ],
+        }
+      : {
+          ...previewFor("Beta", "b".repeat(40)),
+          frontmatter: [
+            { key: "name", value: "beta" },
+            { key: "description", value: "Beta description" },
+          ],
+        },
+  );
+  api.conflict.mockReset().mockResolvedValue({
+    conflict: true,
+    skillName: "beta",
+    targetPath: "/home/tester/.codex/skills/beta",
+    sourceMatches: true,
+    canOverwrite: true,
+  });
+  const onInstalled = vi.fn();
+  api.install.mockReset().mockResolvedValue({
+    status: "reused",
+    skillName: "Beta",
+    targetPath: "/home/tester/.codex/skills/beta",
+    targetMode: "agent",
+    commitSha: "b".repeat(40),
+    manualOnly: true,
+  });
+
+  await using _screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={onInstalled}
+    />,
+  );
+
+  await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+
+  // Default state: switch off with default hint.
+  const manualSwitch = document.querySelector<HTMLElement>(
+    '[data-skill-search-manual-only="true"]',
+  )!;
+  expect(manualSwitch).not.toBeNull();
+  expect(manualSwitch.getAttribute("aria-checked")).toBe("false");
+  expect(document.body.textContent).toContain(
+    "自动写入 SKILL.md 与 Codex openai.yaml，仅在输入 / 或 $ 时触发",
+  );
+
+  // Selecting Alpha (already disable-model-invocation: true) updates hint without flipping user's toggle.
+  await act(async () => buttonsWithText("Alpha")[0]!.click());
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain(
+      "原 Skill 已配置仅手动，开启后将同时补齐 Codex 配置",
+    ),
+  );
+  expect(manualSwitch.getAttribute("aria-checked")).toBe("false");
+
+  // User turns on manual-only switch -> stays on when selecting Beta.
+  await act(async () => manualSwitch.click());
+  expect(manualSwitch.getAttribute("aria-checked")).toBe("true");
+  await act(async () => buttonsWithText("Beta")[0]!.click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Beta description"));
+  expect(manualSwitch.getAttribute("aria-checked")).toBe("true");
+
+  // Install -> hits conflict -> SkillConflictDialog shows manual-only reuse note.
+  const installButton = buttonsWithText("安装").find(
+    (button) => button.textContent?.trim() === "安装",
+  )!;
+  await act(async () => installButton.click());
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector('[data-skill-conflict-manual-only-note="true"]')?.textContent,
+    ).toContain("已开启「仅手动调用」，复用本地时仍会补齐仅手动配置。"),
+  );
+
+  // Choose 复用本地 -> forwards manualOnly: true to installWorkbenchSkill.
+  const reuseButton = buttonsWithText("复用本地").find(
+    (button) => button.textContent?.trim() === "复用本地",
+  )!;
+  await act(async () => reuseButton.click());
+  await vi.waitFor(() => expect(api.install).toHaveBeenCalledOnce());
+  expect(api.install.mock.calls[0]?.[0]).toMatchObject({
+    source: "acme/skills",
+    skillId: "beta",
+    commitSha: "b".repeat(40),
+    targetMode: "agent",
+    resolution: "reuse",
+    manualOnly: true,
+  });
+  expect(onInstalled).toHaveBeenCalledOnce();
+});

@@ -997,4 +997,123 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
       },
     });
   });
+
+  it("renders 仅手动 badge in sidebar and picker for Codex skills detected via Sidecar policies, including combined 内置 + 仅手动 without overflow", async () => {
+    const grillPath = "/home/u/.codex/skills/grill-me/SKILL.md";
+    const statuslinePath = "/home/u/.codex/skills/.system/create-statusline/SKILL.md";
+    const normalPath = "/home/u/.codex/skills/brainstorming/SKILL.md";
+
+    const policyBodies: Array<{ readonly environmentId: string; readonly skillPaths: string[] }> =
+      [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/skill-policies")) {
+        if (typeof init?.body === "string") {
+          policyBodies.push(
+            JSON.parse(init.body) as { environmentId: string; skillPaths: string[] },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              policiesByPath: {
+                [grillPath]: { disableModelInvocation: true, codexManualOnly: true },
+                [statuslinePath]: { disableModelInvocation: false, codexManualOnly: true },
+                [normalPath]: { disableModelInvocation: false, codexManualOnly: false },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, data: { servers: {}, probingMcpNames: [] } }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      );
+    });
+
+    const codexProvider = makeProvider("codex", [
+      {
+        name: "grill-me",
+        path: grillPath,
+        description: "方案压测追问",
+        scope: "user",
+      },
+      {
+        name: "brainstorming",
+        path: normalPath,
+        description: "头脑风暴",
+        scope: "user",
+      },
+      {
+        name: "create-statusline",
+        path: statuslinePath,
+        description: "Statusline helper",
+        scope: "system",
+      },
+    ]);
+
+    using ctx = setup(makeSettings([]), [codexProvider]);
+    mocks.projectionByThread.set(threadA, makeProjection(threadA));
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <div className="w-[260px]">
+          <ThreadMcpSection
+            environmentId={envId}
+            threadId={threadA}
+            projectId={projectId}
+            providerInstanceId={ProviderInstanceId.make("codex")}
+          />
+        </div>
+      </RegistryContext.Provider>,
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        document.querySelector(
+          '[data-thread-tool-name="grill-me"] [data-thread-tool-manual-only="true"]',
+        )?.textContent,
+      ).toBe("仅手动");
+      expect(
+        document.querySelector(
+          '[data-thread-tool-name="create-statusline"] [data-thread-tool-manual-only="true"]',
+        )?.textContent,
+      ).toBe("仅手动");
+    });
+
+    // Regular non-manual skill has no 仅手动 badge.
+    expect(
+      document.querySelector(
+        '[data-thread-tool-name="brainstorming"] [data-thread-tool-manual-only="true"]',
+      ),
+    ).toBeNull();
+
+    // Built-in + manual-only skill renders both 内置 and 仅手动 without overflowing the 260px sidebar.
+    const combinedRow = document.querySelector<HTMLElement>(
+      '[data-thread-tool-name="create-statusline"]',
+    )!;
+    expect(combinedRow.textContent).toContain("内置");
+    expect(combinedRow.textContent).toContain("仅手动");
+    expect(combinedRow.scrollWidth).toBeLessThanOrEqual(combinedRow.clientWidth + 1);
+
+    // Picker dialog also reflects Codex manual-only badges from Sidecar.
+    await userEvent.click(page.getByRole("button", { name: "添加工具" }));
+    await expect.element(page.getByRole("dialog", { name: "添加工具" })).toBeVisible();
+    expect(
+      document.querySelector(
+        '[data-tools-picker-item="skill:grill-me"] [data-tools-picker-skill-manual-only="true"]',
+      )?.textContent,
+    ).toBe("仅手动");
+    expect(
+      document.querySelector(
+        '[data-tools-picker-item="skill:create-statusline"] [data-tools-picker-skill-manual-only="true"]',
+      )?.textContent,
+    ).toBe("仅手动");
+    expect(policyBodies.length).toBeGreaterThan(0);
+  });
 });

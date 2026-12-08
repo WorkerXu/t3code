@@ -777,6 +777,7 @@ export function deriveProviderSkillRows(input: {
   readonly settings: ServerSettings;
   readonly projectId: ProjectId | null;
   readonly threadToolOverrides?: ThreadToolOverrides | undefined;
+  readonly codexManualOnlyPaths?: ReadonlySet<string> | undefined;
 }): ReadonlyArray<EffectiveSkillRow> {
   if (!input.provider) return [];
   const driver = input.provider.driver;
@@ -833,7 +834,9 @@ export function deriveProviderSkillRows(input: {
       sourceLabel: builtIn ? "内置" : pluginManaged ? "插件" : skillSourceLabel(skill),
       path: skill.path,
       builtIn,
-      userInvocationOnly: skill.userInvocationOnly === true,
+      userInvocationOnly:
+        skill.userInvocationOnly === true ||
+        (driver === "codex" && Boolean(skill.path && input.codexManualOnlyPaths?.has(skill.path))),
       syncedAliasCollision:
         !pluginManaged && !skill.name.includes(":") && syncedAliasNames.has(lowerKey),
       pluginManaged,
@@ -872,6 +875,7 @@ export function deriveProjectSkillRows(input: {
   readonly cwd: string | null | undefined;
   readonly settings: ServerSettings;
   readonly projectId: ProjectId;
+  readonly codexManualOnlyPaths?: ReadonlySet<string> | undefined;
 }): ReadonlyArray<ProjectSkillRow> {
   const projectResolved = resolveProjectSettings(input.settings, input.projectId).settings;
   const rawProjectDisabled = Object.hasOwn(input.settings.projectSettingsOverrides, input.projectId)
@@ -905,6 +909,10 @@ export function deriveProjectSkillRows(input: {
       const key = skill.name.trim().toLowerCase();
       const existing = map.get(key);
       const description = skill.shortDescription?.trim() || skill.description?.trim() || "";
+      const isManualOnly =
+        skill.userInvocationOnly === true ||
+        (provider.driver === "codex" &&
+          Boolean(skill.path && input.codexManualOnlyPaths?.has(skill.path)));
       if (!existing) {
         map.set(key, {
           name: skill.name,
@@ -914,7 +922,7 @@ export function deriveProjectSkillRows(input: {
           providerLabels: [providerLabel],
           providerDrivers: [provider.driver],
           builtIn,
-          userInvocationOnly: skill.userInvocationOnly === true,
+          userInvocationOnly: isManualOnly,
         });
       } else {
         if (!existing.description && description) {
@@ -926,7 +934,7 @@ export function deriveProjectSkillRows(input: {
         if (!builtIn) {
           existing.builtIn = false;
         }
-        if (skill.userInvocationOnly === true) {
+        if (isManualOnly) {
           existing.userInvocationOnly = true;
         }
         if (!existing.providerLabels.includes(providerLabel)) {
