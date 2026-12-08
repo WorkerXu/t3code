@@ -16,6 +16,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
@@ -33,6 +34,7 @@ import { SearchableMultiSelect, type SearchableMultiSelectOption } from "./Searc
 import {
   HINDSIGHT_BUDGET_LABELS,
   HINDSIGHT_FACT_TYPE_LABELS,
+  bankScopeKey,
   countActiveReflectAdvancedOptions,
   formatMemorySummary,
   formatMemoryTimestamp,
@@ -47,12 +49,33 @@ import {
   useMemoryBanks,
   useMemoryPrefs,
 } from "./memoryAssistStore";
+import { countTurnReflectSubmittedChars } from "./turnContextExtractor";
 import { useElapsedSeconds } from "./useElapsedSeconds";
 import { useMemoryBankOptions } from "./useMemoryBankOptions";
 
 const FACT_TYPES: readonly HindsightFactType[] = ["world", "experience", "observation"];
 const BUDGETS: readonly HindsightBudget[] = ["low", "mid", "high"];
 const TOKEN_PRESETS = [1024, 2048, 4096, 8192] as const;
+const TURN_REFLECT_QUICK_PROMPTS = [
+  "这轮遗漏了什么吗？",
+  "历史上我是怎么处理的？",
+  "和项目既有规范或决策有冲突吗？",
+] as const;
+
+function isLikelyCurrentTurnMemory(
+  raw: { readonly mentionedAt: string | null; readonly occurredStart: string | null },
+  turnStartedAt: string | null,
+): boolean {
+  if (!turnStartedAt) return false;
+  const turnStartMs = Date.parse(turnStartedAt);
+  if (!Number.isFinite(turnStartMs)) return false;
+  for (const iso of [raw.mentionedAt, raw.occurredStart]) {
+    if (!iso) continue;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms) && ms >= turnStartMs) return true;
+  }
+  return false;
+}
 
 function formatDurationMs(ms: number): string {
   if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
@@ -88,6 +111,7 @@ export function MemoryPickerDialog({
 }: MemoryPickerDialogProps) {
   const prefs = useMemoryPrefs();
   const { banks, status: banksStatus, error: banksError } = useMemoryBanks();
+  const resolvedBankForScope = useMemoryAssistStore((state) => state.resolvedBankForScope);
   const draftReflect = useDraftMemoryReflect(draftKey);
   const selectedItems = useDraftSelectedMemories(draftKey);
   const setBankId = useMemoryAssistStore((state) => state.setBankId);
@@ -96,26 +120,50 @@ export function MemoryPickerDialog({
     (state) => state.resetReflectAdvancedParams,
   );
   const ensureBanks = useMemoryAssistStore((state) => state.ensureBanks);
+  const detachTurnContext = useMemoryAssistStore((state) => state.detachTurnContext);
+  const updateTurnContextOptions = useMemoryAssistStore((state) => state.updateTurnContextOptions);
   const toggleItem = useMemoryAssistStore((state) => state.toggleItem);
   const selectAllItems = useMemoryAssistStore((state) => state.selectAllItems);
   const setItems = useMemoryAssistStore((state) => state.setItems);
   const runReflect = useMemoryAssistStore((state) => state.runReflect);
   const cancelReflect = useMemoryAssistStore((state) => state.cancelReflect);
 
+  const scopeKey = bankScopeKey(environmentId, projectCwd);
+  const scopedBankId =
+    resolvedBankForScope?.scopeKey === scopeKey ? resolvedBankForScope.bankId : null;
+
   const [query, setQuery] = useState(() => draftReflect.query);
   const [detailTarget, setDetailTarget] = useState<MemoryDetailRecord | null>(null);
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [contextExpanded, setContextExpanded] = useState(false);
   const [maxTokensInput, setMaxTokensInput] = useState(() => String(prefs.reflect.maxTokens));
   const [schemaOpen, setSchemaOpen] = useState(
     () => prefs.reflect.responseSchemaText.trim().length > 0,
   );
   const [copiedJson, setCopiedJson] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const prevContextKeyRef = useRef<string | null>(draftReflect.contextKey);
+  const detachedInDialogRef = useRef(false);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads available Hindsight banks and defaults to current project's bound bank when dialog mounts
   useEffect(() => {
     void ensureBanks(environmentId, { projectCwd });
   }, [environmentId, projectCwd, ensureBanks]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs local input and focus when switching between turn-context sources or normal reflect mode while the dialog stays open
+  useEffect(() => {
+    if (prevContextKeyRef.current === draftReflect.contextKey) return;
+    prevContextKeyRef.current = draftReflect.contextKey;
+    setContextExpanded(false);
+    if (detachedInDialogRef.current) {
+      detachedInDialogRef.current = false;
+      inputRef.current?.focus();
+      return;
+    }
+    setQuery(draftReflect.query);
+    inputRef.current?.focus();
+  }, [draftReflect.contextKey, draftReflect.query]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cleans up structured JSON copy timer on unmount
   useEffect(
@@ -129,7 +177,7 @@ export function MemoryPickerDialog({
 
   const { data: bankOptions, loading: bankOptionsLoading } = useMemoryBankOptions(
     environmentId,
-    prefs.bankId,
+    scopedBankId,
     optionsOpen,
   );
 
@@ -152,6 +200,26 @@ export function MemoryPickerDialog({
   const runError = draftReflect.status === "error" ? draftReflect.error : null;
   const elapsedSeconds = useElapsedSeconds(running ? draftReflect.startedAt : null);
   const result = draftReflect.result;
+  const turnContext = draftReflect.turnContext;
+  const submittedContextChars = turnContext
+    ? countTurnReflectSubmittedChars(turnContext, {
+        includeAnswer: draftReflect.includeAnswer,
+        includeChangedFiles: draftReflect.includeChangedFiles,
+      })
+    : 0;
+  const followUpOccurrenceCounts = new Map<string, number>();
+  const followUpPreviewItems = (turnContext?.userFollowUps ?? []).map((text) => {
+    const count = (followUpOccurrenceCounts.get(text) ?? 0) + 1;
+    followUpOccurrenceCounts.set(text, count);
+    return { key: `${text}\u0000${String(count)}`, text };
+  });
+  const resultFromDetachedContext =
+    result !== null &&
+    draftReflect.resultContextKey !== null &&
+    draftReflect.resultContextKey !== draftReflect.contextKey;
+  const evidenceTurnStartedAt =
+    draftReflect.resultTurnStartedAt ??
+    (draftReflect.resultContextKey !== null ? (turnContext?.turnStartedAt ?? null) : null);
 
   const activeAdvancedCount = countActiveReflectAdvancedOptions(prefs.reflect);
   const schemaError = validateSchemaText(prefs.reflect.responseSchemaText);
@@ -204,7 +272,14 @@ export function MemoryPickerDialog({
       environmentId,
       query,
       projectCwd,
+      bankIdOverride: scopedBankId,
     });
+  };
+
+  const handleDetachTurnContext = () => {
+    detachedInDialogRef.current = true;
+    setContextExpanded(false);
+    detachTurnContext(draftKey);
   };
 
   const handleCopyStructuredOutput = async () => {
@@ -268,6 +343,7 @@ export function MemoryPickerDialog({
               <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
             )}
             <Input
+              ref={inputRef}
               autoFocus
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -318,16 +394,207 @@ export function MemoryPickerDialog({
             )}
           </div>
 
+          {turnContext ? (
+            <div
+              data-turn-context-card="true"
+              className="rounded-lg border border-border/80 bg-secondary/25 px-3 py-2 text-xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                  <span className="shrink-0 font-medium text-foreground">已带入本轮上下文</span>
+                  <span className="min-w-0 truncate text-muted-foreground">
+                    {turnContext.contextLabel}
+                  </span>
+                  <span
+                    data-turn-context-chars="true"
+                    className="shrink-0 tabular-nums text-muted-foreground"
+                  >
+                    {String(submittedContextChars)} 字
+                  </span>
+                  {turnContext.interrupted ? (
+                    <Badge variant="warning" size="sm">
+                      已中断
+                    </Badge>
+                  ) : null}
+                  {turnContext.incomplete ? (
+                    <Badge variant="warning" size="sm">
+                      未找到本轮提问
+                    </Badge>
+                  ) : null}
+                  {turnContext.filesIncomplete ? (
+                    <Badge variant="secondary" size="sm">
+                      文件列表不完整
+                    </Badge>
+                  ) : null}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    aria-expanded={contextExpanded}
+                    onClick={() => setContextExpanded((prev) => !prev)}
+                  >
+                    {contextExpanded ? (
+                      <>
+                        收起
+                        <ChevronUpIcon className="size-3.5" />
+                      </>
+                    ) : (
+                      <>
+                        展开
+                        <ChevronDownIcon className="size-3.5" />
+                      </>
+                    )}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label="移除本轮上下文"
+                    onClick={handleDetachTurnContext}
+                  >
+                    <XIcon className="size-3.5" />
+                  </Button>
+                </div>
+              </div>
+
+              {turnContext.assistantAnswer.length > 0 || turnContext.changedFiles.length > 0 ? (
+                <div className="mt-1.5 flex flex-wrap items-center gap-3">
+                  {turnContext.assistantAnswer.length > 0 ? (
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+                      <Switch
+                        size="sm"
+                        checked={draftReflect.includeAnswer}
+                        aria-label="含助手回答"
+                        onCheckedChange={(checked) =>
+                          updateTurnContextOptions(draftKey, { includeAnswer: Boolean(checked) })
+                        }
+                      />
+                      <span>含助手回答</span>
+                    </label>
+                  ) : null}
+                  {turnContext.changedFiles.length > 0 ? (
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+                      <Switch
+                        size="sm"
+                        checked={draftReflect.includeChangedFiles}
+                        aria-label={`含改动文件 (${String(turnContext.changedFiles.length)})`}
+                        onCheckedChange={(checked) =>
+                          updateTurnContextOptions(draftKey, {
+                            includeChangedFiles: Boolean(checked),
+                          })
+                        }
+                      />
+                      <span>含改动文件 ({String(turnContext.changedFiles.length)})</span>
+                    </label>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {contextExpanded ? (
+                <div
+                  data-turn-context-preview="true"
+                  className="mt-2 max-h-48 space-y-2 overflow-y-auto border-t border-border/60 pt-2 pr-1 text-xs"
+                >
+                  {turnContext.userPrompt ? (
+                    <div className="space-y-0.5">
+                      <div className="font-medium text-muted-foreground">本轮提问</div>
+                      <p className="whitespace-pre-wrap break-words text-foreground/90">
+                        {turnContext.userPrompt}
+                      </p>
+                    </div>
+                  ) : null}
+                  {followUpPreviewItems.length > 0 ? (
+                    <div className="space-y-0.5">
+                      <div className="font-medium text-muted-foreground">补充插话</div>
+                      <ul className="space-y-1 text-foreground/85">
+                        {followUpPreviewItems.map((followUp) => (
+                          <li key={followUp.key} className="whitespace-pre-wrap break-words">
+                            • {followUp.text}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                  {turnContext.assistantAnswer ? (
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 font-medium text-muted-foreground">
+                        <span>助手回答摘录</span>
+                        {!draftReflect.includeAnswer ? <span>（当前未包含）</span> : null}
+                      </div>
+                      <p
+                        className={
+                          draftReflect.includeAnswer
+                            ? "whitespace-pre-wrap break-words text-foreground/85"
+                            : "whitespace-pre-wrap break-words text-muted-foreground line-through"
+                        }
+                      >
+                        {turnContext.assistantAnswer}
+                      </p>
+                    </div>
+                  ) : null}
+                  {turnContext.changedFiles.length > 0 ? (
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 font-medium text-muted-foreground">
+                        <span>改动文件</span>
+                        {!draftReflect.includeChangedFiles ? <span>（当前未包含）</span> : null}
+                      </div>
+                      <ul
+                        className={
+                          draftReflect.includeChangedFiles
+                            ? "space-y-0.5 font-mono text-foreground/85"
+                            : "space-y-0.5 font-mono text-muted-foreground line-through"
+                        }
+                      >
+                        {turnContext.changedFiles.map((file) => (
+                          <li key={file.path} className="truncate">
+                            {file.path}
+                            {file.additions !== undefined || file.deletions !== undefined
+                              ? ` (+${String(file.additions ?? 0)}/-${String(file.deletions ?? 0)})`
+                              : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {turnContext && query.trim().length === 0 && !running ? (
+            <div
+              data-turn-context-quick-prompts="true"
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              {TURN_REFLECT_QUICK_PROMPTS.map((preset) => (
+                <Button
+                  key={preset}
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => {
+                    setQuery(preset);
+                    inputRef.current?.focus();
+                  }}
+                >
+                  {preset}
+                </Button>
+              ))}
+            </div>
+          ) : null}
+
           <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
               <DatabaseIcon className="size-3.5 shrink-0 text-muted-foreground" />
               <select
                 aria-label="选择记忆库"
-                value={prefs.bankId ?? ""}
-                onChange={(event) => setBankId(event.target.value || null)}
+                value={scopedBankId ?? ""}
+                onChange={(event) => setBankId(event.target.value || null, scopeKey)}
                 className="h-8 min-w-36 max-w-60 flex-1 rounded-md border border-border bg-background px-2.5 text-sm text-foreground outline-none focus:border-primary"
               >
-                {banks.length === 0 ? (
+                {banks.length === 0 || (scopedBankId === null && banksStatus === "loading") ? (
                   <option value="">
                     {banksStatus === "loading" ? "加载记忆库…" : "暂无记忆库"}
                   </option>
@@ -696,6 +963,15 @@ export function MemoryPickerDialog({
             <div className="py-16 text-center text-sm text-muted-foreground">输入问题开始反思</div>
           ) : (
             <div className="space-y-4">
+              {resultFromDetachedContext ? (
+                <div
+                  data-turn-context-detached-hint="true"
+                  className="rounded-md border border-border/60 bg-secondary/20 px-3 py-1.5 text-xs text-muted-foreground"
+                >
+                  基于已移除的本轮上下文
+                </div>
+              ) : null}
+
               {result.usage || result.trace ? (
                 <div
                   data-reflect-metrics="true"
@@ -862,6 +1138,10 @@ export function MemoryPickerDialog({
                       const checked = selectedKeys.has(item.key);
                       const when = formatMemoryTimestamp(raw.mentionedAt || raw.occurredStart);
                       const { displayTags } = splitMemoryTags(raw.tags);
+                      const likelyCurrentTurn = isLikelyCurrentTurnMemory(
+                        raw,
+                        evidenceTurnStartedAt,
+                      );
 
                       return (
                         <div
@@ -897,6 +1177,11 @@ export function MemoryPickerDialog({
                                 <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 font-medium text-foreground">
                                   {HINDSIGHT_FACT_TYPE_LABELS[raw.type] ?? raw.type}
                                 </span>
+                                {likelyCurrentTurn ? (
+                                  <Badge variant="warning" size="sm">
+                                    疑似本轮
+                                  </Badge>
+                                ) : null}
                                 {displayTags.slice(0, 3).map((tag) => (
                                   <span
                                     key={tag}

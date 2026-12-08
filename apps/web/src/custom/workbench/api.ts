@@ -1215,10 +1215,44 @@ export interface HindsightReflectTraceSummaryData {
   readonly llmCallsDurationMs: number;
 }
 
+export interface HindsightReflectChangedFileData {
+  readonly path: string;
+  readonly kind?: string;
+  readonly additions?: number;
+  readonly deletions?: number;
+}
+
+export interface HindsightReflectTurnContextData {
+  readonly contextLabel?: string;
+  readonly userPrompt?: string;
+  readonly userFollowUps?: readonly string[];
+  readonly assistantAnswer?: string;
+  readonly changedFiles?: readonly HindsightReflectChangedFileData[];
+  readonly interrupted?: boolean;
+  readonly incomplete?: boolean;
+}
+
+export interface HindsightReflectRequestData {
+  readonly bankId: string;
+  readonly query: string;
+  readonly budget?: HindsightBudget;
+  readonly factTypes?: readonly HindsightFactType[];
+  readonly maxTokens?: number;
+  readonly includeFacts?: boolean;
+  readonly includeToolCalls?: boolean;
+  readonly tags?: readonly string[];
+  readonly tagsMatch?: HindsightTagsMatch;
+  readonly excludeMentalModels?: boolean;
+  readonly excludeMentalModelIds?: readonly string[];
+  readonly responseSchema?: Readonly<Record<string, unknown>> | null;
+  readonly turnContext?: HindsightReflectTurnContextData;
+}
+
 export interface HindsightReflectResponseData {
   readonly reflectId: string;
   readonly bankId: string;
   readonly query: string;
+  readonly contextLabel?: string | null;
   readonly text: string;
   readonly basedOn: {
     readonly memories: readonly HindsightReflectMemoryItemData[];
@@ -1330,20 +1364,7 @@ export async function fetchMemoryPageDetail(
 
 export async function reflectHindsightMemories(
   environmentId: string,
-  input: {
-    readonly bankId: string;
-    readonly query: string;
-    readonly budget?: HindsightBudget;
-    readonly factTypes?: readonly HindsightFactType[];
-    readonly maxTokens?: number;
-    readonly includeFacts?: boolean;
-    readonly includeToolCalls?: boolean;
-    readonly tags?: readonly string[];
-    readonly tagsMatch?: HindsightTagsMatch;
-    readonly excludeMentalModels?: boolean;
-    readonly excludeMentalModelIds?: readonly string[];
-    readonly responseSchema?: Readonly<Record<string, unknown>> | null;
-  },
+  input: HindsightReflectRequestData,
   signal?: AbortSignal,
 ): Promise<HindsightReflectResponseData> {
   return requestJson("/memory/reflect", {
@@ -1366,6 +1387,7 @@ export async function reflectHindsightMemories(
         ? { excludeMentalModelIds: [...input.excludeMentalModelIds] }
         : {}),
       ...(input.responseSchema ? { responseSchema: input.responseSchema } : {}),
+      ...(input.turnContext ? { turnContext: input.turnContext } : {}),
     }),
     ...(signal ? { signal } : {}),
   });

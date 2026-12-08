@@ -282,7 +282,11 @@ import { ComposerMemoryTriggerButton } from "../../custom/memory-assist/Composer
 import { ComposerPageSearchTriggerButton } from "../../custom/memory-assist/ComposerPageSearchTriggerButton";
 import { KnowledgePageSearchDialog } from "../../custom/memory-assist/KnowledgePageSearchDialog";
 import { MemoryPickerDialog } from "../../custom/memory-assist/MemoryPickerDialog";
-import { useDraftSelectedMemories } from "../../custom/memory-assist/memoryAssistStore";
+import {
+  useConsumeTurnReflectOpen,
+  useDraftSelectedMemories,
+  useMemoryAssistStore,
+} from "../../custom/memory-assist/memoryAssistStore";
 import { MacFilePickerDialog } from "../../custom/mac-picker/MacFilePickerDialog";
 import { ComposerAutoPageSearchToggleButton } from "../../custom/hindsight-project/ComposerAutoPageSearchToggleButton";
 import { usePromptAutocomplete } from "../../custom/prompt-autocomplete/usePromptAutocomplete";
@@ -1223,6 +1227,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);
   const [pageSearchOpen, setPageSearchOpen] = useState(false);
   const isLocalWorkbenchEnv = useWorkbenchLocalEnvironment(environmentId);
+  useConsumeTurnReflectOpen({
+    environmentId,
+    activeThreadId,
+    draftKey: composerDraftTargetKey,
+    enabled:
+      isLocalWorkbenchEnv &&
+      !isLiteralPendingAnswer &&
+      environmentUnavailable === null &&
+      !isEditingQueuedMessage,
+    onOpenPicker: () => setMemoryPickerOpen(true),
+  });
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
   const promptHistoryPositionRef = useRef<{
@@ -4165,7 +4180,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           environmentUnavailable === null
         ) {
           event.preventDefault();
-          setMemoryPickerOpen((open) => !open);
+          if (memoryPickerOpen) {
+            setMemoryPickerOpen(false);
+          } else {
+            useMemoryAssistStore.getState().activateNormalReflect(composerDraftTargetKey);
+            setMemoryPickerOpen(true);
+          }
         }
       }}
       onFocusCapture={(event) => {
@@ -4642,7 +4662,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         !isLiteralPendingAnswer &&
                         environmentUnavailable === null
                       }
-                      onOpenPicker={() => setMemoryPickerOpen(true)}
+                      onOpenPicker={() => {
+                        useMemoryAssistStore
+                          .getState()
+                          .activateNormalReflect(composerDraftTargetKey);
+                        setMemoryPickerOpen(true);
+                      }}
                     />
                     <ComposerPageSearchTriggerButton
                       draftKey={composerDraftTargetKey}

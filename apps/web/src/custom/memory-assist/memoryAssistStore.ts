@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench Hindsight reflect memory store */
+import { useEffect } from "react";
 import { create } from "zustand";
 
 import {
@@ -11,10 +12,12 @@ import {
   type HindsightReflectMemoryItemData,
   type HindsightReflectMentalModelItemData,
   type HindsightReflectResponseData,
+  type HindsightReflectTurnContextData,
   type HindsightSelectedItemRefData,
   type HindsightTagsMatch,
   type MemoryPageSearchItemData,
 } from "../workbench/api";
+import type { TurnReflectSnapshot } from "./turnContextExtractor";
 
 export const MEMORY_PREFS_STORAGE_KEY = "t3code:workbench:hindsight-memory-prefs-v1";
 
@@ -297,14 +300,18 @@ export function selectItemFromReflectAnswer(
     bankId: result.bankId,
     id: result.reflectId,
   };
+  const contextLabel = result.contextLabel?.trim() || null;
+  const title = contextLabel
+    ? `${formatMemorySummary(result.query, 28)}（${formatMemorySummary(contextLabel, 44)}）`
+    : formatMemorySummary(result.query, 28);
   return {
     key: selectionKeyForRef(ref),
     ref,
     badge: "反思",
     bankId: result.bankId,
-    title: formatMemorySummary(result.query, 28),
+    title,
     text: result.text,
-    context: result.query,
+    context: contextLabel ? `${result.query}（${contextLabel}）` : result.query,
   };
 }
 
@@ -380,6 +387,25 @@ export function encodeHindsightMentionItemId(ref: HindsightSelectedItemRefData):
   return `hm:${toBase64Url(JSON.stringify({ t: typeTag, b: ref.bankId, id: ref.id }))}`;
 }
 
+export function turnReflectThreadKey(environmentId: string, threadId: string): string {
+  return `${environmentId}\u0000${threadId}`;
+}
+
+export function bankScopeKey(environmentId: string, projectCwd: string | null | undefined): string {
+  return `${environmentId}\u0000${projectCwd?.trim() ?? ""}`;
+}
+
+export interface PendingTurnReflectRequest {
+  readonly threadKey: string;
+  readonly nonce: number;
+  readonly snapshot: TurnReflectSnapshot;
+}
+
+export interface ResolvedBankForScope {
+  readonly scopeKey: string;
+  readonly bankId: string | null;
+}
+
 export interface MemoryDraftReflectState {
   readonly status: "idle" | "loading" | "done" | "error";
   readonly query: string;
@@ -387,6 +413,12 @@ export interface MemoryDraftReflectState {
   readonly startedAt: number | null;
   readonly result: HindsightReflectResponseData | null;
   readonly error: string | null;
+  readonly turnContext: TurnReflectSnapshot | null;
+  readonly contextKey: string | null;
+  readonly includeAnswer: boolean;
+  readonly includeChangedFiles: boolean;
+  readonly resultContextKey: string | null;
+  readonly resultTurnStartedAt: string | null;
 }
 
 interface MemoryAssistState {
@@ -394,12 +426,15 @@ interface MemoryAssistState {
   readonly banks: readonly HindsightBankInfoData[];
   readonly banksStatus: "idle" | "loading" | "ready" | "error";
   readonly banksError: string | null;
+  readonly banksScopeKey: string | null;
+  readonly resolvedBankForScope: ResolvedBankForScope | null;
   readonly suggestedBankId: string | null;
   readonly lastProjectCwd: string | null;
   readonly selectedByDraft: Readonly<Record<string, readonly SelectedMemoryItem[]>>;
   readonly reflectByDraft: Readonly<Record<string, MemoryDraftReflectState>>;
+  readonly pendingTurnReflectRequest: PendingTurnReflectRequest | null;
 
-  setBankId: (bankId: string | null) => void;
+  setBankId: (bankId: string | null, scopeKey?: string | null) => void;
   updateReflectParams: (patch: Partial<HindsightReflectParams>) => void;
   resetReflectAdvancedParams: () => void;
 
@@ -407,6 +442,16 @@ interface MemoryAssistState {
     environmentId: string,
     options?: { readonly projectCwd?: string | null; readonly force?: boolean },
   ) => Promise<string | null>;
+
+  requestTurnReflect: (threadKey: string, snapshot: TurnReflectSnapshot) => void;
+  consumeTurnReflectRequest: (threadKey: string) => PendingTurnReflectRequest | null;
+  activateTurnReflect: (draftKey: string, snapshot: TurnReflectSnapshot) => void;
+  activateNormalReflect: (draftKey: string) => void;
+  detachTurnContext: (draftKey: string) => void;
+  updateTurnContextOptions: (
+    draftKey: string,
+    patch: { readonly includeAnswer?: boolean; readonly includeChangedFiles?: boolean },
+  ) => void;
 
   toggleItem: (draftKey: string, item: SelectedMemoryItem) => void;
   selectAllItems: (draftKey: string, items: readonly SelectedMemoryItem[]) => void;
@@ -436,9 +481,18 @@ const IDLE_REFLECT: MemoryDraftReflectState = {
   startedAt: null,
   result: null,
   error: null,
+  turnContext: null,
+  contextKey: null,
+  includeAnswer: true,
+  includeChangedFiles: false,
+  resultContextKey: null,
+  resultTurnStartedAt: null,
 };
 
 const reflectControllers = new Map<string, AbortController>();
+let ensureBanksSeq = 0;
+let activeEnsureBanksSeq = 0;
+let turnReflectNonceSeq = 0;
 
 function abortDraftReflect(draftKey: string): void {
   const existing = reflectControllers.get(draftKey);
@@ -446,6 +500,36 @@ function abortDraftReflect(draftKey: string): void {
     existing.abort();
     reflectControllers.delete(draftKey);
   }
+}
+
+function buildTurnContextPayload(
+  state: MemoryDraftReflectState | undefined,
+): HindsightReflectTurnContextData | undefined {
+  const snapshot = state?.turnContext;
+  if (!snapshot) return undefined;
+  const userPrompt = snapshot.userPrompt.trim();
+  const userFollowUps = snapshot.userFollowUps.map((entry) => entry.trim()).filter(Boolean);
+  const assistantAnswer = state.includeAnswer ? snapshot.assistantAnswer.trim() : "";
+  const changedFiles = state.includeChangedFiles ? snapshot.changedFiles : [];
+
+  if (
+    userPrompt.length === 0 &&
+    userFollowUps.length === 0 &&
+    assistantAnswer.length === 0 &&
+    changedFiles.length === 0
+  ) {
+    return undefined;
+  }
+
+  return {
+    ...(snapshot.contextLabel ? { contextLabel: snapshot.contextLabel } : {}),
+    ...(userPrompt.length > 0 ? { userPrompt } : {}),
+    ...(userFollowUps.length > 0 ? { userFollowUps } : {}),
+    ...(assistantAnswer.length > 0 ? { assistantAnswer } : {}),
+    ...(changedFiles.length > 0 ? { changedFiles } : {}),
+    ...(snapshot.interrupted ? { interrupted: true } : {}),
+    ...(snapshot.incomplete ? { incomplete: true } : {}),
+  };
 }
 
 function resolveEffectiveBankId(
@@ -472,12 +556,15 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
   banks: [],
   banksStatus: "idle",
   banksError: null,
+  banksScopeKey: null,
+  resolvedBankForScope: null,
   suggestedBankId: null,
   lastProjectCwd: null,
   selectedByDraft: {},
   reflectByDraft: {},
+  pendingTurnReflectRequest: null,
 
-  setBankId: (bankId) => {
+  setBankId: (bankId, scopeKey) => {
     const trimmed = bankId?.trim() || null;
     const current = get().prefs;
     const bankChanged = trimmed !== current.bankId;
@@ -487,7 +574,13 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
       reflect: bankChanged ? { ...current.reflect, excludeMentalModelIds: [] } : current.reflect,
     };
     writeStoredPrefs(next);
-    set({ prefs: next });
+    const effectiveScopeKey = scopeKey ?? get().banksScopeKey;
+    set({
+      prefs: next,
+      ...(effectiveScopeKey !== null
+        ? { resolvedBankForScope: { scopeKey: effectiveScopeKey, bankId: trimmed } }
+        : {}),
+    });
   },
 
   updateReflectParams: (patch) => {
@@ -517,24 +610,39 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
   ensureBanks: async (environmentId, options = {}) => {
     const state = get();
     const normalizedCwd = options.projectCwd?.trim() || null;
-    const projectChanged = normalizedCwd !== state.lastProjectCwd;
+    const scopeKey = bankScopeKey(environmentId, normalizedCwd);
+    const scopeChanged = scopeKey !== state.banksScopeKey;
 
     if (
       !options.force &&
-      !projectChanged &&
+      !scopeChanged &&
       state.banksStatus === "ready" &&
       state.banks.length > 0
     ) {
+      if (state.resolvedBankForScope?.scopeKey === scopeKey) {
+        return state.resolvedBankForScope.bankId;
+      }
       return resolveEffectiveBankId(state.prefs.bankId, state.suggestedBankId, state.banks, false);
     }
 
-    set({ banksStatus: "loading", banksError: null });
+    const requestSeq = ++ensureBanksSeq;
+    activeEnsureBanksSeq = requestSeq;
+
+    set({
+      banksStatus: "loading",
+      banksError: null,
+      banksScopeKey: scopeKey,
+      ...(scopeChanged ? { resolvedBankForScope: null } : {}),
+    });
     try {
       const res = await fetchMemoryBanks(
         environmentId,
         normalizedCwd !== null ? { projectCwd: normalizedCwd } : {},
       );
-      const preferSuggested = projectChanged || get().prefs.bankId === null;
+      if (requestSeq !== activeEnsureBanksSeq) {
+        return null;
+      }
+      const preferSuggested = scopeChanged || get().prefs.bankId === null;
       const effective = resolveEffectiveBankId(
         get().prefs.bankId,
         res.suggestedBankId,
@@ -556,17 +664,147 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
         banks: res.banks,
         banksStatus: "ready",
         banksError: null,
+        banksScopeKey: scopeKey,
+        resolvedBankForScope: { scopeKey, bankId: effective },
         suggestedBankId: res.suggestedBankId,
         lastProjectCwd: normalizedCwd,
         prefs: nextPrefs,
       });
       return effective;
     } catch (error) {
+      if (requestSeq !== activeEnsureBanksSeq) {
+        return null;
+      }
       const message =
         error instanceof WorkbenchApiError ? error.message : "读取 Hindsight 记忆库列表失败。";
       set({ banksStatus: "error", banksError: message });
-      return get().prefs.bankId;
+      return null;
     }
+  },
+
+  requestTurnReflect: (threadKey, snapshot) => {
+    set({
+      pendingTurnReflectRequest: {
+        threadKey,
+        nonce: ++turnReflectNonceSeq,
+        snapshot,
+      },
+    });
+  },
+
+  consumeTurnReflectRequest: (threadKey) => {
+    const pending = get().pendingTurnReflectRequest;
+    if (!pending || pending.threadKey !== threadKey) {
+      return null;
+    }
+    set({ pendingTurnReflectRequest: null });
+    return pending;
+  },
+
+  activateTurnReflect: (draftKey, snapshot) => {
+    const current = get().reflectByDraft[draftKey];
+    if (current && current.contextKey === snapshot.contextKey) {
+      return;
+    }
+    abortDraftReflect(draftKey);
+    const nextState: MemoryDraftReflectState = {
+      status: "idle",
+      query: "",
+      bankId: null,
+      startedAt: null,
+      result: null,
+      error: null,
+      turnContext: snapshot,
+      contextKey: snapshot.contextKey,
+      includeAnswer: true,
+      includeChangedFiles: snapshot.changedFiles.length > 0,
+      resultContextKey: null,
+      resultTurnStartedAt: null,
+    };
+    set((state) => ({
+      reflectByDraft: {
+        ...state.reflectByDraft,
+        [draftKey]: nextState,
+      },
+    }));
+  },
+
+  activateNormalReflect: (draftKey) => {
+    const current = get().reflectByDraft[draftKey];
+    if (!current || current.contextKey === null) {
+      return;
+    }
+    abortDraftReflect(draftKey);
+    set((state) => {
+      const nextReflect = { ...state.reflectByDraft };
+      delete nextReflect[draftKey];
+      return { reflectByDraft: nextReflect };
+    });
+  },
+
+  detachTurnContext: (draftKey) => {
+    const current = get().reflectByDraft[draftKey];
+    if (!current || (current.turnContext === null && current.contextKey === null)) {
+      return;
+    }
+    if (current.status === "loading") {
+      abortDraftReflect(draftKey);
+    }
+    set((state) => {
+      const latest = state.reflectByDraft[draftKey];
+      if (!latest) return state;
+      if (latest.result !== null) {
+        return {
+          reflectByDraft: {
+            ...state.reflectByDraft,
+            [draftKey]: {
+              ...latest,
+              status: "done",
+              startedAt: null,
+              error: null,
+              turnContext: null,
+              contextKey: null,
+              includeAnswer: true,
+              includeChangedFiles: false,
+            },
+          },
+        };
+      }
+      return {
+        reflectByDraft: {
+          ...state.reflectByDraft,
+          [draftKey]: {
+            ...latest,
+            status: "idle",
+            startedAt: null,
+            error: null,
+            turnContext: null,
+            contextKey: null,
+            includeAnswer: true,
+            includeChangedFiles: false,
+          },
+        },
+      };
+    });
+  },
+
+  updateTurnContextOptions: (draftKey, patch) => {
+    set((state) => {
+      const current = state.reflectByDraft[draftKey];
+      if (!current || current.turnContext === null) return state;
+      return {
+        reflectByDraft: {
+          ...state.reflectByDraft,
+          [draftKey]: {
+            ...current,
+            ...(patch.includeAnswer !== undefined ? { includeAnswer: patch.includeAnswer } : {}),
+            ...(patch.includeChangedFiles !== undefined
+              ? { includeChangedFiles: patch.includeChangedFiles }
+              : {}),
+          },
+        },
+      };
+    });
   },
 
   toggleItem: (draftKey, item) => {
@@ -693,24 +931,41 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
     const controller = new AbortController();
     reflectControllers.set(draftKey, controller);
 
-    const initialBankId = input.bankIdOverride ?? get().prefs.bankId;
+    const scopeKey = bankScopeKey(input.environmentId, input.projectCwd ?? null);
+    const hasExplicitOverride = input.bankIdOverride !== undefined;
+    const initialBankId = hasExplicitOverride
+      ? input.bankIdOverride?.trim() || null
+      : get().resolvedBankForScope?.scopeKey === scopeKey
+        ? (get().resolvedBankForScope?.bankId ?? null)
+        : input.projectCwd === undefined
+          ? get().prefs.bankId
+          : null;
     const startedAt = Date.now();
-    const prevReflect = get().reflectByDraft[draftKey];
-    const keptResult = prevReflect?.result ?? null;
+    const prevReflect = get().reflectByDraft[draftKey] ?? IDLE_REFLECT;
+    const keptResult = prevReflect.result;
+    const turnContextPayload = buildTurnContextPayload(prevReflect);
+    const submittedContextKey = turnContextPayload ? prevReflect.contextKey : null;
+    const submittedTurnStartedAt = turnContextPayload
+      ? (prevReflect.turnContext?.turnStartedAt ?? null)
+      : null;
 
-    set((state) => ({
-      reflectByDraft: {
-        ...state.reflectByDraft,
-        [draftKey]: {
-          status: "loading",
-          query,
-          bankId: initialBankId,
-          startedAt,
-          result: keptResult,
-          error: null,
+    set((state) => {
+      const latest = state.reflectByDraft[draftKey] ?? prevReflect;
+      return {
+        reflectByDraft: {
+          ...state.reflectByDraft,
+          [draftKey]: {
+            ...latest,
+            status: "loading",
+            query,
+            bankId: initialBankId,
+            startedAt,
+            result: keptResult,
+            error: null,
+          },
         },
-      },
-    }));
+      };
+    });
 
     const resolvedBankId =
       initialBankId ??
@@ -718,39 +973,47 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
         input.environmentId,
         input.projectCwd !== undefined ? { projectCwd: input.projectCwd } : {},
       ));
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || reflectControllers.get(draftKey) !== controller) return;
 
     if (!resolvedBankId) {
       reflectControllers.delete(draftKey);
-      set((state) => ({
-        reflectByDraft: {
-          ...state.reflectByDraft,
-          [draftKey]: {
-            status: "error",
-            query,
-            bankId: null,
-            startedAt: null,
-            result: keptResult,
-            error: get().banksError ?? "暂无可用记忆库，请检查服务或刷新重试。",
+      set((state) => {
+        const latest = state.reflectByDraft[draftKey] ?? prevReflect;
+        return {
+          reflectByDraft: {
+            ...state.reflectByDraft,
+            [draftKey]: {
+              ...latest,
+              status: "error",
+              query,
+              bankId: null,
+              startedAt: null,
+              result: keptResult,
+              error: get().banksError ?? "暂无可用记忆库，请检查服务或刷新重试。",
+            },
           },
-        },
-      }));
+        };
+      });
       return;
     }
 
-    set((state) => ({
-      reflectByDraft: {
-        ...state.reflectByDraft,
-        [draftKey]: {
-          status: "loading",
-          query,
-          bankId: resolvedBankId,
-          startedAt,
-          result: keptResult,
-          error: null,
+    set((state) => {
+      const latest = state.reflectByDraft[draftKey] ?? prevReflect;
+      return {
+        reflectByDraft: {
+          ...state.reflectByDraft,
+          [draftKey]: {
+            ...latest,
+            status: "loading",
+            query,
+            bankId: resolvedBankId,
+            startedAt,
+            result: keptResult,
+            error: null,
+          },
         },
-      },
-    }));
+      };
+    });
 
     try {
       const params = get().prefs.reflect;
@@ -814,41 +1077,52 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
             ? { excludeMentalModelIds: params.excludeMentalModelIds }
             : {}),
           ...(parsedResponseSchema ? { responseSchema: parsedResponseSchema } : {}),
+          ...(turnContextPayload ? { turnContext: turnContextPayload } : {}),
         },
         controller.signal,
       );
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || reflectControllers.get(draftKey) !== controller) return;
       reflectControllers.delete(draftKey);
-      set((state) => ({
-        reflectByDraft: {
-          ...state.reflectByDraft,
-          [draftKey]: {
-            status: "done",
-            query,
-            bankId: resolvedBankId,
-            startedAt: null,
-            result,
-            error: null,
+      set((state) => {
+        const latest = state.reflectByDraft[draftKey] ?? prevReflect;
+        return {
+          reflectByDraft: {
+            ...state.reflectByDraft,
+            [draftKey]: {
+              ...latest,
+              status: "done",
+              query,
+              bankId: resolvedBankId,
+              startedAt: null,
+              result,
+              error: null,
+              resultContextKey: submittedContextKey,
+              resultTurnStartedAt: submittedTurnStartedAt,
+            },
           },
-        },
-      }));
+        };
+      });
     } catch (error) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || reflectControllers.get(draftKey) !== controller) return;
       reflectControllers.delete(draftKey);
       const message = error instanceof WorkbenchApiError ? error.message : "反思失败，请重试。";
-      set((state) => ({
-        reflectByDraft: {
-          ...state.reflectByDraft,
-          [draftKey]: {
-            status: "error",
-            query,
-            bankId: resolvedBankId,
-            startedAt: null,
-            result: keptResult,
-            error: message,
+      set((state) => {
+        const latest = state.reflectByDraft[draftKey] ?? prevReflect;
+        return {
+          reflectByDraft: {
+            ...state.reflectByDraft,
+            [draftKey]: {
+              ...latest,
+              status: "error",
+              query,
+              bankId: resolvedBankId,
+              startedAt: null,
+              result: keptResult,
+              error: message,
+            },
           },
-        },
-      }));
+        };
+      });
     }
   },
 
@@ -870,12 +1144,58 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
           },
         };
       }
+      if (current.turnContext !== null) {
+        return {
+          reflectByDraft: {
+            ...state.reflectByDraft,
+            [draftKey]: {
+              ...current,
+              status: "idle",
+              startedAt: null,
+              error: null,
+            },
+          },
+        };
+      }
       const rest = { ...state.reflectByDraft };
       delete rest[draftKey];
       return { reflectByDraft: rest };
     });
   },
 }));
+
+export function useConsumeTurnReflectOpen({
+  environmentId,
+  activeThreadId,
+  draftKey,
+  enabled,
+  onOpenPicker,
+}: {
+  readonly environmentId: string;
+  readonly activeThreadId: string | null;
+  readonly draftKey: string;
+  readonly enabled: boolean;
+  readonly onOpenPicker: () => void;
+}): void {
+  const targetThreadKey = activeThreadId
+    ? turnReflectThreadKey(environmentId, activeThreadId)
+    : null;
+  const pendingNonce = useMemoryAssistStore((state) =>
+    targetThreadKey !== null && state.pendingTurnReflectRequest?.threadKey === targetThreadKey
+      ? state.pendingTurnReflectRequest.nonce
+      : null,
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- consumes one-shot turn-context reflect open request for the active thread and opens the composer's shared memory reflect dialog
+  useEffect(() => {
+    if (!enabled || targetThreadKey === null || pendingNonce === null) return;
+    const store = useMemoryAssistStore.getState();
+    const consumed = store.consumeTurnReflectRequest(targetThreadKey);
+    if (!consumed) return;
+    store.activateTurnReflect(draftKey, consumed.snapshot);
+    onOpenPicker();
+  }, [enabled, targetThreadKey, pendingNonce, draftKey, onOpenPicker]);
+}
 
 export function useMemoryPrefs(): HindsightMemoryPrefs {
   return useMemoryAssistStore((state) => state.prefs);
