@@ -1179,6 +1179,20 @@ function tokenizeLocal(raw: string): string[] {
 }
 
 const SHORT_ASCII_RE = /^[a-z0-9]{1,3}$/u;
+const PURE_ASCII_IDENTIFIER_LOCAL_RE = /^[a-z0-9][a-z0-9._:/-]*$/iu;
+
+function normalizeIdentifierLocal(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s._:/-]+/gu, "");
+}
+
+function isNormalizedAliasLocal(left: string, right: string): boolean {
+  const normLeft = normalizeIdentifierLocal(left);
+  const normRight = normalizeIdentifierLocal(right);
+  return normLeft.length > 0 && normLeft === normRight;
+}
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
@@ -1194,6 +1208,8 @@ function fieldContainsTokenLocal(lowerField: string, token: string): boolean {
 
 /**
  * Fallback client-side lexical search used on remote environments or when Sidecar is unavailable.
+ * Mirrors Sidecar's strict direct-name matching so casual words inside natural-language sentences
+ * ("grill" in "please grill the zucchini") do not impersonate explicit tool-name lookups.
  */
 export function searchToolsLocalLexical(
   candidates: readonly LocalToolSearchCandidate[],
@@ -1202,11 +1218,14 @@ export function searchToolsLocalLexical(
   const trimmed = query.trim();
   if (!trimmed) return [];
   const lowerQuery = trimmed.toLowerCase();
+  const normalizedQuery = normalizeIdentifierLocal(trimmed);
+  const isSingleIdentifierQuery = PURE_ASCII_IDENTIFIER_LOCAL_RE.test(trimmed);
   const tokens = tokenizeLocal(trimmed);
 
   const scored: Array<{
     readonly hit: LocalToolSearchHit;
     readonly exact: boolean;
+    readonly directName: boolean;
     readonly score: number;
   }> = [];
   for (const candidate of candidates) {
@@ -1216,37 +1235,80 @@ export function searchToolsLocalLexical(
     const lowerExtra = (candidate.extraText ?? "").toLowerCase();
 
     const exact =
-      lowerName === lowerQuery || (lowerDisplay.length > 0 && lowerDisplay === lowerQuery);
+      lowerName === lowerQuery ||
+      (lowerDisplay.length > 0 && lowerDisplay === lowerQuery) ||
+      isNormalizedAliasLocal(candidate.name, trimmed) ||
+      (candidate.displayName ? isNormalizedAliasLocal(candidate.displayName, trimmed) : false);
+    const namePrefixCompletion =
+      isSingleIdentifierQuery &&
+      lowerQuery.length >= 2 &&
+      (lowerName.startsWith(lowerQuery) ||
+        (lowerDisplay.length > 0 && lowerDisplay.startsWith(lowerQuery)) ||
+        (normalizedQuery.length >= 2 &&
+          normalizeIdentifierLocal(candidate.name).startsWith(normalizedQuery)));
+    const nameSubstringCompletion =
+      isSingleIdentifierQuery &&
+      lowerQuery.length >= 4 &&
+      (lowerName.includes(lowerQuery) ||
+        (lowerDisplay.length > 0 && lowerDisplay.includes(lowerQuery)));
+    const directName = exact || namePrefixCompletion || nameSubstringCompletion;
+
     let score = 0;
+    let phraseMatch = false;
     if (exact) score += 1000;
     else if (
+      namePrefixCompletion ||
       lowerName.startsWith(lowerQuery) ||
       (lowerDisplay && lowerDisplay.startsWith(lowerQuery))
     ) {
       score += 400;
     } else if (
+      nameSubstringCompletion ||
       lowerName.includes(lowerQuery) ||
       (lowerDisplay && lowerDisplay.includes(lowerQuery))
     ) {
       score += 240;
     }
-    if (lowerDesc.includes(lowerQuery)) score += 120;
-    if (lowerExtra.includes(lowerQuery)) score += 100;
+    if (lowerDesc.includes(lowerQuery)) {
+      score += 120;
+      phraseMatch = true;
+    }
+    if (lowerExtra.includes(lowerQuery)) {
+      score += 100;
+      phraseMatch = true;
+    }
 
+    let matchedTokenCount = 0;
     for (const token of tokens) {
+      let hitToken = false;
       if (
         fieldContainsTokenLocal(lowerName, token) ||
         (lowerDisplay && fieldContainsTokenLocal(lowerDisplay, token))
       ) {
-        score += 40;
+        score += isSingleIdentifierQuery ? 40 : 12;
+        hitToken = true;
       }
-      if (fieldContainsTokenLocal(lowerDesc, token)) score += 20;
-      if (fieldContainsTokenLocal(lowerExtra, token)) score += 16;
+      if (fieldContainsTokenLocal(lowerDesc, token)) {
+        score += 20;
+        hitToken = true;
+      }
+      if (fieldContainsTokenLocal(lowerExtra, token)) {
+        score += 16;
+        hitToken = true;
+      }
+      if (hitToken) matchedTokenCount += 1;
     }
     if (score <= 0) continue;
 
+    // For multi-word natural-language queries, require a direct name match, full phrase match,
+    // or at least 2 distinct non-stopword token matches so single homonym hits do not pollute results.
+    if (!directName && !phraseMatch && tokens.length >= 2 && matchedTokenCount < 2) {
+      continue;
+    }
+
     scored.push({
       exact,
+      directName,
       score,
       hit: {
         id: candidate.id,
@@ -1262,6 +1324,7 @@ export function searchToolsLocalLexical(
   scored.sort(
     (a, b) =>
       Number(b.exact) - Number(a.exact) ||
+      Number(b.directName) - Number(a.directName) ||
       b.score - a.score ||
       a.hit.name.localeCompare(b.hit.name),
   );

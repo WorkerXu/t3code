@@ -1733,20 +1733,33 @@ describe("skill filtering, overrides, and local lexical search", () => {
       "Brief summary",
     );
 
-    // Local lexical fallback must ignore English stopwords like "for" and "me".
+    // Local lexical fallback mirrors Sidecar's strict direct-name matching:
+    // exact/normalized aliases & prefix completions hit, while casual sentence homonyms do not.
+    const localCandidates = [
+      {
+        id: "skill:grill-me",
+        kind: "skill" as const,
+        name: "grill-me",
+        displayName: "Grill Me",
+        description: "A relentless interview to sharpen a plan or design.",
+      },
+      {
+        id: "skill:code-review",
+        kind: "skill" as const,
+        name: "code-review",
+        description: "Review the current diff for correctness bugs.",
+      },
+    ];
+    expect(searchToolsLocalLexical(localCandidates, "grill me")[0]?.matchKind).toBe("exact");
+    expect(searchToolsLocalLexical(localCandidates, "grill")[0]?.name).toBe("grill-me");
     expect(
-      searchToolsLocalLexical(
-        [
-          {
-            id: "skill:grill-me",
-            kind: "skill",
-            name: "grill-me",
-            displayName: "Grill Me",
-            description: "A relentless interview to sharpen a plan or design.",
-          },
-        ],
-        "illustrate a watercolor postcard for me",
-      ),
+      searchToolsLocalLexical(localCandidates, "illustrate a watercolor postcard for me"),
     ).toEqual([]);
+    expect(
+      searchToolsLocalLexical(localCandidates, "please grill the zucchini for dinner"),
+    ).toEqual([]);
+    expect(searchToolsLocalLexical(localCandidates, "review the seasoning of this soup")).toEqual(
+      [],
+    );
   });
 });
