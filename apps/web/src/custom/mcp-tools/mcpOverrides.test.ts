@@ -1649,4 +1649,81 @@ describe("skill filtering, overrides, and local lexical search", () => {
       { name: "plain-claude", userInvocationOnly: false },
     ]);
   });
+
+  it("prefers full SKILL.md description over shortDescription and keeps the richer description across providers", () => {
+    const codex = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: "codex",
+      displayName: "Codex",
+      enabled: true,
+      skills: [
+        {
+          name: "grill-me",
+          path: "/u/.codex/skills/grill-me/SKILL.md",
+          displayName: "Grill Me",
+          shortDescription: "Sharpen a plan through interview",
+          description: "A relentless interview to sharpen a plan or design.",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "short-only",
+          path: "/u/.codex/skills/short-only/SKILL.md",
+          shortDescription: "Compact fallback description",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "merged-skill",
+          path: "/u/.codex/skills/merged-skill/SKILL.md",
+          shortDescription: "Brief summary",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const claude = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: "claudeAgent",
+      displayName: "Claude",
+      enabled: true,
+      skills: [
+        {
+          name: "merged-skill",
+          path: "/u/.claude/skills/merged-skill/SKILL.md",
+          description: "Full SKILL.md description with design and architecture keywords",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const codexRows = deriveProviderSkillRows({
+      provider: codex,
+      cwd: null,
+      settings: makeSettings(),
+      projectId,
+    });
+    expect(codexRows.find((row) => row.name === "grill-me")?.description).toBe(
+      "A relentless interview to sharpen a plan or design.",
+    );
+    expect(codexRows.find((row) => row.name === "short-only")?.description).toBe(
+      "Compact fallback description",
+    );
+
+    const projectRows = deriveProjectSkillRows({
+      providers: [codex, claude],
+      cwd: null,
+      settings: makeSettings(),
+      projectId,
+    });
+    expect(projectRows.find((row) => row.name === "merged-skill")?.description).toBe(
+      "Full SKILL.md description with design and architecture keywords",
+    );
+  });
 });

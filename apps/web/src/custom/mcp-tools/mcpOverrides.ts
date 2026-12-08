@@ -854,7 +854,7 @@ export function deriveProviderSkillRows(input: {
     rows.push({
       name: skill.name,
       displayName: skill.displayName?.trim() || skill.name,
-      description: skill.shortDescription?.trim() || skill.description?.trim() || "",
+      description: skill.description?.trim() || skill.shortDescription?.trim() || "",
       sourceLabel: builtIn ? "内置" : pluginManaged ? "插件" : skillSourceLabel(skill),
       path: skill.path,
       builtIn,
@@ -932,7 +932,7 @@ export function deriveProjectSkillRows(input: {
       const builtIn = isBuiltInToggleableSkill(skill, provider.driver);
       const key = skill.name.trim().toLowerCase();
       const existing = map.get(key);
-      const description = skill.shortDescription?.trim() || skill.description?.trim() || "";
+      const description = skill.description?.trim() || skill.shortDescription?.trim() || "";
       const isManualOnly =
         skill.userInvocationOnly === true ||
         (provider.driver === "codex" &&
@@ -949,7 +949,7 @@ export function deriveProjectSkillRows(input: {
           userInvocationOnly: isManualOnly,
         });
       } else {
-        if (!existing.description && description) {
+        if (description && description.length > existing.description.length) {
           existing.description = description;
         }
         if (!existing.path && skill.path) {
