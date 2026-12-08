@@ -22,11 +22,14 @@ function summarySignature(summary: DingTalkAtMeSummaryData): string {
   return JSON.stringify([
     summary.authenticated,
     summary.count,
+    summary.directCount ?? 0,
+    summary.atMeCount ?? 0,
     summary.conversations.map((item) => [
       item.conversationId,
       item.title,
       item.unreadCount,
       item.lastMessageAt,
+      item.singleChat === true,
     ]),
   ]);
 }
@@ -57,12 +60,23 @@ function parseAtMeSummary(value: unknown): DingTalkAtMeSummaryData | null {
       title: row.title,
       unreadCount,
       lastMessageAt,
+      ...(typeof row.singleChat === "boolean" ? { singleChat: row.singleChat } : {}),
     });
     if (conversations.length >= AT_ME_HINT_LIMIT) break;
   }
+  const directCount =
+    typeof rec.directCount === "number" && Number.isFinite(rec.directCount) && rec.directCount >= 0
+      ? Math.floor(rec.directCount)
+      : undefined;
+  const atMeCount =
+    typeof rec.atMeCount === "number" && Number.isFinite(rec.atMeCount) && rec.atMeCount >= 0
+      ? Math.floor(rec.atMeCount)
+      : undefined;
   return {
     authenticated: rec.authenticated,
     count: Math.floor(rec.count),
+    ...(directCount !== undefined ? { directCount } : {}),
+    ...(atMeCount !== undefined ? { atMeCount } : {}),
     conversations,
   };
 }
@@ -395,18 +409,26 @@ export function syncDingTalkAtMeFromConversations(
   environmentId?: string | null,
 ): void {
   const matches = conversations
-    .filter((row) => row.atMe === true && row.unreadCount > 0)
+    .filter((row) => row.unreadCount > 0 && (row.singleChat === true || row.atMe === true))
     .toSorted((left, right) => (right.lastMessageAt ?? 0) - (left.lastMessageAt ?? 0));
-  const summary: DingTalkAtMeSummaryData = {
-    authenticated: true,
-    count: matches.length,
-    conversations: matches.slice(0, AT_ME_HINT_LIMIT).map((row) => ({
-      conversationId: row.conversationId,
-      title: row.title.trim(),
-      unreadCount: row.unreadCount,
-      lastMessageAt: row.lastMessageAt,
-    })),
-  };
+  const directCount = matches.filter((row) => row.singleChat === true).length;
+  const atMeCount = matches.length - directCount;
+  const summary: DingTalkAtMeSummaryData =
+    matches.length === 0
+      ? { authenticated: true, count: 0, conversations: [] }
+      : {
+          authenticated: true,
+          count: matches.length,
+          directCount,
+          atMeCount,
+          conversations: matches.slice(0, AT_ME_HINT_LIMIT).map((row) => ({
+            conversationId: row.conversationId,
+            title: row.title.trim(),
+            unreadCount: row.unreadCount,
+            lastMessageAt: row.lastMessageAt,
+            singleChat: row.singleChat === true,
+          })),
+        };
 
   const targets = environmentId ? [getOrCreateChannel(environmentId)] : [...channels.values()];
   for (const channel of targets) {

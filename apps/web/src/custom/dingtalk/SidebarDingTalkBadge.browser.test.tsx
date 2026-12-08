@@ -425,4 +425,151 @@ describe("SidebarDingTalkUtilityItem", () => {
     });
     expect(document.querySelectorAll("[data-dingtalk-at-me-badge]").length).toBe(0);
   });
+
+  it("counts each unread direct chat as +1 in both SSE summaries and DingTalkPage sync with accurate tooltips", async () => {
+    using _env = setupBrowserHarness(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({
+          ok: true,
+          pid: 100,
+          uptimeMs: 100,
+          localEnvironmentId: "env-local",
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await renderUtilityBar({});
+    await vi.waitFor(() => expect(FakeEventSource.instances.length).toBe(1));
+    const source = FakeEventSource.instances[0]!;
+
+    // 1. Direct-chat-only SSE update -> shows count "2" and direct-chat tooltip
+    await act(async () => {
+      source.emit("at-me", {
+        authenticated: true,
+        count: 2,
+        directCount: 2,
+        atMeCount: 0,
+        conversations: [
+          {
+            conversationId: "cid-dm-1",
+            title: "张三",
+            unreadCount: 4,
+            lastMessageAt: 20_000,
+            singleChat: true,
+          },
+          {
+            conversationId: "cid-dm-2",
+            title: "李四",
+            unreadCount: 1,
+            lastMessageAt: 19_000,
+            singleChat: true,
+          },
+        ],
+      });
+    });
+
+    const badge = document.querySelector<HTMLElement>("[data-dingtalk-at-me-badge]");
+    expect(badge?.textContent).toBe("2");
+    expect(badge?.getAttribute("aria-label")).toBe("2 个未读单聊");
+    const button = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="钉钉 · 2 个未读单聊：张三、李四"]',
+    );
+    expect(button).not.toBeNull();
+
+    // 2. Syncing from DingTalkPage with 2 unread direct chats (multiple messages each),
+    // 1 unread @me group, 1 normal unread group, and 1 read direct chat -> count === 3.
+    await act(async () => {
+      syncDingTalkAtMeFromConversations(
+        [
+          {
+            conversationId: "cid-dm-1",
+            title: "张三",
+            singleChat: true,
+            unreadCount: 6,
+            lastMessageAt: 30_000,
+            muted: false,
+          },
+          {
+            conversationId: "cid-group-at",
+            title: "研发群",
+            singleChat: false,
+            unreadCount: 2,
+            lastMessageAt: 29_000,
+            muted: false,
+            atMe: true,
+          },
+          {
+            conversationId: "cid-dm-2",
+            title: "李四",
+            singleChat: true,
+            unreadCount: 1,
+            lastMessageAt: 28_000,
+            muted: false,
+          },
+          {
+            conversationId: "cid-group-normal",
+            title: "闲聊群",
+            singleChat: false,
+            unreadCount: 9,
+            lastMessageAt: 31_000,
+            muted: false,
+          },
+          {
+            conversationId: "cid-dm-read",
+            title: "王五",
+            singleChat: true,
+            unreadCount: 0,
+            lastMessageAt: 27_000,
+            muted: false,
+          },
+        ],
+        "env-local",
+      );
+    });
+    expect(badge?.textContent).toBe("3");
+    expect(badge?.getAttribute("aria-label")).toBe("2 个单聊、1 个 @了你");
+    expect(button?.getAttribute("aria-label")).toBe(
+      "钉钉 · 2 个单聊、1 个 @了你：张三、研发群、李四",
+    );
+
+    // 3. Reading the direct chats leaves only the 1 @me group
+    await act(async () => {
+      syncDingTalkAtMeFromConversations(
+        [
+          {
+            conversationId: "cid-dm-1",
+            title: "张三",
+            singleChat: true,
+            unreadCount: 0,
+            lastMessageAt: 30_000,
+            muted: false,
+          },
+          {
+            conversationId: "cid-group-at",
+            title: "研发群",
+            singleChat: false,
+            unreadCount: 2,
+            lastMessageAt: 29_000,
+            muted: false,
+            atMe: true,
+          },
+          {
+            conversationId: "cid-dm-2",
+            title: "李四",
+            singleChat: true,
+            unreadCount: 0,
+            lastMessageAt: 28_000,
+            muted: false,
+          },
+        ],
+        "env-local",
+      );
+    });
+    expect(badge?.textContent).toBe("1");
+    expect(badge?.getAttribute("aria-label")).toBe("1 个会话 @了你");
+    expect(button?.getAttribute("aria-label")).toBe("钉钉 · 1 个会话 @了你：研发群");
+  });
 });

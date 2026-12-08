@@ -612,11 +612,14 @@ export interface DingTalkConversationData {
 export interface DingTalkAtMeSummaryData {
   readonly authenticated: boolean;
   readonly count: number;
+  readonly directCount?: number;
+  readonly atMeCount?: number;
   readonly conversations: readonly {
     readonly conversationId: string;
     readonly title: string;
     readonly unreadCount: number;
     readonly lastMessageAt: number | null;
+    readonly singleChat?: boolean;
   }[];
 }
 
