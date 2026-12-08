@@ -67,6 +67,30 @@ function makeMemory(id: string): SelectedMemoryItem {
   };
 }
 
+function makePage(id: string, title = `知识页 ${id}`): SelectedMemoryItem {
+  return {
+    key: `page:bank-1:${id}`,
+    ref: { kind: "page", bankId: "bank-1", id },
+    badge: "知识页",
+    bankId: "bank-1",
+    title,
+    text: "",
+    context: null,
+  };
+}
+
+function makeReflect(id: string, title = `反思 ${id}`): SelectedMemoryItem {
+  return {
+    key: `reflect:bank-1:${id}`,
+    ref: { kind: "reflect", bankId: "bank-1", id },
+    badge: "反思",
+    bankId: "bank-1",
+    title,
+    text: `结论 ${id}`,
+    context: title,
+  };
+}
+
 afterEach(() => {
   useWorkbenchMentionStore.setState({ byDraftKey: {} });
   useMemoryAssistStore.setState({ selectedByDraft: {}, reflectByDraft: {} });
@@ -147,9 +171,15 @@ describe("workbenchSendContext", () => {
     ).toEqual(["m-new"]);
   });
 
-  it("assembles memories + pinned pages + auto-search and respects commitPinnedPages=false for side chat", async () => {
+  it("assembles page index inline + memory/reflect markdown attachments + pinned pages + auto-search and respects commitPinnedPages=false for side chat", async () => {
     const draftKey = "draft:assemble";
-    useMemoryAssistStore.getState().setItems(draftKey, [makeMemory("mem1")]);
+    useMemoryAssistStore
+      .getState()
+      .setItems(draftKey, [
+        makePage("kp-arch", "架构约定"),
+        makeMemory("mem1"),
+        makeReflect("ref-1", "如何排查登录问题"),
+      ]);
     useThreadPinnedPagesStore.getState().toggleAutoSearch(draftKey);
     const snapshot = snapshotWorkbenchExtras(draftKey);
 
@@ -158,6 +188,7 @@ describe("workbenchSendContext", () => {
     );
 
     const markCalls: Array<Record<string, unknown>> = [];
+    const prepareSendBodies: Array<Record<string, unknown>> = [];
     const requestedUrls: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -168,8 +199,21 @@ describe("workbenchSendContext", () => {
             blocks: [
               {
                 sourceId: "memory",
-                filename: "memory.txt",
-                text: "<hindsight_memory>\n关键架构记忆\n</hindsight_memory>",
+                delivery: "inline",
+                filename: "hindsight-page-index.txt",
+                text: "<hindsight_memory>\n1. [知识页 · 架构约定 · bank-1]\npage_id: kp-arch\n</hindsight_memory>",
+              },
+              {
+                sourceId: "memory",
+                delivery: "attachment",
+                filename: "hindsight-reflect.md",
+                text: "# Hindsight 反思结论\n\n- 记忆库：bank-1\n- 问题：如何排查登录问题\n\n先检查会话鉴权。",
+              },
+              {
+                sourceId: "memory",
+                delivery: "attachment",
+                filename: "hindsight-memories.md",
+                text: "# 引用记忆\n\n## 1. 世界 · bank-1\n\n关键架构记忆",
               },
             ],
           }),
@@ -177,6 +221,7 @@ describe("workbenchSendContext", () => {
         );
       }
       if (url.includes("/api/workbench/hindsight/thread/pinned-pages/prepare-send")) {
+        prepareSendBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
         return new Response(
           JSON.stringify({
             shouldInject: true,
@@ -219,7 +264,20 @@ describe("workbenchSendContext", () => {
     });
     expect(prepared.ok).toBe(true);
     if (!prepared.ok) return;
+    // Inline context records: 1 selected page-index record (counting only page items) + 1 pinned/auto-search guide
     expect(prepared.contextRecords).toHaveLength(2);
+    expect(prepared.contextRecords[0]?.label).toBe("知识页 · 架构约定");
+    // Reflect + memories become native text/markdown file attachments
+    expect(prepared.attachments.map((item) => item.name)).toEqual([
+      "hindsight-reflect.md",
+      "hindsight-memories.md",
+    ]);
+    expect(prepared.attachments.every((item) => item.mimeType === "text/markdown")).toBe(true);
+    expect(await prepared.attachments[0]?.file?.text()).toContain("# Hindsight 反思结论");
+    expect(await prepared.attachments[1]?.file?.text()).toContain("# 引用记忆");
+    expect(uploadMocks.started).toHaveLength(2);
+    // Pinned-pages prepare-send still excludes manually selected kind="page" IDs only
+    expect(prepareSendBodies[0]?.excludePageIds).toEqual(["kp-arch"]);
 
     const applied = applyWorkbenchContextToMessage({
       text: "帮我排查登录问题",
@@ -240,6 +298,279 @@ describe("workbenchSendContext", () => {
     expect(useThreadPinnedPagesStore.getState().autoSearchEnabledByDraft[draftKey]).toBeUndefined();
     expect(markCalls).toHaveLength(0);
     expect(requestedUrls.some((url) => url.includes("/pinned-skills"))).toBe(false);
+  });
+
+  it("keeps pure kind='page' selections inline without attachment uploads, gates memory/reflect on usesAttachmentUploads, and counts only page items in inline labels", async () => {
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+      atom === localEnvironmentIdAtom ? ENV_ID : undefined,
+    );
+
+    let expandBlocks: Array<{
+      sourceId: "memory";
+      delivery?: "inline" | "attachment";
+      filename: string;
+      text: string;
+    }> = [];
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/mentions/expand")) {
+        return new Response(JSON.stringify({ blocks: expandBlocks }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/prepare-send")) {
+        return new Response(JSON.stringify({ shouldInject: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    // 1. Pure kind="page" (single + multiple) stays inline even when usesAttachmentUploads=false
+    expandBlocks = [
+      {
+        sourceId: "memory",
+        delivery: "inline",
+        filename: "hindsight-page-index.txt",
+        text: "<hindsight_memory>\n1. [知识页 · 架构约定 · bank-1]\npage_id: kp-1\n</hindsight_memory>",
+      },
+    ];
+    const singlePageDraft = "draft:pure-page-1";
+    useMemoryAssistStore.getState().setItems(singlePageDraft, [makePage("kp-1", "架构约定")]);
+    const singlePagePrepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-page-1",
+      draftKey: singlePageDraft,
+      promptText: "参考架构约定",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: false,
+      extrasSnapshot: snapshotWorkbenchExtras(singlePageDraft, ENV_ID),
+    });
+    expect(singlePagePrepared.ok).toBe(true);
+    if (!singlePagePrepared.ok) return;
+    expect(singlePagePrepared.attachments).toEqual([]);
+    expect(singlePagePrepared.contextRecords).toHaveLength(1);
+    expect(singlePagePrepared.contextRecords[0]?.label).toBe("知识页 · 架构约定");
+    expect(uploadMocks.started).toHaveLength(0);
+
+    // 2. Pure kind="memory" fails closed BEFORE fetch when usesAttachmentUploads=false
+    fetchSpy.mockClear();
+    const memoryOnlyDraft = "draft:pure-memory";
+    useMemoryAssistStore
+      .getState()
+      .setItems(memoryOnlyDraft, [makeMemory("mem-a"), makeMemory("mem-b")]);
+    const memoryRejected = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-mem",
+      draftKey: memoryOnlyDraft,
+      promptText: "结合这两条记忆",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: false,
+      extrasSnapshot: snapshotWorkbenchExtras(memoryOnlyDraft, ENV_ID),
+    });
+    expect(memoryRejected).toEqual({
+      ok: false,
+      message: "当前连接不支持文件附件上传，无法发送工作台引用上下文。",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // And uploads as 1 text/markdown attachment when usesAttachmentUploads=true
+    expandBlocks = [
+      {
+        sourceId: "memory",
+        delivery: "attachment",
+        filename: "hindsight-memories.md",
+        text: "# 引用记忆\n\n## 1. 世界 · bank-1\n\n记忆 A\n\n## 2. 观察 · bank-1\n\n记忆 B",
+      },
+    ];
+    const memoryPrepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-mem",
+      draftKey: memoryOnlyDraft,
+      promptText: "结合这两条记忆",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: true,
+      extrasSnapshot: snapshotWorkbenchExtras(memoryOnlyDraft, ENV_ID),
+    });
+    expect(memoryPrepared.ok).toBe(true);
+    if (!memoryPrepared.ok) return;
+    expect(memoryPrepared.contextRecords).toEqual([]);
+    expect(memoryPrepared.attachments).toHaveLength(1);
+    expect(memoryPrepared.attachments[0]?.name).toBe("hindsight-memories.md");
+    expect(memoryPrepared.attachments[0]?.mimeType).toBe("text/markdown");
+    expect(await memoryPrepared.attachments[0]?.file?.text()).toContain("记忆 A");
+
+    // 3. Pure kind="reflect" fails closed when usesAttachmentUploads=false, uploads hindsight-reflect.md when true
+    fetchSpy.mockClear();
+    const reflectOnlyDraft = "draft:pure-reflect";
+    useMemoryAssistStore
+      .getState()
+      .setItems(reflectOnlyDraft, [makeReflect("ref-1", "部署约定是什么")]);
+    const reflectRejected = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-ref",
+      draftKey: reflectOnlyDraft,
+      promptText: "按反思结论执行",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: false,
+      extrasSnapshot: snapshotWorkbenchExtras(reflectOnlyDraft, ENV_ID),
+    });
+    expect(reflectRejected).toEqual({
+      ok: false,
+      message: "当前连接不支持文件附件上传，无法发送工作台引用上下文。",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    expandBlocks = [
+      {
+        sourceId: "memory",
+        delivery: "attachment",
+        filename: "hindsight-reflect.md",
+        text: "# Hindsight 反思结论\n\n- 记忆库：bank-1\n- 问题：部署约定是什么\n\n仅重启 Sidecar。",
+      },
+    ];
+    const reflectPrepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-ref",
+      draftKey: reflectOnlyDraft,
+      promptText: "按反思结论执行",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: true,
+      extrasSnapshot: snapshotWorkbenchExtras(reflectOnlyDraft, ENV_ID),
+    });
+    expect(reflectPrepared.ok).toBe(true);
+    if (!reflectPrepared.ok) return;
+    expect(reflectPrepared.contextRecords).toEqual([]);
+    expect(reflectPrepared.attachments).toHaveLength(1);
+    expect(reflectPrepared.attachments[0]?.name).toBe("hindsight-reflect.md");
+    expect(reflectPrepared.attachments[0]?.mimeType).toBe("text/markdown");
+
+    // 4. Rare orphaned mm-* page fallback returned as delivery="attachment" fails closed without uploads, uploads as .md with uploads
+    expandBlocks = [
+      {
+        sourceId: "memory",
+        delivery: "attachment",
+        filename: "hindsight-mental-model.md",
+        text: "# 知识页正文\n\n## 1. 知识页 · 独立心智模型 · bank-1\n\n独立心智模型正文",
+      },
+    ];
+    const orphanDraft = "draft:orphan-mm";
+    useMemoryAssistStore
+      .getState()
+      .setItems(orphanDraft, [makePage("mm-standalone-1", "独立心智模型")]);
+    const orphanRejected = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-orphan",
+      draftKey: orphanDraft,
+      promptText: "查看独立心智模型",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: false,
+      extrasSnapshot: snapshotWorkbenchExtras(orphanDraft, ENV_ID),
+    });
+    expect(orphanRejected).toEqual({
+      ok: false,
+      message: "当前连接不支持文件附件上传，无法发送工作台引用上下文。",
+    });
+    const orphanPrepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-orphan",
+      draftKey: orphanDraft,
+      promptText: "查看独立心智模型",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: true,
+      extrasSnapshot: snapshotWorkbenchExtras(orphanDraft, ENV_ID),
+    });
+    expect(orphanPrepared.ok).toBe(true);
+    if (!orphanPrepared.ok) return;
+    expect(orphanPrepared.contextRecords).toEqual([]);
+    expect(orphanPrepared.attachments.map((item) => item.name)).toEqual([
+      "hindsight-mental-model.md",
+    ]);
+
+    // 5. Mixed 2 pages + 2 memories + 1 reflect: inline label counts strictly the 2 pages ("2 项知识页")
+    expandBlocks = [
+      {
+        sourceId: "memory",
+        delivery: "inline",
+        filename: "hindsight-page-index.txt",
+        text: "<hindsight_memory>\n1. [知识页 · 架构约定 · bank-1]\npage_id: kp-1\n\n2. [知识页 · 上线约定 · bank-1]\npage_id: kp-2\n</hindsight_memory>",
+      },
+      {
+        sourceId: "memory",
+        delivery: "attachment",
+        filename: "hindsight-reflect.md",
+        text: "# Hindsight 反思结论\n\n反思结论",
+      },
+      {
+        sourceId: "memory",
+        delivery: "attachment",
+        filename: "hindsight-memories.md",
+        text: "# 引用记忆\n\n记忆正文",
+      },
+    ];
+    const mixedDraft = "draft:mixed-pages-memories-reflect";
+    useMemoryAssistStore
+      .getState()
+      .setItems(mixedDraft, [
+        makePage("kp-1", "架构约定"),
+        makePage("kp-2", "上线约定"),
+        makeMemory("mem-1"),
+        makeMemory("mem-2"),
+        makeReflect("ref-1", "反思问题"),
+      ]);
+    const mixedPrepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-mixed",
+      draftKey: mixedDraft,
+      promptText: "综合全部上下文",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: true,
+      extrasSnapshot: snapshotWorkbenchExtras(mixedDraft, ENV_ID),
+    });
+    expect(mixedPrepared.ok).toBe(true);
+    if (!mixedPrepared.ok) return;
+    expect(mixedPrepared.contextRecords).toHaveLength(1);
+    expect(mixedPrepared.contextRecords[0]?.label).toBe("2 项知识页");
+    expect(mixedPrepared.attachments.map((item) => item.name)).toEqual([
+      "hindsight-reflect.md",
+      "hindsight-memories.md",
+    ]);
+    expect(mixedPrepared.attachments.every((item) => item.mimeType === "text/markdown")).toBe(true);
   });
 
   it("ignores stale local mentions and selected memories when sending on a remote environment", async () => {

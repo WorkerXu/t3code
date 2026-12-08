@@ -21,6 +21,7 @@ import {
   GlobeIcon,
   ImageIcon,
   MessageSquareIcon,
+  PaperclipIcon,
   RefreshCwIcon,
   SearchIcon,
   SendIcon,
@@ -33,6 +34,8 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ClipboardEvent,
+  type DragEvent,
   type KeyboardEvent,
   type UIEvent,
 } from "react";
@@ -63,6 +66,7 @@ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import {
   WorkbenchApiError,
   cancelDingTalkLogin,
+  deleteDingTalkAttachment,
   dingtalkMediaUrl,
   dingtalkStreamUrl,
   fetchDingTalkAgents,
@@ -84,6 +88,7 @@ import {
   startDingTalkDwsInstall,
   startDingTalkLogin,
   trackDingTalkDispatch,
+  uploadDingTalkAttachment,
   type DingTalkAgentData,
   type DingTalkConversationData,
   type DingTalkMemberData,
@@ -106,8 +111,76 @@ const BACKGROUND_REFRESH_MS = 15_000;
 const TOP_LOAD_THRESHOLD_PX = 80;
 const GROUP_WINDOW_MS = 5 * 60_000;
 const MAX_TEMP_INSTRUCTIONS_LENGTH = 2_000;
+const MAX_PENDING_IMAGES = 3;
+const MAX_PENDING_FILES = 10;
+const MAX_PENDING_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_PENDING_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_SENT_IMAGE_PREVIEWS = 24;
+const ALLOWED_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const ALLOWED_IMAGE_ACCEPT = "image/png,image/jpeg,image/webp,image/gif";
 const DIRECT_PROJECT_STORAGE_KEY = "t3.dingtalk.directProjectId";
 const DIRECT_MODEL_STORAGE_KEY = "t3.dingtalk.directModelSelection";
+
+interface PendingAttachmentItem {
+  readonly localId: string;
+  readonly kind: "image" | "file";
+  readonly file: File;
+  readonly name: string;
+  readonly sizeBytes: number;
+  readonly mimeType: string;
+  readonly previewUrl?: string;
+  readonly uploadId?: string;
+}
+
+interface ConversationReplyDraft {
+  readonly text: string;
+  readonly mentions: readonly DingTalkMemberData[];
+  readonly images: readonly PendingAttachmentItem[];
+  readonly files: readonly PendingAttachmentItem[];
+}
+
+const EMPTY_REPLY_DRAFT: ConversationReplyDraft = {
+  text: "",
+  mentions: [],
+  images: [],
+  files: [],
+};
+
+function isSupportedImageFile(file: File): boolean {
+  const mime = file.type.trim().toLowerCase();
+  if (mime) return ALLOWED_IMAGE_MIME_TYPES.has(mime);
+  return /\.(?:png|jpe?g|webp|gif)$/iu.test(file.name);
+}
+
+function defaultImageFileName(file: File): string {
+  const trimmed = file.name.trim();
+  if (trimmed) return trimmed;
+  const mime = file.type.trim().toLowerCase();
+  if (mime === "image/jpeg") return "截图.jpg";
+  if (mime === "image/gif") return "截图.gif";
+  if (mime === "image/webp") return "截图.webp";
+  return "截图.png";
+}
+
+function extractClipboardFiles(clipboard: DataTransfer | null): File[] {
+  if (!clipboard) return [];
+  const extracted: File[] = [];
+  if (clipboard.items && clipboard.items.length > 0) {
+    for (let i = 0; i < clipboard.items.length; i += 1) {
+      const item = clipboard.items[i];
+      if (!item || item.kind !== "file") continue;
+      const file = item.getAsFile();
+      if (file) extracted.push(file);
+    }
+  }
+  if (extracted.length === 0 && clipboard.files && clipboard.files.length > 0) {
+    for (let i = 0; i < clipboard.files.length; i += 1) {
+      const file = clipboard.files[i];
+      if (file) extracted.push(file);
+    }
+  }
+  return extracted;
+}
 
 function readStoredString(key: string): string | null {
   try {
@@ -375,10 +448,19 @@ export function DingTalkPage() {
   const webpagePreviewAbortRef = useRef<AbortController | null>(null);
   const webpagePreviewEpochRef = useRef(0);
 
-  // Reply composer & @mentions
-  const [replyText, setReplyText] = useState("");
-  const [sendingReply, setSendingReply] = useState(false);
-  const [replyMentions, setReplyMentions] = useState<readonly DingTalkMemberData[]>([]);
+  // Reply composer, per-conversation drafts & @mentions
+  const [draftsByConv, setDraftsByConv] = useState<
+    Readonly<Record<string, ConversationReplyDraft>>
+  >({});
+  const draftsByConvRef = useRef<Readonly<Record<string, ConversationReplyDraft>>>({});
+  const [sendingByConv, setSendingByConv] = useState<Readonly<Record<string, true>>>({});
+  const [sentImagePreviews, setSentImagePreviews] = useState<Readonly<Record<string, string>>>({});
+  const sentImagePreviewsRef = useRef<Readonly<Record<string, string>>>({});
+  const [isComposerDragOver, setIsComposerDragOver] = useState(false);
+  const composerDragDepthRef = useRef(0);
+  const attachmentSeqRef = useRef(0);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [groupMembers, setGroupMembers] = useState<readonly DingTalkMemberData[]>([]);
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -890,10 +972,10 @@ export function DingTalkPage() {
     setLoadingOlder(false);
     setHasMore(false);
     setNextCursor(null);
-    setReplyText("");
-    setReplyMentions([]);
     setMentionTrigger(null);
     setMentionIndex(0);
+    setIsComposerDragOver(false);
+    composerDragDepthRef.current = 0;
     setGroupMembers(membersCacheRef.current.get(conv.conversationId) ?? []);
     setConversations((prev) =>
       prev.map((item) =>
@@ -1111,10 +1193,18 @@ export function DingTalkPage() {
     }
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts any in-flight webpage preview scrape when the DingTalk page unmounts
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts any in-flight webpage preview scrape and revokes local object URLs on unmount
   useEffect(() => {
     return () => {
       webpagePreviewAbortRef.current?.abort();
+      for (const draft of Object.values(draftsByConvRef.current)) {
+        for (const item of draft.images) {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+      for (const previewUrl of Object.values(sentImagePreviewsRef.current)) {
+        URL.revokeObjectURL(previewUrl);
+      }
     };
   }, []);
 
@@ -1450,8 +1540,177 @@ export function DingTalkPage() {
   const activeMentionIndex =
     mentionCandidates.length > 0 ? Math.min(mentionIndex, mentionCandidates.length - 1) : 0;
 
+  const currentDraft = selectedId
+    ? (draftsByConv[selectedId] ?? EMPTY_REPLY_DRAFT)
+    : EMPTY_REPLY_DRAFT;
+  const replyText = currentDraft.text;
+  const pendingImages = currentDraft.images;
+  const pendingFiles = currentDraft.files;
+  const sendingReply = selectedId ? sendingByConv[selectedId] === true : false;
+  const canSendReply =
+    !sendingReply &&
+    (replyText.trim().length > 0 || pendingImages.length > 0 || pendingFiles.length > 0);
+
+  const updateConversationDraft = (
+    conversationId: string,
+    updater: (draft: ConversationReplyDraft) => ConversationReplyDraft,
+  ) => {
+    const prev = draftsByConvRef.current;
+    const current = prev[conversationId] ?? EMPTY_REPLY_DRAFT;
+    const nextDraft = updater(current);
+    if (nextDraft === current) return;
+    const next = { ...prev, [conversationId]: nextDraft };
+    draftsByConvRef.current = next;
+    setDraftsByConv(next);
+  };
+
+  const rememberSentImagePreview = (uploadId: string, previewUrl: string | undefined) => {
+    if (!previewUrl) return;
+    const key = `local-image:${uploadId}`;
+    const prev = sentImagePreviewsRef.current;
+    const entries = Object.entries(prev).filter(([existingKey, existingUrl]) => {
+      if (existingKey === key) {
+        if (existingUrl !== previewUrl) URL.revokeObjectURL(existingUrl);
+        return false;
+      }
+      return true;
+    });
+    entries.push([key, previewUrl]);
+    while (entries.length > MAX_SENT_IMAGE_PREVIEWS) {
+      const evicted = entries.shift();
+      if (evicted) URL.revokeObjectURL(evicted[1]);
+    }
+    const next = Object.fromEntries(entries);
+    sentImagePreviewsRef.current = next;
+    setSentImagePreviews(next);
+  };
+
+  const appendPendingFiles = (
+    conversationId: string,
+    incomingFiles: readonly File[],
+    mode: "image" | "file" | "auto",
+  ) => {
+    if (!conversationId || incomingFiles.length === 0) return;
+    const current = draftsByConvRef.current[conversationId] ?? EMPTY_REPLY_DRAFT;
+    const candidateImages: File[] = [];
+    const candidateFiles: File[] = [];
+    let hasEmptyFile = false;
+    let hasUnsupportedImage = false;
+    let hasOversizedImage = false;
+    let hasOversizedFile = false;
+
+    for (const file of incomingFiles) {
+      if (file.size === 0) {
+        hasEmptyFile = true;
+        continue;
+      }
+      const treatAsImage =
+        mode === "image" ? true : mode === "file" ? false : isSupportedImageFile(file);
+      if (treatAsImage) {
+        if (!isSupportedImageFile(file)) {
+          hasUnsupportedImage = true;
+          continue;
+        }
+        if (file.size > MAX_PENDING_IMAGE_BYTES) {
+          hasOversizedImage = true;
+          continue;
+        }
+        candidateImages.push(file);
+      } else {
+        if (file.size > MAX_PENDING_FILE_BYTES) {
+          hasOversizedFile = true;
+          continue;
+        }
+        candidateFiles.push(file);
+      }
+    }
+
+    const remainingImageSlots = Math.max(0, MAX_PENDING_IMAGES - current.images.length);
+    const exceededImages = candidateImages.length > remainingImageSlots;
+    const acceptedImages = candidateImages.slice(0, remainingImageSlots);
+
+    const remainingFileSlots = Math.max(0, MAX_PENDING_FILES - current.files.length);
+    const exceededFiles = candidateFiles.length > remainingFileSlots;
+    const acceptedFiles = candidateFiles.slice(0, remainingFileSlots);
+
+    if (acceptedImages.length > 0 || acceptedFiles.length > 0) {
+      const nextImageItems: PendingAttachmentItem[] = acceptedImages.map((file) => {
+        attachmentSeqRef.current += 1;
+        return {
+          localId: `att-${attachmentSeqRef.current}`,
+          kind: "image",
+          file,
+          name: defaultImageFileName(file),
+          sizeBytes: file.size,
+          mimeType: file.type || "image/png",
+          previewUrl: URL.createObjectURL(file),
+        };
+      });
+      const nextFileItems: PendingAttachmentItem[] = acceptedFiles.map((file) => {
+        attachmentSeqRef.current += 1;
+        return {
+          localId: `att-${attachmentSeqRef.current}`,
+          kind: "file",
+          file,
+          name: file.name.trim() || "attachment.bin",
+          sizeBytes: file.size,
+          mimeType: file.type || "application/octet-stream",
+        };
+      });
+      updateConversationDraft(conversationId, (draft) => ({
+        ...draft,
+        images: [...draft.images, ...nextImageItems],
+        files: [...draft.files, ...nextFileItems],
+      }));
+    }
+
+    if (exceededImages) {
+      showDingTalkNotice("error", "单条消息最多发送 3 张图片，请分批发送");
+    }
+    if (exceededFiles) {
+      showDingTalkNotice("error", "单次最多发送 10 个文件，请分批发送");
+    }
+    if (hasOversizedImage) {
+      showDingTalkNotice("error", "单张图片不能超过 10 MiB");
+    }
+    if (hasOversizedFile) {
+      showDingTalkNotice("error", "单个文件不能超过 50 MiB");
+    }
+    if (hasUnsupportedImage) {
+      showDingTalkNotice("error", "仅支持 PNG、JPEG、GIF、WebP 格式图片");
+    }
+    if (hasEmptyFile) {
+      showDingTalkNotice("error", "不能发送空文件");
+    }
+  };
+
+  const handleRemovePendingAttachment = (conversationId: string, localId: string) => {
+    if (sendingByConv[conversationId]) return;
+    const current = draftsByConvRef.current[conversationId];
+    if (!current) return;
+    const target =
+      current.images.find((item) => item.localId === localId) ??
+      current.files.find((item) => item.localId === localId);
+    if (!target) return;
+    if (target.previewUrl) {
+      if (lightboxImage?.src === target.previewUrl) {
+        setLightboxImage(null);
+      }
+      URL.revokeObjectURL(target.previewUrl);
+    }
+    if (target.uploadId && envId) {
+      void deleteDingTalkAttachment(envId, conversationId, target.uploadId).catch(() => undefined);
+    }
+    updateConversationDraft(conversationId, (draft) => ({
+      ...draft,
+      images: draft.images.filter((item) => item.localId !== localId),
+      files: draft.files.filter((item) => item.localId !== localId),
+    }));
+  };
+
   const handleReplyChange = (value: string, caret: number) => {
-    setReplyText(value);
+    if (!selectedId) return;
+    updateConversationDraft(selectedId, (draft) => ({ ...draft, text: value }));
     if (isGroupChat) {
       const nextTrigger = detectMentionTrigger(value, caret);
       setMentionTrigger(nextTrigger);
@@ -1462,21 +1721,22 @@ export function DingTalkPage() {
   };
 
   const handleInsertMention = (member: DingTalkMemberData) => {
-    if (!mentionTrigger) return;
+    if (!selectedId || !mentionTrigger) return;
     const inserted = `@${member.name} `;
     const nextText =
       replyText.slice(0, mentionTrigger.start) + inserted + replyText.slice(mentionTrigger.end);
     const nextCaret = mentionTrigger.start + inserted.length;
-    setReplyText(nextText);
+    updateConversationDraft(selectedId, (draft) => ({
+      ...draft,
+      text: nextText,
+      mentions:
+        member.openDingTalkId !== ALL_MENTION_ID &&
+        !draft.mentions.some((item) => item.openDingTalkId === member.openDingTalkId)
+          ? [...draft.mentions, member]
+          : draft.mentions,
+    }));
     setMentionTrigger(null);
     setMentionIndex(0);
-    if (member.openDingTalkId !== ALL_MENTION_ID) {
-      setReplyMentions((prev) =>
-        prev.some((item) => item.openDingTalkId === member.openDingTalkId)
-          ? prev
-          : [...prev, member],
-      );
-    }
     window.requestAnimationFrame(() => {
       const input = replyInputRef.current;
       if (input) {
@@ -1502,35 +1762,252 @@ export function DingTalkPage() {
     });
   };
 
+  const handleReplyPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!selectedId || sendingReply) return;
+    const pastedFiles = extractClipboardFiles(event.clipboardData);
+    if (pastedFiles.length === 0) return;
+    const plainText = event.clipboardData?.getData("text/plain") ?? "";
+    if (!plainText) {
+      event.preventDefault();
+    }
+    appendPendingFiles(selectedId, pastedFiles, "auto");
+  };
+
+  const handleComposerDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!selectedId || sendingReply) return;
+    if (!event.dataTransfer?.types || !Array.from(event.dataTransfer.types).includes("Files")) {
+      return;
+    }
+    event.preventDefault();
+    composerDragDepthRef.current += 1;
+    setIsComposerDragOver(true);
+  };
+
+  const handleComposerDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!selectedId || sendingReply) return;
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = "copy";
+    }
+    event.preventDefault();
+  };
+
+  const handleComposerDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!selectedId) return;
+    event.preventDefault();
+    composerDragDepthRef.current = Math.max(0, composerDragDepthRef.current - 1);
+    if (composerDragDepthRef.current === 0) {
+      setIsComposerDragOver(false);
+    }
+  };
+
+  const handleComposerDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (!selectedId || sendingReply) return;
+    event.preventDefault();
+    composerDragDepthRef.current = 0;
+    setIsComposerDragOver(false);
+    const dropped = Array.from(event.dataTransfer?.files ?? []);
+    if (dropped.length > 0) {
+      appendPendingFiles(selectedId, dropped, "auto");
+    }
+  };
+
   const handleSendReply = async () => {
-    if (!envId || !selectedId || sendingReply) return;
-    const trimmed = replyText.trim();
-    if (!trimmed) return;
-    setSendingReply(true);
-    const activeMentions = isGroupChat
-      ? replyMentions.filter((member) => trimmed.includes(`@${member.name}`))
+    if (!envId || !selectedId || sendingByConv[selectedId]) return;
+    const targetEnvId = envId;
+    const targetConvId = selectedId;
+    const targetIsGroup = isGroupChat;
+    const draftSnapshot = draftsByConvRef.current[targetConvId] ?? EMPTY_REPLY_DRAFT;
+    const trimmed = draftSnapshot.text.trim();
+    const imagesSnapshot = draftSnapshot.images;
+    const filesSnapshot = draftSnapshot.files;
+    if (!trimmed && imagesSnapshot.length === 0 && filesSnapshot.length === 0) return;
+
+    setSendingByConv((prev) => ({ ...prev, [targetConvId]: true }));
+    const activeMentions = targetIsGroup
+      ? draftSnapshot.mentions.filter((member) => trimmed.includes(`@${member.name}`))
       : [];
-    const atAll = isGroupChat && trimmed.includes("@所有人");
+    const atAll = targetIsGroup && trimmed.includes("@所有人");
+
     try {
-      await sendDingTalkMessage(envId, {
-        conversationId: selectedId,
+      const imageUploadIds: string[] = [];
+      const fileUploadIds: string[] = [];
+      const imagePreviewByUploadId = new Map<string, string>();
+
+      for (const img of imagesSnapshot) {
+        if (img.uploadId) {
+          imageUploadIds.push(img.uploadId);
+          if (img.previewUrl) imagePreviewByUploadId.set(img.uploadId, img.previewUrl);
+          continue;
+        }
+        let uploaded: { readonly uploadId: string };
+        try {
+          uploaded = await uploadDingTalkAttachment(targetEnvId, {
+            conversationId: targetConvId,
+            kind: "image",
+            file: img.file,
+            fileName: img.name,
+            mimeType: img.mimeType,
+          });
+        } catch (error) {
+          showDingTalkNotice(
+            "error",
+            `上传图片「${img.name}」失败：${error instanceof WorkbenchApiError ? error.message : "请稍后重试。"}`,
+          );
+          return;
+        }
+        imageUploadIds.push(uploaded.uploadId);
+        if (img.previewUrl) imagePreviewByUploadId.set(uploaded.uploadId, img.previewUrl);
+        updateConversationDraft(targetConvId, (draft) => ({
+          ...draft,
+          images: draft.images.map((item) =>
+            item.localId === img.localId ? { ...item, uploadId: uploaded.uploadId } : item,
+          ),
+        }));
+      }
+
+      for (const file of filesSnapshot) {
+        if (file.uploadId) {
+          fileUploadIds.push(file.uploadId);
+          continue;
+        }
+        let uploaded: { readonly uploadId: string };
+        try {
+          uploaded = await uploadDingTalkAttachment(targetEnvId, {
+            conversationId: targetConvId,
+            kind: "file",
+            file: file.file,
+            fileName: file.name,
+            mimeType: file.mimeType,
+          });
+        } catch (error) {
+          showDingTalkNotice(
+            "error",
+            `上传文件「${file.name}」失败：${error instanceof WorkbenchApiError ? error.message : "请稍后重试。"}`,
+          );
+          return;
+        }
+        fileUploadIds.push(uploaded.uploadId);
+        updateConversationDraft(targetConvId, (draft) => ({
+          ...draft,
+          files: draft.files.map((item) =>
+            item.localId === file.localId ? { ...item, uploadId: uploaded.uploadId } : item,
+          ),
+        }));
+      }
+
+      const result = await sendDingTalkMessage(targetEnvId, {
+        conversationId: targetConvId,
         text: trimmed,
         mentions: activeMentions,
         atAll,
+        ...(imageUploadIds.length > 0 ? { imageUploadIds } : {}),
+        ...(fileUploadIds.length > 0 ? { fileUploadIds } : {}),
       });
-      setReplyText("");
-      setReplyMentions([]);
-      setMentionTrigger(null);
-      setMentionIndex(0);
-      stickToBottomRef.current = true;
-      void loadMessages(envId, selectedId, { epoch: conversationEpochRef.current });
+
+      const sentImageIds = result.ok ? imageUploadIds : (result.sentImageUploadIds ?? []);
+      const sentFileIds = result.ok ? fileUploadIds : (result.sentFileUploadIds ?? []);
+      const sentImageSet = new Set(sentImageIds);
+      const sentFileSet = new Set(sentFileIds);
+      const clearText = result.ok || result.textSent === true;
+      const expiredUploadIds = new Set(
+        (result.failedItems ?? [])
+          .filter((item) => item.errorCode === "invalid_upload" && item.uploadId)
+          .map((item) => item.uploadId!),
+      );
+
+      for (const sentImageId of sentImageIds) {
+        rememberSentImagePreview(sentImageId, imagePreviewByUploadId.get(sentImageId));
+      }
+
+      updateConversationDraft(targetConvId, (draft) => ({
+        text: clearText ? "" : draft.text,
+        mentions: clearText ? [] : draft.mentions,
+        images: draft.images
+          .filter((item) => !item.uploadId || !sentImageSet.has(item.uploadId))
+          .map((item) =>
+            item.uploadId && expiredUploadIds.has(item.uploadId)
+              ? {
+                  localId: item.localId,
+                  kind: item.kind,
+                  file: item.file,
+                  name: item.name,
+                  sizeBytes: item.sizeBytes,
+                  mimeType: item.mimeType,
+                  ...(item.previewUrl ? { previewUrl: item.previewUrl } : {}),
+                }
+              : item,
+          ),
+        files: draft.files
+          .filter((item) => !item.uploadId || !sentFileSet.has(item.uploadId))
+          .map((item) =>
+            item.uploadId && expiredUploadIds.has(item.uploadId)
+              ? {
+                  localId: item.localId,
+                  kind: item.kind,
+                  file: item.file,
+                  name: item.name,
+                  sizeBytes: item.sizeBytes,
+                  mimeType: item.mimeType,
+                }
+              : item,
+          ),
+      }));
+
+      if (activeConvRef.current?.conversationId === targetConvId) {
+        if (clearText) {
+          setMentionTrigger(null);
+          setMentionIndex(0);
+        }
+        stickToBottomRef.current = true;
+        void loadMessages(targetEnvId, targetConvId, { epoch: conversationEpochRef.current });
+      }
+
+      if (!result.ok) {
+        const failedNames = (result.failedItems ?? [])
+          .map((item) => item.name)
+          .filter((name): name is string => Boolean(name));
+        showDingTalkNotice(
+          "error",
+          failedNames.length > 0
+            ? `部分内容发送失败（${failedNames.join("、")}），失败项已保留，可重试。`
+            : "部分内容发送失败，失败项已保留，可重试。",
+        );
+      }
     } catch (error) {
+      if (error instanceof WorkbenchApiError && error.code === "invalid_upload") {
+        updateConversationDraft(targetConvId, (draft) => ({
+          ...draft,
+          images: draft.images.map((item) => ({
+            localId: item.localId,
+            kind: item.kind,
+            file: item.file,
+            name: item.name,
+            sizeBytes: item.sizeBytes,
+            mimeType: item.mimeType,
+            ...(item.previewUrl ? { previewUrl: item.previewUrl } : {}),
+          })),
+          files: draft.files.map((item) => ({
+            localId: item.localId,
+            kind: item.kind,
+            file: item.file,
+            name: item.name,
+            sizeBytes: item.sizeBytes,
+            mimeType: item.mimeType,
+          })),
+        }));
+      }
       showDingTalkNotice(
         "error",
         error instanceof WorkbenchApiError ? error.message : "发送钉钉消息失败。",
       );
+    } finally {
+      setSendingByConv((prev) => {
+        if (!prev[targetConvId]) return prev;
+        const next = { ...prev };
+        delete next[targetConvId];
+        return next;
+      });
     }
-    setSendingReply(false);
   };
 
   const handleReplyKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -2119,16 +2596,19 @@ export function DingTalkPage() {
                                         {imageResources.map((resource) => {
                                           const imgKey = `${msg.messageId}:${resource.resourceId}`;
                                           const broken = failedImages[imgKey] === true;
-                                          const src = envId
-                                            ? dingtalkMediaUrl({
-                                                environmentId: envId,
-                                                conversationId: msg.conversationId,
-                                                messageId: msg.messageId,
-                                                resourceId: resource.resourceId,
-                                                resourceIdType: resource.resourceIdType,
-                                                name: resource.name,
-                                              })
-                                            : null;
+                                          const isLocal = resource.resourceIdType === "local";
+                                          const src = isLocal
+                                            ? (sentImagePreviews[resource.resourceId] ?? null)
+                                            : envId
+                                              ? dingtalkMediaUrl({
+                                                  environmentId: envId,
+                                                  conversationId: msg.conversationId,
+                                                  messageId: msg.messageId,
+                                                  resourceId: resource.resourceId,
+                                                  resourceIdType: resource.resourceIdType,
+                                                  name: resource.name,
+                                                })
+                                              : null;
                                           if (!src || broken) {
                                             return (
                                               <span
@@ -2211,16 +2691,19 @@ export function DingTalkPage() {
                                             {imageResources.map((resource) => {
                                               const imgKey = `${msg.messageId}:${resource.resourceId}`;
                                               const broken = failedImages[imgKey] === true;
-                                              const src = envId
-                                                ? dingtalkMediaUrl({
-                                                    environmentId: envId,
-                                                    conversationId: msg.conversationId,
-                                                    messageId: msg.messageId,
-                                                    resourceId: resource.resourceId,
-                                                    resourceIdType: resource.resourceIdType,
-                                                    name: resource.name,
-                                                  })
-                                                : null;
+                                              const isLocal = resource.resourceIdType === "local";
+                                              const src = isLocal
+                                                ? (sentImagePreviews[resource.resourceId] ?? null)
+                                                : envId
+                                                  ? dingtalkMediaUrl({
+                                                      environmentId: envId,
+                                                      conversationId: msg.conversationId,
+                                                      messageId: msg.messageId,
+                                                      resourceId: resource.resourceId,
+                                                      resourceIdType: resource.resourceIdType,
+                                                      name: resource.name,
+                                                    })
+                                                  : null;
                                               if (!src || broken) {
                                                 return (
                                                   <span
@@ -2278,17 +2761,19 @@ export function DingTalkPage() {
                                             }`}
                                           >
                                             {fileResources.map((resource) => {
-                                              const href = envId
-                                                ? dingtalkMediaUrl({
-                                                    environmentId: envId,
-                                                    conversationId: msg.conversationId,
-                                                    messageId: msg.messageId,
-                                                    resourceId: resource.resourceId,
-                                                    resourceIdType: resource.resourceIdType,
-                                                    name: resource.name,
-                                                    download: true,
-                                                  })
-                                                : null;
+                                              const isLocal = resource.resourceIdType === "local";
+                                              const href =
+                                                !isLocal && envId
+                                                  ? dingtalkMediaUrl({
+                                                      environmentId: envId,
+                                                      conversationId: msg.conversationId,
+                                                      messageId: msg.messageId,
+                                                      resourceId: resource.resourceId,
+                                                      resourceIdType: resource.resourceIdType,
+                                                      name: resource.name,
+                                                      download: true,
+                                                    })
+                                                  : null;
                                               return (
                                                 <div
                                                   key={`${msg.messageId}:${resource.resourceId}`}
@@ -2316,6 +2801,10 @@ export function DingTalkPage() {
                                                       <DownloadIcon className="size-3" />
                                                       下载
                                                     </a>
+                                                  ) : isLocal ? (
+                                                    <span className="shrink-0 text-xs text-muted-foreground">
+                                                      已发送
+                                                    </span>
                                                   ) : null}
                                                 </div>
                                               );
@@ -2369,7 +2858,42 @@ export function DingTalkPage() {
                     </div>
                   </div>
 
-                  <div className="relative shrink-0 border-t border-border/80 bg-background px-4 py-2.5">
+                  <div
+                    className="relative shrink-0 border-t border-border/80 bg-background px-4 py-2.5"
+                    onDragEnter={handleComposerDragEnter}
+                    onDragOver={handleComposerDragOver}
+                    onDragLeave={handleComposerDragLeave}
+                    onDrop={handleComposerDrop}
+                  >
+                    <input
+                      ref={imageInputRef}
+                      type="file"
+                      accept={ALLOWED_IMAGE_ACCEPT}
+                      multiple
+                      aria-label="选择图片"
+                      className="hidden"
+                      onChange={(event) => {
+                        const files = Array.from(event.currentTarget.files ?? []);
+                        event.currentTarget.value = "";
+                        if (selectedId && files.length > 0) {
+                          appendPendingFiles(selectedId, files, "image");
+                        }
+                      }}
+                    />
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      aria-label="选择文件"
+                      className="hidden"
+                      onChange={(event) => {
+                        const files = Array.from(event.currentTarget.files ?? []);
+                        event.currentTarget.value = "";
+                        if (selectedId && files.length > 0) {
+                          appendPendingFiles(selectedId, files, "file");
+                        }
+                      }}
+                    />
                     {mentionTrigger && mentionCandidates.length > 0 ? (
                       <div
                         role="listbox"
@@ -2409,58 +2933,176 @@ export function DingTalkPage() {
                       </div>
                     ) : null}
 
-                    <div className="flex items-end gap-2 rounded-xl border border-border/80 bg-card px-3 py-2 focus-within:border-primary/50">
-                      <textarea
-                        ref={replyInputRef}
-                        rows={1}
-                        aria-label="回复消息"
-                        placeholder={
-                          isGroupChat
-                            ? "输入回复，输入 @ 可提及群成员（Enter 发送，Shift+Enter 换行）"
-                            : "输入回复（Enter 发送，Shift+Enter 换行）"
-                        }
-                        value={replyText}
-                        disabled={sendingReply}
-                        onChange={(event) =>
-                          handleReplyChange(
-                            event.target.value,
-                            event.target.selectionStart ?? event.target.value.length,
-                          )
-                        }
-                        onClick={(event) =>
-                          handleReplyChange(
-                            event.currentTarget.value,
-                            event.currentTarget.selectionStart ?? event.currentTarget.value.length,
-                          )
-                        }
-                        onKeyDown={handleReplyKeyDown}
-                        className="max-h-32 min-h-6 flex-1 resize-none bg-transparent text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground"
-                      />
-                      {isGroupChat ? (
+                    <div
+                      className={`rounded-xl border px-3 py-2 transition-colors focus-within:border-primary/50 ${
+                        isComposerDragOver
+                          ? "border-primary bg-primary/5"
+                          : "border-border/80 bg-card"
+                      }`}
+                    >
+                      {pendingImages.length > 0 || pendingFiles.length > 0 ? (
+                        <div className="mb-2 flex flex-col gap-2 border-b border-border/60 pb-2">
+                          {pendingImages.length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-2">
+                              {pendingImages.map((item) => (
+                                <div key={item.localId} className="relative shrink-0">
+                                  <button
+                                    type="button"
+                                    aria-label={`预览图片 ${item.name}`}
+                                    className="block size-14 overflow-hidden rounded-lg border border-border/70 bg-muted/40 transition-opacity hover:opacity-90"
+                                    onClick={() => {
+                                      if (item.previewUrl) {
+                                        setLightboxImage({
+                                          src: item.previewUrl,
+                                          alt: item.name,
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    {item.previewUrl ? (
+                                      <img
+                                        src={item.previewUrl}
+                                        alt={item.name}
+                                        className="size-full object-cover"
+                                      />
+                                    ) : (
+                                      <span className="flex size-full items-center justify-center text-muted-foreground">
+                                        <ImageIcon className="size-4" />
+                                      </span>
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`移除图片 ${item.name}`}
+                                    disabled={sendingReply}
+                                    className="absolute -top-1.5 -right-1.5 inline-flex size-4 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-2xs transition-colors hover:border-destructive/50 hover:text-destructive disabled:opacity-50"
+                                    onClick={() => {
+                                      if (selectedId) {
+                                        handleRemovePendingAttachment(selectedId, item.localId);
+                                      }
+                                    }}
+                                  >
+                                    <XIcon className="size-2.5" />
+                                  </button>
+                                </div>
+                              ))}
+                              <span className="inline-flex items-center rounded-md bg-muted px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
+                                {pendingImages.length}/{MAX_PENDING_IMAGES}
+                              </span>
+                            </div>
+                          ) : null}
+
+                          {pendingFiles.length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {pendingFiles.map((item) => (
+                                <div
+                                  key={item.localId}
+                                  className="inline-flex max-w-64 items-center gap-1.5 rounded-lg border border-border/70 bg-muted/40 px-2 py-1 text-xs"
+                                >
+                                  <FileTextIcon className="size-3.5 shrink-0 text-primary" />
+                                  <span className="min-w-0 truncate font-medium text-foreground">
+                                    {item.name}
+                                  </span>
+                                  <span className="shrink-0 text-2xs text-muted-foreground">
+                                    {formatBytes(item.sizeBytes)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    aria-label={`移除文件 ${item.name}`}
+                                    disabled={sendingReply}
+                                    className="shrink-0 rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-destructive disabled:opacity-50"
+                                    onClick={() => {
+                                      if (selectedId) {
+                                        handleRemovePendingAttachment(selectedId, item.localId);
+                                      }
+                                    }}
+                                  >
+                                    <XIcon className="size-3" />
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      <div className="flex items-end gap-1.5">
+                        <textarea
+                          ref={replyInputRef}
+                          rows={1}
+                          aria-label="回复消息"
+                          placeholder={
+                            isGroupChat
+                              ? "输入回复，@ 提及成员，可粘贴或拖入图片/文件"
+                              : "输入回复，可粘贴或拖入图片/文件"
+                          }
+                          value={replyText}
+                          disabled={sendingReply}
+                          onChange={(event) =>
+                            handleReplyChange(
+                              event.target.value,
+                              event.target.selectionStart ?? event.target.value.length,
+                            )
+                          }
+                          onClick={(event) =>
+                            handleReplyChange(
+                              event.currentTarget.value,
+                              event.currentTarget.selectionStart ??
+                                event.currentTarget.value.length,
+                            )
+                          }
+                          onPaste={handleReplyPaste}
+                          onKeyDown={handleReplyKeyDown}
+                          className="max-h-32 min-h-6 flex-1 resize-none bg-transparent text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground"
+                        />
                         <Button
                           type="button"
                           size="icon-xs"
                           variant="ghost"
-                          aria-label="提及群成员"
+                          aria-label="发送图片"
+                          title="发送图片（最多 3 张）"
                           disabled={sendingReply}
-                          onClick={handleTriggerMentionButton}
+                          onClick={() => imageInputRef.current?.click()}
                         >
-                          <AtSignIcon className="size-3.5" />
+                          <ImageIcon className="size-3.5" />
                         </Button>
-                      ) : null}
-                      <Button
-                        type="button"
-                        size="xs"
-                        disabled={sendingReply || !replyText.trim()}
-                        onClick={() => void handleSendReply()}
-                      >
-                        {sendingReply ? (
-                          <Spinner className="size-3" />
-                        ) : (
-                          <SendIcon className="size-3" />
-                        )}
-                        发送
-                      </Button>
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label="发送文件"
+                          title="发送文件"
+                          disabled={sendingReply}
+                          onClick={() => fileInputRef.current?.click()}
+                        >
+                          <PaperclipIcon className="size-3.5" />
+                        </Button>
+                        {isGroupChat ? (
+                          <Button
+                            type="button"
+                            size="icon-xs"
+                            variant="ghost"
+                            aria-label="提及群成员"
+                            disabled={sendingReply}
+                            onClick={handleTriggerMentionButton}
+                          >
+                            <AtSignIcon className="size-3.5" />
+                          </Button>
+                        ) : null}
+                        <Button
+                          type="button"
+                          size="xs"
+                          disabled={!canSendReply}
+                          onClick={() => void handleSendReply()}
+                        >
+                          {sendingReply ? (
+                            <Spinner className="size-3" />
+                          ) : (
+                            <SendIcon className="size-3" />
+                          )}
+                          发送
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 </>

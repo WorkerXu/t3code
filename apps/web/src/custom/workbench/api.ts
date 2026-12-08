@@ -937,6 +937,117 @@ export async function fetchDingTalkMembers(
   });
 }
 
+export interface DingTalkUploadedAttachmentData {
+  readonly uploadId: string;
+  readonly kind: "image" | "file";
+  readonly name: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+}
+
+export interface DingTalkSendFailedItemData {
+  readonly kind: "text" | "image" | "file";
+  readonly uploadId?: string;
+  readonly name?: string;
+  readonly errorCode: string;
+}
+
+export interface DingTalkSendResultData {
+  readonly ok: boolean;
+  readonly openTaskId: string | null;
+  readonly errorCode: string | null;
+  readonly textSent?: boolean;
+  readonly sentImageUploadIds?: readonly string[];
+  readonly sentFileUploadIds?: readonly string[];
+  readonly failedItems?: readonly DingTalkSendFailedItemData[];
+}
+
+export async function uploadDingTalkAttachment(
+  environmentId: string,
+  input: {
+    readonly conversationId: string;
+    readonly kind: "image" | "file";
+    readonly file: Blob;
+    readonly fileName?: string;
+    readonly mimeType?: string;
+  },
+  signal?: AbortSignal,
+): Promise<DingTalkUploadedAttachmentData> {
+  const params = new URLSearchParams({
+    environmentId,
+    conversationId: input.conversationId,
+    kind: input.kind,
+  });
+  const rawName = input.fileName ?? (input.file instanceof File ? input.file.name : "");
+  const rawMime = (input.mimeType ?? input.file.type ?? "").replace(/[^\x20-\x7e]/gu, "").trim();
+  const headers: Record<string, string> = {
+    accept: "application/json",
+    "content-type": "application/octet-stream",
+  };
+  if (rawName) {
+    headers["x-workbench-filename"] = encodeURIComponent(rawName);
+  }
+  if (rawMime) {
+    headers["x-workbench-mime"] = rawMime;
+  }
+  let response: Response;
+  try {
+    response = await fetch(`${WORKBENCH_BASE}/dingtalk/upload?${params.toString()}`, {
+      method: "POST",
+      credentials: "include",
+      headers,
+      body: input.file,
+      ...(signal ? { signal } : {}),
+    });
+  } catch {
+    throw new WorkbenchApiError(
+      "workbench_unreachable",
+      describeWorkbenchError("workbench_unreachable"),
+      0,
+    );
+  }
+  if (!response.ok) {
+    let code = "workbench_error";
+    let message: string | undefined;
+    try {
+      const body: unknown = await response.json();
+      if (typeof body === "object" && body !== null && "error" in body) {
+        const err = (body as { error?: unknown }).error;
+        if (typeof err === "object" && err !== null) {
+          const rec = err as { code?: unknown; message?: unknown };
+          if (typeof rec.code === "string") code = rec.code;
+          if (typeof rec.message === "string") message = rec.message;
+        }
+      }
+    } catch {
+      if (response.status >= 500) {
+        message = `服务暂时不可用（HTTP ${response.status}），请确认本机服务正常运行后重试。`;
+      }
+    }
+    throw new WorkbenchApiError(code, describeWorkbenchError(code, message), response.status);
+  }
+  try {
+    return (await response.json()) as DingTalkUploadedAttachmentData;
+  } catch {
+    throw new WorkbenchApiError(
+      "invalid_response",
+      "服务返回了非预期格式的数据，请刷新后重试。",
+      response.status,
+    );
+  }
+}
+
+export async function deleteDingTalkAttachment(
+  environmentId: string,
+  conversationId: string,
+  uploadId: string,
+): Promise<void> {
+  const params = new URLSearchParams({ environmentId, conversationId, uploadId });
+  await requestJson(`/dingtalk/upload?${params.toString()}`, {
+    method: "DELETE",
+  });
+}
+
 export async function sendDingTalkMessage(
   environmentId: string,
   input: {
@@ -944,13 +1055,11 @@ export async function sendDingTalkMessage(
     readonly text: string;
     readonly mentions?: readonly DingTalkMemberData[];
     readonly atAll?: boolean;
+    readonly imageUploadIds?: readonly string[];
+    readonly fileUploadIds?: readonly string[];
   },
-): Promise<{
-  ok: boolean;
-  openTaskId: string | null;
-  errorCode: string | null;
-}> {
-  return requestJson("/dingtalk/send", {
+): Promise<DingTalkSendResultData> {
+  return requestJson<DingTalkSendResultData>("/dingtalk/send", {
     method: "POST",
     body: JSON.stringify({
       environmentId,
@@ -958,6 +1067,12 @@ export async function sendDingTalkMessage(
       text: input.text,
       mentions: input.mentions ?? [],
       atAll: input.atAll === true,
+      ...(input.imageUploadIds && input.imageUploadIds.length > 0
+        ? { imageUploadIds: input.imageUploadIds }
+        : {}),
+      ...(input.fileUploadIds && input.fileUploadIds.length > 0
+        ? { fileUploadIds: input.fileUploadIds }
+        : {}),
     }),
   });
 }
@@ -1162,6 +1277,7 @@ export interface WorkbenchMentionExpandItem {
 
 export interface ExpandedMentionBlockData {
   readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage";
+  readonly delivery?: "inline" | "attachment";
   readonly filename: string;
   readonly text: string;
   readonly title?: string;

@@ -29,10 +29,32 @@ export type ExpandWorkbenchMentionsResult =
   | { readonly ok: false; readonly message: string };
 
 /**
- * Memory items become inline UnknownContextRecords; external @DingTalk/@Jarvis/@Webpage become file attachments.
+ * Index-only Hindsight knowledge page refs stay inline UnknownContextRecords; selected memories,
+ * reflection conclusions, and external @DingTalk/@Jarvis/@Webpage become file attachments.
  * Any failure aborts the send and preserves the user's draft and chips.
  */
 let expandSeq = 0;
+
+function deduplicateMarkdownFilename(
+  rawFilename: string,
+  usedNames: Set<string>,
+  fallbackStem = "hindsight-memory",
+): string {
+  const cleaned = rawFilename.trim().replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/gu, "-");
+  const stem =
+    cleaned
+      .replace(/\.(?:md|txt)$/iu, "")
+      .replace(/^\.+|\.+$/gu, "")
+      .trim() || fallbackStem;
+  let candidate = `${stem}.md`;
+  let suffix = 2;
+  while (usedNames.has(candidate.toLowerCase())) {
+    candidate = `${stem}-${String(suffix)}.md`;
+    suffix += 1;
+  }
+  usedNames.add(candidate.toLowerCase());
+  return candidate;
+}
 
 function buildWebpageAttachmentFilename(
   block: {
@@ -74,10 +96,11 @@ export async function expandWorkbenchMentionsForSend(input: {
   if (input.mentions.length === 0 && memoryItems.length === 0) {
     return { ok: true, attachments: [], contextRecords: [] };
   }
-  const needsFileAttachments = input.mentions.some(
-    (chip) =>
-      chip.sourceId === "dingtalk" || chip.sourceId === "jarvis" || chip.sourceId === "webpage",
-  );
+  const needsFileAttachments =
+    input.mentions.some(
+      (chip) =>
+        chip.sourceId === "dingtalk" || chip.sourceId === "jarvis" || chip.sourceId === "webpage",
+    ) || memoryItems.some((item) => item.ref.kind !== "page");
   if (needsFileAttachments && !input.usesAttachmentUploads) {
     return {
       ok: false,
@@ -117,20 +140,50 @@ export async function expandWorkbenchMentionsForSend(input: {
   const contextRecords: ComposerContextRecord[] = [];
   const attachments: ComposerFileAttachment[] = [];
   const usedAttachmentNames = new Set<string>();
+  const inlinePageItems = memoryItems.filter((item) => item.ref.kind === "page");
 
   for (const [index, block] of blocks.entries()) {
     if (block.sourceId === "memory") {
-      if (block.text.trim().length > 0) {
-        const singleTitle = memoryItems.length === 1 ? memoryItems[0]?.title : undefined;
-        contextRecords.push(
-          ...buildSelectedMemoryContextRecords({
-            requestId: `${requestId}-${String(index)}`,
-            text: block.text,
-            itemCount: memoryItems.length,
-            singleTitle,
-          }),
+      if (block.text.trim().length === 0) continue;
+      const isAttachment =
+        block.delivery === "attachment" ||
+        (block.delivery === undefined &&
+          memoryItems.length > 0 &&
+          memoryItems.every((item) => item.ref.kind !== "page"));
+      if (isAttachment) {
+        const filename = deduplicateMarkdownFilename(
+          block.filename,
+          usedAttachmentNames,
+          "hindsight-memory",
         );
+        const file = new File([block.text], filename, { type: "text/markdown;charset=utf-8" });
+        attachments.push({
+          type: "file",
+          id: `wb-mention-${requestId}-${index}`,
+          name: filename,
+          mimeType: "text/markdown",
+          sizeBytes: file.size,
+          file,
+        });
+        continue;
       }
+      const inlineItemCount =
+        inlinePageItems.length > 0 ? inlinePageItems.length : memoryItems.length;
+      const singleTitle =
+        inlinePageItems.length === 1
+          ? inlinePageItems[0]?.title
+          : inlinePageItems.length === 0 && memoryItems.length === 1
+            ? memoryItems[0]?.title
+            : undefined;
+      contextRecords.push(
+        ...buildSelectedMemoryContextRecords({
+          requestId: `${requestId}-${String(index)}`,
+          text: block.text,
+          itemCount: inlineItemCount,
+          singleTitle,
+          itemKind: inlinePageItems.length > 0 ? "page" : "memory",
+        }),
+      );
       continue;
     }
     if (block.sourceId === "webpage") {
@@ -157,6 +210,13 @@ export async function expandWorkbenchMentionsForSend(input: {
       sizeBytes: file.size,
       file,
     });
+  }
+
+  if (attachments.length > 0 && !input.usesAttachmentUploads) {
+    return {
+      ok: false,
+      message: "当前连接不支持文件附件上传，无法发送工作台引用上下文。",
+    };
   }
 
   if (attachments.length > 0) {

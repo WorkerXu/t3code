@@ -111,6 +111,40 @@ function makeMemory(id: string): SelectedMemoryItem {
   };
 }
 
+function makePage(id: string, title = `知识页 ${id}`): SelectedMemoryItem {
+  return {
+    key: `page:bank-1:${id}`,
+    ref: { kind: "page", bankId: "bank-1", id },
+    badge: "知识页",
+    bankId: "bank-1",
+    title,
+    text: "",
+    context: null,
+  };
+}
+
+function makeReflect(id: string, title = `反思 ${id}`): SelectedMemoryItem {
+  return {
+    key: `reflect:bank-1:${id}`,
+    ref: { kind: "reflect", bankId: "bank-1", id },
+    badge: "反思",
+    bankId: "bank-1",
+    title,
+    text: `结论 ${id}`,
+    context: title,
+  };
+}
+
+function countKnowledgeRecords(records: readonly unknown[] | undefined): number {
+  return (records ?? []).filter(
+    (record) =>
+      typeof record === "object" &&
+      record !== null &&
+      "kind" in record &&
+      (record as { kind?: unknown }).kind === "hindsight-knowledge",
+  ).length;
+}
+
 function makeStubHarnessProps(options: {
   readonly promptRef: { current: string };
   readonly showPlanFollowUpPrompt: boolean;
@@ -204,9 +238,11 @@ function createHarnessCleanup(): Disposable {
 }
 
 describe("composer workbench send integration (Items 4 & 8)", () => {
-  it("attaches workbench memories + pinned pages on Plan Implement (empty text + memory), Plan Refine, Implement in new thread, and /side", async () => {
+  it("attaches inline page index + pinned pages AND uploaded memory/reflect markdown attachments on Plan Implement (empty text), Plan Refine, Implement in new thread, and /side", async () => {
     using _cleanup = createHarnessCleanup();
+    harnessMocks.uploadedAttachments.length = 0;
     const presentationsAtom = environmentPresentations.presentationsAtom;
+    const envPresentationAtom = environmentPresentations.presentationAtom(ENV_ID);
     const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
     vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) => {
       if (atom === localEnvironmentIdAtom) return ENV_ID as never;
@@ -214,6 +250,9 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
         return new Map([
           [ENV_ID, { serverConfig: { environment: { capabilities: {} } } }],
         ]) as never;
+      }
+      if (atom === envPresentationAtom) {
+        return { serverConfig: { environment: { capabilities: {} } } } as never;
       }
       return originalGet(atom as never);
     });
@@ -229,8 +268,21 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
             blocks: [
               {
                 sourceId: "memory",
-                filename: "memory.txt",
-                text: "<hindsight_memory>\n工作台手选记忆内容\n</hindsight_memory>",
+                delivery: "inline",
+                filename: "hindsight-page-index.txt",
+                text: "<hindsight_memory>\n1. [知识页 · 架构约定 · bank-1]\npage_id: kp-arch\n</hindsight_memory>",
+              },
+              {
+                sourceId: "memory",
+                delivery: "attachment",
+                filename: "hindsight-reflect.md",
+                text: "# Hindsight 反思结论\n\n- 记忆库：bank-1\n- 问题：反思架构边界\n\n不要改上游服务端。",
+              },
+              {
+                sourceId: "memory",
+                delivery: "attachment",
+                filename: "hindsight-memories.md",
+                text: "# 引用记忆\n\n## 1. 世界 · bank-1\n\n工作台手选记忆内容",
               },
             ],
           }),
@@ -397,10 +449,16 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
 
     await using _screen = await render(<Harness />);
 
-    // 1. Plan Implement with EMPTY text + ONLY selected memory -> must NOT no-op; sends plan prompt + memory + pinned pages
+    const mixedItems = (suffix: string) => [
+      makePage("kp-arch", "架构约定"),
+      makeMemory(`mem-${suffix}`),
+      makeReflect(`ref-${suffix}`, "反思架构边界"),
+    ];
+
+    // 1. Plan Implement with EMPTY text + mixed page/memory/reflect -> sends BOTH inline page-index + pinned records AND uploaded .md attachments
     promptRef.current = "";
     useComposerDraftStore.getState().setPrompt(stub.draftTarget, "");
-    useMemoryAssistStore.getState().setItems(draftKey, [makeMemory("plan-impl")]);
+    useMemoryAssistStore.getState().setItems(draftKey, mixedItems("plan-impl"));
     await act(async () => {
       await sendFn();
     });
@@ -408,15 +466,23 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
     const implInput = (harnessMocks.startTurnCalls[0] as { input: Record<string, unknown> }).input;
     expect(implInput.interactionMode).toBe("default");
     expect(implInput.sourceProposedPlan).toEqual({ threadId: THREAD_ID, planId: "plan-1" });
-    const implMsg = implInput.message as { context?: { records: unknown[] } };
-    expect(implMsg.context?.records).toHaveLength(2);
+    const implMsg = implInput.message as {
+      attachments?: Array<{ name?: string; mimeType?: string }>;
+      context?: { records: unknown[] };
+    };
+    expect(countKnowledgeRecords(implMsg.context?.records)).toBe(2);
+    expect(implMsg.attachments?.map((item) => item.name)).toEqual([
+      "hindsight-reflect.md",
+      "hindsight-memories.md",
+    ]);
+    expect(implMsg.attachments?.every((item) => item.mimeType === "text/markdown")).toBe(true);
     expect(useMemoryAssistStore.getState().getSelectedItems(draftKey)).toEqual([]);
     await vi.waitFor(() => expect(markInjectedCalls).toHaveLength(1));
 
-    // 2. Plan Refine with text + selected memory -> sends interactionMode="plan" + memory + pinned pages
+    // 2. Plan Refine with text + mixed page/memory/reflect -> sends interactionMode="plan" + BOTH inline records AND .md attachments
     promptRef.current = "请把第二阶段拆分得更细";
     useComposerDraftStore.getState().setPrompt(stub.draftTarget, promptRef.current);
-    useMemoryAssistStore.getState().setItems(draftKey, [makeMemory("plan-refine")]);
+    useMemoryAssistStore.getState().setItems(draftKey, mixedItems("plan-refine"));
     await act(async () => {
       await sendFn();
     });
@@ -424,12 +490,18 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
     const refineInput = (harnessMocks.startTurnCalls[1] as { input: Record<string, unknown> })
       .input;
     expect(refineInput.interactionMode).toBe("plan");
-    expect(
-      (refineInput.message as { context?: { records: unknown[] } }).context?.records,
-    ).toHaveLength(2);
+    const refineMsg = refineInput.message as {
+      attachments?: Array<{ name?: string; mimeType?: string }>;
+      context?: { records: unknown[] };
+    };
+    expect(countKnowledgeRecords(refineMsg.context?.records)).toBe(2);
+    expect(refineMsg.attachments?.map((item) => item.name)).toEqual([
+      "hindsight-reflect.md",
+      "hindsight-memories.md",
+    ]);
 
-    // 3. Implement in a new thread -> attaches selected memory + pinned pages prepared for the new thread ID
-    useMemoryAssistStore.getState().setItems(draftKey, [makeMemory("plan-new-thread")]);
+    // 3. Implement in a new thread -> sends BOTH inline page-index + pinned records AND uploaded .md attachments for the new thread ID
+    useMemoryAssistStore.getState().setItems(draftKey, mixedItems("plan-new-thread"));
     await act(async () => {
       await implementNewThreadFn();
     });
@@ -437,24 +509,37 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
     expect(harnessMocks.startTurnCalls).toHaveLength(3);
     const newThreadInput = (harnessMocks.startTurnCalls[2] as { input: Record<string, unknown> })
       .input;
-    expect(
-      (newThreadInput.message as { context?: { records: unknown[] } }).context?.records,
-    ).toHaveLength(2);
+    const newThreadMsg = newThreadInput.message as {
+      attachments?: Array<{ name?: string; mimeType?: string }>;
+      context?: { records: unknown[] };
+    };
+    expect(countKnowledgeRecords(newThreadMsg.context?.records)).toBe(2);
+    expect(newThreadMsg.attachments?.map((item) => item.name)).toEqual([
+      "hindsight-reflect.md",
+      "hindsight-memories.md",
+    ]);
     expect(useMemoryAssistStore.getState().getSelectedItems(draftKey)).toEqual([]);
     await vi.waitFor(() => expect(markInjectedCalls).toHaveLength(3));
     expect(markInjectedCalls[2]?.threadId).toBe(newThreadInput.threadId);
 
-    // 4. /side with prompt + selected memory + one-shot auto search -> strips /side, sends context to onSideChat, does not mark parent thread injected
+    // 4. /side with prompt + mixed page/memory/reflect + one-shot auto search -> sends BOTH inline records AND uploaded .md attachments to onSideChat
     const marksBeforeSide = markInjectedCalls.length;
     promptRef.current = "/side 顺手查一下缓存问题";
     useComposerDraftStore.getState().setPrompt(stub.draftTarget, promptRef.current);
-    useMemoryAssistStore.getState().setItems(draftKey, [makeMemory("side-mem")]);
+    useMemoryAssistStore.getState().setItems(draftKey, mixedItems("side-mem"));
     useThreadPinnedPagesStore.getState().toggleAutoSearch(draftKey);
     await act(async () => {
       await sendFn();
     });
     expect(harnessMocks.sideChatMessages).toHaveLength(1);
-    expect(harnessMocks.sideChatMessages[0]?.context?.records).toHaveLength(2);
+    expect(countKnowledgeRecords(harnessMocks.sideChatMessages[0]?.context?.records)).toBe(2);
+    expect(
+      (
+        harnessMocks.sideChatMessages[0]?.attachments as
+          | Array<{ name?: string; mimeType?: string }>
+          | undefined
+      )?.map((item) => item.name),
+    ).toEqual(["hindsight-reflect.md", "hindsight-memories.md"]);
     expect(prepareSendCalls.at(-1)?.autoSearchQuery).toBe("顺手查一下缓存问题");
     expect(useThreadPinnedPagesStore.getState().autoSearchEnabledByDraft[draftKey]).toBeUndefined();
     expect(markInjectedCalls).toHaveLength(marksBeforeSide);
@@ -811,5 +896,202 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
       "webpage-Webpage-Doc.md",
     );
     expect(useWorkbenchMentionStore.getState().getMentions(draftKey)).toEqual([]);
+  });
+
+  it("sends mixed page index inline + memory/reflect markdown attachments on normal send", async () => {
+    using _cleanup = createHarnessCleanup();
+    harnessMocks.uploadedAttachments.length = 0;
+    const presentationsAtom = environmentPresentations.presentationsAtom;
+    const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) => {
+      if (atom === localEnvironmentIdAtom) return ENV_ID as never;
+      if (atom === presentationsAtom) {
+        return new Map([
+          [ENV_ID, { serverConfig: { environment: { capabilities: {} } } }],
+        ]) as never;
+      }
+      return originalGet(atom as never);
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/mentions/expand")) {
+        return new Response(
+          JSON.stringify({
+            blocks: [
+              {
+                sourceId: "memory",
+                delivery: "inline",
+                filename: "hindsight-page-index.txt",
+                text: "<hindsight_memory>\n1. [知识页 · 架构约定 · bank-1]\npage_id: kp-arch\n</hindsight_memory>",
+              },
+              {
+                sourceId: "memory",
+                delivery: "attachment",
+                filename: "hindsight-reflect.md",
+                text: "# Hindsight 反思结论\n\n- 记忆库：bank-1\n- 问题：如何发布\n\n仅同步 dist。",
+              },
+              {
+                sourceId: "memory",
+                delivery: "attachment",
+                filename: "hindsight-memories.md",
+                text: "# 引用记忆\n\n## 1. 世界 · bank-1\n\n端口 3880。",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/prepare-send")) {
+        return new Response(JSON.stringify({ shouldInject: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const promptRef = { current: "按记忆和知识页帮我执行" };
+    const currentRouteThreadKeyRef = { current: ROUTE_KEY };
+    const stub = makeStubHarnessProps({
+      promptRef,
+      showPlanFollowUpPrompt: false,
+    });
+    const draftKey = composerTargetKey(stub.draftTarget);
+    useComposerDraftStore.getState().setPrompt(stub.draftTarget, promptRef.current);
+    useMemoryAssistStore
+      .getState()
+      .setItems(draftKey, [
+        makePage("kp-arch", "架构约定"),
+        makeMemory("normal-mem"),
+        makeReflect("normal-ref", "如何发布"),
+      ]);
+
+    let sendFn!: ReturnType<typeof useComposerSend>["onSend"];
+    function Harness() {
+      const { onSend } = useComposerSend({
+        environmentId: ENV_ID,
+        workspaceMissing: false,
+        routeThreadKey: ROUTE_KEY,
+        currentRouteThreadKeyRef,
+        draftId: null,
+        draftThread: null,
+        activeThread: stub.activeThread,
+        activeThreadKey: ROUTE_KEY,
+        activeThreadBranch: null,
+        activeProject: stub.activeProject,
+        workspaceRoot: "/work/demo",
+        latestCompactionId: null,
+        activeProjectIsScratch: false,
+        activeProjectDefaultModelSelection: null,
+        activeProposedPlan: null,
+        activeMessageCount: 2,
+        isServerThread: true,
+        isLocalDraftThread: false,
+        isGitRepo: false,
+        knownIsGitRepo: false,
+        phase: "ready",
+        runtimeMode: "full-access",
+        sendEnvMode: "local",
+        worktreeRepositories: undefined,
+        startFromOrigin: false,
+        localCheckoutBranchMismatch: null,
+        logicalProjectEnvironments: [],
+        providerInstanceEntries: [],
+        composerRef: stub.composerRef,
+        composerDraftTarget: stub.draftTarget,
+        promptRef,
+        composerImagesRef: { current: [] },
+        composerFilesRef: { current: [] },
+        composerTerminalContextsRef: { current: [] },
+        feedbackUploadsInFlightRef: { current: new Set() },
+        queuedRunEdit: { isEditing: false, saveEdit: async () => undefined } as never,
+        isRevertingCheckpoint: false,
+        threadDetailLoading: false,
+        activeEnvironmentUnavailable: false,
+        isSendBusy: false,
+        sendQueuesBehindSetup: false,
+        isDraftHeroState: false,
+        panelAnimationsActive: false,
+        panelAnimationDurationMs: 0,
+        keepFullHistory: false,
+        freshSessionAvailable: false,
+        resumeCompactionTokens: null,
+        showPlanFollowUpPrompt: false,
+        usageLimitsKey: ROUTE_KEY,
+        usageLimitsOffered: false,
+        openUsageLimits: () => false,
+        clearUsageLimitsFor: () => undefined,
+        needsLoadBalancing: false,
+        loadBalancing: {
+          refresh: () => undefined,
+          refreshSelection: async () => null,
+          pending: false,
+          environmentId: null,
+          failed: false,
+        },
+        refreshBeforeSend: () => null,
+        readPendingEnvironmentChange: () => null,
+        pendingApprovals: [],
+        respondingRequestIds: [],
+        activePendingUserInput: null,
+        onAdvanceActivePendingUserInput: () => undefined,
+        onRespondToApproval: async () => undefined,
+        beginLocalDispatch: () => undefined,
+        resetLocalDispatch: () => undefined,
+        beginWorktreeSetup: () => undefined,
+        captureDraftHeroComposerRect: () => undefined,
+        setDockedDraftHeroThreadKey: () => undefined,
+        setSetupQueueSendThreadKey: () => undefined,
+        setOptimisticUserMessages: () => undefined,
+        optimisticBlobPreviews: { track: () => undefined, release: () => undefined },
+        setFeedbackSubmissionsByThreadKey: () => undefined,
+        setThreadError: (threadId, error) => {
+          harnessMocks.threadErrors.push({ threadId, error });
+        },
+        setKeepFullHistory: () => undefined,
+        anchorNewTurn: () => undefined,
+        acknowledgeActiveThreadWoke: () => undefined,
+        handleInteractionModeChange: () => undefined,
+        onSideChat: undefined,
+        sideChatDisabledReason: null,
+        handleNewThreadInActiveProject: () => undefined,
+        persistThreadSettingsForNextTurn: async () => AsyncResult.success(undefined),
+        linkCheckoutPullRequest: () => undefined,
+      });
+      sendFn = onSend;
+      return null;
+    }
+
+    await using _screen = await render(<Harness />);
+    await act(async () => {
+      await sendFn();
+    });
+
+    expect(harnessMocks.startTurnCalls).toHaveLength(1);
+    const sentInput = (
+      harnessMocks.startTurnCalls[0] as {
+        input?: {
+          message?: {
+            text?: string;
+            attachments?: Array<{ type?: string; name?: string; mimeType?: string }>;
+            context?: { records?: Array<{ kind?: string; label?: string }> };
+          };
+        };
+      }
+    ).input;
+    expect(sentInput?.message?.attachments?.map((item) => item.name)).toEqual([
+      "hindsight-reflect.md",
+      "hindsight-memories.md",
+    ]);
+    expect(
+      sentInput?.message?.attachments?.every((item) => item.mimeType === "text/markdown"),
+    ).toBe(true);
+    const knowledgeRecords = (sentInput?.message?.context?.records ?? []).filter(
+      (record) => record.kind === "hindsight-knowledge",
+    );
+    expect(knowledgeRecords).toHaveLength(1);
+    expect(knowledgeRecords[0]?.label).toBe("知识页 · 架构约定");
+    expect(useMemoryAssistStore.getState().getSelectedItems(draftKey)).toEqual([]);
   });
 });

@@ -197,6 +197,7 @@ export function buildSelectedMemoryContextRecords(input: {
   readonly text: string;
   readonly itemCount: number;
   readonly singleTitle?: string | undefined;
+  readonly itemKind?: "page" | "memory" | undefined;
 }): readonly UnknownContextRecord[] {
   const unwrapped = unwrapIfWrapped("hindsight_memory", input.text);
   const bounded =
@@ -205,10 +206,15 @@ export function buildSelectedMemoryContextRecords(input: {
       : `${unwrapped.slice(0, MAX_TOTAL_MEMORY_INLINE_CHARS).trimEnd()}\n…（记忆上下文已按单轮上限截断）`;
   const chunks = splitTextIntoChunks(bounded, MAX_SINGLE_CHUNK_CHARS);
   const trimmedSingle = input.singleTitle?.trim();
-  const baseTitle =
-    input.itemCount === 1 && trimmedSingle
+  const isPage = input.itemKind === "page";
+  const count = Math.max(1, input.itemCount);
+  const baseTitle = isPage
+    ? count === 1 && trimmedSingle
+      ? `知识页 · ${trimmedSingle.length > 22 ? `${trimmedSingle.slice(0, 22)}…` : trimmedSingle}`
+      : `${String(count)} 项知识页`
+    : count === 1 && trimmedSingle
       ? `记忆 · ${trimmedSingle.length > 22 ? `${trimmedSingle.slice(0, 22)}…` : trimmedSingle}`
-      : `引用记忆 · ${String(Math.max(1, input.itemCount))}`;
+      : `引用记忆 · ${String(count)}`;
 
   return chunks.map((chunk, index) => {
     const rawLabel =
@@ -216,10 +222,13 @@ export function buildSelectedMemoryContextRecords(input: {
         ? `${baseTitle} (${String(index + 1)}/${String(chunks.length)})`
         : baseTitle;
     const label = sanitizeComposerContextLabel(rawLabel, HINDSIGHT_KNOWLEDGE_CONTEXT_KIND);
-    const subtitle =
-      chunks.length > 1
+    const subtitle = isPage
+      ? chunks.length > 1
+        ? `手选知识页片段 ${String(index + 1)}/${String(chunks.length)}`
+        : `手选 ${String(count)} 项知识页`
+      : chunks.length > 1
         ? `手选记忆片段 ${String(index + 1)}/${String(chunks.length)}`
-        : `手选 ${String(Math.max(1, input.itemCount))} 条记忆`;
+        : `手选 ${String(count)} 条记忆`;
     const payload = fitPayloadToBudget(
       "hindsight_memory",
       {
