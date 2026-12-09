@@ -35,6 +35,7 @@ import { ProjectFolderDeleteService } from "./repos/folderDelete.ts";
 import { handleReposRoute } from "./repos/routes.ts";
 import type { RepositoryService } from "./repos/service.ts";
 import { extractGeminiText } from "./shared/geminiClient.ts";
+import { matchesBearerToken } from "./shared/localApiToken.ts";
 import { MentionExpandController, handleMentionRoute } from "./shared/mentionRoutes.ts";
 import {
   normalizeModelProvider,
@@ -68,6 +69,7 @@ export interface ServerDependencies {
   readonly threadLaunchRelations: ThreadLaunchRelationReader;
   readonly settingsStore?: WorkbenchSettingsStore;
   readonly modelService?: ModelService;
+  readonly localApiToken?: string;
   readonly jarvis?: JarvisRouteDeps;
   readonly dingtalk?: DingTalkRouteDeps;
   readonly memory?: MemoryService;
@@ -96,6 +98,25 @@ export interface ServerDependencies {
 }
 
 const HEALTH_PATH = "/api/workbench/health";
+const INTERNAL_MODEL_SERVICE_STATUS_PATH = "/internal/model-service/status";
+const INTERNAL_MODEL_SERVICE_GENERATE_PATH = "/internal/model-service/generate";
+const INTERNAL_GENERATE_MAX_BODY_BYTES = 256 * 1024;
+const INTERNAL_GENERATE_MAX_PROMPT_CHARS = 128 * 1024;
+const INTERNAL_GENERATE_MAX_SYSTEM_CHARS = 16 * 1024;
+const LOOPBACK_REMOTE_ADDRESSES: ReadonlySet<string> = new Set([
+  "127.0.0.1",
+  "::1",
+  "::ffff:127.0.0.1",
+]);
+const FORBIDDEN_LOCAL_API_HEADERS = [
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "forwarded",
+  "cf-connecting-ip",
+  "origin",
+  "sec-fetch-site",
+] as const;
 const HOST_DISK_PATH = "/api/workbench/host-disk";
 const THREAD_LAUNCHES_PATH = "/api/workbench/thread-launches";
 const PROMPT_HISTORY_PREDICT_PATH = "/api/workbench/prompt-history/predict";
@@ -367,6 +388,167 @@ function requireJsonContentType(request: IncomingMessage): void {
   }
 }
 
+function requireLocalApiAccess(
+  request: IncomingMessage,
+  localApiToken: string | undefined,
+): void {
+  if (!localApiToken) {
+    throw new SidecarError("service_unavailable", "Local API access is not configured.", 503);
+  }
+  const remoteAddress = request.socket?.remoteAddress?.toLowerCase();
+  if (!remoteAddress || !LOOPBACK_REMOTE_ADDRESSES.has(remoteAddress)) {
+    throw new SidecarError(
+      "local_only_refused",
+      "Internal endpoints are only accessible from loopback.",
+      403,
+    );
+  }
+  for (const header of FORBIDDEN_LOCAL_API_HEADERS) {
+    if (request.headers[header] !== undefined) {
+      throw new SidecarError(
+        "local_only_refused",
+        "Proxy and browser headers are not permitted on internal endpoints.",
+        403,
+      );
+    }
+  }
+  if (!matchesBearerToken(request.headers.authorization, localApiToken)) {
+    throw new SidecarError("unauthorized", "A valid local API bearer token is required.", 401);
+  }
+}
+
+interface InternalGenerateRequest {
+  readonly prompt: string;
+  readonly systemInstruction?: string;
+  readonly responseSchema?: Readonly<Record<string, unknown>>;
+  readonly temperature?: number;
+  readonly maxOutputTokens?: number;
+  readonly thinkingLevel?: "minimal" | "low";
+  readonly timeoutMs?: number;
+}
+
+function parseInternalGenerateBody(
+  body: Readonly<Record<string, unknown>>,
+): InternalGenerateRequest {
+  if (typeof body.prompt !== "string" || body.prompt.trim().length === 0) {
+    throw new SidecarError("invalid_request", '"prompt" must be a non-empty string.', 400);
+  }
+  if (body.prompt.length > INTERNAL_GENERATE_MAX_PROMPT_CHARS) {
+    throw new SidecarError(
+      "invalid_request",
+      `"prompt" must be at most ${String(INTERNAL_GENERATE_MAX_PROMPT_CHARS)} characters.`,
+      400,
+    );
+  }
+  let systemInstruction: string | undefined;
+  if (body.systemInstruction !== undefined) {
+    if (
+      typeof body.systemInstruction !== "string" ||
+      body.systemInstruction.length > INTERNAL_GENERATE_MAX_SYSTEM_CHARS
+    ) {
+      throw new SidecarError(
+        "invalid_request",
+        `"systemInstruction" must be a string of at most ${String(INTERNAL_GENERATE_MAX_SYSTEM_CHARS)} characters.`,
+        400,
+      );
+    }
+    if (body.systemInstruction.length > 0) {
+      systemInstruction = body.systemInstruction;
+    }
+  }
+  let responseSchema: Readonly<Record<string, unknown>> | undefined;
+  if (body.responseSchema !== undefined) {
+    if (!isRecord(body.responseSchema)) {
+      throw new SidecarError("invalid_request", '"responseSchema" must be a JSON object.', 400);
+    }
+    responseSchema = body.responseSchema;
+  }
+  let temperature: number | undefined;
+  if (body.temperature !== undefined) {
+    if (
+      typeof body.temperature !== "number" ||
+      !Number.isFinite(body.temperature) ||
+      body.temperature < 0 ||
+      body.temperature > 2
+    ) {
+      throw new SidecarError(
+        "invalid_request",
+        '"temperature" must be a finite number between 0 and 2.',
+        400,
+      );
+    }
+    temperature = body.temperature;
+  }
+  let maxOutputTokens: number | undefined;
+  if (body.maxOutputTokens !== undefined) {
+    if (
+      typeof body.maxOutputTokens !== "number" ||
+      !Number.isInteger(body.maxOutputTokens) ||
+      body.maxOutputTokens < 1 ||
+      body.maxOutputTokens > 16_384
+    ) {
+      throw new SidecarError(
+        "invalid_request",
+        '"maxOutputTokens" must be an integer between 1 and 16384.',
+        400,
+      );
+    }
+    maxOutputTokens = body.maxOutputTokens;
+  }
+  let thinkingLevel: "minimal" | "low" | undefined;
+  if (body.thinkingLevel !== undefined) {
+    if (body.thinkingLevel !== "minimal" && body.thinkingLevel !== "low") {
+      throw new SidecarError(
+        "invalid_request",
+        '"thinkingLevel" must be "minimal" or "low".',
+        400,
+      );
+    }
+    thinkingLevel = body.thinkingLevel;
+  }
+  let timeoutMs: number | undefined;
+  if (body.timeoutMs !== undefined) {
+    if (
+      typeof body.timeoutMs !== "number" ||
+      !Number.isInteger(body.timeoutMs) ||
+      body.timeoutMs < 1_000 ||
+      body.timeoutMs > 120_000
+    ) {
+      throw new SidecarError(
+        "invalid_request",
+        '"timeoutMs" must be an integer between 1000 and 120000.',
+        400,
+      );
+    }
+    timeoutMs = body.timeoutMs;
+  }
+  return {
+    prompt: body.prompt,
+    ...(systemInstruction !== undefined ? { systemInstruction } : {}),
+    ...(responseSchema !== undefined ? { responseSchema } : {}),
+    ...(temperature !== undefined ? { temperature } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  };
+}
+
+function parseOptionalSchemaJson(text: string): unknown {
+  if (text.length === 0) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    const fenced = /^```(?:json\b)?\s*([\s\S]*?)\s*```$/iu.exec(text.trim());
+    const inner = fenced?.[1];
+    if (!inner) return null;
+    try {
+      return JSON.parse(inner);
+    } catch {
+      return null;
+    }
+  }
+}
+
 function sanitizeDetails(
   details: Readonly<Record<string, unknown>> | undefined,
 ): Readonly<Record<string, unknown>> | undefined {
@@ -516,6 +698,86 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         uptimeMs: Math.max(0, now() - startedAt),
         localEnvironmentId,
       });
+      return;
+    }
+
+    if (pathname === INTERNAL_MODEL_SERVICE_STATUS_PATH) {
+      requireLocalApiAccess(request, dependencies.localApiToken);
+      if (request.method !== "GET") {
+        throw new SidecarError(
+          "method_not_allowed",
+          "Use GET for internal model service status.",
+          405,
+        );
+      }
+      if (!dependencies.modelService) {
+        throw new SidecarError("service_unavailable", "Model service is not configured.", 503);
+      }
+      const st = await dependencies.modelService.status();
+      sendJson(response, 200, {
+        ok: true,
+        provider: st.provider,
+        modelName: st.modelName,
+        timeoutMs: st.timeoutMs,
+        configured: st.configured,
+        keyCount: st.keys.length,
+      });
+      return;
+    }
+
+    if (pathname === INTERNAL_MODEL_SERVICE_GENERATE_PATH) {
+      requireLocalApiAccess(request, dependencies.localApiToken);
+      if (request.method !== "POST") {
+        throw new SidecarError(
+          "method_not_allowed",
+          "Use POST for internal model service generate.",
+          405,
+        );
+      }
+      if (!dependencies.modelService) {
+        throw new SidecarError("service_unavailable", "Model service is not configured.", 503);
+      }
+      const controller = new AbortController();
+      const onClose = () => {
+        if (!response.writableFinished) {
+          controller.abort();
+        }
+      };
+      if (response.destroyed || response.writableEnded) {
+        controller.abort();
+      } else {
+        response.once("close", onClose);
+      }
+      try {
+        requireJsonContentType(request);
+        const body = await readJsonBody(request, INTERNAL_GENERATE_MAX_BODY_BYTES);
+        const input = parseInternalGenerateBody(body);
+        if (controller.signal.aborted) {
+          return;
+        }
+        const st = await dependencies.modelService.status();
+        if (controller.signal.aborted) {
+          return;
+        }
+        const raw = await dependencies.modelService.generateContent({
+          ...input,
+          signal: controller.signal,
+        });
+        const text = extractGeminiText(raw) ?? "";
+        const parsedJson =
+          input.responseSchema !== undefined ? parseOptionalSchemaJson(text) : null;
+        if (!response.writableEnded && !response.destroyed) {
+          sendJson(response, 200, {
+            ok: true,
+            provider: st.provider,
+            model: st.modelName,
+            text,
+            json: parsedJson,
+          });
+        }
+      } finally {
+        response.off("close", onClose);
+      }
       return;
     }
 

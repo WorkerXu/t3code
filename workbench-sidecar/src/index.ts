@@ -32,6 +32,7 @@ import { GitHubRepositoryFetcher } from "./repos/github.ts";
 import { GitLabRepositoryProvider } from "./repos/gitlab.ts";
 import { RepositoryService } from "./repos/service.ts";
 import { createServer } from "./server.ts";
+import { ensureLocalApiToken } from "./shared/localApiToken.ts";
 import { Logger } from "./shared/logger.ts";
 import { ModelService } from "./shared/modelService.ts";
 import { SecretStore } from "./shared/secrets.ts";
@@ -144,6 +145,7 @@ const installer = new Installer({
 const threadLaunchRelations = new ReadOnlyRelationWorker(config.t3DatabasePath);
 const logger = new Logger(config.workbenchDataDir);
 const secrets = new SecretStore(config.workbenchDataDir);
+const localApiToken = await ensureLocalApiToken(secrets, logger);
 const settingsStore = new WorkbenchSettingsStore(config.workbenchDataDir);
 const modelService = new ModelService({
   secrets,
@@ -355,6 +357,7 @@ const server = createServer({
   threadLaunchRelations,
   settingsStore,
   modelService,
+  localApiToken,
   jarvis: {
     service: jarvisService,
     mentions: jarvisMentions,

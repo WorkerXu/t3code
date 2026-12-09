@@ -79,6 +79,7 @@ async function withCompiledSidecar(
   const port = await freePort();
   const stateDir = path.join(tempRoot, `state-${String(port)}`);
   const homeDir = path.join(tempRoot, `home-${String(port)}`);
+  const workbenchDir = path.join(tempRoot, `workbench-${String(port)}`);
   const magpieDir = path.join(tempRoot, `magpie-${String(port)}`);
   await fs.mkdir(homeDir, { recursive: true });
   const child = spawn(process.execPath, [bundlePath], {
@@ -88,6 +89,7 @@ async function withCompiledSidecar(
       PORT: String(port),
       T3_SERVER_ORIGIN: input.t3ServerOrigin,
       T3_STATE_DIR: stateDir,
+      WORKBENCH_DATA_DIR: workbenchDir,
       HOME: homeDir,
       MAGPIE_CONFIG_DIR: magpieDir,
       MAGPIE_LIBRARY_DIR: path.join(magpieDir, "library"),

@@ -16,13 +16,14 @@ const MAX_BODY_BYTES = 64 * 1024;
 
 export async function readJsonBody(
   request: IncomingMessage,
+  maxBytes = MAX_BODY_BYTES,
 ): Promise<Readonly<Record<string, unknown>>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
     total += buffer.byteLength;
-    if (total > MAX_BODY_BYTES) {
+    if (total > maxBytes) {
       throw new SidecarError("body_too_large", "Request body is too large.", 413);
     }
     chunks.push(buffer);
