@@ -389,10 +389,7 @@ function requireJsonContentType(request: IncomingMessage): void {
   }
 }
 
-function requireLocalApiAccess(
-  request: IncomingMessage,
-  localApiToken: string | undefined,
-): void {
+function requireLocalApiAccess(request: IncomingMessage, localApiToken: string | undefined): void {
   if (!localApiToken) {
     throw new SidecarError("service_unavailable", "Local API access is not configured.", 503);
   }
@@ -499,11 +496,7 @@ function parseInternalGenerateBody(
   let thinkingLevel: "minimal" | "low" | undefined;
   if (body.thinkingLevel !== undefined) {
     if (body.thinkingLevel !== "minimal" && body.thinkingLevel !== "low") {
-      throw new SidecarError(
-        "invalid_request",
-        '"thinkingLevel" must be "minimal" or "low".',
-        400,
-      );
+      throw new SidecarError("invalid_request", '"thinkingLevel" must be "minimal" or "low".', 400);
     }
     thinkingLevel = body.thinkingLevel;
   }
@@ -834,12 +827,29 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       await requireSessionScope("orchestration:read");
       const environmentId = requireQueryString(url, "environmentId");
       const threadId = requireQueryString(url, "threadId");
+      const rawThreadEnvironmentId = url.searchParams.get("threadEnvironmentId");
+      let threadEnvironmentId: string | undefined;
+      if (rawThreadEnvironmentId !== null) {
+        const trimmed = rawThreadEnvironmentId.trim();
+        if (
+          trimmed === "" ||
+          rawThreadEnvironmentId.length > 256 ||
+          /[\u0000-\u001f\u007f]/u.test(rawThreadEnvironmentId)
+        ) {
+          throw new SidecarError("invalid_request", '"threadEnvironmentId" is invalid.', 400);
+        }
+        threadEnvironmentId = trimmed;
+      }
       const localEnvironmentId = await localEnvironment.get();
       requireLocalEnvironment(environmentId, localEnvironmentId);
       sendJson(
         response,
         200,
-        await threadLaunchRelations.listForThread({ threadId, localEnvironmentId }),
+        await threadLaunchRelations.listForThread({
+          threadId,
+          localEnvironmentId,
+          ...(threadEnvironmentId !== undefined ? { threadEnvironmentId } : {}),
+        }),
       );
       return;
     }

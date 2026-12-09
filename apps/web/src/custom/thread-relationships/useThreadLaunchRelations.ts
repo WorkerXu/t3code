@@ -26,9 +26,8 @@ export function useThreadLaunchRelations(input: {
   readonly refresh: () => void;
 } {
   const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
-  const enabled =
-    input.showLineage && localEnvironmentId !== null && localEnvironmentId === input.environmentId;
-  const key = `${input.environmentId}\u0000${input.threadId}`;
+  const enabled = input.showLineage && localEnvironmentId !== null;
+  const key = `${localEnvironmentId ?? ""}\u0000${input.environmentId}\u0000${input.threadId}`;
   const [state, setState] = useState<LaunchRelationsState | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const previousThreadKeyRef = useRef<string | null>(null);
@@ -39,9 +38,9 @@ export function useThreadLaunchRelations(input: {
     setRefreshToken((value) => value + 1);
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches sidecar metadata after a local thread gains launch entries
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches sidecar metadata after a thread gains launch entries
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || localEnvironmentId === null) return;
     const controller = new AbortController();
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -52,7 +51,7 @@ export function useThreadLaunchRelations(input: {
         cancelled ||
         controller.signal.aborted ||
         health === null ||
-        health.localEnvironmentId !== input.environmentId
+        health.localEnvironmentId !== localEnvironmentId
       ) {
         if (!cancelled && !controller.signal.aborted) {
           setState({ key, relations: EMPTY_RELATIONS, truncated: false });
@@ -61,8 +60,11 @@ export function useThreadLaunchRelations(input: {
       }
       try {
         const result = await fetchThreadLaunchRelations({
-          environmentId: input.environmentId,
+          environmentId: localEnvironmentId,
           threadId: input.threadId,
+          ...(input.environmentId !== localEnvironmentId
+            ? { threadEnvironmentId: input.environmentId }
+            : {}),
           signal: controller.signal,
         });
         if (!cancelled && !controller.signal.aborted) {
@@ -92,7 +94,15 @@ export function useThreadLaunchRelations(input: {
       controller.abort();
       if (timer !== null) clearTimeout(timer);
     };
-  }, [enabled, input.environmentId, input.threadId, input.revisionKey, key, refreshToken]);
+  }, [
+    enabled,
+    input.environmentId,
+    input.threadId,
+    input.revisionKey,
+    key,
+    localEnvironmentId,
+    refreshToken,
+  ]);
 
   const current = enabled && state?.key === key ? state : null;
   return {

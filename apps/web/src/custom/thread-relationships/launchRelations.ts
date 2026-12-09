@@ -4,6 +4,7 @@ import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@t3too
 import type { ThreadLaunchDirection, ThreadLaunchRelation } from "./api";
 
 export interface ThreadLaunchRow {
+  readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly direction: ThreadLaunchDirection;
   readonly launchedAt: string;
@@ -19,6 +20,7 @@ export function buildThreadLaunchRows(input: {
   readonly currentThreadId: ThreadId;
   readonly relations: ReadonlyArray<ThreadLaunchRelation>;
   readonly existingNeighborIds: ReadonlySet<ThreadId>;
+  readonly existingNeighborKeys?: ReadonlySet<string> | undefined;
   readonly hiddenKeys: ReadonlySet<string>;
   readonly hidingAnywhere: boolean;
   readonly liveShells: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>;
@@ -26,27 +28,43 @@ export function buildThreadLaunchRows(input: {
   readonly resolvedTitles: Readonly<Record<string, string>>;
   readonly titleLookupSettled: boolean;
 }): ReadonlyArray<ThreadLaunchRow> {
-  const byThreadId = new Map<ThreadId, ThreadLaunchRelation>();
+  const byTargetKey = new Map<string, ThreadLaunchRelation>();
   for (const relation of input.relations) {
-    if (relation.threadId === input.currentThreadId) continue;
-    if (input.existingNeighborIds.has(relation.threadId)) continue;
-    if (
-      input.hiddenKeys.has(
-        threadKey({ environmentId: input.environmentId, threadId: relation.threadId }),
-      )
-    ) {
-      continue;
+    const isSameEnv = relation.environmentId === input.environmentId;
+    if (isSameEnv && relation.threadId === input.currentThreadId) continue;
+    const targetKey = threadKey({
+      environmentId: relation.environmentId,
+      threadId: relation.threadId,
+    });
+    if (isSameEnv && input.existingNeighborIds.has(relation.threadId)) continue;
+    if (input.existingNeighborKeys?.has(targetKey) === true) continue;
+    if (input.hiddenKeys.has(targetKey)) continue;
+    if (isSameEnv) {
+      const liveShell = input.liveShells.get(relation.threadId);
+      if (input.hidingAnywhere && liveShell === undefined) continue;
     }
-    const liveShell = input.liveShells.get(relation.threadId);
-    if (input.hidingAnywhere && liveShell === undefined) continue;
-    const known = byThreadId.get(relation.threadId);
+    const known = byTargetKey.get(targetKey);
     if (known === undefined || (known.direction === "child" && relation.direction === "parent")) {
-      byThreadId.set(relation.threadId, relation);
+      byTargetKey.set(targetKey, relation);
     }
   }
 
   const rows: ThreadLaunchRow[] = [];
-  for (const relation of byThreadId.values()) {
+  for (const relation of byTargetKey.values()) {
+    const isSameEnv = relation.environmentId === input.environmentId;
+    if (!isSameEnv) {
+      rows.push({
+        environmentId: relation.environmentId,
+        threadId: relation.threadId,
+        direction: relation.direction,
+        launchedAt: relation.launchedAt,
+        archived: relation.targetArchived,
+        title: relation.threadId,
+        status: null,
+        shell: null,
+      });
+      continue;
+    }
     const liveShell = input.liveShells.get(relation.threadId);
     const archivedShell = input.archivedShells.get(relation.threadId);
     const resolvedTitle = Object.hasOwn(input.resolvedTitles, relation.threadId)
@@ -57,6 +75,7 @@ export function buildThreadLaunchRows(input: {
     }
     const title = liveShell?.title ?? resolvedTitle ?? archivedShell?.title ?? relation.threadId;
     rows.push({
+      environmentId: relation.environmentId,
       threadId: relation.threadId,
       direction: relation.direction,
       launchedAt: relation.launchedAt,
@@ -71,7 +90,8 @@ export function buildThreadLaunchRows(input: {
     (left, right) =>
       (left.direction === right.direction ? 0 : left.direction === "parent" ? -1 : 1) ||
       Date.parse(right.launchedAt) - Date.parse(left.launchedAt) ||
-      left.threadId.localeCompare(right.threadId),
+      left.threadId.localeCompare(right.threadId) ||
+      left.environmentId.localeCompare(right.environmentId),
   );
   return rows;
 }

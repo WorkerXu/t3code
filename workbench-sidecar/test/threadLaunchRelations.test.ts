@@ -158,8 +158,13 @@ function makeService(
 async function list(
   service: ThreadLaunchRelations,
   threadId: string,
+  threadEnvironmentId?: string,
 ): Promise<ThreadLaunchRelationsResult> {
-  return service.listForThread({ threadId, localEnvironmentId: LOCAL_ENV });
+  return service.listForThread({
+    threadId,
+    localEnvironmentId: LOCAL_ENV,
+    ...(threadEnvironmentId !== undefined ? { threadEnvironmentId } : {}),
+  });
 }
 
 async function withDatabase(
@@ -209,6 +214,8 @@ test("returns direct children and their parent in both directions", async () => 
             direction: "child",
             parentThreadId: "parent",
             childThreadId: "child",
+            parentEnvironmentId: LOCAL_ENV,
+            childEnvironmentId: LOCAL_ENV,
             launchedAt: "2026-11-28T11:59:00.000Z",
             targetArchived: false,
           },
@@ -221,6 +228,8 @@ test("returns direct children and their parent in both directions", async () => 
           direction: "parent",
           parentThreadId: "parent",
           childThreadId: "child",
+          parentEnvironmentId: LOCAL_ENV,
+          childEnvironmentId: LOCAL_ENV,
           launchedAt: "2026-11-28T11:59:00.000Z",
           targetArchived: false,
         },
@@ -468,11 +477,13 @@ test("keeps archived targets and removes deleted or non-top-level targets", asyn
   });
 });
 
-test("filters cross-environment launches and dedupes retries", async () => {
+test("preserves cross-environment launches in both directions and dedupes retries", async () => {
   await withDatabase(async ({ database, databasePath }) => {
     insertThread(database, { id: "parent" });
+    insertThread(database, { id: "archived-parent", archivedAt: "2026-11-27T00:00:00.000Z" });
+    insertThread(database, { id: "deleted-parent", deletedAt: "2026-11-27T00:00:00.000Z" });
     insertThread(database, { id: "local-child" });
-    insertThread(database, { id: "remote-child" });
+    // Intentionally do NOT insert "remote-child" in local SQLite; it lives on env-remote.
     insertTool(database, {
       id: "local-1",
       threadId: "parent",
@@ -485,24 +496,102 @@ test("filters cross-environment launches and dedupes retries", async () => {
       updatedAt: "2026-11-28T11:58:00.000Z",
     });
     insertTool(database, {
-      id: "remote",
+      id: "remote-1",
       threadId: "parent",
       input: { environmentId: "env-remote" },
       output: { threadId: "remote-child" },
+      updatedAt: "2026-11-28T11:57:00.000Z",
+    });
+    insertTool(database, {
+      id: "remote-retry",
+      threadId: "parent",
+      input: { environmentId: "env-remote" },
+      output: { threadId: "remote-child" },
+      updatedAt: "2026-11-28T11:59:30.000Z",
+    });
+    insertTool(database, {
+      id: "remote-from-archived",
+      threadId: "archived-parent",
+      input: { environmentId: "env-remote" },
+      output: { threadId: "remote-archived-child" },
+      updatedAt: "2026-11-28T11:56:00.000Z",
+    });
+    insertTool(database, {
+      id: "remote-from-deleted",
+      threadId: "deleted-parent",
+      input: { environmentId: "env-remote" },
+      output: { threadId: "remote-deleted-child" },
+      updatedAt: "2026-11-28T11:55:00.000Z",
+    });
+    insertTool(database, {
+      id: "remote-invalid-env",
+      threadId: "parent",
+      input: { environmentId: "bad\nenv" },
+      output: { threadId: "ignored-child" },
     });
     const service = makeService(databasePath);
     try {
-      assert.deepEqual(
-        (await list(service, "parent")).relations.map((relation) => relation.childThreadId),
-        ["local-child"],
-      );
+      assert.deepEqual((await list(service, "parent")).relations, [
+        {
+          source: "t3_thread_launch",
+          direction: "child",
+          parentThreadId: "parent",
+          childThreadId: "local-child",
+          parentEnvironmentId: LOCAL_ENV,
+          childEnvironmentId: LOCAL_ENV,
+          launchedAt: "2026-11-28T11:58:00.000Z",
+          targetArchived: false,
+        },
+        {
+          source: "t3_thread_launch",
+          direction: "child",
+          parentThreadId: "parent",
+          childThreadId: "remote-child",
+          parentEnvironmentId: LOCAL_ENV,
+          childEnvironmentId: "env-remote",
+          launchedAt: "2026-11-28T11:57:00.000Z",
+          targetArchived: false,
+        },
+      ]);
+      // Querying remote-child with threadEnvironmentId returns its local parent.
+      assert.deepEqual((await list(service, "remote-child", "env-remote")).relations, [
+        {
+          source: "t3_thread_launch",
+          direction: "parent",
+          parentThreadId: "parent",
+          childThreadId: "remote-child",
+          parentEnvironmentId: LOCAL_ENV,
+          childEnvironmentId: "env-remote",
+          launchedAt: "2026-11-28T11:57:00.000Z",
+          targetArchived: false,
+        },
+      ]);
+      // Archived local parent is preserved with targetArchived: true; deleted parent is excluded.
+      assert.deepEqual((await list(service, "remote-archived-child", "env-remote")).relations, [
+        {
+          source: "t3_thread_launch",
+          direction: "parent",
+          parentThreadId: "archived-parent",
+          childThreadId: "remote-archived-child",
+          parentEnvironmentId: LOCAL_ENV,
+          childEnvironmentId: "env-remote",
+          launchedAt: "2026-11-28T11:56:00.000Z",
+          targetArchived: true,
+        },
+      ]);
+      assert.deepEqual((await list(service, "remote-deleted-child", "env-remote")).relations, []);
+      // Querying remote-child under the wrong environment (local or another remote) returns nothing.
+      assert.deepEqual((await list(service, "remote-child")).relations, []);
+      assert.deepEqual((await list(service, "remote-child", "env-other")).relations, []);
+
       assert.equal(
         (await list(service, "local-child")).relations[0]?.launchedAt,
         "2026-11-28T11:58:00.000Z",
       );
       deleteTool(database, "local-2");
       assert.equal(
-        (await list(service, "parent")).relations[0]?.launchedAt,
+        (await list(service, "parent")).relations.find((r) => r.childThreadId === "local-child")
+          ?.launchedAt,
         "2026-11-28T11:59:00.000Z",
       );
       deleteTool(database, "local-1");
@@ -828,9 +917,30 @@ test("reads a live WAL in a read-only mount and cannot create companions when th
     insertThread(writer, { id: "parent" });
     insertThread(writer, { id: "child" });
     insertTool(writer, { id: "proof", threadId: "parent", output: { threadId: "child" } });
+    insertTool(writer, {
+      id: "proof-remote",
+      threadId: "parent",
+      input: { environmentId: "env-colab" },
+      output: { threadId: "remote-child" },
+    });
     const before = await fs.readFile(`${databasePath}-shm`);
     if (spawnSync("bwrap", ["--ro-bind", "/", "/", "--", "true"]).status === 0) {
       assert.equal((await reader.listForThread(query)).relations[0]?.childThreadId, "child");
+      assert.deepEqual(
+        (
+          await reader.listForThread({
+            threadId: "remote-child",
+            localEnvironmentId: LOCAL_ENV,
+            threadEnvironmentId: "env-colab",
+          })
+        ).relations.map((relation) => [
+          relation.direction,
+          relation.parentEnvironmentId,
+          relation.parentThreadId,
+          relation.childEnvironmentId,
+        ]),
+        [["parent", LOCAL_ENV, "parent", "env-colab"]],
+      );
     } else {
       await assert.rejects(
         reader.listForThread(query),

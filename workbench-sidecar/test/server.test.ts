@@ -290,7 +290,11 @@ test("thread launch relations validate the local environment and method", async 
 });
 
 test("thread launch relations return minimal metadata from the local reader", async () => {
-  const calls: Array<{ readonly threadId: string; readonly localEnvironmentId: string }> = [];
+  const calls: Array<{
+    readonly threadId: string;
+    readonly localEnvironmentId: string;
+    readonly threadEnvironmentId?: string | undefined;
+  }> = [];
   await withServer(
     {
       threadLaunchRelations: {
@@ -301,9 +305,11 @@ test("thread launch relations return minimal metadata from the local reader", as
             relations: [
               {
                 source: "t3_thread_launch",
-                direction: "child",
+                direction: input.threadEnvironmentId ? "parent" : "child",
                 parentThreadId: "parent",
-                childThreadId: "child",
+                childThreadId: input.threadEnvironmentId ? input.threadId : "child",
+                parentEnvironmentId: input.localEnvironmentId,
+                childEnvironmentId: input.threadEnvironmentId ?? input.localEnvironmentId,
                 launchedAt: "2026-11-28T12:34:56.789Z",
                 targetArchived: false,
               },
@@ -328,13 +334,55 @@ test("thread launch relations return minimal metadata from the local reader", as
             direction: "child",
             parentThreadId: "parent",
             childThreadId: "child",
+            parentEnvironmentId: "env-local",
+            childEnvironmentId: "env-local",
             launchedAt: "2026-11-28T12:34:56.789Z",
             targetArchived: false,
           },
         ],
         truncated: true,
       });
-      assert.deepEqual(calls, [{ threadId: "parent", localEnvironmentId: "env-local" }]);
+
+      const remoteResponse = await fetch(
+        `${baseUrl}/api/workbench/thread-launches?environmentId=env-local&threadId=remote-child&threadEnvironmentId=env-colab`,
+        withCookie({}),
+      );
+      assert.equal(remoteResponse.status, 200);
+      assert.deepEqual(await remoteResponse.json(), {
+        threadId: "remote-child",
+        relations: [
+          {
+            source: "t3_thread_launch",
+            direction: "parent",
+            parentThreadId: "parent",
+            childThreadId: "remote-child",
+            parentEnvironmentId: "env-local",
+            childEnvironmentId: "env-colab",
+            launchedAt: "2026-11-28T12:34:56.789Z",
+            targetArchived: false,
+          },
+        ],
+        truncated: true,
+      });
+
+      const invalidEnv = await fetch(
+        `${baseUrl}/api/workbench/thread-launches?environmentId=env-local&threadId=remote-child&threadEnvironmentId=`,
+        withCookie({}),
+      );
+      assert.equal(invalidEnv.status, 400);
+      assert.equal(
+        ((await invalidEnv.json()) as { error: { code: string } }).error.code,
+        "invalid_request",
+      );
+
+      assert.deepEqual(calls, [
+        { threadId: "parent", localEnvironmentId: "env-local" },
+        {
+          threadId: "remote-child",
+          localEnvironmentId: "env-local",
+          threadEnvironmentId: "env-colab",
+        },
+      ]);
       const serialized = JSON.stringify(body);
       for (const forbidden of ["text", "input", "output", "toolName", "title", "path"]) {
         assert.equal(serialized.includes(`"${forbidden}"`), false, forbidden);

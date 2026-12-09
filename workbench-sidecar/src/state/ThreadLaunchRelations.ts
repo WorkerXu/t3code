@@ -13,6 +13,8 @@ export interface ThreadLaunchRelation {
   readonly direction: ThreadLaunchDirection;
   readonly parentThreadId: string;
   readonly childThreadId: string;
+  readonly parentEnvironmentId: string;
+  readonly childEnvironmentId: string;
   readonly launchedAt: string;
   readonly targetArchived: boolean;
 }
@@ -27,6 +29,7 @@ export interface ThreadLaunchRelationReader {
   listForThread(input: {
     readonly threadId: string;
     readonly localEnvironmentId: string;
+    readonly threadEnvironmentId?: string | undefined;
   }): Promise<ThreadLaunchRelationsResult>;
 }
 
@@ -62,6 +65,7 @@ interface LaunchEdge {
   readonly version: number;
   readonly parentThreadId: string;
   readonly childThreadId: string;
+  readonly childEnvironmentId: string;
   readonly launchedAt: string;
 }
 
@@ -89,6 +93,7 @@ const ACTIVE_TOOL_STATUSES: ReadonlySet<string> = new Set(["pending", "running",
 const FAILED_TOOL_STATUSES: ReadonlySet<string> = new Set(["failed", "cancelled"]);
 const MAX_TOOL_NAME_LENGTH = 512;
 const MAX_THREAD_ID_LENGTH = 512;
+const MAX_ENVIRONMENT_ID_LENGTH = 256;
 const MAX_STRING_CHARS = 64 * 1024;
 const MAX_SCAN_NODES = 10_000;
 const MAX_SCAN_DEPTH = 6;
@@ -229,6 +234,16 @@ function isUsableThreadId(value: unknown): value is string {
   return (
     trimmed.length > 0 &&
     value.length <= MAX_THREAD_ID_LENGTH &&
+    !/[\u0000-\u001f\u007f]/u.test(value)
+  );
+}
+
+function isUsableEnvironmentId(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return (
+    trimmed.length > 0 &&
+    value.length <= MAX_ENVIRONMENT_ID_LENGTH &&
     !/[\u0000-\u001f\u007f]/u.test(value)
   );
 }
@@ -467,6 +482,7 @@ export class ThreadLaunchRelations implements ThreadLaunchRelationReader {
   async listForThread(input: {
     readonly threadId: string;
     readonly localEnvironmentId: string;
+    readonly threadEnvironmentId?: string | undefined;
   }): Promise<ThreadLaunchRelationsResult> {
     if (this.#closed) throw stateUnavailable();
     try {
@@ -482,7 +498,16 @@ export class ThreadLaunchRelations implements ThreadLaunchRelationReader {
       const database = this.#database;
       if (database === null || this.#localEnvironmentId !== input.localEnvironmentId)
         throw stateUnavailable();
-      return this.#readRelations(database, input.threadId);
+      const queriedEnvironmentId =
+        input.threadEnvironmentId !== undefined && isUsableEnvironmentId(input.threadEnvironmentId)
+          ? input.threadEnvironmentId.trim()
+          : input.localEnvironmentId;
+      return this.#readRelations(
+        database,
+        input.threadId,
+        input.localEnvironmentId,
+        queriedEnvironmentId,
+      );
     } catch (error) {
       throw mapDatabaseError(error);
     }
@@ -729,13 +754,27 @@ export class ThreadLaunchRelations implements ThreadLaunchRelationReader {
       return;
     }
 
-    if (extractedThreadId !== null && !sameThreadId(row.thread_id, extractedThreadId)) {
+    if (extractedThreadId !== null) {
+      const localEnvironmentId = this.#localEnvironmentId;
+      if (localEnvironmentId === null) {
+        this.#pendingRowIds.delete(row.rowid);
+        return;
+      }
       const input = isRecord(payload.input) ? payload.input : null;
       const targetEnvironment = input?.environmentId;
+      let childEnvironmentId = localEnvironmentId;
+      if (targetEnvironment !== undefined && targetEnvironment !== null) {
+        if (!isUsableEnvironmentId(targetEnvironment)) {
+          this.#pendingRowIds.delete(row.rowid);
+          return;
+        }
+        const trimmedEnvironment = targetEnvironment.trim();
+        childEnvironmentId =
+          trimmedEnvironment === localEnvironmentId ? localEnvironmentId : trimmedEnvironment;
+      }
       if (
-        typeof targetEnvironment === "string" &&
-        this.#localEnvironmentId !== null &&
-        targetEnvironment !== this.#localEnvironmentId
+        childEnvironmentId === localEnvironmentId &&
+        sameThreadId(row.thread_id, extractedThreadId)
       ) {
         this.#pendingRowIds.delete(row.rowid);
         return;
@@ -743,6 +782,7 @@ export class ThreadLaunchRelations implements ThreadLaunchRelationReader {
       this.#addEdge({
         parentThreadId: row.thread_id,
         childThreadId: extractedThreadId,
+        childEnvironmentId,
         launchedAt,
         rowid: row.rowid,
         version,
@@ -799,11 +839,24 @@ export class ThreadLaunchRelations implements ThreadLaunchRelationReader {
     }
   }
 
-  #readRelations(database: DatabaseSync, threadId: string): ThreadLaunchRelationsResult {
-    const adjacent = () => [
-      ...(this.#edgesByParent.get(threadId) ?? []),
-      ...(this.#edgesByChild.get(threadId) ?? []),
-    ];
+  #readRelations(
+    database: DatabaseSync,
+    threadId: string,
+    localEnvironmentId: string,
+    queriedEnvironmentId: string,
+  ): ThreadLaunchRelationsResult {
+    const isLocalQuery = queriedEnvironmentId === localEnvironmentId;
+    const adjacent = () =>
+      isLocalQuery
+        ? [
+            ...(this.#edgesByParent.get(threadId) ?? []),
+            ...[...(this.#edgesByChild.get(threadId) ?? [])].filter(
+              (edge) => edge.childEnvironmentId === localEnvironmentId,
+            ),
+          ]
+        : [...(this.#edgesByChild.get(threadId) ?? [])].filter(
+            (edge) => edge.childEnvironmentId === queriedEnvironmentId,
+          );
     this.#refreshRows(
       database,
       adjacent()
@@ -813,7 +866,7 @@ export class ThreadLaunchRelations implements ThreadLaunchRelationReader {
     );
     const pairs = new Map<string, LaunchEdge>();
     for (const edge of adjacent()) {
-      const key = `${edge.parentThreadId}\u0000${edge.childThreadId}`;
+      const key = `${edge.parentThreadId}\u0000${edge.childEnvironmentId}\u0000${edge.childThreadId}`;
       const previous = pairs.get(key);
       if (!previous || Date.parse(edge.launchedAt) < Date.parse(previous.launchedAt))
         pairs.set(key, edge);
@@ -822,19 +875,22 @@ export class ThreadLaunchRelations implements ThreadLaunchRelationReader {
       readonly edge: LaunchEdge;
       readonly direction: ThreadLaunchDirection;
       readonly neighborThreadId: string;
+      readonly neighborEnvironmentId: string;
     }> = [];
     for (const edge of pairs.values()) {
-      const child = edge.parentThreadId === threadId;
+      const child = isLocalQuery && edge.parentThreadId === threadId;
       candidates.push({
         edge,
         direction: child ? "child" : "parent",
         neighborThreadId: child ? edge.childThreadId : edge.parentThreadId,
+        neighborEnvironmentId: child ? edge.childEnvironmentId : localEnvironmentId,
       });
     }
     candidates.sort(
       (left, right) =>
         Date.parse(right.edge.launchedAt) - Date.parse(left.edge.launchedAt) ||
-        left.neighborThreadId.localeCompare(right.neighborThreadId),
+        left.neighborThreadId.localeCompare(right.neighborThreadId) ||
+        left.neighborEnvironmentId.localeCompare(right.neighborEnvironmentId),
     );
 
     const relations: ThreadLaunchRelation[] = [];
@@ -842,25 +898,30 @@ export class ThreadLaunchRelations implements ThreadLaunchRelationReader {
       const selected = candidates.slice(offset, offset + this.#maxRelations + 1);
       const ids = [
         ...new Set(
-          selected.flatMap(({ edge, neighborThreadId }) => [
-            neighborThreadId,
-            edge.parentThreadId,
-            edge.childThreadId,
-          ]),
+          selected.flatMap(({ edge }) =>
+            edge.childEnvironmentId === localEnvironmentId
+              ? [edge.parentThreadId, edge.childThreadId]
+              : [edge.parentThreadId],
+          ),
         ),
       ];
       const states = this.#readThreadStates(database, ids);
       for (const { edge, direction } of selected) {
         const parent = states.get(edge.parentThreadId);
-        const child = states.get(edge.childThreadId);
-        if (
-          parent === undefined ||
-          child === undefined ||
-          parent.deleted_at !== null ||
-          child.deleted_at !== null ||
-          !child.topLevel
-        ) {
+        if (parent === undefined || parent.deleted_at !== null) {
           continue;
+        }
+        const isRemoteChild = edge.childEnvironmentId !== localEnvironmentId;
+        let targetArchived: boolean;
+        if (isRemoteChild) {
+          targetArchived = direction === "parent" ? parent.archived_at !== null : false;
+        } else {
+          const child = states.get(edge.childThreadId);
+          if (child === undefined || child.deleted_at !== null || !child.topLevel) {
+            continue;
+          }
+          targetArchived =
+            direction === "parent" ? parent.archived_at !== null : child.archived_at !== null;
         }
         if (relations.length === this.#maxRelations)
           return { threadId, relations, truncated: true };
@@ -869,9 +930,10 @@ export class ThreadLaunchRelations implements ThreadLaunchRelationReader {
           direction,
           parentThreadId: edge.parentThreadId,
           childThreadId: edge.childThreadId,
+          parentEnvironmentId: localEnvironmentId,
+          childEnvironmentId: edge.childEnvironmentId,
           launchedAt: edge.launchedAt,
-          targetArchived:
-            direction === "parent" ? parent.archived_at !== null : child.archived_at !== null,
+          targetArchived,
         });
       }
     }

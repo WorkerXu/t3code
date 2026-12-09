@@ -10,6 +10,7 @@ import type { ThreadLaunchRelation } from "./api";
 import { buildThreadLaunchRows } from "./launchRelations";
 
 const environmentId = EnvironmentId.make("environment");
+const remoteEnvironmentId = EnvironmentId.make("colab");
 const currentThreadId = ThreadId.make("current");
 const providerInstanceId = ProviderInstanceId.make("codex");
 
@@ -44,9 +45,11 @@ function relation(
   direction: "parent" | "child",
   launchedAt: string,
   targetArchived = false,
+  targetEnvironmentId: EnvironmentId = environmentId,
 ): ThreadLaunchRelation {
   return {
     direction,
+    environmentId: targetEnvironmentId,
     threadId: ThreadId.make(threadId),
     launchedAt,
     targetArchived,
@@ -59,7 +62,9 @@ function build(input: {
   readonly archived?: ReadonlyArray<OrchestrationV2ThreadShell>;
   readonly titles?: Readonly<Record<string, string>>;
   readonly existing?: ReadonlyArray<string>;
+  readonly existingKeys?: ReadonlyArray<string>;
   readonly hidden?: ReadonlyArray<string>;
+  readonly hiddenKeys?: ReadonlyArray<string>;
   readonly hidingAnywhere?: boolean;
   readonly titleLookupSettled?: boolean;
 }) {
@@ -68,9 +73,11 @@ function build(input: {
     currentThreadId,
     relations: input.relations,
     existingNeighborIds: new Set((input.existing ?? []).map((threadId) => ThreadId.make(threadId))),
-    hiddenKeys: new Set(
-      (input.hidden ?? []).map((threadId) => `${environmentId}\u0000${threadId}`),
-    ),
+    existingNeighborKeys: new Set(input.existingKeys ?? []),
+    hiddenKeys: new Set([
+      ...(input.hidden ?? []).map((threadId) => `${environmentId}\u0000${threadId}`),
+      ...(input.hiddenKeys ?? []),
+    ]),
     hidingAnywhere: input.hidingAnywhere ?? false,
     liveShells: new Map((input.live ?? []).map((thread) => [thread.id, thread])),
     archivedShells: new Map((input.archived ?? []).map((thread) => [thread.id, thread])),
@@ -181,5 +188,25 @@ describe("buildThreadLaunchRows", () => {
       hidingAnywhere: true,
     });
     expect(rows.map((row) => row.threadId)).toEqual(["live"]);
+  });
+
+  it("preserves cross-environment launch rows across settled local lookups and dedupes by environment", () => {
+    const rows = build({
+      relations: [
+        relation("remote-child", "child", "2026-11-25T00:00:00.000Z", false, remoteEnvironmentId),
+        relation("already-remote", "child", "2026-11-24T00:00:00.000Z", false, remoteEnvironmentId),
+        relation("hidden-remote", "child", "2026-11-23T00:00:00.000Z", false, remoteEnvironmentId),
+        relation("shared-id", "child", "2026-11-22T00:00:00.000Z", false, remoteEnvironmentId),
+      ],
+      existing: ["shared-id"],
+      existingKeys: [`${remoteEnvironmentId}\u0000already-remote`],
+      hiddenKeys: [`${remoteEnvironmentId}\u0000hidden-remote`],
+      titleLookupSettled: true,
+      hidingAnywhere: true,
+    });
+    expect(rows.map((row) => [row.environmentId, row.threadId, row.direction])).toEqual([
+      [remoteEnvironmentId, "remote-child", "child"],
+      [remoteEnvironmentId, "shared-id", "child"],
+    ]);
   });
 });

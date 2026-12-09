@@ -19,8 +19,27 @@ const state = vi.hoisted(() => ({
   launchRelations: [] as unknown[],
   launchShells: [] as unknown[],
   refreshLaunches: vi.fn(),
-  remoteShells: new Map<string, { title: string }>(),
+  remoteShells: new Map<
+    string,
+    {
+      readonly title: string;
+      readonly providerInstanceId?: string;
+      readonly runtime?: { readonly status: string } | null;
+      readonly source?: {
+        readonly status?: string;
+        readonly activityRunStatus?: string | null;
+      };
+    }
+  >(),
   connectedEnvironment: null as EnvironmentId | null,
+  connectedEnvironments: new Map<
+    EnvironmentId,
+    {
+      readonly label: string;
+      readonly connection: { readonly phase: "connected" | "disconnected" };
+    }
+  >(),
+  linkedEnvironments: new Map<EnvironmentId, string>(),
   family: null as OrchestrationV2ThreadFamily | null,
   familyQuery: {},
   providers: new Map<EnvironmentId, ReadonlyArray<ServerProvider>>(),
@@ -80,14 +99,17 @@ vi.mock(import("../../state/environments"), () => ({
   useEnvironments: (() => []) as never,
   usePrimaryEnvironment: (() => null) as never,
   useEnvironment: ((id: EnvironmentId | null) =>
-    id !== null && id === state.connectedEnvironment
-      ? { label: "Linked machine", connection: { phase: "connected" } }
-      : null) as never,
+    id === null
+      ? null
+      : (state.connectedEnvironments.get(id) ??
+        (id === state.connectedEnvironment
+          ? { label: "Linked machine", connection: { phase: "connected" } }
+          : null))) as never,
   useEnvironmentProviders: () => state.providers,
 }));
 vi.mock(import("../../state/peerLinks"), () => ({
   peerLinkEnvironment: { readThread: {} } as never,
-  useLinkedEnvironments: (() => new Map()) as never,
+  useLinkedEnvironments: (() => state.linkedEnvironments) as never,
 }));
 vi.mock(import("../../lib/archivedThreadsState"), () => ({
   useArchivedThreadSnapshots: (() => ({
@@ -129,6 +151,8 @@ function setup() {
   state.refreshLaunches.mockClear();
   state.remoteShells.clear();
   state.connectedEnvironment = null;
+  state.connectedEnvironments.clear();
+  state.linkedEnvironments.clear();
   state.family = null;
   state.providers = new Map();
   state.threadTitles = { source: "Source" };
@@ -170,12 +194,14 @@ it("shows a launched child and opens it from the relationship row", async () => 
   state.launchRelations = [
     {
       direction: "parent",
+      environmentId,
       threadId: ThreadId.make("source"),
       launchedAt: "2026-11-27T12:00:00Z",
       targetArchived: false,
     },
     {
       direction: "child",
+      environmentId,
       threadId: ThreadId.make("launched-child"),
       launchedAt: "2026-11-28T12:00:00.000Z",
       targetArchived: false,
@@ -209,6 +235,7 @@ it("refreshes a vanished live launch target even without a previous title lookup
   state.launchRelations = [
     {
       direction: "child",
+      environmentId,
       threadId: child,
       launchedAt: "2026-11-28T12:00:00Z",
       targetArchived: false,
@@ -251,6 +278,7 @@ it("shows the launch parent from a top-level launched thread", async () => {
   state.launchRelations = [
     {
       direction: "parent",
+      environmentId,
       threadId: ThreadId.make("launch-parent"),
       launchedAt: "2026-11-28T12:00:00.000Z",
       targetArchived: true,
@@ -507,4 +535,131 @@ it("keeps Side chats expanded by default and allows collapsing and re-expanding 
   await expect.element(toggleBtn).toHaveAttribute("aria-expanded", "true");
   await expect.element(screen.getByRole("button", { name: /First side question/ })).toBeVisible();
   await expect.element(screen.getByRole("button", { name: /Second side question/ })).toBeVisible();
+});
+
+it("renders a remote launched child from a local parent and opens it across environments", async () => {
+  setup();
+  const remoteEnv = EnvironmentId.make("colab");
+  const remoteChildId = ThreadId.make("colab-child");
+  state.connectedEnvironments.set(remoteEnv, {
+    label: "Colab GPU",
+    connection: { phase: "connected" },
+  });
+  state.remoteShells.set(`${remoteEnv}/${remoteChildId}`, {
+    title: "Train model on Colab",
+    providerInstanceId: "codex",
+    runtime: { status: "running" },
+    source: {
+      status: "running",
+      activityRunStatus: "running",
+    },
+  });
+  state.launchRelations = [
+    {
+      direction: "child",
+      environmentId: remoteEnv,
+      threadId: remoteChildId,
+      launchedAt: "2026-12-09T08:00:00.000Z",
+      targetArchived: false,
+    },
+  ];
+  await using screen = await render(
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={threadId}
+      showLineage
+      showSideChats={false}
+    />,
+    { router: "/environment/fork" },
+  );
+
+  const row = screen.getByRole("button", { name: /Train model on Colab/ });
+  await expect.element(row).toBeVisible();
+  await expect.element(row.getByText(/Colab GPU/)).toBeVisible();
+  await expect.element(row.getByText(/Running/)).toBeVisible();
+  await row.click();
+  await vi.waitFor(() => expect(screen.router?.state.location.pathname).toBe("/colab/colab-child"));
+});
+
+it("renders the local launch parent when viewing a remote thread and avoids duplicating delegatedFrom", async () => {
+  setup();
+  const remoteEnv = EnvironmentId.make("colab");
+  const remoteChildId = ThreadId.make("colab-child");
+  const localParentId = ThreadId.make("local-parent");
+  const projection = makeThreadProjectionFixture();
+  state.projection = {
+    ...projection,
+    thread: {
+      ...projection.thread,
+      id: remoteChildId,
+      title: "Colab Worker",
+      lineage: {
+        rootThreadId: remoteChildId,
+        parentThreadId: null,
+        relationshipToParent: null,
+      },
+      forkedFrom: null,
+    },
+  };
+  state.connectedEnvironments.set(environmentId, {
+    label: "Local Host",
+    connection: { phase: "connected" },
+  });
+  state.remoteShells.set(`${environmentId}/${localParentId}`, {
+    title: "Coordinator Thread",
+    providerInstanceId: "codex",
+    runtime: null,
+    source: {
+      status: "idle",
+      activityRunStatus: null,
+    },
+  });
+  state.launchRelations = [
+    {
+      direction: "parent",
+      environmentId,
+      threadId: localParentId,
+      launchedAt: "2026-12-09T08:00:00.000Z",
+      targetArchived: false,
+    },
+  ];
+  await using screen = await render(
+    <ThreadRelationshipsPanel
+      environmentId={remoteEnv}
+      threadId={remoteChildId}
+      showLineage
+      showSideChats={false}
+    />,
+    { router: "/colab/colab-child" },
+  );
+
+  const row = screen.getByRole("button", { name: /Coordinator Thread/ });
+  await expect.element(row).toBeVisible();
+  await expect.element(row.getByText(/Local Host/)).toBeVisible();
+  await row.click();
+  await vi.waitFor(() =>
+    expect(screen.router?.state.location.pathname).toBe("/environment/local-parent"),
+  );
+
+  // When delegatedFrom already names the same local parent, launch row is deduplicated.
+  state.projection = {
+    ...(state.projection as Record<string, unknown>),
+    thread: {
+      ...(state.projection as { thread: Record<string, unknown> }).thread,
+      delegatedFrom: {
+        environmentId,
+        threadId: localParentId,
+        title: "Coordinator Thread",
+      },
+    },
+  };
+  await screen.rerender(
+    <ThreadRelationshipsPanel
+      environmentId={remoteEnv}
+      threadId={remoteChildId}
+      showLineage
+      showSideChats={false}
+    />,
+  );
+  expect(document.querySelectorAll("[data-thread-relationships-panel] li button")).toHaveLength(1);
 });

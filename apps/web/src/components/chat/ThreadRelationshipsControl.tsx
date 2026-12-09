@@ -98,6 +98,7 @@ import {
   buildThreadLaunchRows,
   type ThreadLaunchRow,
 } from "../../custom/thread-relationships/launchRelations";
+import { RemoteLaunchRow } from "../../custom/thread-relationships/RemoteLaunchRow";
 import { useThreadLaunchRelations } from "../../custom/thread-relationships/useThreadLaunchRelations";
 
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
@@ -601,7 +602,13 @@ export function useThreadRelationshipsBlocks(props: {
     revisionKey: launchRevisionKey,
   });
   const launchNeighborIds = enabled
-    ? [...new Set(launchQuery.relations.map((relation) => relation.threadId))]
+    ? [
+        ...new Set(
+          launchQuery.relations
+            .filter((relation) => relation.environmentId === props.environmentId)
+            .map((relation) => relation.threadId),
+        ),
+      ]
     : [];
   const launchShells = useQuietThreadShellsByIds(props.environmentId, launchNeighborIds);
   const launchLiveShellsById = new Map(launchShells.map((thread) => [thread.id, thread] as const));
@@ -711,9 +718,25 @@ export function useThreadRelationshipsBlocks(props: {
         : { ...row, edge: { ...row.edge, status: workflowGroup.workflow.status } };
     });
   const existingNeighborIds = new Set(orderedRelationshipRows.map((row) => row.threadId));
+  const existingNeighborKeys = new Set<string>();
   for (const agent of projected) {
     if (agent.childThreadId !== null) existingNeighborIds.add(agent.childThreadId);
-    if (agent.remoteChild) existingNeighborIds.add(agent.remoteChild.threadId);
+    if (agent.remoteChild) {
+      existingNeighborKeys.add(
+        threadKey({
+          environmentId: agent.remoteChild.environmentId,
+          threadId: agent.remoteChild.threadId,
+        }),
+      );
+    }
+  }
+  if (currentThread?.delegatedFrom !== undefined) {
+    existingNeighborKeys.add(
+      threadKey({
+        environmentId: currentThread.delegatedFrom.environmentId,
+        threadId: currentThread.delegatedFrom.threadId,
+      }),
+    );
   }
   for (const transfer of projection?.contextTransfers ?? []) {
     existingNeighborIds.add(transfer.sourceThreadId);
@@ -725,6 +748,7 @@ export function useThreadRelationshipsBlocks(props: {
       currentThreadId: props.threadId,
       relations: launchQuery.relations,
       existingNeighborIds,
+      existingNeighborKeys,
       hiddenKeys,
       hidingAnywhere,
       liveShells: launchLiveShellsById,
@@ -745,7 +769,10 @@ export function useThreadRelationshipsBlocks(props: {
     ...new Set([
       ...unlistedRelationshipThreadIds,
       ...launchPreviewRows
-        .filter((row) => !launchLiveShellsById.has(row.threadId))
+        .filter(
+          (row) =>
+            row.environmentId === props.environmentId && !launchLiveShellsById.has(row.threadId),
+        )
         .map((row) => row.threadId),
     ]),
   ];
@@ -1279,6 +1306,18 @@ export function useThreadRelationshipsBlocks(props: {
   };
 
   const renderLaunchRow = (row: ThreadLaunchRow) => {
+    const rowKey = scopedThreadKey(scopeThreadRef(row.environmentId, row.threadId));
+    if (row.environmentId !== props.environmentId) {
+      return (
+        <RemoteLaunchRow
+          key={rowKey}
+          row={row}
+          currentRef={ref}
+          providers={providersByEnvironment.get(row.environmentId)}
+          anyInstanceBadge={hasInstanceBadge(providerEntries)}
+        />
+      );
+    }
     const provider = providers?.find((entry) => entry.instanceId === row.shell?.providerInstanceId);
     const RelationshipIcon = row.direction === "parent" ? CornerLeftUpIcon : ArrowUpRightIcon;
     const failed = row.status === "failed" || row.status === "error";
@@ -1287,7 +1326,7 @@ export function useThreadRelationshipsBlocks(props: {
         ? m(msg("Open parent thread in this chat"))
         : m(msg("Open thread"));
     return (
-      <li key={row.threadId} className="group relative flex h-8 items-center rounded-lg">
+      <li key={rowKey} className="group relative flex h-8 items-center rounded-lg">
         <Tooltip>
           <TooltipTrigger
             delay={200}

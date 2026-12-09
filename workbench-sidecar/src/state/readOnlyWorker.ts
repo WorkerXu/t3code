@@ -46,7 +46,16 @@ export function serveReadOnlyWorker(databasePath: string) {
           }),
         };
       } else {
-        reply = { id: request.id, result: await relationsReader.listForThread(request) };
+        reply = {
+          id: request.id,
+          result: await relationsReader.listForThread({
+            threadId: request.threadId,
+            localEnvironmentId: request.localEnvironmentId,
+            ...(request.threadEnvironmentId !== undefined
+              ? { threadEnvironmentId: request.threadEnvironmentId }
+              : {}),
+          }),
+        };
       }
     } catch (error) {
       reply = {
