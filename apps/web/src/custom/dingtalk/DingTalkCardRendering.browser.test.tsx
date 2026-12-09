@@ -604,4 +604,261 @@ describe("DingTalkPage card, link & markdown rendering", () => {
       });
     }
   });
+
+  it("renders quick-copy buttons for text, grouped, and structured card messages while omitting pure media and unsupported cards", async () => {
+    const sqlText =
+      "/*TAG:main975_add*/ INSERT INTO e_user(id) VALUES (1);\nUPDATE e_user SET is_manger=0 WHERE id=87;";
+    const sampleMessages: DingTalkMessageData[] = [
+      {
+        messageId: "m-pure-file",
+        conversationId: "cid-cards",
+        senderName: "张三",
+        senderId: "dt-1",
+        createdAt: 1760000090000,
+        text: "",
+        resources: [
+          {
+            kind: "file",
+            name: "report.xlsx",
+            sizeBytes: 2048,
+            resourceId: "file-1",
+            resourceIdType: "downloadCode",
+          },
+        ],
+        unsupported: false,
+        mine: false,
+      },
+      {
+        messageId: "m-pure-image",
+        conversationId: "cid-cards",
+        senderName: "张三",
+        senderId: "dt-1",
+        createdAt: 1760000080000,
+        text: "",
+        resources: [
+          {
+            kind: "image",
+            name: "photo.png",
+            resourceId: "img-1",
+            resourceIdType: "downloadCode",
+          },
+        ],
+        unsupported: false,
+        mine: false,
+      },
+      {
+        messageId: "m-unsupported-no-copy",
+        conversationId: "cid-cards",
+        senderName: "系统",
+        senderId: "dt-3",
+        createdAt: 1760000070000,
+        text: "",
+        cardTitle: "[卡片] 在钉钉中查看",
+        card: {
+          kind: "unsupported",
+          label: "卡片",
+          title: "在钉钉中查看",
+        },
+        unsupported: true,
+        mine: false,
+      },
+      {
+        messageId: "m-unsafe-link-card",
+        conversationId: "cid-cards",
+        senderName: "测试丙",
+        senderId: "dt-4",
+        createdAt: 1760000060000,
+        text: "",
+        cardTitle: "[分享] 危险协议卡片",
+        card: {
+          kind: "link",
+          label: "分享",
+          title: "危险协议卡片",
+          url: "javascript:alert(1)",
+        },
+        unsupported: false,
+        mine: false,
+      },
+      {
+        messageId: "m-share-copy",
+        conversationId: "cid-cards",
+        senderName: "张三",
+        senderId: "dt-1",
+        createdAt: 1760000050000,
+        text: "",
+        cardTitle: "[分享] 爱回收",
+        card: {
+          kind: "link",
+          label: "分享",
+          title: "爱回收",
+          url: "https://activity.aihuishou.com/n/minions-download",
+          host: "activity.aihuishou.com",
+        },
+        unsupported: false,
+        mine: false,
+      },
+      {
+        messageId: "m-alert-copy",
+        conversationId: "cid-cards",
+        senderName: "云监控机器人",
+        senderId: "bot-1",
+        createdAt: 1760000040000,
+        bot: true,
+        cardTitle: "【云监控】节点内存告警",
+        format: "markdown",
+        text: "> 当前值: 92.5%",
+        unsupported: false,
+        mine: false,
+      },
+      {
+        messageId: "m-grouped-text",
+        conversationId: "cid-cards",
+        senderName: "going",
+        senderId: "dt-9",
+        createdAt: 1760000020000,
+        text: "抽空review这个mr，安心买列表想支持多状态筛选",
+        unsupported: false,
+        mine: false,
+      },
+      {
+        messageId: "m-sql-text",
+        conversationId: "cid-cards",
+        senderName: "going",
+        senderId: "dt-9",
+        createdAt: 1760000010000,
+        text: sqlText,
+        unsupported: false,
+        mine: false,
+      },
+    ];
+    using _env = stubConversationWithMessages(sampleMessages);
+
+    await using _screen = await render(
+      <ToastProvider>
+        <DingTalkPage />
+      </ToastProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("卡片渲染验证群"));
+    const convButton = [...document.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("卡片渲染验证群"),
+    );
+    await act(async () => {
+      convButton!.click();
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("INSERT INTO e_user"));
+
+    // Only the 5 copyable messages (sql, grouped text, alert, share card, unsafe-url title-only card) render quick-copy buttons
+    const copyButtons = [
+      ...document.querySelectorAll<HTMLButtonElement>('button[aria-label="复制消息"]'),
+    ];
+    expect(copyButtons).toHaveLength(5);
+
+    const originalClipboard = navigator.clipboard;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      // Messages render chronologically oldest -> newest: [0]=m-sql-text, [1]=m-grouped-text, [2]=m-alert-copy, [3]=m-share-copy, [4]=m-unsafe-link-card
+      await act(async () => {
+        copyButtons[0]!.click();
+      });
+      await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(sqlText));
+      await vi.waitFor(() => expect(copyButtons[0]?.getAttribute("aria-label")).toBe("已复制"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("已复制消息内容。"));
+
+      await act(async () => {
+        copyButtons[1]!.click();
+      });
+      await vi.waitFor(() =>
+        expect(writeText).toHaveBeenCalledWith("抽空review这个mr，安心买列表想支持多状态筛选"),
+      );
+
+      await act(async () => {
+        copyButtons[2]!.click();
+      });
+      await vi.waitFor(() =>
+        expect(writeText).toHaveBeenCalledWith("【云监控】节点内存告警\n> 当前值: 92.5%"),
+      );
+
+      await act(async () => {
+        copyButtons[3]!.click();
+      });
+      await vi.waitFor(() =>
+        expect(writeText).toHaveBeenCalledWith(
+          "爱回收\nhttps://activity.aihuishou.com/n/minions-download",
+        ),
+      );
+
+      await act(async () => {
+        copyButtons[4]!.click();
+      });
+      await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith("危险协议卡片"));
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
+
+  it("shows an error toast when quick-copying a message is rejected by the browser clipboard", async () => {
+    const sampleMessages: DingTalkMessageData[] = [
+      {
+        messageId: "m-msg-copy-fail",
+        conversationId: "cid-cards",
+        senderName: "going",
+        senderId: "dt-9",
+        createdAt: 1760000010000,
+        text: "需要复制的正文",
+        unsupported: false,
+        mine: true,
+      },
+    ];
+    using _env = stubConversationWithMessages(sampleMessages);
+
+    await using _screen = await render(
+      <ToastProvider>
+        <DingTalkPage />
+      </ToastProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("卡片渲染验证群"));
+    const convButton = [...document.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("卡片渲染验证群"),
+    );
+    await act(async () => {
+      convButton!.click();
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("需要复制的正文"));
+
+    const copyButton = document.querySelector<HTMLButtonElement>('button[aria-label="复制消息"]');
+    expect(copyButton).not.toBeNull();
+
+    const originalClipboard = navigator.clipboard;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn().mockRejectedValue(new DOMException("Denied", "NotAllowedError")),
+      },
+    });
+    try {
+      await act(async () => {
+        copyButton!.click();
+      });
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain("复制消息失败，请手动复制。"),
+      );
+      expect(copyButton?.getAttribute("aria-label")).toBe("复制消息");
+    } finally {
+      errorSpy.mockRestore();
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
 });

@@ -99,6 +99,8 @@ import {
 } from "../workbench/api";
 import {
   DingTalkMessageBody,
+  DingTalkMessageCopyButton,
+  extractCopyableDingTalkMessageText,
   extractPrimaryDingTalkMessageLink,
   normalizeDuplicateMentions,
   type DingTalkScrapeLinkTarget,
@@ -2533,6 +2535,7 @@ export function DingTalkPage() {
                             Boolean(msg.cardTitle) ||
                             Boolean(msg.quotedMessage) ||
                             resources.length > 0;
+                          const copyableText = extractCopyableDingTalkMessageText(msg);
 
                           return (
                             <div key={msg.messageId} className="min-w-0">
@@ -2595,250 +2598,259 @@ export function DingTalkPage() {
                                   ) : null}
 
                                   <div
-                                    className={`relative inline-flex min-w-[6.5rem] max-w-full ${
-                                      msg.mine ? "justify-end" : "justify-start"
+                                    className={`inline-flex max-w-full items-end gap-1.5 ${
+                                      msg.mine ? "flex-row-reverse" : ""
                                     }`}
                                   >
-                                    {withinGroupWindow ? (
-                                      <button
-                                        type="button"
-                                        aria-label="派发智能体"
-                                        className={`pointer-events-none absolute -top-3 z-10 inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-border/80 bg-card/95 px-2 py-0.5 text-xs text-muted-foreground opacity-0 shadow-xs backdrop-blur-xs transition-opacity hover:border-primary/40 hover:text-primary focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 ${
-                                          msg.mine ? "left-1" : "right-1"
-                                        }`}
-                                        onClick={() => void handleOpenDispatch(msg)}
-                                      >
-                                        <SendIcon className="size-3" />
-                                        派发智能体
-                                      </button>
-                                    ) : null}
-                                    {pureImages ? (
-                                      <div className="flex flex-wrap gap-1.5">
-                                        {imageResources.map((resource) => {
-                                          const imgKey = `${msg.messageId}:${resource.resourceId}`;
-                                          const broken = failedImages[imgKey] === true;
-                                          const isLocal = resource.resourceIdType === "local";
-                                          const src = isLocal
-                                            ? (sentImagePreviews[resource.resourceId] ?? null)
-                                            : envId
-                                              ? dingtalkMediaUrl({
-                                                  environmentId: envId,
-                                                  conversationId: msg.conversationId,
-                                                  messageId: msg.messageId,
-                                                  resourceId: resource.resourceId,
-                                                  resourceIdType: resource.resourceIdType,
-                                                  name: resource.name,
-                                                })
-                                              : null;
-                                          if (!src || broken) {
-                                            return (
-                                              <span
-                                                key={imgKey}
-                                                className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-card px-2.5 py-1.5 text-xs text-muted-foreground"
-                                              >
-                                                <ImageIcon className="size-3.5" />
-                                                {resource.name || "图片"}
-                                              </span>
-                                            );
-                                          }
-                                          return (
-                                            <button
-                                              key={imgKey}
-                                              type="button"
-                                              className="block overflow-hidden rounded-xl border border-border/60 bg-card transition-opacity hover:opacity-95"
-                                              onClick={() =>
-                                                setLightboxImage({
-                                                  src,
-                                                  alt: resource.name || "钉钉图片",
-                                                })
-                                              }
-                                            >
-                                              <img
-                                                src={src}
-                                                alt={resource.name || "钉钉图片"}
-                                                loading="lazy"
-                                                className="max-h-56 max-w-xs object-contain"
-                                                onLoad={() => {
-                                                  if (stickToBottomRef.current) {
-                                                    scrollMessagesToBottom();
-                                                  }
-                                                }}
-                                                onError={() =>
-                                                  setFailedImages((prevFailed) => ({
-                                                    ...prevFailed,
-                                                    [imgKey]: true,
-                                                  }))
-                                                }
-                                              />
-                                            </button>
-                                          );
-                                        })}
-                                      </div>
-                                    ) : (
-                                      <div
-                                        className={`min-w-0 max-w-full rounded-xl px-3.5 py-2.5 text-sm leading-6 ${
-                                          msg.mine
-                                            ? "rounded-tr-sm border border-primary/25 bg-primary/12 text-foreground"
-                                            : "rounded-tl-sm border border-border/60 bg-card text-foreground shadow-2xs"
-                                        }`}
-                                      >
-                                        {msg.quotedMessage ? (
-                                          <div className="mb-2 min-w-0 rounded-lg border-l-2 border-primary/50 bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground">
-                                            <div className="font-medium text-foreground/80">
-                                              {msg.quotedMessage.senderName}：
-                                            </div>
-                                            <div className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                                              {normalizeDuplicateMentions(msg.quotedMessage.text)}
-                                            </div>
-                                          </div>
-                                        ) : null}
-                                        <DingTalkMessageBody
-                                          card={msg.card}
-                                          cardTitle={msg.cardTitle}
-                                          text={msg.text}
-                                          format={msg.format}
-                                          onScrapeLink={
-                                            envId
-                                              ? (target) => void openWebpagePreview(target, false)
-                                              : undefined
-                                          }
-                                        />
-                                        {imageResources.length > 0 ? (
-                                          <div
-                                            className={`flex flex-wrap gap-1.5 ${
-                                              msg.text || msg.card || msg.cardTitle ? "mt-2" : ""
-                                            }`}
-                                          >
-                                            {imageResources.map((resource) => {
-                                              const imgKey = `${msg.messageId}:${resource.resourceId}`;
-                                              const broken = failedImages[imgKey] === true;
-                                              const isLocal = resource.resourceIdType === "local";
-                                              const src = isLocal
-                                                ? (sentImagePreviews[resource.resourceId] ?? null)
-                                                : envId
-                                                  ? dingtalkMediaUrl({
-                                                      environmentId: envId,
-                                                      conversationId: msg.conversationId,
-                                                      messageId: msg.messageId,
-                                                      resourceId: resource.resourceId,
-                                                      resourceIdType: resource.resourceIdType,
-                                                      name: resource.name,
-                                                    })
-                                                  : null;
-                                              if (!src || broken) {
-                                                return (
-                                                  <span
-                                                    key={imgKey}
-                                                    className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/50 px-2 py-0.5 text-xs text-muted-foreground"
-                                                  >
-                                                    <ImageIcon className="size-3" />
-                                                    {resource.name || "图片"}
-                                                  </span>
-                                                );
-                                              }
+                                    <div
+                                      className={`relative inline-flex min-w-0 max-w-full ${
+                                        msg.mine ? "justify-end" : "justify-start"
+                                      }`}
+                                    >
+                                      {withinGroupWindow ? (
+                                        <button
+                                          type="button"
+                                          aria-label="派发智能体"
+                                          className={`pointer-events-none absolute -top-3 z-10 inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-border/80 bg-card/95 px-2 py-0.5 text-xs text-muted-foreground opacity-0 shadow-xs backdrop-blur-xs transition-opacity hover:border-primary/40 hover:text-primary focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 ${
+                                            msg.mine ? "right-1" : "left-1"
+                                          }`}
+                                          onClick={() => void handleOpenDispatch(msg)}
+                                        >
+                                          <SendIcon className="size-3" />
+                                          派发智能体
+                                        </button>
+                                      ) : null}
+                                      {pureImages ? (
+                                        <div className="flex flex-wrap gap-1.5">
+                                          {imageResources.map((resource) => {
+                                            const imgKey = `${msg.messageId}:${resource.resourceId}`;
+                                            const broken = failedImages[imgKey] === true;
+                                            const isLocal = resource.resourceIdType === "local";
+                                            const src = isLocal
+                                              ? (sentImagePreviews[resource.resourceId] ?? null)
+                                              : envId
+                                                ? dingtalkMediaUrl({
+                                                    environmentId: envId,
+                                                    conversationId: msg.conversationId,
+                                                    messageId: msg.messageId,
+                                                    resourceId: resource.resourceId,
+                                                    resourceIdType: resource.resourceIdType,
+                                                    name: resource.name,
+                                                  })
+                                                : null;
+                                            if (!src || broken) {
                                               return (
-                                                <button
+                                                <span
                                                   key={imgKey}
-                                                  type="button"
-                                                  className="block overflow-hidden rounded-lg border border-border/60 bg-background"
-                                                  onClick={() =>
-                                                    setLightboxImage({
-                                                      src,
-                                                      alt: resource.name || "钉钉图片",
-                                                    })
-                                                  }
+                                                  className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-card px-2.5 py-1.5 text-xs text-muted-foreground"
                                                 >
-                                                  <img
-                                                    src={src}
-                                                    alt={resource.name || "钉钉图片"}
-                                                    loading="lazy"
-                                                    className="max-h-48 max-w-xs object-contain"
-                                                    onLoad={() => {
-                                                      if (stickToBottomRef.current) {
-                                                        scrollMessagesToBottom();
-                                                      }
-                                                    }}
-                                                    onError={() =>
-                                                      setFailedImages((prevFailed) => ({
-                                                        ...prevFailed,
-                                                        [imgKey]: true,
-                                                      }))
+                                                  <ImageIcon className="size-3.5" />
+                                                  {resource.name || "图片"}
+                                                </span>
+                                              );
+                                            }
+                                            return (
+                                              <button
+                                                key={imgKey}
+                                                type="button"
+                                                className="block overflow-hidden rounded-xl border border-border/60 bg-card transition-opacity hover:opacity-95"
+                                                onClick={() =>
+                                                  setLightboxImage({
+                                                    src,
+                                                    alt: resource.name || "钉钉图片",
+                                                  })
+                                                }
+                                              >
+                                                <img
+                                                  src={src}
+                                                  alt={resource.name || "钉钉图片"}
+                                                  loading="lazy"
+                                                  className="max-h-56 max-w-xs object-contain"
+                                                  onLoad={() => {
+                                                    if (stickToBottomRef.current) {
+                                                      scrollMessagesToBottom();
                                                     }
-                                                  />
-                                                </button>
-                                              );
-                                            })}
-                                          </div>
-                                        ) : null}
-                                        {fileResources.length > 0 ? (
-                                          <div
-                                            className={`flex flex-col gap-1.5 ${
-                                              msg.text ||
-                                              msg.card ||
-                                              msg.cardTitle ||
-                                              imageResources.length > 0
-                                                ? "mt-2"
-                                                : ""
-                                            }`}
-                                          >
-                                            {fileResources.map((resource) => {
-                                              const isLocal = resource.resourceIdType === "local";
-                                              const href =
-                                                !isLocal && envId
-                                                  ? dingtalkMediaUrl({
-                                                      environmentId: envId,
-                                                      conversationId: msg.conversationId,
-                                                      messageId: msg.messageId,
-                                                      resourceId: resource.resourceId,
-                                                      resourceIdType: resource.resourceIdType,
-                                                      name: resource.name,
-                                                      download: true,
-                                                    })
-                                                  : null;
-                                              return (
-                                                <div
-                                                  key={`${msg.messageId}:${resource.resourceId}`}
-                                                  className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-2 text-xs"
-                                                >
-                                                  <div className="flex min-w-0 items-center gap-2">
-                                                    <FileTextIcon className="size-4 shrink-0 text-primary" />
-                                                    <div className="min-w-0">
-                                                      <div className="truncate font-medium text-foreground">
-                                                        {resource.name || "附件"}
-                                                      </div>
-                                                      {resource.sizeBytes ? (
-                                                        <div className="text-2xs text-muted-foreground">
-                                                          {formatBytes(resource.sizeBytes)}
-                                                        </div>
-                                                      ) : null}
-                                                    </div>
-                                                  </div>
-                                                  {href ? (
-                                                    <a
-                                                      href={href}
-                                                      download={resource.name || true}
-                                                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground hover:bg-accent"
+                                                  }}
+                                                  onError={() =>
+                                                    setFailedImages((prevFailed) => ({
+                                                      ...prevFailed,
+                                                      [imgKey]: true,
+                                                    }))
+                                                  }
+                                                />
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
+                                      ) : (
+                                        <div
+                                          className={`min-w-0 max-w-full rounded-xl px-3.5 py-2.5 text-sm leading-6 ${
+                                            msg.mine
+                                              ? "rounded-tr-sm border border-primary/25 bg-primary/12 text-foreground"
+                                              : "rounded-tl-sm border border-border/60 bg-card text-foreground shadow-2xs"
+                                          }`}
+                                        >
+                                          {msg.quotedMessage ? (
+                                            <div className="mb-2 min-w-0 rounded-lg border-l-2 border-primary/50 bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground">
+                                              <div className="font-medium text-foreground/80">
+                                                {msg.quotedMessage.senderName}：
+                                              </div>
+                                              <div className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                                                {normalizeDuplicateMentions(msg.quotedMessage.text)}
+                                              </div>
+                                            </div>
+                                          ) : null}
+                                          <DingTalkMessageBody
+                                            card={msg.card}
+                                            cardTitle={msg.cardTitle}
+                                            text={msg.text}
+                                            format={msg.format}
+                                            onScrapeLink={
+                                              envId
+                                                ? (target) => void openWebpagePreview(target, false)
+                                                : undefined
+                                            }
+                                          />
+                                          {imageResources.length > 0 ? (
+                                            <div
+                                              className={`flex flex-wrap gap-1.5 ${
+                                                msg.text || msg.card || msg.cardTitle ? "mt-2" : ""
+                                              }`}
+                                            >
+                                              {imageResources.map((resource) => {
+                                                const imgKey = `${msg.messageId}:${resource.resourceId}`;
+                                                const broken = failedImages[imgKey] === true;
+                                                const isLocal = resource.resourceIdType === "local";
+                                                const src = isLocal
+                                                  ? (sentImagePreviews[resource.resourceId] ?? null)
+                                                  : envId
+                                                    ? dingtalkMediaUrl({
+                                                        environmentId: envId,
+                                                        conversationId: msg.conversationId,
+                                                        messageId: msg.messageId,
+                                                        resourceId: resource.resourceId,
+                                                        resourceIdType: resource.resourceIdType,
+                                                        name: resource.name,
+                                                      })
+                                                    : null;
+                                                if (!src || broken) {
+                                                  return (
+                                                    <span
+                                                      key={imgKey}
+                                                      className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/50 px-2 py-0.5 text-xs text-muted-foreground"
                                                     >
-                                                      <DownloadIcon className="size-3" />
-                                                      下载
-                                                    </a>
-                                                  ) : isLocal ? (
-                                                    <span className="shrink-0 text-xs text-muted-foreground">
-                                                      已发送
+                                                      <ImageIcon className="size-3" />
+                                                      {resource.name || "图片"}
                                                     </span>
-                                                  ) : null}
-                                                </div>
-                                              );
-                                            })}
-                                          </div>
-                                        ) : null}
-                                        {!hasVisibleContent ? (
-                                          <div className="text-xs text-muted-foreground">
-                                            [非文本消息，请在钉钉客户端查看]
-                                          </div>
-                                        ) : null}
-                                      </div>
-                                    )}
+                                                  );
+                                                }
+                                                return (
+                                                  <button
+                                                    key={imgKey}
+                                                    type="button"
+                                                    className="block overflow-hidden rounded-lg border border-border/60 bg-background"
+                                                    onClick={() =>
+                                                      setLightboxImage({
+                                                        src,
+                                                        alt: resource.name || "钉钉图片",
+                                                      })
+                                                    }
+                                                  >
+                                                    <img
+                                                      src={src}
+                                                      alt={resource.name || "钉钉图片"}
+                                                      loading="lazy"
+                                                      className="max-h-48 max-w-xs object-contain"
+                                                      onLoad={() => {
+                                                        if (stickToBottomRef.current) {
+                                                          scrollMessagesToBottom();
+                                                        }
+                                                      }}
+                                                      onError={() =>
+                                                        setFailedImages((prevFailed) => ({
+                                                          ...prevFailed,
+                                                          [imgKey]: true,
+                                                        }))
+                                                      }
+                                                    />
+                                                  </button>
+                                                );
+                                              })}
+                                            </div>
+                                          ) : null}
+                                          {fileResources.length > 0 ? (
+                                            <div
+                                              className={`flex flex-col gap-1.5 ${
+                                                msg.text ||
+                                                msg.card ||
+                                                msg.cardTitle ||
+                                                imageResources.length > 0
+                                                  ? "mt-2"
+                                                  : ""
+                                              }`}
+                                            >
+                                              {fileResources.map((resource) => {
+                                                const isLocal = resource.resourceIdType === "local";
+                                                const href =
+                                                  !isLocal && envId
+                                                    ? dingtalkMediaUrl({
+                                                        environmentId: envId,
+                                                        conversationId: msg.conversationId,
+                                                        messageId: msg.messageId,
+                                                        resourceId: resource.resourceId,
+                                                        resourceIdType: resource.resourceIdType,
+                                                        name: resource.name,
+                                                        download: true,
+                                                      })
+                                                    : null;
+                                                return (
+                                                  <div
+                                                    key={`${msg.messageId}:${resource.resourceId}`}
+                                                    className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-2 text-xs"
+                                                  >
+                                                    <div className="flex min-w-0 items-center gap-2">
+                                                      <FileTextIcon className="size-4 shrink-0 text-primary" />
+                                                      <div className="min-w-0">
+                                                        <div className="truncate font-medium text-foreground">
+                                                          {resource.name || "附件"}
+                                                        </div>
+                                                        {resource.sizeBytes ? (
+                                                          <div className="text-2xs text-muted-foreground">
+                                                            {formatBytes(resource.sizeBytes)}
+                                                          </div>
+                                                        ) : null}
+                                                      </div>
+                                                    </div>
+                                                    {href ? (
+                                                      <a
+                                                        href={href}
+                                                        download={resource.name || true}
+                                                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground hover:bg-accent"
+                                                      >
+                                                        <DownloadIcon className="size-3" />
+                                                        下载
+                                                      </a>
+                                                    ) : isLocal ? (
+                                                      <span className="shrink-0 text-xs text-muted-foreground">
+                                                        已发送
+                                                      </span>
+                                                    ) : null}
+                                                  </div>
+                                                );
+                                              })}
+                                            </div>
+                                          ) : null}
+                                          {!hasVisibleContent ? (
+                                            <div className="text-xs text-muted-foreground">
+                                              [非文本消息，请在钉钉客户端查看]
+                                            </div>
+                                          ) : null}
+                                        </div>
+                                      )}
+                                    </div>
+                                    {copyableText ? (
+                                      <DingTalkMessageCopyButton text={copyableText} />
+                                    ) : null}
                                   </div>
 
                                   {(msg.reactions && msg.reactions.length > 0) ||

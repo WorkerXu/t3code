@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 
+import { SharedTooltipTrigger } from "../../components/ui/shared-tooltip";
 import { stackedThreadToast, toastManager } from "../../components/ui/toast";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import type { DingTalkMessageCardData } from "../workbench/api";
@@ -607,6 +608,91 @@ export function extractPrimaryDingTalkMessageLink(message: {
     cursor = next.end;
   }
   return null;
+}
+
+export function extractCopyableDingTalkMessageText(message: {
+  readonly card?: DingTalkMessageCardData | null | undefined;
+  readonly cardTitle?: string | null | undefined;
+  readonly text: string;
+}): string | null {
+  const parts: string[] = [];
+  const trimmedText = message.text.trim();
+  const card = message.card;
+
+  if (card) {
+    if (card.kind !== "unsupported") {
+      const title = card.title.trim();
+      const description = card.description?.trim() ?? "";
+      const safeUrl = card.url ? resolveSafeExternalUrl(card.url) : null;
+      if (title) parts.push(title);
+      if (description && description !== title) parts.push(description);
+      if (safeUrl && safeUrl !== title && !description.includes(safeUrl)) {
+        parts.push(safeUrl);
+      }
+    }
+  } else {
+    const title = message.cardTitle?.trim() ?? "";
+    const isLegacyUnsupported =
+      !trimmedText && Boolean(title && LEGACY_UNSUPPORTED_CARD_TITLES.has(title));
+    if (title && !isLegacyUnsupported && !trimmedText.startsWith(title)) {
+      parts.push(title);
+    }
+  }
+
+  if (trimmedText) {
+    const body = parts.length > 0 ? trimmedText : message.text.replace(/^\r?\n+|\r?\n+$/gu, "");
+    if (body) parts.push(body);
+  }
+
+  return parts.length > 0 ? parts.join("\n") : null;
+}
+
+export function DingTalkMessageCopyButton(props: { readonly text: string }) {
+  const { copyToClipboard, isCopied } = useCopyToClipboard({
+    onCopy: () => {
+      toastManager.add(
+        stackedThreadToast({
+          type: "success",
+          title: "已复制消息内容。",
+          timeout: 2_500,
+        }),
+      );
+    },
+    onError: () => {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "复制消息失败，请手动复制。",
+          timeout: 5_000,
+        }),
+      );
+    },
+  });
+  const label = isCopied ? "已复制" : "复制消息";
+
+  return (
+    <SharedTooltipTrigger
+      render={
+        <button
+          type="button"
+          aria-label={label}
+          onClick={() => copyToClipboard(props.text, undefined)}
+          className={`mb-1.5 inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-all focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset ${
+            isCopied
+              ? "bg-primary/10 text-primary opacity-100"
+              : "text-muted-foreground/70 opacity-55 hover:bg-accent hover:text-foreground hover:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+          }`}
+        />
+      }
+      label={label}
+    >
+      {isCopied ? (
+        <CheckIcon className="size-3.5" aria-hidden="true" />
+      ) : (
+        <CopyIcon className="size-3.5" aria-hidden="true" />
+      )}
+    </SharedTooltipTrigger>
+  );
 }
 
 function DingTalkCardView(props: {
