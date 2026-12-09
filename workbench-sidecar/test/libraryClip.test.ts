@@ -809,7 +809,7 @@ describe("Library clip token store, userscript generator, and scoped external ro
     assert.match(script, /^\/\/ ==UserScript==/u);
     assert.match(script, /\/\/ @name\s+T3 资料库网页剪藏/u);
     assert.match(script, /\/\/ @namespace\s+https:\/\/t3\.example\.com\//u);
-    assert.match(script, /\/\/ @version\s+1\.0\.0/u);
+    assert.match(script, /\/\/ @version\s+1\.1\.0/u);
     assert.match(script, /\/\/ @match\s+http:\/\/\*\/\*/u);
     assert.match(script, /\/\/ @match\s+https:\/\/\*\/\*/u);
     assert.match(script, /\/\/ @exclude\s+https:\/\/t3\.example\.com\/\*/u);
@@ -831,6 +831,8 @@ describe("Library clip token store, userscript generator, and scoped external ro
     assert.ok(script.includes("/api/workbench/library/ext/folders"));
     assert.ok(script.includes("/api/workbench/library/ext/commit"));
     assert.ok(script.includes("t3_clip_hide_fab"));
+    assert.ok(script.includes("function pickContentRoot()"));
+    assert.ok(script.includes("function resolveSnapshotForMode(targetMode)"));
 
     // Syntax check via JS parser
     const parsed = new Function(script);

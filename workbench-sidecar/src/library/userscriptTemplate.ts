@@ -54,7 +54,7 @@ export function buildLibraryClipperUserscript(input: BuildLibraryClipperUserscri
   return `// ==UserScript==
 // @name         T3 资料库网页剪藏
 // @namespace    ${origin}/
-// @version      1.0.0
+// @version      1.1.0
 // @description  在当前网页原地提取正文并转 Markdown 存入 T3 本地资料库（支持 iPad Safari Userscripts/Stay 与电脑 Tampermonkey）
 // @match        http://*/*
 // @match        https://*/*
@@ -285,7 +285,7 @@ export function buildLibraryClipperUserscript(input: BuildLibraryClipperUserscri
         var toRemove = [];
         for (var j = 0; j < sAll.length; j++) {
           var cs = window.getComputedStyle(sAll[j]);
-          if (cs && (cs.display === "none" || cs.visibility === "hidden")) {
+          if (cs && cs.display === "none") {
             toRemove.push(dAll[j]);
           }
         }
@@ -343,11 +343,48 @@ export function buildLibraryClipperUserscript(input: BuildLibraryClipperUserscri
     return element.outerHTML;
   }
 
+  function textLengthOf(node) {
+    if (!node) return 0;
+    var raw = node.innerText || node.textContent || "";
+    return raw.trim().length;
+  }
+
+  function pickContentRoot() {
+    var bodyEl = document.body;
+    var mainEl = document.querySelector("main") || document.querySelector('[role="main"]');
+    var articles = document.querySelectorAll("article");
+    var bodyLen = textLengthOf(bodyEl);
+    var mainLen = textLengthOf(mainEl);
+    if (articles.length === 1) {
+      var artLen = textLengthOf(articles[0]);
+      var refLen = mainLen > 0 ? mainLen : bodyLen;
+      if (artLen > 0 && (refLen === 0 || artLen >= refLen * 0.55)) {
+        return articles[0];
+      }
+    }
+    if (mainEl && mainLen > 0 && (bodyLen === 0 || mainLen >= bodyLen * 0.45)) {
+      return mainEl;
+    }
+    return bodyEl;
+  }
+
+  function extractElementSnapshot(root) {
+    if (!root) return { html: "", text: "" };
+    var cl = root.cloneNode(true);
+    cleanClonedDom(root, cl);
+    normalizeDiscourseNodes(cl);
+    return {
+      html: serializeDetachedElement(cl),
+      text: root.innerText || root.textContent || "",
+    };
+  }
+
   function extractPageSnapshot() {
     var html = "";
     var text = "";
     var selOnly = false;
     var postsCount = 0;
+    var fromFullBody = false;
 
     var sel = window.getSelection ? window.getSelection() : null;
     var selTxt = sel ? String(sel).trim() : "";
@@ -404,18 +441,11 @@ export function buildLibraryClipperUserscript(input: BuildLibraryClipperUserscri
         html = serializeDetachedElement(wrap);
         text = wrap.textContent || "";
       } else {
-        var root =
-          document.querySelector("article") ||
-          document.querySelector("main") ||
-          document.querySelector('[role="main"]') ||
-          document.body;
-        if (root) {
-          var cl = root.cloneNode(true);
-          cleanClonedDom(root, cl);
-          normalizeDiscourseNodes(cl);
-          html = serializeDetachedElement(cl);
-          text = root.innerText || root.textContent || "";
-        }
+        var root = pickContentRoot();
+        fromFullBody = root === document.body;
+        var extracted = extractElementSnapshot(root);
+        html = extracted.html;
+        text = extracted.text;
       }
     }
 
@@ -425,6 +455,7 @@ export function buildLibraryClipperUserscript(input: BuildLibraryClipperUserscri
       html: html,
       text: text,
       selectionOnly: selOnly,
+      fromFullBody: fromFullBody,
     };
     if (postsCount > 0) payload.postsCaptured = postsCount;
     return payload;
@@ -900,6 +931,22 @@ export function buildLibraryClipperUserscript(input: BuildLibraryClipperUserscri
       bodyEl.appendChild(prevField);
     }
 
+    var cachedFullBodySnapshot = null;
+
+    function resolveSnapshotForMode(targetMode) {
+      if (targetMode !== "full" || snapshot.selectionOnly || snapshot.fromFullBody) {
+        return { html: snapshot.html, text: snapshot.text };
+      }
+      if (!cachedFullBodySnapshot) {
+        var bodySnap = extractElementSnapshot(document.body);
+        cachedFullBodySnapshot =
+          bodySnap.text.trim().length > snapshot.text.trim().length
+            ? bodySnap
+            : { html: snapshot.html, text: snapshot.text };
+      }
+      return cachedFullBodySnapshot;
+    }
+
     function runCapture(nextMode) {
       var seq = ++activeCaptureSeq;
       state.mode = nextMode;
@@ -908,12 +955,13 @@ export function buildLibraryClipperUserscript(input: BuildLibraryClipperUserscri
       state.authError = false;
       renderBody();
 
+      var effective = resolveSnapshotForMode(nextMode);
       var reqBody = {
         source: "userscript",
         url: snapshot.url,
         title: snapshot.title,
-        html: snapshot.html,
-        text: snapshot.text,
+        html: effective.html,
+        text: effective.text,
         mode: nextMode,
         selectionOnly: snapshot.selectionOnly,
       };

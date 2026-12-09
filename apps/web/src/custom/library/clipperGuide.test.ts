@@ -63,6 +63,7 @@ describe("buildLibraryClipBookmarklet popup enhancements", () => {
     expect(href).toContain("width=");
     expect(href).toContain("height=");
     expect(href).toContain("'_blank'");
+    expect(href).toContain("querySelectorAll('article')");
 
     // Generated script body parses cleanly as JavaScript.
     const body = href.slice("javascript:".length);
