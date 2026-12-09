@@ -84,9 +84,16 @@ const FOLDER_INDENT_CLASSES = ["pl-2.5", "pl-5", "pl-7", "pl-9", "pl-11"] as con
 function clearClipQueryParams(): void {
   if (typeof window === "undefined") return;
   const url = new URL(window.location.href);
-  if (!url.searchParams.has("clip") && !url.searchParams.has("clipNonce")) return;
+  if (
+    !url.searchParams.has("clip") &&
+    !url.searchParams.has("clipNonce") &&
+    !url.searchParams.has("clipPopup")
+  ) {
+    return;
+  }
   url.searchParams.delete("clip");
   url.searchParams.delete("clipNonce");
+  url.searchParams.delete("clipPopup");
   const next = `${url.pathname}${url.search}${url.hash}`;
   window.history.replaceState(window.history.state, "", next);
 }
@@ -95,20 +102,22 @@ function readInitialClipLaunchState(): {
   readonly open: boolean;
   readonly status: "idle" | "waiting";
   readonly nonce: string;
+  readonly fromBookmarklet: boolean;
 } {
   if (typeof window === "undefined") {
-    return { open: false, status: "idle", nonce: "" };
+    return { open: false, status: "idle", nonce: "", fromBookmarklet: false };
   }
   const params = new URLSearchParams(window.location.search);
   if (params.get("clip") !== "1") {
-    return { open: false, status: "idle", nonce: "" };
+    return { open: false, status: "idle", nonce: "", fromBookmarklet: false };
   }
+  const fromBookmarklet = params.get("clipPopup") === "1";
   const nonce = params.get("clipNonce")?.trim() ?? "";
   const opener = window.opener as Window | null;
   if (!nonce || !opener || opener === window) {
-    return { open: true, status: "idle", nonce: "" };
+    return { open: true, status: "idle", nonce: "", fromBookmarklet };
   }
-  return { open: true, status: "waiting", nonce };
+  return { open: true, status: "waiting", nonce, fromBookmarklet };
 }
 
 function folderIndentClass(folderPath: string): string {
@@ -435,6 +444,9 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
   const [initialClipLaunch] = useState(readInitialClipLaunchState);
   const [crawlDialogOpen, setCrawlDialogOpen] = useState(false);
   const [clipDialogOpen, setClipDialogOpen] = useState(() => initialClipLaunch.open);
+  const [clipOpenedFromBookmarklet, setClipOpenedFromBookmarklet] = useState(
+    () => initialClipLaunch.fromBookmarklet,
+  );
   const [incomingClipStatus, setIncomingClipStatus] = useState<"idle" | "waiting" | "timeout">(
     () => initialClipLaunch.status,
   );
@@ -1141,7 +1153,10 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
     );
   };
 
-  const handleClipCommitted = (result: LibraryClipCommitResponse) => {
+  const handleClipCommitted = (
+    result: LibraryClipCommitResponse,
+    options?: { readonly autoClose?: boolean },
+  ) => {
     if (envId) {
       void refreshLibraryData(envId).catch(() => undefined);
     }
@@ -1153,21 +1168,34 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
           description: result.entry.path,
         }),
       );
-      return;
+    } else {
+      toastManager.add(
+        stackedThreadToast({
+          type: "success",
+          title: result.overwritten ? "剪藏文档已覆盖更新" : "网页剪藏已存入资料库",
+          description: `${result.entry.path}${result.indexTriggered ? "（后台更新索引中）" : ""}`,
+        }),
+      );
     }
-    toastManager.add(
-      stackedThreadToast({
-        type: "success",
-        title: result.overwritten ? "剪藏文档已覆盖更新" : "网页剪藏已存入资料库",
-        description: `${result.entry.path}${result.indexTriggered ? "（后台更新索引中）" : ""}`,
-      }),
-    );
+    if (options?.autoClose && typeof window !== "undefined") {
+      try {
+        window.close();
+      } catch {
+        // Ignore browsers that block programmatic window.close().
+      }
+    }
   };
 
   const handleCloseClipDialog = () => {
     setClipDialogOpen(false);
+    setClipOpenedFromBookmarklet(false);
     setIncomingClipStatus("idle");
     setIncomingClipPayload(null);
+  };
+
+  const openManualClipDialog = () => {
+    setClipOpenedFromBookmarklet(false);
+    setClipDialogOpen(true);
   };
 
   const sortedFolders = [...tree.folders].toSorted((left, right) =>
@@ -1297,7 +1325,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                   抓取入库
                 </Button>
 
-                <Button size="xs" variant="outline" onClick={() => setClipDialogOpen(true)}>
+                <Button size="xs" variant="outline" onClick={openManualClipDialog}>
                   <ScissorsIcon className="size-3.5" />
                   剪藏网页
                 </Button>
@@ -1871,7 +1899,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                           <GlobeIcon className="size-3.5" />
                           抓取网页或整站
                         </Button>
-                        <Button size="sm" variant="outline" onClick={() => setClipDialogOpen(true)}>
+                        <Button size="sm" variant="outline" onClick={openManualClipDialog}>
                           <ScissorsIcon className="size-3.5" />
                           剪藏网页
                         </Button>
@@ -2053,6 +2081,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
             environmentId={envId}
             folders={sortedFolders}
             defaultFolder={selectedFolder}
+            openedFromBookmarklet={clipOpenedFromBookmarklet}
             incomingStatus={incomingClipStatus}
             incomingPayload={incomingClipPayload}
             incomingVersion={incomingClipVersion}

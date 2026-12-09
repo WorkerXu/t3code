@@ -16,6 +16,7 @@ import { JarvisMentionService } from "./jarvis/mentions.ts";
 import { JarvisPickerStore } from "./jarvis/pickerStore.ts";
 import { JarvisService } from "./jarvis/service.ts";
 import { LibraryClipService } from "./library/clipService.ts";
+import { LibraryClipTokenStore } from "./library/clipToken.ts";
 import { LibraryCrawlService } from "./library/crawlService.ts";
 import { LibraryMentionService } from "./library/mentions.ts";
 import { LibraryStorage } from "./library/storage.ts";
@@ -275,6 +276,10 @@ const libraryClipService = new LibraryClipService({
   runner: libraryRunner,
   firecrawl: firecrawlService,
 });
+const libraryClipToken = new LibraryClipTokenStore({
+  secrets,
+  logger,
+});
 const dingtalkDispatcher = new DingTalkDispatcher({
   service: dingtalkService,
   settings: dingtalkAgentSettings,
@@ -394,6 +399,7 @@ const server = createServer({
     crawl: libraryCrawlService,
     mentions: libraryMentions,
     clip: libraryClipService,
+    clipToken: libraryClipToken,
   },
   hostDisk: hostDiskService,
   promptPredict: promptPredictService,

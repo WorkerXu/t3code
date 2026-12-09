@@ -19,6 +19,7 @@ import {
   type LibraryStatusData,
 } from "../workbench/api";
 import { LIBRARY_CLIP_PAYLOAD_MESSAGE, LIBRARY_CLIP_READY_MESSAGE } from "./clipBookmarklet";
+import { CLIPPER_GUIDE_DISMISSED_STORAGE_KEY } from "./clipperGuide";
 import { LibraryPage } from "./LibraryPage";
 import { SaveAttachmentToLibraryButton } from "./SaveAttachmentToLibraryButton";
 
@@ -1780,7 +1781,7 @@ describe("LibraryPage", () => {
       get: () => fakeOpener,
     });
 
-    const writeTextSpy = vi.fn(async () => undefined);
+    const writeTextSpy = vi.fn(async (_text: string) => undefined);
     const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -1944,6 +1945,394 @@ describe("LibraryPage", () => {
       if (originalClipboardDescriptor) {
         Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
       }
+      window.history.replaceState(null, "", originalHref);
+    }
+  });
+
+  it("renders guided userscript tab with platform install links, collapsible persisted guide, and clip token lifecycle", async () => {
+    using env = stubFetch("env-local");
+    window.localStorage.removeItem(CLIPPER_GUIDE_DISMISSED_STORAGE_KEY);
+
+    let tokenConfigured = false;
+    let tokenMasked: string | null = null;
+    let rotateCount = 0;
+    let revokeCount = 0;
+    let scriptFetchCount = 0;
+
+    const writeTextSpy = vi.fn(async (_text: string) => undefined);
+    const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: writeTextSpy },
+    });
+    const createObjectUrlSpy = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:t3-clipper-script");
+    const revokeObjectUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+
+    try {
+      env.fetchMock.mockImplementation(async (input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? "GET").toUpperCase();
+
+        if (url.includes("/api/workbench/health")) {
+          return jsonResponse({
+            ok: true,
+            pid: 100,
+            uptimeMs: 100,
+            localEnvironmentId: "env-local",
+          });
+        }
+        if (url.includes("/api/workbench/library/status")) {
+          return jsonResponse(makeStatus());
+        }
+        if (url.includes("/api/workbench/library/tree")) {
+          return jsonResponse({ folders: [], files: [], totalFiles: 0, totalSizeBytes: 0 });
+        }
+        if (url.includes("/api/workbench/library/crawl")) {
+          return jsonResponse({ jobs: [] });
+        }
+        if (url.includes("/api/workbench/library/clip-token/rotate") && method === "POST") {
+          rotateCount += 1;
+          tokenConfigured = true;
+          tokenMasked = rotateCount === 1 ? "••••a1b2" : "••••c3d4";
+          return jsonResponse({ ok: true, configured: true, masked: tokenMasked });
+        }
+        if (url.includes("/api/workbench/library/clip-token") && method === "GET") {
+          return jsonResponse({ ok: true, configured: tokenConfigured, masked: tokenMasked });
+        }
+        if (url.includes("/api/workbench/library/clip-token") && method === "DELETE") {
+          revokeCount += 1;
+          tokenConfigured = false;
+          tokenMasked = null;
+          return jsonResponse({ ok: true, configured: false, masked: null });
+        }
+        if (url.includes("/api/workbench/library/clipper-script") && method === "POST") {
+          scriptFetchCount += 1;
+          return jsonResponse({
+            ok: true,
+            filename: "t3-library-clipper.user.js",
+            script: `// ==UserScript==\n// @name T3 资料库网页剪藏\n// ==/UserScript==\nconsole.log(${scriptFetchCount});`,
+            masked: tokenMasked,
+          });
+        }
+        return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+      });
+
+      await using _screen = await render(
+        <SidebarProvider defaultOpen>
+          <ToastProvider>
+            <LibraryPage />
+          </ToastProvider>
+        </SidebarProvider>,
+      );
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain("本地资料库"));
+
+      const clipBtn = [...document.querySelectorAll<HTMLButtonElement>("header button")].find(
+        (btn) => btn.textContent?.includes("剪藏网页"),
+      );
+      expect(clipBtn).toBeDefined();
+      await act(async () => {
+        clipBtn!.click();
+      });
+
+      const dialog = document.querySelector('[role="dialog"][aria-label="剪藏网页入库"]')!;
+      expect(dialog).not.toBeNull();
+
+      const userscriptTab = [...dialog.querySelectorAll('[role="tab"]')].find((el) =>
+        el.textContent?.includes("脚本剪藏"),
+      ) as HTMLButtonElement | undefined;
+      expect(userscriptTab).toBeDefined();
+      expect(userscriptTab!.textContent).toContain("推荐");
+
+      await act(async () => {
+        userscriptTab!.click();
+      });
+
+      // Step 1 install guide is expanded by default
+      await vi.waitFor(() =>
+        expect(dialog.querySelector('[data-clip-manager-guide="true"]')).not.toBeNull(),
+      );
+      await vi.waitFor(() => expect(dialog.textContent).toContain("未生成"));
+
+      // Toggle iPad platform -> Userscripts & Stay links visible
+      const ipadBtn = [...dialog.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("iPad / iPhone Safari"),
+      );
+      expect(ipadBtn).toBeDefined();
+      await act(async () => {
+        ipadBtn!.click();
+      });
+      expect(
+        dialog.querySelector('a[href="https://apps.apple.com/app/userscripts/id1463298887"]'),
+      ).not.toBeNull();
+      expect(
+        dialog.querySelector('a[href="https://apps.apple.com/app/stay-for-safari/id1591620171"]'),
+      ).not.toBeNull();
+
+      // Toggle desktop platform -> Tampermonkey & Violentmonkey links visible
+      const desktopBtn = [...dialog.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("电脑 Chrome / Edge"),
+      );
+      expect(desktopBtn).toBeDefined();
+      await act(async () => {
+        desktopBtn!.click();
+      });
+      expect(dialog.querySelector('a[href="https://www.tampermonkey.net/"]')).not.toBeNull();
+      expect(dialog.querySelector('a[href="https://violentmonkey.github.io/"]')).not.toBeNull();
+
+      // Collapse guide persists to localStorage, and re-expand clears it
+      const dismissBtn = [...dialog.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("我已安装，收起引导"),
+      );
+      expect(dismissBtn).toBeDefined();
+      await act(async () => {
+        dismissBtn!.click();
+      });
+      expect(dialog.querySelector('[data-clip-manager-guide="true"]')).toBeNull();
+      expect(window.localStorage.getItem(CLIPPER_GUIDE_DISMISSED_STORAGE_KEY)).toBe("1");
+
+      const reopenGuideBtn = [...dialog.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("查看安装引导"),
+      );
+      expect(reopenGuideBtn).toBeDefined();
+      await act(async () => {
+        reopenGuideBtn!.click();
+      });
+      expect(dialog.querySelector('[data-clip-manager-guide="true"]')).not.toBeNull();
+      expect(window.localStorage.getItem(CLIPPER_GUIDE_DISMISSED_STORAGE_KEY)).toBeNull();
+
+      // Generate clip token
+      const generateBtn = [...dialog.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("生成剪藏令牌并准备脚本"),
+      );
+      expect(generateBtn).toBeDefined();
+      await act(async () => {
+        generateBtn!.click();
+      });
+
+      await vi.waitFor(() =>
+        expect(dialog.querySelector('[data-clip-token-masked="true"]')?.textContent).toBe(
+          "••••a1b2",
+        ),
+      );
+      expect(rotateCount).toBe(1);
+
+      const installLink = dialog.querySelector<HTMLAnchorElement>(
+        'a[data-clip-userscript-install-link="true"]',
+      );
+      expect(installLink).not.toBeNull();
+      expect(installLink!.getAttribute("href")).toBe(
+        "/api/workbench/library/clipper.user.js?environmentId=env-local",
+      );
+
+      // Copy script code
+      const copyScriptBtn = [...dialog.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("复制脚本代码"),
+      );
+      expect(copyScriptBtn).toBeDefined();
+      await act(async () => {
+        copyScriptBtn!.click();
+      });
+      await vi.waitFor(() => expect(writeTextSpy).toHaveBeenCalledTimes(1));
+      expect(writeTextSpy.mock.calls[0]?.[0]).toContain("==UserScript==");
+      await vi.waitFor(() => expect(dialog.textContent).toContain("已复制"));
+
+      // Download .user.js triggers Blob download
+      const downloadBtn = [...dialog.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("下载 .user.js"),
+      );
+      expect(downloadBtn).toBeDefined();
+      await act(async () => {
+        downloadBtn!.click();
+      });
+      await vi.waitFor(() => expect(createObjectUrlSpy).toHaveBeenCalledTimes(1));
+      expect(scriptFetchCount).toBe(2);
+
+      // Rotate token with inline confirm
+      const rotateBtn = [...dialog.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("重置令牌"),
+      );
+      expect(rotateBtn).toBeDefined();
+      await act(async () => {
+        rotateBtn!.click();
+      });
+      const confirmRotateBtn = [...dialog.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("确认重置令牌"),
+      );
+      expect(confirmRotateBtn).toBeDefined();
+      await act(async () => {
+        confirmRotateBtn!.click();
+      });
+      await vi.waitFor(() =>
+        expect(dialog.querySelector('[data-clip-token-masked="true"]')?.textContent).toBe(
+          "••••c3d4",
+        ),
+      );
+      expect(rotateCount).toBe(2);
+
+      // Revoke token with inline confirm
+      const revokeBtn = [...dialog.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("停用令牌"),
+      );
+      expect(revokeBtn).toBeDefined();
+      await act(async () => {
+        revokeBtn!.click();
+      });
+      const confirmRevokeBtn = [...dialog.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("确认停用令牌"),
+      );
+      expect(confirmRevokeBtn).toBeDefined();
+      await act(async () => {
+        confirmRevokeBtn!.click();
+      });
+      await vi.waitFor(() => expect(dialog.textContent).toContain("未生成"));
+      expect(revokeCount).toBe(1);
+    } finally {
+      window.localStorage.removeItem(CLIPPER_GUIDE_DISMISSED_STORAGE_KEY);
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      if (originalClipboardDescriptor) {
+        Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+      }
+    }
+  });
+
+  it("shows bookmarklet auto-close checkbox when launched with ?clip=1&clipPopup=1 and closes window only when checked", async () => {
+    const originalHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    const closeSpy = vi.spyOn(window, "close").mockImplementation(() => undefined);
+
+    const runScenario = async (uncheckAutoClose: boolean) => {
+      using env = stubFetch("env-local");
+      window.history.replaceState(null, "", `${window.location.pathname}?clip=1&clipPopup=1`);
+
+      env.fetchMock.mockImplementation(async (input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? "GET").toUpperCase();
+
+        if (url.includes("/api/workbench/health")) {
+          return jsonResponse({
+            ok: true,
+            pid: 100,
+            uptimeMs: 100,
+            localEnvironmentId: "env-local",
+          });
+        }
+        if (url.includes("/api/workbench/library/status")) {
+          return jsonResponse(makeStatus());
+        }
+        if (url.includes("/api/workbench/library/tree")) {
+          return jsonResponse({ folders: [], files: [], totalFiles: 0, totalSizeBytes: 0 });
+        }
+        if (url.includes("/api/workbench/library/crawl")) {
+          return jsonResponse({ jobs: [] });
+        }
+        if (url.includes("/api/workbench/library/capture/commit") && method === "POST") {
+          return jsonResponse({
+            ok: true,
+            entry: {
+              path: "popup-note.md",
+              name: "popup-note.md",
+              folder: "",
+              extension: ".md",
+              sizeBytes: 64,
+              updatedAt: 1760000001000,
+            },
+            skipped: false,
+            overwritten: false,
+            indexTriggered: true,
+          });
+        }
+        if (url.includes("/api/workbench/library/capture") && method === "POST") {
+          return jsonResponse({
+            captureId: "cap-popup-1",
+            title: "弹窗剪藏",
+            sourceUrl: null,
+            capturedUrl: null,
+            folder: "",
+            fileName: "popup-note.md",
+            markdown: "# 弹窗剪藏\n\n测试正文",
+            charCount: 12,
+            mode: "main",
+            selectionOnly: false,
+            postsCaptured: null,
+            conflict: null,
+            warning: null,
+          });
+        }
+        return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+      });
+
+      await using _screen = await render(
+        <SidebarProvider defaultOpen>
+          <ToastProvider>
+            <LibraryPage />
+          </ToastProvider>
+        </SidebarProvider>,
+      );
+
+      await vi.waitFor(() =>
+        expect(document.querySelector('[role="dialog"][aria-label="剪藏网页入库"]')).not.toBeNull(),
+      );
+      expect(window.location.search).toBe("");
+
+      const dialog = document.querySelector('[role="dialog"][aria-label="剪藏网页入库"]')!;
+      const autoCloseLabel = [...dialog.querySelectorAll("label")].find((el) =>
+        el.textContent?.includes("保存后自动关闭窗口"),
+      );
+      expect(autoCloseLabel).toBeDefined();
+      const autoCloseCheckbox =
+        autoCloseLabel!.querySelector<HTMLInputElement>('input[type="checkbox"]');
+      expect(autoCloseCheckbox).not.toBeNull();
+      expect(autoCloseCheckbox!.checked).toBe(true);
+
+      if (uncheckAutoClose) {
+        await act(async () => {
+          autoCloseCheckbox!.click();
+        });
+        expect(autoCloseCheckbox!.checked).toBe(false);
+      }
+
+      const pasteArea = dialog.querySelector<HTMLTextAreaElement>("#library-clip-paste")!;
+      const dt = new DataTransfer();
+      dt.setData("text/plain", "测试正文");
+      await act(async () => {
+        pasteArea.dispatchEvent(
+          new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }),
+        );
+      });
+
+      await vi.waitFor(() =>
+        expect(dialog.querySelector('[data-clip-preview="true"]')?.textContent).toContain(
+          "测试正文",
+        ),
+      );
+
+      const saveBtn = [...dialog.querySelectorAll("button")].find(
+        (btn) => btn.textContent?.trim() === "存入资料库",
+      );
+      expect(saveBtn).toBeDefined();
+      await act(async () => {
+        saveBtn!.click();
+      });
+
+      await vi.waitFor(() =>
+        expect(document.querySelector('[role="dialog"][aria-label="剪藏网页入库"]')).toBeNull(),
+      );
+    };
+
+    try {
+      await runScenario(false);
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+
+      closeSpy.mockClear();
+      await runScenario(true);
+      expect(closeSpy).not.toHaveBeenCalled();
+    } finally {
+      closeSpy.mockRestore();
       window.history.replaceState(null, "", originalHref);
     }
   });

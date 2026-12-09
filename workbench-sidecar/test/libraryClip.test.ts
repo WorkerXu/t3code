@@ -19,7 +19,12 @@ import {
   normalizeClipUrl,
   stripSiteSuffixForFileName,
 } from "../src/library/clipService.ts";
+import { LibraryClipTokenStore } from "../src/library/clipToken.ts";
 import { LibraryCrawlService } from "../src/library/crawlService.ts";
+import { buildLibraryClipperUserscript } from "../src/library/userscriptTemplate.ts";
+import { Logger } from "../src/shared/logger.ts";
+import { SecretStore } from "../src/shared/secrets.ts";
+import { WorkbenchSettingsStore } from "../src/shared/settingsStore.ts";
 import {
   MAX_CLIP_MARKDOWN_BYTES,
   convertHtmlToMarkdown,
@@ -732,6 +737,482 @@ describe("LibraryClipService capture, dedup, conflict strategies, TTL & HTTP rou
       crawl.dispose();
       runner.dispose();
       await runner.waitForIdle();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Library clip token store, userscript generator, and scoped external routes", () => {
+  test("LibraryClipTokenStore rotates, caches, clears, verifies constant-time Bearer headers, and registers secrets with Logger", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-clip-token-"));
+    try {
+      const secrets = new SecretStore(tmp);
+      const logger = new Logger(tmp);
+      const store = new LibraryClipTokenStore({ secrets, logger });
+
+      assert.deepEqual(await store.getStatus(), { configured: false, masked: null });
+      assert.equal(await store.readToken(), null);
+      assert.equal(await store.verifyBearerHeader("Bearer t3clip_anything"), false);
+
+      const rotated1 = await store.rotate();
+      assert.equal(rotated1.configured, true);
+      assert.ok(rotated1.masked && rotated1.masked.startsWith("••••"));
+
+      const token1 = await store.readToken();
+      assert.ok(token1 && token1.startsWith("t3clip_"));
+      assert.equal(await store.verifyBearerHeader(`Bearer ${token1}`), true);
+      assert.equal(await store.verifyBearerHeader(`bearer ${token1}`), true);
+      assert.equal(await store.verifyBearerHeader(`Bearer ${token1}x`), false);
+      assert.equal(await store.verifyBearerHeader(token1), false);
+      assert.equal(await store.verifyBearerHeader(undefined), false);
+
+      // Secret file stored with 0600 permissions inside secrets/
+      const secretFile = path.join(tmp, "secrets", "library-clip-token.secret");
+      const stat = await fs.stat(secretFile);
+      assert.equal(stat.mode & 0o777, 0o600);
+
+      // Logger redacts the registered clip token
+      await logger.info("clip_token_probe", { raw: `leaked ${token1}` });
+      await logger.close();
+      const logContent = await fs.readFile(path.join(tmp, "logs", "workbench.log"), "utf8");
+      assert.ok(!logContent.includes(token1));
+
+      // Rotate replaces cached token and invalidates the previous one
+      const rotated2 = await store.rotate();
+      assert.equal(rotated2.configured, true);
+      const token2 = await store.readToken();
+      assert.ok(token2 && token2 !== token1);
+      assert.equal(await store.verifyBearerHeader(`Bearer ${token1}`), false);
+      assert.equal(await store.verifyBearerHeader(`Bearer ${token2}`), true);
+
+      // Fresh instance loads persisted token from disk
+      const freshStore = new LibraryClipTokenStore({ secrets });
+      assert.equal(await freshStore.verifyBearerHeader(`Bearer ${token2}`), true);
+
+      // Clear removes secret and invalidates verification
+      const cleared = await store.clear();
+      assert.deepEqual(cleared, { configured: false, masked: null });
+      assert.equal(await store.readToken(), null);
+      assert.equal(await store.verifyBearerHeader(`Bearer ${token2}`), false);
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("buildLibraryClipperUserscript emits valid metadata, closed Shadow DOM, zero innerHTML, and parses as valid JS", () => {
+    const script = buildLibraryClipperUserscript({
+      origin: "https://t3.example.com/",
+      token: "t3clip_test_token_0123456789abcdef",
+    });
+
+    assert.match(script, /^\/\/ ==UserScript==/u);
+    assert.match(script, /\/\/ @name\s+T3 资料库网页剪藏/u);
+    assert.match(script, /\/\/ @namespace\s+https:\/\/t3\.example\.com\//u);
+    assert.match(script, /\/\/ @version\s+1\.0\.0/u);
+    assert.match(script, /\/\/ @match\s+http:\/\/\*\/\*/u);
+    assert.match(script, /\/\/ @match\s+https:\/\/\*\/\*/u);
+    assert.match(script, /\/\/ @exclude\s+https:\/\/t3\.example\.com\/\*/u);
+    assert.match(script, /\/\/ @grant\s+GM_xmlhttpRequest/u);
+    assert.match(script, /\/\/ @grant\s+GM\.xmlHttpRequest/u);
+    assert.match(script, /\/\/ @grant\s+GM_registerMenuCommand/u);
+    assert.match(script, /\/\/ @grant\s+GM\.registerMenuCommand/u);
+    assert.match(script, /\/\/ @grant\s+GM_getValue/u);
+    assert.match(script, /\/\/ @grant\s+GM\.getValue/u);
+    assert.match(script, /\/\/ @grant\s+GM_setValue/u);
+    assert.match(script, /\/\/ @grant\s+GM\.setValue/u);
+    assert.match(script, /\/\/ @connect\s+t3\.example\.com/u);
+    assert.match(script, /\/\/ @run-at\s+document-idle/u);
+    assert.match(script, /\/\/ @noframes/u);
+
+    assert.ok(script.includes('attachShadow({ mode: "closed" })'));
+    assert.ok(!script.includes("innerHTML"));
+    assert.ok(script.includes("/api/workbench/library/ext/capture"));
+    assert.ok(script.includes("/api/workbench/library/ext/folders"));
+    assert.ok(script.includes("/api/workbench/library/ext/commit"));
+    assert.ok(script.includes("t3_clip_hide_fab"));
+
+    // Syntax check via JS parser
+    const parsed = new Function(script);
+    assert.equal(typeof parsed, "function");
+
+    // Rejects invalid origins & tokens
+    assert.throws(
+      () =>
+        buildLibraryClipperUserscript({
+          origin: "javascript:alert(1)",
+          token: "t3clip_test_token_0123456789abcdef",
+        }),
+      (err: unknown) => err instanceof SidecarError && err.status === 400,
+    );
+    assert.throws(
+      () =>
+        buildLibraryClipperUserscript({
+          origin: "https://t3.example.com/subpath",
+          token: "t3clip_test_token_0123456789abcdef",
+        }),
+      (err: unknown) => err instanceof SidecarError && err.status === 400,
+    );
+    assert.throws(
+      () =>
+        buildLibraryClipperUserscript({
+          origin: "https://t3.example.com",
+          token: "short",
+        }),
+      (err: unknown) => err instanceof SidecarError && err.status === 400,
+    );
+  });
+
+  test("session token/userscript routes and bearer /ext/* routes enforce strict auth, origin trust, and scope isolation", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-clip-ext-"));
+    const wbDir = path.join(tmp, "wb");
+    const libraryDir = path.join(wbDir, "library");
+
+    let currentPermissions = ["orchestration:read", "orchestration:operate"];
+    const config = makeConfig({
+      workbenchDataDir: wbDir,
+      libraryDir,
+      homeDir: tmp,
+      allowedOrigins: ["https://t3.example.com"],
+      trustedProxyProto: true,
+    });
+    const localEnvironment = new LocalEnvironmentResolver({
+      origin: config.t3ServerOrigin,
+      fetchImpl: recordingFetch(() => jsonResponse({ environmentId: "env-local" })).fetch,
+      cacheTtlMs: 10,
+    });
+    const auth = new SessionAuthenticator({
+      origin: config.t3ServerOrigin,
+      fetchImpl: recordingFetch((req) => {
+        if (!req.headers.cookie?.includes("t3_session=ok")) {
+          return jsonResponse({ authenticated: false }, 401);
+        }
+        return jsonResponse({
+          authenticated: true,
+          permissions: currentPermissions,
+        });
+      }).fetch,
+    });
+
+    const secrets = new SecretStore(wbDir);
+    const logger = new Logger(wbDir);
+    const settingsStore = new WorkbenchSettingsStore(wbDir);
+    const clipToken = new LibraryClipTokenStore({ secrets, logger });
+    const storage = new LibraryStorage({ libraryDir });
+    await storage.createFolder("guides");
+    await storage.createFolder("web/linux-do");
+    const runner = new ZvecLibraryRunner({
+      storage,
+      workbenchDataDir: wbDir,
+      zgBin: "/fake/zg",
+      execCommand: async () => ({
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+      }),
+    });
+    const firecrawl = new FirecrawlService({ executable: "/fake/firecrawl-local" });
+    const crawl = new LibraryCrawlService({ storage, runner, firecrawl });
+    const mentions = new LibraryMentionService({ storage });
+    const clip = new LibraryClipService({
+      storage,
+      runner,
+      firecrawl,
+      runHtmlCli: async () =>
+        makeFirecrawlJsonOutput("# 脚本剪藏实测\n\n从外部网页提交的正文。", "脚本剪藏实测"),
+    });
+
+    const server = createServer({
+      config,
+      skills: { search: async () => ({ query: "", items: [] }) } as unknown as SkillsShService,
+      installer: {} as unknown as Installer,
+      auth,
+      localEnvironment,
+      settingsStore,
+      threadLaunchRelations: {
+        listForThread: async () => ({ launched: [], launchedBy: null }),
+      } as unknown as ThreadLaunchRelationReader,
+      firecrawl,
+      library: { storage, runner, crawl, mentions, clip, clipToken },
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const baseUrl = `http://127.0.0.1:${String(address.port)}`;
+    const authedJsonHeaders = {
+      cookie: "t3_session=ok",
+      origin: baseUrl,
+      "content-type": "application/json",
+    };
+
+    try {
+      // 1. Initial status is unconfigured; script endpoints return 409 clip_token_not_configured
+      const statusRes0 = await fetch(
+        `${baseUrl}/api/workbench/library/clip-token?environmentId=env-local`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(statusRes0.status, 200);
+      assert.equal(statusRes0.headers.get("cache-control"), "no-store");
+      assert.deepEqual(await statusRes0.json(), { ok: true, configured: false, masked: null });
+
+      const unconfScriptRes = await fetch(`${baseUrl}/api/workbench/library/clipper-script`, {
+        method: "POST",
+        headers: authedJsonHeaders,
+        body: JSON.stringify({ environmentId: "env-local" }),
+      });
+      assert.equal(unconfScriptRes.status, 409);
+      assert.equal(
+        ((await unconfScriptRes.json()) as { error?: { code?: string } }).error?.code,
+        "clip_token_not_configured",
+      );
+
+      const unconfUserJsRes = await fetch(
+        `${baseUrl}/api/workbench/library/clipper.user.js?environmentId=env-local`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(unconfUserJsRes.status, 409);
+
+      // 2. Read-only permission cannot read/rotate clip token or fetch userscript
+      currentPermissions = ["orchestration:read"];
+      const readOnlyTokenRes = await fetch(
+        `${baseUrl}/api/workbench/library/clip-token?environmentId=env-local`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(readOnlyTokenRes.status, 403);
+      currentPermissions = ["orchestration:read", "orchestration:operate"];
+
+      // 3. Rotate generates token
+      const rotateRes = await fetch(`${baseUrl}/api/workbench/library/clip-token/rotate`, {
+        method: "POST",
+        headers: authedJsonHeaders,
+        body: JSON.stringify({ environmentId: "env-local" }),
+      });
+      assert.equal(rotateRes.status, 200);
+      assert.equal(rotateRes.headers.get("cache-control"), "no-store");
+      const rotateBody = (await rotateRes.json()) as {
+        ok: boolean;
+        configured: boolean;
+        masked: string | null;
+      };
+      assert.equal(rotateBody.ok, true);
+      assert.equal(rotateBody.configured, true);
+      assert.ok(rotateBody.masked && rotateBody.masked.startsWith("••••"));
+
+      const rawToken = await clipToken.readToken();
+      assert.ok(rawToken && rawToken.startsWith("t3clip_"));
+
+      // 4. POST /clipper-script returns script bound to trusted origin and refuses untrusted origin
+      const scriptRes = await fetch(`${baseUrl}/api/workbench/library/clipper-script`, {
+        method: "POST",
+        headers: {
+          cookie: "t3_session=ok",
+          origin: "https://t3.example.com",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ environmentId: "env-local" }),
+      });
+      assert.equal(scriptRes.status, 200);
+      assert.equal(scriptRes.headers.get("cache-control"), "no-store");
+      const scriptBody = (await scriptRes.json()) as {
+        ok: boolean;
+        filename: string;
+        script: string;
+        masked: string | null;
+      };
+      assert.equal(scriptBody.filename, "t3-library-clipper.user.js");
+      assert.ok(scriptBody.script.includes("@connect      t3.example.com"));
+      assert.ok(scriptBody.script.includes(rawToken));
+      assert.equal(typeof new Function(scriptBody.script), "function");
+
+      const evilOriginScriptRes = await fetch(`${baseUrl}/api/workbench/library/clipper-script`, {
+        method: "POST",
+        headers: authedJsonHeaders,
+        body: JSON.stringify({ environmentId: "env-local", origin: "https://evil.example" }),
+      });
+      assert.equal(evilOriginScriptRes.status, 403);
+
+      // 5. GET /clipper.user.js enforces cookie, origin/sec-fetch-site, derives trusted proxy origin, and sets no-store
+      const noCookieUserJs = await fetch(
+        `${baseUrl}/api/workbench/library/clipper.user.js?environmentId=env-local`,
+      );
+      assert.equal(noCookieUserJs.status, 401);
+
+      const crossSiteUserJs = await fetch(
+        `${baseUrl}/api/workbench/library/clipper.user.js?environmentId=env-local`,
+        {
+          headers: {
+            cookie: "t3_session=ok",
+            "sec-fetch-site": "cross-site",
+          },
+        },
+      );
+      assert.equal(crossSiteUserJs.status, 403);
+
+      const proxyUserJs = await fetch(
+        `${baseUrl}/api/workbench/library/clipper.user.js?environmentId=env-local`,
+        {
+          headers: {
+            cookie: "t3_session=ok",
+            "x-forwarded-host": "t3.example.com",
+            "x-forwarded-proto": "https",
+          },
+        },
+      );
+      assert.equal(proxyUserJs.status, 200);
+      assert.equal(
+        proxyUserJs.headers.get("content-type"),
+        "application/javascript; charset=utf-8",
+      );
+      assert.equal(proxyUserJs.headers.get("cache-control"), "no-store");
+      assert.equal(proxyUserJs.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(
+        proxyUserJs.headers.get("content-disposition"),
+        'inline; filename="t3-library-clipper.user.js"',
+      );
+      const proxyJsText = await proxyUserJs.text();
+      assert.ok(proxyJsText.includes("// @exclude      https://t3.example.com/*"));
+      assert.ok(proxyJsText.includes("// @connect      t3.example.com"));
+
+      const downloadUserJs = await fetch(
+        `${baseUrl}/api/workbench/library/clipper.user.js?environmentId=env-local&download=1`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(downloadUserJs.status, 200);
+      assert.equal(
+        downloadUserJs.headers.get("content-disposition"),
+        'attachment; filename="t3-library-clipper.user.js"',
+      );
+
+      // 6. External Bearer routes reject missing token, invalid token, AND cookie-only requests!
+      const extNoAuth = await fetch(`${baseUrl}/api/workbench/library/ext/folders`);
+      assert.equal(extNoAuth.status, 401);
+      assert.equal(extNoAuth.headers.get("cache-control"), "no-store");
+
+      const extCookieOnly = await fetch(`${baseUrl}/api/workbench/library/ext/folders`, {
+        headers: { cookie: "t3_session=ok", origin: baseUrl },
+      });
+      assert.equal(extCookieOnly.status, 401);
+      assert.equal(
+        ((await extCookieOnly.json()) as { error?: { code?: string } }).error?.code,
+        "clip_token_invalid",
+      );
+
+      const extBadBearer = await fetch(`${baseUrl}/api/workbench/library/ext/folders`, {
+        headers: { authorization: "Bearer t3clip_wrong_token" },
+      });
+      assert.equal(extBadBearer.status, 401);
+
+      // 7. External Bearer routes SUCCEED with valid Bearer token without Cookie/Origin and even with cross-site Origin
+      const extFoldersRes = await fetch(`${baseUrl}/api/workbench/library/ext/folders`, {
+        headers: {
+          authorization: `Bearer ${rawToken}`,
+          origin: "https://linux.do",
+          "sec-fetch-site": "cross-site",
+        },
+      });
+      assert.equal(extFoldersRes.status, 200);
+      assert.equal(extFoldersRes.headers.get("cache-control"), "no-store");
+      const extFoldersBody = (await extFoldersRes.json()) as {
+        ok: boolean;
+        folders: Array<{ path: string; name: string; fileCount: number }>;
+      };
+      assert.equal(extFoldersBody.ok, true);
+      assert.ok(extFoldersBody.folders.some((f) => f.path === "guides"));
+      assert.ok(extFoldersBody.folders.some((f) => f.path === "web/linux-do"));
+
+      const extCaptureRes = await fetch(`${baseUrl}/api/workbench/library/ext/capture`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${rawToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          source: "userscript",
+          url: "https://linux.do/t/userscript-demo/888",
+          title: "脚本剪藏实测",
+          html: "<article><h1>脚本剪藏实测</h1><p>从外部网页提交的正文。</p></article>",
+          mode: "main",
+        }),
+      });
+      assert.equal(extCaptureRes.status, 200);
+      const extCaptureBody = (await extCaptureRes.json()) as {
+        captureId: string;
+        title: string;
+        folder: string;
+      };
+      assert.equal(extCaptureBody.title, "脚本剪藏实测");
+      assert.equal(extCaptureBody.folder, "web/linux-do");
+
+      const extCommitRes = await fetch(`${baseUrl}/api/workbench/library/ext/commit`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${rawToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          captureId: extCaptureBody.captureId,
+          folder: "guides",
+          title: "脚本剪藏入库文档",
+        }),
+      });
+      assert.equal(extCommitRes.status, 200);
+      const extCommitBody = (await extCommitRes.json()) as {
+        ok: boolean;
+        entry: { path: string };
+        indexTriggered: boolean;
+      };
+      assert.equal(extCommitBody.ok, true);
+      assert.equal(extCommitBody.entry.path, "guides/脚本剪藏入库文档.md");
+      assert.equal(extCommitBody.indexTriggered, true);
+
+      const savedDoc = await storage.readFileText("guides/脚本剪藏入库文档.md");
+      assert.match(savedDoc.text, /capture_method: "userscript"/u);
+
+      // 8. Scope isolation: valid clip Bearer token is REJECTED on non-/ext/ library and settings routes
+      const bearerOnTree = await fetch(
+        `${baseUrl}/api/workbench/library/tree?environmentId=env-local`,
+        { headers: { authorization: `Bearer ${rawToken}` } },
+      );
+      assert.equal(bearerOnTree.status, 401);
+
+      const bearerOnDeleteFile = await fetch(
+        `${baseUrl}/api/workbench/library/file?environmentId=env-local&path=${encodeURIComponent("guides/脚本剪藏入库文档.md")}`,
+        { method: "DELETE", headers: { authorization: `Bearer ${rawToken}`, origin: baseUrl } },
+      );
+      assert.equal(bearerOnDeleteFile.status, 401);
+
+      const bearerOnSettings = await fetch(
+        `${baseUrl}/api/workbench/settings?environmentId=env-local`,
+        { headers: { authorization: `Bearer ${rawToken}` } },
+      );
+      assert.equal(bearerOnSettings.status, 401);
+
+      const bearerOnClipToken = await fetch(
+        `${baseUrl}/api/workbench/library/clip-token?environmentId=env-local`,
+        { headers: { authorization: `Bearer ${rawToken}` } },
+      );
+      assert.equal(bearerOnClipToken.status, 401);
+
+      // 9. DELETE /clip-token revokes token immediately
+      const revokeRes = await fetch(
+        `${baseUrl}/api/workbench/library/clip-token?environmentId=env-local`,
+        { method: "DELETE", headers: { cookie: "t3_session=ok", origin: baseUrl } },
+      );
+      assert.equal(revokeRes.status, 200);
+      assert.deepEqual(await revokeRes.json(), { ok: true, configured: false, masked: null });
+
+      const extAfterRevoke = await fetch(`${baseUrl}/api/workbench/library/ext/folders`, {
+        headers: { authorization: `Bearer ${rawToken}` },
+      });
+      assert.equal(extAfterRevoke.status, 401);
+    } finally {
+      crawl.dispose();
+      runner.dispose();
+      await runner.waitForIdle();
+      await logger.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await fs.rm(tmp, { recursive: true, force: true });
     }

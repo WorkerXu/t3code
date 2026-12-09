@@ -1,0 +1,1056 @@
+import { SidecarError } from "../errors.ts";
+
+export interface BuildLibraryClipperUserscriptInput {
+  readonly origin: string;
+  readonly token: string;
+}
+
+function validateClipperOrigin(rawOrigin: string): {
+  readonly origin: string;
+  readonly connectHost: string;
+} {
+  const trimmed = rawOrigin.trim().replace(/\/+$/u, "");
+  if (!trimmed || trimmed.length > 512 || /[\u0000-\u001f\u007f]/u.test(trimmed)) {
+    throw new SidecarError("invalid_request", "无效的 T3 来源地址。", 400);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new SidecarError("invalid_request", "无效的 T3 来源地址。", 400);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new SidecarError("invalid_request", "来源地址仅支持 http 或 https 协议。", 400);
+  }
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.pathname !== "/" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    !parsed.hostname
+  ) {
+    throw new SidecarError("invalid_request", "来源地址必须是纯净的 http/https 站点源。", 400);
+  }
+  const connectHost = parsed.hostname.replace(/^\[|\]$/gu, "");
+  return { origin: parsed.origin, connectHost };
+}
+
+function validateClipperToken(rawToken: string): string {
+  const token = rawToken.trim();
+  if (!token || token.length < 16 || token.length > 512 || /[\s\u0000-\u001f\u007f]/u.test(token)) {
+    throw new SidecarError("invalid_secret", "剪藏令牌格式无效。", 400);
+  }
+  return token;
+}
+
+export function buildLibraryClipperUserscript(input: BuildLibraryClipperUserscriptInput): string {
+  const { origin, connectHost } = validateClipperOrigin(input.origin);
+  const token = validateClipperToken(input.token);
+
+  const originLiteral = JSON.stringify(origin);
+  const tokenLiteral = JSON.stringify(token);
+
+  return `// ==UserScript==
+// @name         T3 资料库网页剪藏
+// @namespace    ${origin}/
+// @version      1.0.0
+// @description  在当前网页原地提取正文并转 Markdown 存入 T3 本地资料库（支持 iPad Safari Userscripts/Stay 与电脑 Tampermonkey）
+// @match        http://*/*
+// @match        https://*/*
+// @exclude      ${origin}/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM.xmlHttpRequest
+// @grant        GM_registerMenuCommand
+// @grant        GM.registerMenuCommand
+// @grant        GM_getValue
+// @grant        GM.getValue
+// @grant        GM_setValue
+// @grant        GM.setValue
+// @connect      ${connectHost}
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  if (window.top !== window.self) return;
+  if (window.__T3_LIBRARY_CLIPPER_LOADED__) return;
+  window.__T3_LIBRARY_CLIPPER_LOADED__ = true;
+
+  var T3_ORIGIN = ${originLiteral};
+  var CLIP_TOKEN = ${tokenLiteral};
+  var HIDE_FAB_KEY = "t3_clip_hide_fab";
+  var HOST_ATTR = "data-t3-library-clipper-host";
+
+  function gmGetValue(key, defaultValue) {
+    try {
+      if (typeof GM !== "undefined" && typeof GM.getValue === "function") {
+        return Promise.resolve(GM.getValue(key, defaultValue)).catch(function () {
+          return defaultValue;
+        });
+      }
+      if (typeof GM_getValue === "function") {
+        return Promise.resolve(GM_getValue(key, defaultValue));
+      }
+    } catch (_err) {
+      // Fall back to localStorage.
+    }
+    try {
+      var raw = window.localStorage.getItem(key);
+      if (raw === null) return Promise.resolve(defaultValue);
+      return Promise.resolve(JSON.parse(raw));
+    } catch (_err) {
+      return Promise.resolve(defaultValue);
+    }
+  }
+
+  function gmSetValue(key, value) {
+    try {
+      if (typeof GM !== "undefined" && typeof GM.setValue === "function") {
+        return Promise.resolve(GM.setValue(key, value)).catch(function () {
+          return undefined;
+        });
+      }
+      if (typeof GM_setValue === "function") {
+        GM_setValue(key, value);
+        return Promise.resolve(undefined);
+      }
+    } catch (_err) {
+      // Fall back to localStorage.
+    }
+    try {
+      window.localStorage.setItem(key, JSON.stringify(value));
+    } catch (_err) {
+      // Ignore storage quota / privacy mode errors.
+    }
+    return Promise.resolve(undefined);
+  }
+
+  function gmRegisterMenu(label, handler) {
+    try {
+      if (typeof GM_registerMenuCommand === "function") {
+        GM_registerMenuCommand(label, handler);
+        return;
+      }
+      if (typeof GM !== "undefined" && typeof GM.registerMenuCommand === "function") {
+        GM.registerMenuCommand(label, handler);
+      }
+    } catch (_err) {
+      // Ignore managers that do not expose menu commands.
+    }
+  }
+
+  function gmRequest(options) {
+    return new Promise(function (resolve, reject) {
+      var xhrFn =
+        typeof GM !== "undefined" && typeof GM.xmlHttpRequest === "function"
+          ? GM.xmlHttpRequest
+          : typeof GM_xmlhttpRequest === "function"
+            ? GM_xmlhttpRequest
+            : null;
+      if (!xhrFn) {
+        reject(new Error("当前脚本管理器不支持跨站请求 (GM_xmlhttpRequest)。"));
+        return;
+      }
+      var settled = false;
+      function doneOk(res) {
+        if (settled) return;
+        settled = true;
+        resolve({
+          status: typeof res.status === "number" ? res.status : 0,
+          responseText: typeof res.responseText === "string" ? res.responseText : "",
+        });
+      }
+      function doneErr(message) {
+        if (settled) return;
+        settled = true;
+        reject(new Error(message));
+      }
+      try {
+        var reqResult = xhrFn({
+          method: options.method || "GET",
+          url: options.url,
+          headers: options.headers || {},
+          data: options.data,
+          timeout: options.timeout || 30000,
+          anonymous: true,
+          onload: doneOk,
+          onerror: function () {
+            doneErr("无法连接到 " + T3_ORIGIN + "，请确认 T3 服务与网络可达。");
+          },
+          ontimeout: function () {
+            doneErr("连接 " + T3_ORIGIN + " 超时，请稍后重试。");
+          },
+          onabort: function () {
+            doneErr("请求已取消。");
+          },
+        });
+        if (reqResult && typeof reqResult.then === "function") {
+          reqResult.then(
+            function (res) {
+              if (res && typeof res.status === "number") doneOk(res);
+            },
+            function () {
+              doneErr("无法连接到 " + T3_ORIGIN + "，请确认 T3 服务与网络可达。");
+            },
+          );
+        }
+      } catch (_err) {
+        doneErr("发起跨站剪藏请求失败，请检查脚本管理器权限设置。");
+      }
+    });
+  }
+
+  function parseJsonSafe(text) {
+    if (!text) return null;
+    try {
+      return JSON.parse(text);
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function apiRequest(method, apiPath, body) {
+    var headers = {
+      Accept: "application/json",
+      Authorization: "Bearer " + CLIP_TOKEN,
+    };
+    var data;
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      data = JSON.stringify(body);
+    }
+    return gmRequest({
+      method: method,
+      url: T3_ORIGIN + apiPath,
+      headers: headers,
+      data: data,
+      timeout: 30000,
+    }).then(function (res) {
+      var parsed = parseJsonSafe(res.responseText);
+      if (res.status >= 200 && res.status < 300 && parsed && typeof parsed === "object") {
+        return parsed;
+      }
+      var code =
+        parsed && parsed.error && typeof parsed.error.code === "string"
+          ? parsed.error.code
+          : "http_" + String(res.status);
+      var msg =
+        parsed && parsed.error && typeof parsed.error.message === "string"
+          ? parsed.error.message
+          : "请求失败（HTTP " + String(res.status) + "）。";
+      var err = new Error(msg);
+      err.status = res.status;
+      err.code = code;
+      throw err;
+    });
+  }
+
+  function resolveAbsoluteUrl(raw) {
+    if (!raw) return "";
+    try {
+      var parsed = new URL(raw, window.location.href);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : "";
+    } catch (_err) {
+      return "";
+    }
+  }
+
+  function cleanClonedDom(srcRoot, dstRoot) {
+    var sImgs = srcRoot ? srcRoot.querySelectorAll("img") : [];
+    var dImgs = dstRoot.querySelectorAll("img");
+    for (var i = 0; i < dImgs.length; i++) {
+      var di = dImgs[i];
+      var si = sImgs[i];
+      var u =
+        (si && si.currentSrc) ||
+        di.getAttribute("data-src") ||
+        di.getAttribute("data-original") ||
+        di.getAttribute("data-actualsrc") ||
+        di.getAttribute("src") ||
+        "";
+      if (u.indexOf("data:") === 0) {
+        u = di.getAttribute("data-src") || di.getAttribute("data-original") || "";
+      }
+      var abs = resolveAbsoluteUrl(u);
+      if (abs) di.setAttribute("src", abs);
+      di.removeAttribute("srcset");
+    }
+    if (srcRoot) {
+      var sAll = srcRoot.querySelectorAll("*");
+      var dAll = dstRoot.querySelectorAll("*");
+      if (sAll.length === dAll.length) {
+        var toRemove = [];
+        for (var j = 0; j < sAll.length; j++) {
+          var cs = window.getComputedStyle(sAll[j]);
+          if (cs && (cs.display === "none" || cs.visibility === "hidden")) {
+            toRemove.push(dAll[j]);
+          }
+        }
+        for (var k = 0; k < toRemove.length; k++) {
+          if (toRemove[k].parentNode) toRemove[k].parentNode.removeChild(toRemove[k]);
+        }
+      }
+    }
+    var det = dstRoot.querySelectorAll("details");
+    for (var m = 0; m < det.length; m++) {
+      det[m].setAttribute("open", "");
+    }
+    var bad = dstRoot.querySelectorAll(
+      'script,style,noscript,iframe,object,embed,[hidden],[aria-hidden="true"],[' + HOST_ATTR + "]",
+    );
+    for (var n = 0; n < bad.length; n++) {
+      if (bad[n].parentNode) bad[n].parentNode.removeChild(bad[n]);
+    }
+  }
+
+  function normalizeDiscourseNodes(root) {
+    var quotes = root.querySelectorAll("aside.quote");
+    for (var i = 0; i < quotes.length; i++) {
+      var q = quotes[i];
+      var bq = document.createElement("blockquote");
+      var user = q.getAttribute("data-username");
+      if (user) bq.setAttribute("data-username", user);
+      while (q.firstChild) bq.appendChild(q.firstChild);
+      if (q.parentNode) q.parentNode.replaceChild(bq, q);
+    }
+    var oneboxes = root.querySelectorAll("aside.onebox");
+    for (var j = 0; j < oneboxes.length; j++) {
+      var ob = oneboxes[j];
+      var dv = document.createElement("div");
+      dv.className = "onebox-preserved";
+      while (ob.firstChild) dv.appendChild(ob.firstChild);
+      if (ob.parentNode) ob.parentNode.replaceChild(dv, ob);
+    }
+    var noise = root.querySelectorAll(
+      ".post-controls,.post-menu-area,.topic-map,.lightbox-wrapper .meta,.quote-controls,.cooked-selection-barrier",
+    );
+    for (var k = 0; k < noise.length; k++) {
+      if (noise[k].parentNode) noise[k].parentNode.removeChild(noise[k]);
+    }
+  }
+
+  function serializeDetachedElement(element) {
+    if (element.tagName && element.tagName.toLowerCase() === "body") {
+      var wrapper = document.createElement("div");
+      while (element.firstChild) {
+        wrapper.appendChild(element.firstChild);
+      }
+      return wrapper.outerHTML;
+    }
+    return element.outerHTML;
+  }
+
+  function extractPageSnapshot() {
+    var html = "";
+    var text = "";
+    var selOnly = false;
+    var postsCount = 0;
+
+    var sel = window.getSelection ? window.getSelection() : null;
+    var selTxt = sel ? String(sel).trim() : "";
+    if (sel && !sel.isCollapsed && sel.rangeCount > 0 && selTxt.length > 0) {
+      var box = document.createElement("div");
+      for (var r = 0; r < sel.rangeCount; r++) {
+        box.appendChild(sel.getRangeAt(r).cloneContents());
+      }
+      normalizeDiscourseNodes(box);
+      cleanClonedDom(null, box);
+      html = serializeDetachedElement(box);
+      text = selTxt;
+      selOnly = true;
+    } else {
+      var posts = document.querySelectorAll("#topic .topic-post,.post-stream .topic-post");
+      if (posts.length > 0) {
+        var wrap = document.createElement("article");
+        var h1 = document.createElement("h1");
+        var tEl = document.querySelector("#topic-title h1,.fancy-title,h1");
+        h1.textContent =
+          (tEl && tEl.textContent ? tEl.textContent.trim() : "") || document.title || "";
+        wrap.appendChild(h1);
+        for (var pi = 0; pi < posts.length; pi++) {
+          var p = posts[pi];
+          var pcs = window.getComputedStyle(p);
+          if (pcs && pcs.display === "none") continue;
+          var cooked = p.querySelector(".cooked");
+          if (!cooked) continue;
+          var cc = cooked.cloneNode(true);
+          cleanClonedDom(cooked, cc);
+          normalizeDiscourseNodes(cc);
+          var sec = document.createElement("section");
+          var art = p.querySelector("article[data-post-number]");
+          var numEl = p.querySelector(".post-number");
+          var num =
+            (art && art.getAttribute("data-post-number")) ||
+            (numEl && numEl.textContent ? numEl.textContent.trim() : "") ||
+            String(postsCount + 1);
+          var authEl = p.querySelector(".names .first a,.username a,.names a");
+          var auth = authEl && authEl.textContent ? authEl.textContent.trim() : "";
+          var dtEl = p.querySelector(".post-date span[title],.relative-date,time");
+          var dt = dtEl
+            ? dtEl.getAttribute("title") ||
+              dtEl.getAttribute("datetime") ||
+              (dtEl.textContent ? dtEl.textContent.trim() : "")
+            : "";
+          var hd = document.createElement("h2");
+          hd.textContent = "#" + num + (auth ? " " + auth : "") + (dt ? " (" + dt + ")" : "");
+          sec.appendChild(hd);
+          sec.appendChild(cc);
+          wrap.appendChild(sec);
+          postsCount++;
+        }
+        html = serializeDetachedElement(wrap);
+        text = wrap.textContent || "";
+      } else {
+        var root =
+          document.querySelector("article") ||
+          document.querySelector("main") ||
+          document.querySelector('[role="main"]') ||
+          document.body;
+        if (root) {
+          var cl = root.cloneNode(true);
+          cleanClonedDom(root, cl);
+          normalizeDiscourseNodes(cl);
+          html = serializeDetachedElement(cl);
+          text = root.innerText || root.textContent || "";
+        }
+      }
+    }
+
+    var payload = {
+      url: window.location.href,
+      title: document.title || "",
+      html: html,
+      text: text,
+      selectionOnly: selOnly,
+    };
+    if (postsCount > 0) payload.postsCaptured = postsCount;
+    return payload;
+  }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function clearChildren(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  var STYLES = [
+    ":host{all:initial;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Segoe UI',sans-serif;color-scheme:light dark;}",
+    "*,*::before,*::after{box-sizing:border-box;}",
+    ".t3-root{--bg:#ffffff;--bg-muted:#f4f4f5;--border:#e4e4e7;--fg:#18181b;--fg-muted:#71717a;--primary:#2563eb;--primary-fg:#ffffff;--primary-soft:rgba(37,99,235,0.12);--warn-bg:rgba(245,158,11,0.12);--warn-border:rgba(245,158,11,0.45);--err-bg:rgba(239,68,68,0.12);--err-border:rgba(239,68,68,0.45);--err-fg:#b91c1c;--ok-bg:rgba(34,197,94,0.12);--ok-border:rgba(34,197,94,0.45);--ok-fg:#15803d;--shadow:0 12px 32px rgba(0,0,0,0.2);font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Segoe UI',sans-serif;color:var(--fg);font-size:13px;line-height:1.5;}",
+    "@media (prefers-color-scheme: dark){.t3-root{--bg:#18181b;--bg-muted:#27272a;--border:#3f3f46;--fg:#f4f4f5;--fg-muted:#a1a1aa;--primary:#3b82f6;--primary-fg:#ffffff;--primary-soft:rgba(59,130,246,0.18);--warn-bg:rgba(245,158,11,0.16);--warn-border:rgba(245,158,11,0.45);--err-bg:rgba(239,68,68,0.16);--err-border:rgba(239,68,68,0.45);--err-fg:#fca5a5;--ok-bg:rgba(34,197,94,0.16);--ok-border:rgba(34,197,94,0.45);--ok-fg:#86efac;--shadow:0 12px 36px rgba(0,0,0,0.55);}}",
+    ".t3-fab-wrap{position:fixed;right:16px;bottom:calc(18px + env(safe-area-inset-bottom,0px));z-index:2147483646;display:inline-flex;align-items:center;border-radius:999px;border:1px solid var(--border);background:var(--bg);box-shadow:var(--shadow);overflow:hidden;opacity:0.92;transition:opacity .15s ease,transform .15s ease;}",
+    ".t3-fab-wrap:hover{opacity:1;}",
+    ".t3-fab-wrap.hidden{display:none;}",
+    ".t3-fab-btn{appearance:none;border:0;background:transparent;color:var(--fg);font:600 13px/1 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;padding:0 12px 0 14px;min-height:36px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;}",
+    ".t3-fab-btn:hover{background:var(--bg-muted);}",
+    ".t3-fab-dot{width:8px;height:8px;border-radius:999px;background:var(--primary);display:inline-block;flex-shrink:0;}",
+    ".t3-fab-hide{appearance:none;border:0;border-left:1px solid var(--border);background:transparent;color:var(--fg-muted);font:500 14px/1 sans-serif;min-height:36px;min-width:30px;padding:0 8px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;}",
+    ".t3-fab-hide:hover{background:var(--bg-muted);color:var(--fg);}",
+    ".t3-backdrop{position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,0.48);backdrop-filter:blur(2px);display:flex;align-items:center;justify-content:center;padding:12px;}",
+    ".t3-modal{width:100%;max-width:560px;max-height:90vh;display:flex;flex-direction:column;border-radius:14px;border:1px solid var(--border);background:var(--bg);color:var(--fg);box-shadow:var(--shadow);overflow:hidden;}",
+    ".t3-header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 16px;border-bottom:1px solid var(--border);flex-shrink:0;}",
+    ".t3-title{font-size:14px;font-weight:600;margin:0;}",
+    ".t3-close{appearance:none;border:0;background:transparent;color:var(--fg-muted);width:32px;height:32px;border-radius:8px;cursor:pointer;font-size:18px;line-height:1;display:inline-flex;align-items:center;justify-content:center;}",
+    ".t3-close:hover{background:var(--bg-muted);color:var(--fg);}",
+    ".t3-body{padding:14px 16px;overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:12px;-webkit-overflow-scrolling:touch;}",
+    ".t3-footer{padding:12px 16px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-shrink:0;}",
+    ".t3-field{display:flex;flex-direction:column;gap:5px;}",
+    ".t3-label{font-size:12px;font-weight:600;color:var(--fg);}",
+    ".t3-input{width:100%;min-height:36px;padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font:inherit;font-size:13px;outline:none;}",
+    ".t3-input:focus{border-color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary);}",
+    ".t3-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:2px;}",
+    ".t3-chip{appearance:none;border:1px solid var(--border);background:var(--bg-muted);color:var(--fg-muted);border-radius:6px;padding:4px 8px;font:inherit;font-size:11px;cursor:pointer;min-height:28px;}",
+    ".t3-chip:hover{color:var(--fg);}",
+    ".t3-chip.active{border-color:var(--primary);background:var(--primary-soft);color:var(--primary);font-weight:600;}",
+    ".t3-seg{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:3px;border-radius:8px;border:1px solid var(--border);background:var(--bg-muted);}",
+    ".t3-seg-btn{appearance:none;border:0;background:transparent;color:var(--fg-muted);border-radius:6px;min-height:32px;font:inherit;font-size:12px;cursor:pointer;}",
+    ".t3-seg-btn.active{background:var(--bg);color:var(--fg);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,0.08);}",
+    ".t3-seg-btn:disabled{opacity:0.55;cursor:not-allowed;}",
+    ".t3-banner{border-radius:8px;padding:9px 11px;font-size:12px;display:flex;flex-direction:column;gap:8px;}",
+    ".t3-banner.warn{border:1px solid var(--warn-border);background:var(--warn-bg);color:var(--fg);}",
+    ".t3-banner.err{border:1px solid var(--err-border);background:var(--err-bg);color:var(--err-fg);}",
+    ".t3-banner.ok{border:1px solid var(--ok-border);background:var(--ok-bg);color:var(--ok-fg);}",
+    ".t3-check-row{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;}",
+    ".t3-radio-row{display:flex;flex-wrap:wrap;gap:8px;}",
+    ".t3-radio-btn{appearance:none;border:1px solid var(--border);background:var(--bg);color:var(--fg-muted);border-radius:6px;padding:5px 10px;min-height:32px;font:inherit;font-size:12px;cursor:pointer;}",
+    ".t3-radio-btn.active{border-color:var(--primary);background:var(--primary-soft);color:var(--fg);font-weight:600;}",
+    ".t3-preview-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;}",
+    ".t3-badges{display:flex;flex-wrap:wrap;gap:5px;}",
+    ".t3-badge{display:inline-flex;align-items:center;padding:2px 7px;border-radius:5px;border:1px solid var(--border);background:var(--bg-muted);color:var(--fg-muted);font-size:11px;}",
+    ".t3-badge.info{border-color:var(--primary);background:var(--primary-soft);color:var(--primary);}",
+    ".t3-pre{margin:0;max-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;border-radius:8px;border:1px solid var(--border);background:var(--bg-muted);padding:10px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;line-height:1.5;color:var(--fg);}",
+    ".t3-loading{display:flex;align-items:center;justify-content:center;gap:8px;padding:32px 12px;color:var(--fg-muted);font-size:13px;}",
+    ".t3-spinner{width:16px;height:16px;border-radius:999px;border:2px solid var(--border);border-top-color:var(--primary);animation:t3spin .75s linear infinite;}",
+    "@keyframes t3spin{to{transform:rotate(360deg);}}",
+    ".t3-btn{appearance:none;border:1px solid var(--border);background:var(--bg);color:var(--fg);border-radius:8px;min-height:36px;padding:0 14px;font:inherit;font-size:13px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;}",
+    ".t3-btn:hover:not(:disabled){background:var(--bg-muted);}",
+    ".t3-btn.primary{border-color:var(--primary);background:var(--primary);color:var(--primary-fg);}",
+    ".t3-btn.primary:hover:not(:disabled){opacity:0.92;}",
+    ".t3-btn:disabled{opacity:0.55;cursor:not-allowed;}",
+    ".t3-link{color:var(--primary);text-decoration:underline;font-weight:500;}",
+  ].join("");
+
+  var uiHost = document.createElement("div");
+  uiHost.setAttribute(HOST_ATTR, "1");
+  var shadow = uiHost.attachShadow({ mode: "closed" });
+  var styleNode = document.createElement("style");
+  styleNode.textContent = STYLES;
+  shadow.appendChild(styleNode);
+
+  var rootEl = el("div", "t3-root");
+  shadow.appendChild(rootEl);
+
+  var fabWrap = el("div", "t3-fab-wrap hidden");
+  var fabBtn = el("button", "t3-fab-btn");
+  fabBtn.type = "button";
+  fabBtn.setAttribute("aria-label", "剪藏当前网页到 T3 资料库");
+  fabBtn.appendChild(el("span", "t3-fab-dot"));
+  fabBtn.appendChild(el("span", "", "存 T3"));
+
+  var fabHideBtn = el("button", "t3-fab-hide", "×");
+  fabHideBtn.type = "button";
+  fabHideBtn.setAttribute("aria-label", "隐藏悬浮剪藏按钮");
+
+  fabWrap.appendChild(fabBtn);
+  fabWrap.appendChild(fabHideBtn);
+  rootEl.appendChild(fabWrap);
+
+  var modalMount = el("div", "");
+  rootEl.appendChild(modalMount);
+
+  var fabHidden = false;
+  var modalOpen = false;
+  var autoCloseTimer = null;
+  var activeCaptureSeq = 0;
+
+  function applyFabVisibility() {
+    if (fabHidden) {
+      fabWrap.classList.add("hidden");
+    } else {
+      fabWrap.classList.remove("hidden");
+    }
+  }
+
+  function setFabHidden(next) {
+    fabHidden = Boolean(next);
+    applyFabVisibility();
+    void gmSetValue(HIDE_FAB_KEY, fabHidden);
+  }
+
+  function mountHost() {
+    var target = document.body || document.documentElement;
+    if (target && !uiHost.parentNode) {
+      target.appendChild(uiHost);
+    }
+  }
+
+  function closeModal() {
+    modalOpen = false;
+    activeCaptureSeq += 1;
+    if (autoCloseTimer !== null) {
+      window.clearTimeout(autoCloseTimer);
+      autoCloseTimer = null;
+    }
+    clearChildren(modalMount);
+    window.removeEventListener("keydown", onModalKeyDown, true);
+  }
+
+  function onModalKeyDown(event) {
+    if (event.key === "Escape" && modalOpen) {
+      event.preventDefault();
+      closeModal();
+    }
+  }
+
+  function openClipModal(preCapturedSnapshot) {
+    mountHost();
+    if (modalOpen) {
+      closeModal();
+    }
+    modalOpen = true;
+    var snapshot = preCapturedSnapshot || extractPageSnapshot();
+    var state = {
+      mode: "main",
+      loading: true,
+      committing: false,
+      capture: null,
+      folders: [],
+      title: snapshot.title || "",
+      folder: "",
+      folderTouched: false,
+      conflictStrategy: "overwrite",
+      saveDuplicateCopy: false,
+      error: null,
+      authError: false,
+      success: null,
+    };
+
+    var backdrop = el("div", "t3-backdrop");
+    var modal = el("div", "t3-modal");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-label", "剪藏到 T3 资料库");
+
+    var header = el("div", "t3-header");
+    header.appendChild(el("h2", "t3-title", "剪藏到 T3 资料库"));
+    var closeBtn = el("button", "t3-close", "×");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "关闭");
+    closeBtn.addEventListener("click", function () {
+      if (!state.committing) closeModal();
+    });
+    header.appendChild(closeBtn);
+
+    var bodyEl = el("div", "t3-body");
+    var footerEl = el("div", "t3-footer");
+
+    var cancelBtn = el("button", "t3-btn", "取消");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", function () {
+      if (!state.committing) closeModal();
+    });
+
+    var commitBtn = el("button", "t3-btn primary", "存入资料库");
+    commitBtn.type = "button";
+
+    footerEl.appendChild(cancelBtn);
+    footerEl.appendChild(commitBtn);
+
+    modal.appendChild(header);
+    modal.appendChild(bodyEl);
+    modal.appendChild(footerEl);
+    backdrop.appendChild(modal);
+    backdrop.addEventListener("click", function (event) {
+      if (event.target === backdrop && !state.committing) {
+        closeModal();
+      }
+    });
+
+    clearChildren(modalMount);
+    modalMount.appendChild(backdrop);
+    window.addEventListener("keydown", onModalKeyDown, true);
+
+    function renderErrorBanner(container) {
+      if (!state.error) return;
+      var box = el("div", "t3-banner err");
+      box.setAttribute("role", "alert");
+      if (state.authError) {
+        var line = el("div", "");
+        line.appendChild(
+          document.createTextNode("剪藏令牌无效或已停用。请打开 "),
+        );
+        var link = el("a", "t3-link", T3_ORIGIN + "/library");
+        link.href = T3_ORIGIN + "/library";
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        line.appendChild(link);
+        line.appendChild(
+          document.createTextNode(" →「剪藏网页」→「脚本剪藏」重新安装脚本。"),
+        );
+        box.appendChild(line);
+      } else {
+        box.appendChild(el("div", "", state.error));
+      }
+      container.appendChild(box);
+    }
+
+    var activeFolderChipsMount = null;
+    var activeFolderInput = null;
+
+    function renderFolderChips() {
+      if (!activeFolderChipsMount) return;
+      clearChildren(activeFolderChipsMount);
+      if (state.folders.length === 0) {
+        activeFolderChipsMount.style.display = "none";
+        return;
+      }
+      activeFolderChipsMount.style.display = "";
+      var limit = Math.min(state.folders.length, 10);
+      for (var fi = 0; fi < limit; fi++) {
+        (function (folderItem) {
+          var chip = el(
+            "button",
+            "t3-chip" + (state.folder.trim() === folderItem.path ? " active" : ""),
+            folderItem.path,
+          );
+          chip.type = "button";
+          chip.disabled = state.committing;
+          chip.addEventListener("click", function () {
+            state.folder = folderItem.path;
+            state.folderTouched = true;
+            if (activeFolderInput) activeFolderInput.value = folderItem.path;
+            renderFolderChips();
+          });
+          activeFolderChipsMount.appendChild(chip);
+        })(state.folders[fi]);
+      }
+    }
+
+    function renderBody() {
+      clearChildren(bodyEl);
+      activeFolderChipsMount = null;
+      activeFolderInput = null;
+
+      if (state.success) {
+        var okBox = el("div", "t3-banner ok");
+        okBox.setAttribute("role", "status");
+        var headline = state.success.skipped
+          ? "资料库已有相同内容：" + state.success.path
+          : state.success.overwritten
+            ? "已覆盖更新：" + state.success.path
+            : "已存入资料库：" + state.success.path;
+        okBox.appendChild(el("div", "", headline));
+        if (state.success.indexTriggered) {
+          okBox.appendChild(el("div", "", "后台正在更新索引…"));
+        }
+        var openLink = el("a", "t3-link", "前往 T3 资料库查看");
+        openLink.href = T3_ORIGIN + "/library";
+        openLink.target = "_blank";
+        openLink.rel = "noopener noreferrer";
+        okBox.appendChild(openLink);
+        bodyEl.appendChild(okBox);
+        cancelBtn.textContent = "关闭";
+        cancelBtn.disabled = false;
+        commitBtn.style.display = "none";
+        return;
+      }
+
+      commitBtn.style.display = "";
+      cancelBtn.textContent = "取消";
+      cancelBtn.disabled = state.committing;
+      commitBtn.disabled = state.loading || state.committing || !state.capture;
+      commitBtn.textContent = state.committing ? "保存中…" : "存入资料库";
+
+      if (state.loading) {
+        var loadRow = el("div", "t3-loading");
+        loadRow.appendChild(el("span", "t3-spinner"));
+        loadRow.appendChild(el("span", "", "正在转换 Markdown 预览…"));
+        bodyEl.appendChild(loadRow);
+        renderErrorBanner(bodyEl);
+        return;
+      }
+
+      renderErrorBanner(bodyEl);
+      if (!state.capture) {
+        var retryWrap = el("div", "");
+        var retryBtn = el("button", "t3-btn", "重新提取");
+        retryBtn.type = "button";
+        retryBtn.addEventListener("click", function () {
+          runCapture(state.mode);
+        });
+        retryWrap.appendChild(retryBtn);
+        bodyEl.appendChild(retryWrap);
+        return;
+      }
+
+      // Title
+      var titleField = el("div", "t3-field");
+      titleField.appendChild(el("label", "t3-label", "文档标题"));
+      var titleInput = el("input", "t3-input");
+      titleInput.type = "text";
+      titleInput.value = state.title;
+      titleInput.disabled = state.committing;
+      titleInput.addEventListener("input", function () {
+        state.title = titleInput.value;
+      });
+      titleField.appendChild(titleInput);
+      bodyEl.appendChild(titleField);
+
+      // Folder + chips
+      var folderField = el("div", "t3-field");
+      folderField.appendChild(el("label", "t3-label", "目标合集"));
+      var folderInput = el("input", "t3-input");
+      folderInput.type = "text";
+      folderInput.placeholder = "留空按站点归类，如 web/linux-do";
+      folderInput.value = state.folder;
+      folderInput.disabled = state.committing;
+      folderInput.addEventListener("input", function () {
+        state.folder = folderInput.value;
+        state.folderTouched = true;
+      });
+      folderField.appendChild(folderInput);
+
+      var folderChipsMount = el("div", "t3-chips");
+      folderField.appendChild(folderChipsMount);
+      activeFolderChipsMount = folderChipsMount;
+      activeFolderInput = folderInput;
+      renderFolderChips();
+      bodyEl.appendChild(folderField);
+
+      // Mode toggle
+      var modeField = el("div", "t3-field");
+      modeField.appendChild(el("span", "t3-label", "提取模式"));
+      var seg = el("div", "t3-seg");
+      var mainBtn = el("button", "t3-seg-btn" + (state.mode === "main" ? " active" : ""), "正文提取");
+      mainBtn.type = "button";
+      mainBtn.setAttribute("aria-pressed", state.mode === "main" ? "true" : "false");
+      mainBtn.disabled = state.loading || state.committing;
+      mainBtn.addEventListener("click", function () {
+        if (state.mode !== "main") runCapture("main");
+      });
+      var fullBtn = el("button", "t3-seg-btn" + (state.mode === "full" ? " active" : ""), "保留全页");
+      fullBtn.type = "button";
+      fullBtn.setAttribute("aria-pressed", state.mode === "full" ? "true" : "false");
+      fullBtn.disabled = state.loading || state.committing;
+      fullBtn.addEventListener("click", function () {
+        if (state.mode !== "full") runCapture("full");
+      });
+      seg.appendChild(mainBtn);
+      seg.appendChild(fullBtn);
+      modeField.appendChild(seg);
+      bodyEl.appendChild(modeField);
+
+      // Warning
+      if (state.capture.warning) {
+        var warnBox = el("div", "t3-banner warn");
+        warnBox.setAttribute("role", "status");
+        warnBox.appendChild(el("div", "", state.capture.warning));
+        bodyEl.appendChild(warnBox);
+      }
+
+      // Conflict
+      if (state.capture.conflict) {
+        var cf = state.capture.conflict;
+        var cfBox = el("div", "t3-banner warn");
+        cfBox.setAttribute("role", "status");
+        if (cf.sameContent) {
+          cfBox.appendChild(el("div", "", "资料库已有完全相同内容：" + cf.existingPath));
+          var dupLabel = el("label", "t3-check-row");
+          var dupInput = document.createElement("input");
+          dupInput.type = "checkbox";
+          dupInput.checked = state.saveDuplicateCopy;
+          dupInput.disabled = state.committing;
+          dupInput.addEventListener("change", function () {
+            state.saveDuplicateCopy = dupInput.checked;
+          });
+          dupLabel.appendChild(dupInput);
+          dupLabel.appendChild(el("span", "", "仍另存一份"));
+          cfBox.appendChild(dupLabel);
+        } else {
+          cfBox.appendChild(el("div", "", "已有同来源文档：" + cf.existingPath));
+          var radioRow = el("div", "t3-radio-row");
+          radioRow.setAttribute("role", "radiogroup");
+          var ovBtn = el(
+            "button",
+            "t3-radio-btn" + (state.conflictStrategy === "overwrite" ? " active" : ""),
+            "覆盖更新",
+          );
+          ovBtn.type = "button";
+          ovBtn.setAttribute("role", "radio");
+          ovBtn.setAttribute("aria-checked", state.conflictStrategy === "overwrite" ? "true" : "false");
+          ovBtn.disabled = state.committing;
+          ovBtn.addEventListener("click", function () {
+            state.conflictStrategy = "overwrite";
+            renderBody();
+          });
+          var newBtn = el(
+            "button",
+            "t3-radio-btn" + (state.conflictStrategy === "save_as_new" ? " active" : ""),
+            "另存为新文档",
+          );
+          newBtn.type = "button";
+          newBtn.setAttribute("role", "radio");
+          newBtn.setAttribute("aria-checked", state.conflictStrategy === "save_as_new" ? "true" : "false");
+          newBtn.disabled = state.committing;
+          newBtn.addEventListener("click", function () {
+            state.conflictStrategy = "save_as_new";
+            renderBody();
+          });
+          radioRow.appendChild(ovBtn);
+          radioRow.appendChild(newBtn);
+          cfBox.appendChild(radioRow);
+        }
+        bodyEl.appendChild(cfBox);
+      }
+
+      // Markdown preview
+      var prevField = el("div", "t3-field");
+      var prevHead = el("div", "t3-preview-head");
+      prevHead.appendChild(el("span", "t3-label", "Markdown 预览"));
+      var badges = el("div", "t3-badges");
+      badges.appendChild(
+        el("span", "t3-badge", String(state.capture.charCount || 0) + " 字"),
+      );
+      if (state.capture.fileName) {
+        badges.appendChild(el("span", "t3-badge", state.capture.fileName));
+      }
+      if (state.capture.selectionOnly) {
+        badges.appendChild(el("span", "t3-badge info", "仅选区"));
+      }
+      if (state.capture.postsCaptured && state.capture.postsCaptured > 0) {
+        badges.appendChild(
+          el("span", "t3-badge info", "已捕获 " + String(state.capture.postsCaptured) + " 楼"),
+        );
+      }
+      prevHead.appendChild(badges);
+      prevField.appendChild(prevHead);
+
+      var pre = el("pre", "t3-pre", state.capture.markdown || "");
+      prevField.appendChild(pre);
+      bodyEl.appendChild(prevField);
+    }
+
+    function runCapture(nextMode) {
+      var seq = ++activeCaptureSeq;
+      state.mode = nextMode;
+      state.loading = true;
+      state.error = null;
+      state.authError = false;
+      renderBody();
+
+      var reqBody = {
+        source: "userscript",
+        url: snapshot.url,
+        title: snapshot.title,
+        html: snapshot.html,
+        text: snapshot.text,
+        mode: nextMode,
+        selectionOnly: snapshot.selectionOnly,
+      };
+      if (snapshot.postsCaptured) reqBody.postsCaptured = snapshot.postsCaptured;
+      if (state.folderTouched && state.folder.trim()) reqBody.folder = state.folder.trim();
+
+      apiRequest("POST", "/api/workbench/library/ext/capture", reqBody)
+        .then(function (result) {
+          if (!modalOpen || seq !== activeCaptureSeq) return;
+          state.loading = false;
+          state.capture = result;
+          state.title = result.title || snapshot.title || "";
+          if (!state.folderTouched) {
+            state.folder = result.folder || "";
+          }
+          state.conflictStrategy = "overwrite";
+          state.saveDuplicateCopy = false;
+          renderBody();
+        })
+        .catch(function (err) {
+          if (!modalOpen || seq !== activeCaptureSeq) return;
+          state.loading = false;
+          state.capture = null;
+          state.authError = Boolean(err && (err.status === 401 || err.code === "clip_token_invalid"));
+          state.error = err && err.message ? err.message : "转换剪藏预览失败。";
+          renderBody();
+        });
+    }
+
+    commitBtn.addEventListener("click", function () {
+      if (!state.capture || state.loading || state.committing) return;
+      state.committing = true;
+      state.error = null;
+      state.authError = false;
+      renderBody();
+
+      var commitPayload = {
+        captureId: state.capture.captureId,
+        folder: state.folder.trim(),
+        title: state.title.trim() || state.capture.title,
+      };
+      if (state.capture.conflict) {
+        if (state.capture.conflict.sameContent) {
+          if (state.saveDuplicateCopy) commitPayload.onConflict = "save_as_new";
+        } else {
+          commitPayload.onConflict = state.conflictStrategy;
+        }
+      }
+
+      apiRequest("POST", "/api/workbench/library/ext/commit", commitPayload)
+        .then(function (res) {
+          if (!modalOpen) return;
+          state.committing = false;
+          state.success = {
+            path: (res.entry && res.entry.path) || state.capture.fileName || "已保存",
+            skipped: res.skipped === true,
+            overwritten: res.overwritten === true,
+            indexTriggered: res.indexTriggered === true,
+          };
+          renderBody();
+          autoCloseTimer = window.setTimeout(function () {
+            closeModal();
+          }, 1500);
+        })
+        .catch(function (err) {
+          if (!modalOpen) return;
+          state.committing = false;
+          state.authError = Boolean(err && (err.status === 401 || err.code === "clip_token_invalid"));
+          state.error = err && err.message ? err.message : "存入资料库失败，请稍后重试。";
+          renderBody();
+        });
+    });
+
+    // Fire capture and folder list in parallel.
+    runCapture("main");
+    apiRequest("GET", "/api/workbench/library/ext/folders")
+      .then(function (res) {
+        if (!modalOpen) return;
+        if (res && Array.isArray(res.folders)) {
+          state.folders = res.folders;
+          if (!state.loading && !state.success) {
+            renderFolderChips();
+          }
+        }
+      })
+      .catch(function () {
+        // Folder list is optional; ignore errors here because capture handles auth reporting.
+      });
+  }
+
+  // Preserve current page selection when clicking the floating button.
+  fabBtn.addEventListener("mousedown", function (event) {
+    event.preventDefault();
+  });
+  fabBtn.addEventListener("click", function () {
+    openClipModal(extractPageSnapshot());
+  });
+  fabHideBtn.addEventListener("click", function (event) {
+    event.stopPropagation();
+    setFabHidden(true);
+  });
+
+  window.addEventListener("keydown", function (event) {
+    if (!event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey) return;
+    var key = String(event.key || "").toLowerCase();
+    if (event.code !== "KeyS" && key !== "s") return;
+    var target = event.target;
+    if (target && target.nodeType === 1) {
+      var tag = target.tagName ? target.tagName.toUpperCase() : "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable) {
+        return;
+      }
+    }
+    event.preventDefault();
+    openClipModal(extractPageSnapshot());
+  });
+
+  gmRegisterMenu("剪藏当前网页到 T3 资料库", function () {
+    openClipModal(extractPageSnapshot());
+  });
+  gmRegisterMenu("显示/隐藏悬浮剪藏按钮", function () {
+    setFabHidden(!fabHidden);
+  });
+
+  function init() {
+    mountHost();
+    gmGetValue(HIDE_FAB_KEY, false).then(function (hidden) {
+      fabHidden = hidden === true;
+      applyFabVisibility();
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init, { once: true });
+  } else {
+    init();
+  }
+})();
+`;
+}

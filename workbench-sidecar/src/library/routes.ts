@@ -8,7 +8,9 @@ import {
   type LibraryClipService,
   type LibraryClipSource,
 } from "./clipService.ts";
+import type { LibraryClipTokenStore } from "./clipToken.ts";
 import type { LibraryClipMode } from "./firecrawlHtml.ts";
+import { buildLibraryClipperUserscript } from "./userscriptTemplate.ts";
 import {
   type LibraryCrawlService,
   validateCrawlBooleanOption,
@@ -129,6 +131,7 @@ export interface LibraryRouteDeps {
   readonly crawl: LibraryCrawlService;
   readonly mentions: LibraryMentionService;
   readonly clip?: LibraryClipService;
+  readonly clipToken?: LibraryClipTokenStore;
 }
 
 const MAX_CAPTURE_BODY_BYTES = 5 * 1024 * 1024;
@@ -184,6 +187,38 @@ export interface LibraryRouteHelpers {
   ) => Promise<string | null>;
   readonly requireLocalEnv: (environmentId: string) => Promise<void>;
   readonly requireJsonContentType: (request: IncomingMessage) => void;
+  readonly resolveTrustedOrigin?: (options: {
+    readonly sessionOrigin: string | null;
+    readonly requestedOrigin?: string | undefined;
+  }) => string;
+}
+
+export interface LibraryExternalRouteHelpers {
+  readonly requireJsonContentType: (request: IncomingMessage) => void;
+}
+
+const CLIPPER_SCRIPT_FILENAME = "t3-library-clipper.user.js";
+
+function parseCaptureMode(rawMode: string | undefined): LibraryClipMode | undefined {
+  if (rawMode === undefined) return undefined;
+  if (rawMode !== "main" && rawMode !== "full") {
+    throw new SidecarError("invalid_request", '"mode" must be "main" or "full".', 400);
+  }
+  return rawMode;
+}
+
+function parseConflictStrategy(
+  rawOnConflict: string | undefined,
+): LibraryClipConflictStrategy | undefined {
+  if (rawOnConflict === undefined) return undefined;
+  if (rawOnConflict !== "overwrite" && rawOnConflict !== "save_as_new") {
+    throw new SidecarError(
+      "invalid_request",
+      '"onConflict" must be "overwrite" or "save_as_new".',
+      400,
+    );
+  }
+  return rawOnConflict;
 }
 
 function requireQueryString(url: URL, key: string): string {
@@ -722,10 +757,10 @@ export async function handleLibraryRoute(
       const body = await readBoundedJsonBody(request, MAX_CAPTURE_BODY_BYTES);
       await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
       const rawSource = requireBodyString(body, "source", 32);
-      if (rawSource !== "paste" && rawSource !== "bookmarklet") {
+      if (rawSource !== "paste" && rawSource !== "bookmarklet" && rawSource !== "userscript") {
         throw new SidecarError(
           "invalid_request",
-          '"source" must be "paste" or "bookmarklet".',
+          '"source" must be "paste", "bookmarklet", or "userscript".',
           400,
         );
       }
@@ -735,14 +770,7 @@ export async function handleLibraryRoute(
       const html = optionalRawBodyString(body, "html");
       const text = optionalRawBodyString(body, "text");
       const folder = optionalBodyString(body, "folder", 512);
-      const rawMode = optionalBodyString(body, "mode", 32);
-      let mode: LibraryClipMode | undefined;
-      if (rawMode !== undefined) {
-        if (rawMode !== "main" && rawMode !== "full") {
-          throw new SidecarError("invalid_request", '"mode" must be "main" or "full".', 400);
-        }
-        mode = rawMode;
-      }
+      const mode = parseCaptureMode(optionalBodyString(body, "mode", 32));
       const selectionOnly = optionalBodyBoolean(body, "selectionOnly");
       const postsCaptured = optionalBodyNumber(body, "postsCaptured");
       if (controller.signal.aborted) return;
@@ -786,18 +814,7 @@ export async function handleLibraryRoute(
     const captureId = requireBodyString(body, "captureId", 128);
     const folder = optionalBodyString(body, "folder", 512);
     const title = optionalBodyString(body, "title", 512);
-    const rawOnConflict = optionalBodyString(body, "onConflict", 32);
-    let onConflict: LibraryClipConflictStrategy | undefined;
-    if (rawOnConflict !== undefined) {
-      if (rawOnConflict !== "overwrite" && rawOnConflict !== "save_as_new") {
-        throw new SidecarError(
-          "invalid_request",
-          '"onConflict" must be "overwrite" or "save_as_new".',
-          400,
-        );
-      }
-      onConflict = rawOnConflict;
-    }
+    const onConflict = parseConflictStrategy(optionalBodyString(body, "onConflict", 32));
     const result = await deps.clip.commit({
       captureId,
       ...(folder !== undefined ? { folder } : {}),
@@ -814,5 +831,246 @@ export async function handleLibraryRoute(
     return;
   }
 
+  if (action === "clip-token") {
+    if (!deps.clipToken) {
+      throw new SidecarError("service_unavailable", "剪藏令牌服务未启用。", 503);
+    }
+    if (request.method === "GET") {
+      await helpers.requireSessionScope("orchestration:operate");
+      await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+      const status = await deps.clipToken.getStatus();
+      sendJson(response, 200, {
+        ok: true,
+        configured: status.configured,
+        masked: status.masked,
+      });
+      return;
+    }
+    if (request.method === "DELETE") {
+      await helpers.requireSessionScope("orchestration:operate");
+      await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+      const status = await deps.clipToken.clear();
+      sendJson(response, 200, {
+        ok: true,
+        configured: status.configured,
+        masked: status.masked,
+      });
+      return;
+    }
+    throw new SidecarError("method_not_allowed", "Use GET or DELETE for library clip-token.", 405);
+  }
+
+  if (action === "clip-token/rotate") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for library clip-token rotate.", 405);
+    }
+    if (!deps.clipToken) {
+      throw new SidecarError("service_unavailable", "剪藏令牌服务未启用。", 503);
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+    const status = await deps.clipToken.rotate();
+    sendJson(response, 200, {
+      ok: true,
+      configured: status.configured,
+      masked: status.masked,
+    });
+    return;
+  }
+
+  if (action === "clipper-script") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for library clipper-script.", 405);
+    }
+    if (!deps.clipToken) {
+      throw new SidecarError("service_unavailable", "剪藏令牌服务未启用。", 503);
+    }
+    const sessionOrigin = await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+    const requestedOrigin = optionalBodyString(body, "origin", 512);
+    if (!helpers.resolveTrustedOrigin) {
+      throw new SidecarError("service_unavailable", "来源地址校验未就绪。", 503);
+    }
+    const origin = helpers.resolveTrustedOrigin({ sessionOrigin, requestedOrigin });
+    const token = await deps.clipToken.readToken();
+    if (!token) {
+      throw new SidecarError(
+        "clip_token_not_configured",
+        "尚未生成剪藏令牌，请先生成令牌后再获取安装脚本。",
+        409,
+      );
+    }
+    const status = await deps.clipToken.getStatus();
+    const script = buildLibraryClipperUserscript({ origin, token });
+    sendJson(response, 200, {
+      ok: true,
+      filename: CLIPPER_SCRIPT_FILENAME,
+      script,
+      masked: status.masked,
+    });
+    return;
+  }
+
+  if (action === "clipper.user.js") {
+    if (request.method !== "GET") {
+      throw new SidecarError("method_not_allowed", "Use GET for library clipper userscript.", 405);
+    }
+    if (!deps.clipToken) {
+      throw new SidecarError("service_unavailable", "剪藏令牌服务未启用。", 503);
+    }
+    const sessionOrigin = await helpers.requireSessionScope("orchestration:operate");
+    await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+    if (!helpers.resolveTrustedOrigin) {
+      throw new SidecarError("service_unavailable", "来源地址校验未就绪。", 503);
+    }
+    const origin = helpers.resolveTrustedOrigin({ sessionOrigin });
+    const token = await deps.clipToken.readToken();
+    if (!token) {
+      throw new SidecarError(
+        "clip_token_not_configured",
+        "尚未生成剪藏令牌，请先在 T3 资料库生成令牌后再安装脚本。",
+        409,
+      );
+    }
+    const script = buildLibraryClipperUserscript({ origin, token });
+    const rawDownload = url.searchParams.get("download");
+    const download = rawDownload === "1" || rawDownload === "true";
+    const body = Buffer.from(script, "utf8");
+    response.statusCode = 200;
+    response.setHeader("content-type", "application/javascript; charset=utf-8");
+    response.setHeader("content-length", String(body.byteLength));
+    response.setHeader("cache-control", "no-store");
+    response.setHeader("x-content-type-options", "nosniff");
+    response.setHeader(
+      "content-disposition",
+      `${download ? "attachment" : "inline"}; filename="${CLIPPER_SCRIPT_FILENAME}"`,
+    );
+    response.end(body);
+    return;
+  }
+
   throw new SidecarError("not_found", "Unknown library route.", 404);
+}
+
+export async function handleLibraryExternalRoute(
+  extAction: string,
+  request: IncomingMessage,
+  response: ServerResponse,
+  deps: LibraryRouteDeps,
+  helpers: LibraryExternalRouteHelpers,
+): Promise<void> {
+  if (!deps.clipToken || !deps.clip) {
+    throw new SidecarError("service_unavailable", "网页剪藏外部接口未启用。", 503);
+  }
+  const authorized = await deps.clipToken.verifyBearerHeader(request.headers.authorization);
+  if (!authorized) {
+    throw new SidecarError(
+      "clip_token_invalid",
+      "剪藏令牌无效或已停用，请在 T3 资料库重新安装剪藏脚本。",
+      401,
+    );
+  }
+
+  if (extAction === "folders") {
+    if (request.method !== "GET") {
+      throw new SidecarError("method_not_allowed", "Use GET for external library folders.", 405);
+    }
+    const tree = await deps.storage.listRecursiveTree("");
+    const folders = [...tree.folders]
+      .sort((left, right) => left.path.localeCompare(right.path))
+      .map((folder) => ({
+        path: folder.path,
+        name: folder.name,
+        fileCount: folder.fileCount,
+      }));
+    sendJson(response, 200, { ok: true, folders });
+    return;
+  }
+
+  if (extAction === "capture") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for external library capture.", 405);
+    }
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!response.writableFinished) controller.abort();
+    };
+    if (response.destroyed || response.writableEnded) {
+      controller.abort();
+    } else {
+      response.once("close", onClose);
+    }
+    try {
+      helpers.requireJsonContentType(request);
+      const body = await readBoundedJsonBody(request, MAX_CAPTURE_BODY_BYTES);
+      const rawSource = optionalBodyString(body, "source", 32);
+      if (rawSource !== undefined && rawSource !== "userscript") {
+        throw new SidecarError("invalid_request", '"source" must be "userscript".', 400);
+      }
+      const targetUrl = optionalBodyString(body, "url", 2_048);
+      const title = optionalBodyString(body, "title", 512);
+      const html = optionalRawBodyString(body, "html");
+      const text = optionalRawBodyString(body, "text");
+      const folder = optionalBodyString(body, "folder", 512);
+      const mode = parseCaptureMode(optionalBodyString(body, "mode", 32));
+      const selectionOnly = optionalBodyBoolean(body, "selectionOnly");
+      const postsCaptured = optionalBodyNumber(body, "postsCaptured");
+      if (controller.signal.aborted) return;
+      const result = await deps.clip.capture({
+        source: "userscript",
+        ...(targetUrl !== undefined ? { url: targetUrl } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(html !== undefined ? { html } : {}),
+        ...(text !== undefined ? { text } : {}),
+        ...(folder !== undefined ? { folder } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        ...(selectionOnly !== undefined ? { selectionOnly } : {}),
+        ...(postsCaptured !== undefined ? { postsCaptured } : {}),
+        signal: controller.signal,
+      });
+      if (!response.writableEnded && !response.destroyed) {
+        sendJson(response, 200, result);
+      }
+    } catch (error) {
+      if (controller.signal.aborted && (response.destroyed || response.writableEnded)) {
+        return;
+      }
+      throw error;
+    } finally {
+      response.off("close", onClose);
+    }
+    return;
+  }
+
+  if (extAction === "commit") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for external library commit.", 405);
+    }
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const captureId = requireBodyString(body, "captureId", 128);
+    const folder = optionalBodyString(body, "folder", 512);
+    const title = optionalBodyString(body, "title", 512);
+    const onConflict = parseConflictStrategy(optionalBodyString(body, "onConflict", 32));
+    const result = await deps.clip.commit({
+      captureId,
+      ...(folder !== undefined ? { folder } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(onConflict !== undefined ? { onConflict } : {}),
+    });
+    sendJson(response, 200, {
+      ok: true,
+      entry: serializeFileEntry(result.entry),
+      skipped: result.skipped,
+      overwritten: result.overwritten,
+      indexTriggered: result.indexTriggered,
+    });
+    return;
+  }
+
+  throw new SidecarError("not_found", "Unknown external library route.", 404);
 }

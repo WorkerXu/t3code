@@ -159,6 +159,10 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
       return (
         fallback ?? "检测到只粘贴了网页链接而无正文内容，请复制网页正文后粘贴，或改用「抓取入库」。"
       );
+    case "clip_token_not_configured":
+      return fallback ?? "尚未生成剪藏令牌，请先生成令牌后再安装脚本。";
+    case "clip_token_invalid":
+      return fallback ?? "剪藏令牌无效或已停用，请前往「脚本剪藏」重新安装脚本。";
     case "body_too_large":
     case "payload_too_large":
       return fallback ?? "提交内容体积超出限制，请精简选区后重试。";
@@ -2727,4 +2731,92 @@ export async function commitLibraryClip(
     overwritten: raw.overwritten === true,
     indexTriggered: raw.indexTriggered === true,
   };
+}
+
+export interface LibraryClipTokenStatusData {
+  readonly configured: boolean;
+  readonly masked: string | null;
+}
+
+function normalizeLibraryClipTokenStatus(raw: Record<string, unknown>): LibraryClipTokenStatusData {
+  return {
+    configured: raw.configured === true,
+    masked: typeof raw.masked === "string" && raw.masked.trim().length > 0 ? raw.masked : null,
+  };
+}
+
+export async function fetchLibraryClipTokenStatus(
+  environmentId: string,
+  signal?: AbortSignal,
+): Promise<LibraryClipTokenStatusData> {
+  const params = new URLSearchParams({ environmentId });
+  const raw = await requestJson<Record<string, unknown>>(
+    `/library/clip-token?${params.toString()}`,
+    {
+      method: "GET",
+      ...(signal ? { signal } : {}),
+    },
+  );
+  return normalizeLibraryClipTokenStatus(raw);
+}
+
+export async function rotateLibraryClipToken(
+  environmentId: string,
+  signal?: AbortSignal,
+): Promise<LibraryClipTokenStatusData> {
+  const raw = await requestJson<Record<string, unknown>>("/library/clip-token/rotate", {
+    method: "POST",
+    body: JSON.stringify({ environmentId }),
+    ...(signal ? { signal } : {}),
+  });
+  return normalizeLibraryClipTokenStatus(raw);
+}
+
+export async function revokeLibraryClipToken(
+  environmentId: string,
+  signal?: AbortSignal,
+): Promise<LibraryClipTokenStatusData> {
+  const params = new URLSearchParams({ environmentId });
+  const raw = await requestJson<Record<string, unknown>>(
+    `/library/clip-token?${params.toString()}`,
+    {
+      method: "DELETE",
+      ...(signal ? { signal } : {}),
+    },
+  );
+  return normalizeLibraryClipTokenStatus(raw);
+}
+
+export async function fetchLibraryClipperScript(
+  environmentId: string,
+  signal?: AbortSignal,
+): Promise<{
+  readonly filename: string;
+  readonly script: string;
+  readonly masked: string | null;
+}> {
+  const raw = await requestJson<Record<string, unknown>>("/library/clipper-script", {
+    method: "POST",
+    body: JSON.stringify({ environmentId }),
+    ...(signal ? { signal } : {}),
+  });
+  return {
+    filename:
+      typeof raw.filename === "string" && raw.filename.trim().length > 0
+        ? raw.filename
+        : "t3-library-clipper.user.js",
+    script: typeof raw.script === "string" ? raw.script : "",
+    masked: typeof raw.masked === "string" && raw.masked.trim().length > 0 ? raw.masked : null,
+  };
+}
+
+export function libraryClipperUserscriptUrl(
+  environmentId: string,
+  options: { readonly download?: boolean } = {},
+): string {
+  const params = new URLSearchParams({ environmentId });
+  if (options.download) {
+    params.set("download", "1");
+  }
+  return `${WORKBENCH_BASE}/library/clipper.user.js?${params.toString()}`;
 }

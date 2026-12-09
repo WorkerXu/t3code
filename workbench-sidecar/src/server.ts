@@ -21,7 +21,12 @@ import { HostDiskService, type HostDiskServiceLike } from "./host-disk/service.t
 import type { JarvisRouteDeps } from "./jarvis/routes.ts";
 import { handleJarvisRoute } from "./jarvis/routes.ts";
 import { LibraryClipService } from "./library/clipService.ts";
-import { handleLibraryRoute, type LibraryRouteDeps } from "./library/routes.ts";
+import { LibraryClipTokenStore } from "./library/clipToken.ts";
+import {
+  handleLibraryExternalRoute,
+  handleLibraryRoute,
+  type LibraryRouteDeps,
+} from "./library/routes.ts";
 import { handleMemoryRoute } from "./memory/routes.ts";
 import { HindsightPageDraftStore } from "./memory/pageDrafts.ts";
 import type { ProjectMemoryService } from "./memory/projectMemory.ts";
@@ -43,6 +48,7 @@ import {
   type ModelService,
   type ModelServiceConfigPatch,
 } from "./shared/modelService.ts";
+import { SecretStore } from "./shared/secrets.ts";
 import type { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
 import type { ThreadLaunchRelationReader } from "./state/ThreadLaunchRelations.ts";
 import { isRecord, readCookieHeader, readJsonBody, readString, sendJson } from "./util.ts";
@@ -140,6 +146,7 @@ const REPOS_PREFIX = "/api/workbench/repos/";
 const WORKTREE_PREFIX = "/api/workbench/worktree/";
 const FS_PICKER_PREFIX = "/api/workbench/fs-picker/";
 const LIBRARY_PREFIX = "/api/workbench/library/";
+const LIBRARY_EXT_PREFIX = "/api/workbench/library/ext/";
 const WEBPAGE_SCRAPE_PATH = "/api/workbench/webpage/scrape";
 const MENTIONS_PREFIX = "/api/workbench/mentions/";
 const TOOLS_PREFIX = "/api/workbench/tools/";
@@ -364,6 +371,53 @@ function requireSameOrigin(request: IncomingMessage, config: SidecarConfig): str
     throw new SidecarError("origin_refused", "This request comes from an untrusted origin.", 403);
   }
   return origin;
+}
+
+function resolveTrustedClipperOrigin(
+  request: IncomingMessage,
+  config: SidecarConfig,
+  sessionOrigin: string | null,
+  requestedOrigin: string | undefined,
+): string {
+  const trusted = trustedOriginsFor(request, config);
+  if (requestedOrigin !== undefined) {
+    const normalized = normalizeOrigin(requestedOrigin);
+    if (normalized === null || !trusted.has(normalized)) {
+      throw new SidecarError("origin_refused", "This request comes from an untrusted origin.", 403);
+    }
+    return normalized;
+  }
+  if (sessionOrigin !== null) {
+    return sessionOrigin;
+  }
+  const configuredUrl = normalizeOriginUrl(config.t3ServerOrigin);
+  if (config.trustedProxyProto) {
+    const rawForwardedHost = request.headers["x-forwarded-host"];
+    const firstForwardedHost =
+      typeof rawForwardedHost === "string" ? rawForwardedHost.split(",")[0]?.trim() : "";
+    if (firstForwardedHost && requestHost(firstForwardedHost) !== null) {
+      const candidate = normalizeOrigin(
+        `${requestScheme(request, config, firstForwardedHost, configuredUrl)}://${firstForwardedHost}`,
+      );
+      if (candidate !== null && trusted.has(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  const rawHost = request.headers.host;
+  if (typeof rawHost === "string" && requestHost(rawHost) !== null) {
+    const candidate = normalizeOrigin(
+      `${requestScheme(request, config, rawHost, configuredUrl)}://${rawHost}`,
+    );
+    if (candidate !== null && trusted.has(candidate)) {
+      return candidate;
+    }
+  }
+  const configuredFallback = normalizeOrigin(config.t3ServerOrigin);
+  if (configuredFallback !== null) {
+    return configuredFallback;
+  }
+  throw new SidecarError("origin_refused", "Could not determine a trusted origin.", 403);
 }
 
 function forwardedRequestOptions(origin: string | null): SessionCheckOptions {
@@ -595,6 +649,11 @@ export function createServer(dependencies: ServerDependencies): http.Server {
             firecrawl,
             now,
           }),
+        clipToken:
+          dependencies.library.clipToken ??
+          new LibraryClipTokenStore({
+            secrets: new SecretStore(config.workbenchDataDir),
+          }),
       }
     : undefined;
   const pageDrafts =
@@ -785,6 +844,22 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       } finally {
         response.off("close", onClose);
       }
+      return;
+    }
+
+    if (pathname.startsWith(LIBRARY_EXT_PREFIX)) {
+      if (!libraryDeps) {
+        throw new SidecarError("service_unavailable", "Library module is not configured.", 503);
+      }
+      await handleLibraryExternalRoute(
+        pathname.slice(LIBRARY_EXT_PREFIX.length),
+        request,
+        response,
+        libraryDeps,
+        {
+          requireJsonContentType,
+        },
+      );
       return;
     }
 
@@ -1337,6 +1412,8 @@ export function createServer(dependencies: ServerDependencies): http.Server {
             requireLocalEnvironment(environmentId, await localEnvironment.get());
           },
           requireJsonContentType,
+          resolveTrustedOrigin: ({ sessionOrigin, requestedOrigin }) =>
+            resolveTrustedClipperOrigin(request, config, sessionOrigin, requestedOrigin),
         },
       );
       return;

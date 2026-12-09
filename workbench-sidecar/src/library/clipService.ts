@@ -27,7 +27,7 @@ const FRONTMATTER_SNIFF_BYTES = 2 * 1024;
 const MAX_URL_LENGTH = 2_048;
 const MAX_TITLE_LENGTH = 200;
 
-export type LibraryClipSource = "paste" | "bookmarklet";
+export type LibraryClipSource = "paste" | "bookmarklet" | "userscript";
 export type LibraryClipConflictStrategy = "overwrite" | "save_as_new";
 
 export interface LibraryClipConflict {
@@ -399,8 +399,16 @@ export class LibraryClipService {
   }
 
   async capture(input: LibraryClipCaptureInput): Promise<LibraryClipCaptureResult> {
-    if (input.source !== "paste" && input.source !== "bookmarklet") {
-      throw new SidecarError("invalid_request", '"source" must be "paste" or "bookmarklet".', 400);
+    if (
+      input.source !== "paste" &&
+      input.source !== "bookmarklet" &&
+      input.source !== "userscript"
+    ) {
+      throw new SidecarError(
+        "invalid_request",
+        '"source" must be "paste", "bookmarklet", or "userscript".',
+        400,
+      );
     }
     const mode: LibraryClipMode =
       input.mode === undefined

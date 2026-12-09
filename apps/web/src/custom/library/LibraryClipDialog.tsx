@@ -3,10 +3,19 @@ import {
   AlertTriangleIcon,
   BookmarkIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
   ClipboardPasteIcon,
+  Code2Icon,
   CopyIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
+  KeyRoundIcon,
+  LaptopIcon,
   RefreshCwIcon,
   ScissorsIcon,
+  TabletIcon,
+  Trash2Icon,
   XIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ClipboardEvent } from "react";
@@ -21,20 +30,32 @@ import {
   WorkbenchApiError,
   captureLibraryClip,
   commitLibraryClip,
+  fetchLibraryClipTokenStatus,
+  fetchLibraryClipperScript,
+  libraryClipperUserscriptUrl,
+  revokeLibraryClipToken,
+  rotateLibraryClipToken,
   type LibraryClipCaptureResponse,
   type LibraryClipCommitResponse,
   type LibraryClipConflictStrategy,
   type LibraryClipMode,
+  type LibraryClipTokenStatusData,
   type LibraryFolderEntry,
 } from "../workbench/api";
 import { buildLibraryClipBookmarklet, type LibraryBookmarkletPayload } from "./clipBookmarklet";
+import {
+  detectClipperGuidePlatform,
+  readClipperGuideDismissed,
+  writeClipperGuideDismissed,
+  type ClipperGuidePlatform,
+} from "./clipperGuide";
 import {
   normalizeLibraryFolderPath,
   useFocusLibraryDialogInput,
   useLibraryDialogEscape,
 } from "./libraryHelpers";
 
-type ClipDialogTab = "paste" | "bookmarklet";
+type ClipDialogTab = "paste" | "userscript" | "bookmarklet";
 
 interface RawClipDraft {
   readonly source: "paste" | "bookmarklet";
@@ -51,10 +72,14 @@ interface LibraryClipDialogProps {
   readonly environmentId: string;
   readonly folders: readonly LibraryFolderEntry[];
   readonly defaultFolder: string;
+  readonly openedFromBookmarklet?: boolean;
   readonly incomingStatus?: "idle" | "waiting" | "timeout";
   readonly incomingPayload?: LibraryBookmarkletPayload | null;
   readonly incomingVersion?: number;
-  readonly onCommitted: (result: LibraryClipCommitResponse) => void;
+  readonly onCommitted: (
+    result: LibraryClipCommitResponse,
+    options?: { readonly autoClose?: boolean },
+  ) => void;
   readonly onClose: () => void;
 }
 
@@ -63,6 +88,7 @@ export function LibraryClipDialog({
   environmentId,
   folders,
   defaultFolder,
+  openedFromBookmarklet = false,
   incomingStatus = "idle",
   incomingPayload = null,
   incomingVersion = 0,
@@ -76,6 +102,7 @@ export function LibraryClipDialog({
       environmentId={environmentId}
       folders={folders}
       defaultFolder={defaultFolder}
+      openedFromBookmarklet={openedFromBookmarklet}
       incomingStatus={incomingStatus}
       incomingPayload={incomingPayload}
       onCommitted={onCommitted}
@@ -101,11 +128,13 @@ function LibraryClipDialogInner({
   environmentId,
   folders,
   defaultFolder,
+  openedFromBookmarklet,
   incomingStatus,
   incomingPayload,
   onCommitted,
   onClose,
 }: Omit<LibraryClipDialogProps, "open" | "incomingVersion"> & {
+  readonly openedFromBookmarklet: boolean;
   readonly incomingStatus: "idle" | "waiting" | "timeout";
   readonly incomingPayload: LibraryBookmarkletPayload | null;
 }) {
@@ -124,30 +153,69 @@ function LibraryClipDialogInner({
   const [conflictStrategy, setConflictStrategy] =
     useState<LibraryClipConflictStrategy>("overwrite");
   const [saveDuplicateCopy, setSaveDuplicateCopy] = useState(false);
+  const [autoCloseAfterCommit, setAutoCloseAfterCommit] = useState(openedFromBookmarklet);
 
   const [committing, setCommitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedBookmarklet, setCopiedBookmarklet] = useState(false);
 
+  // Userscript tab state
+  const [guidePlatform, setGuidePlatform] = useState<ClipperGuidePlatform>(
+    detectClipperGuidePlatform,
+  );
+  const [guideDismissed, setGuideDismissed] = useState<boolean>(readClipperGuideDismissed);
+  const [tokenStatus, setTokenStatus] = useState<LibraryClipTokenStatusData | null>(null);
+  const [tokenLoading, setTokenLoading] = useState(false);
+  const [tokenBusy, setTokenBusy] = useState<"rotate" | "revoke" | "download" | "copy" | null>(
+    null,
+  );
+  const [confirmTokenAction, setConfirmTokenAction] = useState<"rotate" | "revoke" | null>(null);
+  const [copiedUserscript, setCopiedUserscript] = useState(false);
+
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const pasteAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const captureAbortRef = useRef<AbortController | null>(null);
   const captureSeqRef = useRef(0);
+  const tokenAbortRef = useRef<AbortController | null>(null);
+  const tokenSeqRef = useRef(0);
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const bookmarkletHref = buildLibraryClipBookmarklet(origin);
+  const userscriptInstallUrl = libraryClipperUserscriptUrl(environmentId);
 
   useFocusLibraryDialogInput(activeTab === "paste", dialogRef, pasteAreaRef, "clip");
   useLibraryDialogEscape(true, () => {
     if (!committing) onClose();
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts any in-flight capture preview request on dialog unmount
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts any in-flight capture or token request on dialog unmount
   useEffect(() => {
     return () => {
       captureAbortRef.current?.abort();
+      tokenAbortRef.current?.abort();
     };
   }, []);
+
+  const loadClipTokenStatus = async () => {
+    tokenAbortRef.current?.abort();
+    const controller = new AbortController();
+    tokenAbortRef.current = controller;
+    const seq = tokenSeqRef.current + 1;
+    tokenSeqRef.current = seq;
+    setTokenLoading(true);
+    try {
+      const status = await fetchLibraryClipTokenStatus(environmentId, controller.signal);
+      if (tokenSeqRef.current !== seq || controller.signal.aborted) return;
+      setTokenStatus(status);
+      setTokenLoading(false);
+    } catch (err) {
+      if (tokenSeqRef.current !== seq || controller.signal.aborted) return;
+      setTokenLoading(false);
+      setError(
+        err instanceof WorkbenchApiError ? err.message : "读取剪藏令牌状态失败，请稍后重试。",
+      );
+    }
+  };
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- auto-captures incoming bookmarklet payload when mounted for a bookmarklet handoff
   useEffect(() => {
@@ -347,6 +415,91 @@ function LibraryClipDialogInner({
     }
   };
 
+  const handleToggleGuideDismissed = (dismissed: boolean) => {
+    setGuideDismissed(dismissed);
+    writeClipperGuideDismissed(dismissed);
+  };
+
+  const handleRotateClipToken = async () => {
+    if (tokenBusy) return;
+    tokenAbortRef.current?.abort();
+    tokenSeqRef.current += 1;
+    setTokenBusy("rotate");
+    setError(null);
+    try {
+      const next = await rotateLibraryClipToken(environmentId);
+      setTokenStatus(next);
+      setConfirmTokenAction(null);
+    } catch (err) {
+      setError(err instanceof WorkbenchApiError ? err.message : "生成剪藏令牌失败，请稍后重试。");
+    } finally {
+      setTokenBusy(null);
+    }
+  };
+
+  const handleRevokeClipToken = async () => {
+    if (tokenBusy) return;
+    tokenAbortRef.current?.abort();
+    tokenSeqRef.current += 1;
+    setTokenBusy("revoke");
+    setError(null);
+    try {
+      const next = await revokeLibraryClipToken(environmentId);
+      setTokenStatus(next);
+      setConfirmTokenAction(null);
+    } catch (err) {
+      setError(err instanceof WorkbenchApiError ? err.message : "停用剪藏令牌失败，请稍后重试。");
+    } finally {
+      setTokenBusy(null);
+    }
+  };
+
+  const handleDownloadUserscript = async () => {
+    if (tokenBusy) return;
+    setTokenBusy("download");
+    setError(null);
+    try {
+      const data = await fetchLibraryClipperScript(environmentId);
+      const blob = new Blob([data.script], { type: "application/javascript;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = data.filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => {
+        URL.revokeObjectURL(blobUrl);
+      }, 1_000);
+    } catch (err) {
+      setError(err instanceof WorkbenchApiError ? err.message : "下载脚本文件失败，请稍后重试。");
+    } finally {
+      setTokenBusy(null);
+    }
+  };
+
+  const handleCopyUserscript = async () => {
+    if (tokenBusy) return;
+    if (!navigator.clipboard?.writeText) {
+      setError("当前浏览器不支持剪贴板写入，请改用「下载 .user.js」。");
+      return;
+    }
+    setTokenBusy("copy");
+    setError(null);
+    try {
+      const data = await fetchLibraryClipperScript(environmentId);
+      await navigator.clipboard.writeText(data.script);
+      setCopiedUserscript(true);
+      window.setTimeout(() => {
+        setCopiedUserscript(false);
+      }, 1_800);
+    } catch (err) {
+      setError(err instanceof WorkbenchApiError ? err.message : "复制脚本代码失败，请稍后重试。");
+    } finally {
+      setTokenBusy(null);
+    }
+  };
+
   const handleCommit = async () => {
     if (!captureResult || capturing || committing) return;
     setCommitting(true);
@@ -371,7 +524,7 @@ function LibraryClipDialogInner({
         title: finalTitle,
         ...(onConflict ? { onConflict } : {}),
       });
-      onCommitted(result);
+      onCommitted(result, { autoClose: openedFromBookmarklet && autoCloseAfterCommit });
       onClose();
     } catch (err) {
       setError(err instanceof WorkbenchApiError ? err.message : "存入资料库失败，请稍后重试。");
@@ -415,7 +568,7 @@ function LibraryClipDialogInner({
           <div
             role="tablist"
             aria-label="剪藏方式"
-            className="mt-2.5 grid grid-cols-2 gap-1 rounded-lg border border-border bg-muted/40 p-0.5"
+            className="mt-2.5 grid grid-cols-3 gap-1 rounded-lg border border-border bg-muted/40 p-0.5"
           >
             <button
               type="button"
@@ -425,14 +578,36 @@ function LibraryClipDialogInner({
                 setActiveTab("paste");
                 setError(null);
               }}
-              className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
+              className={`flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
                 activeTab === "paste"
                   ? "bg-background font-medium text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground"
               }`}
             >
-              <ClipboardPasteIcon className="size-3.5" aria-hidden="true" />
+              <ClipboardPasteIcon className="size-3.5 shrink-0" aria-hidden="true" />
               <span>粘贴剪藏</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "userscript"}
+              onClick={() => {
+                setActiveTab("userscript");
+                setError(null);
+                setConfirmTokenAction(null);
+                void loadClipTokenStatus();
+              }}
+              className={`flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
+                activeTab === "userscript"
+                  ? "bg-background font-medium text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <Code2Icon className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>脚本剪藏</span>
+              <Badge variant="info" size="sm">
+                推荐
+              </Badge>
             </button>
             <button
               type="button"
@@ -442,13 +617,13 @@ function LibraryClipDialogInner({
                 setActiveTab("bookmarklet");
                 setError(null);
               }}
-              className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
+              className={`flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
                 activeTab === "bookmarklet"
                   ? "bg-background font-medium text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground"
               }`}
             >
-              <BookmarkIcon className="size-3.5" aria-hidden="true" />
+              <BookmarkIcon className="size-3.5 shrink-0" aria-hidden="true" />
               <span>浏览器书签</span>
             </button>
           </div>
@@ -777,6 +952,356 @@ function LibraryClipDialogInner({
                 </div>
               ) : null}
             </>
+          ) : activeTab === "userscript" ? (
+            <div className="space-y-3.5" data-clip-userscript-panel="true">
+              {/* Step 1: Script Manager Install Guide */}
+              {guideDismissed ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/25 px-3 py-2 text-xs">
+                  <span className="text-muted-foreground">未安装脚本管理器？</span>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleGuideDismissed(false)}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40"
+                  >
+                    <span>查看安装引导</span>
+                    <ChevronDownIcon className="size-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              ) : (
+                <div
+                  data-clip-manager-guide="true"
+                  className="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-foreground">
+                      步骤 1：安装脚本管理器（首次需要）
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleGuideDismissed(true)}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40"
+                    >
+                      <span>我已安装，收起引导</span>
+                      <ChevronUpIcon className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  <div
+                    role="group"
+                    aria-label="选择设备平台"
+                    className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-muted/50 p-0.5"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={guidePlatform === "ipad"}
+                      onClick={() => setGuidePlatform("ipad")}
+                      className={`flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
+                        guidePlatform === "ipad"
+                          ? "bg-background font-medium text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <TabletIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span>iPad / iPhone Safari</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={guidePlatform === "desktop"}
+                      onClick={() => setGuidePlatform("desktop")}
+                      className={`flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
+                        guidePlatform === "desktop"
+                          ? "bg-background font-medium text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <LaptopIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span>电脑 Chrome / Edge</span>
+                    </button>
+                  </div>
+
+                  {guidePlatform === "ipad" ? (
+                    <ol className="list-decimal space-y-2 pl-5 text-xs leading-relaxed text-muted-foreground">
+                      <li>
+                        <span>前往 App Store 安装免费 Safari 扩展（二选一）：</span>
+                        <span className="mt-1 flex flex-wrap gap-2">
+                          <a
+                            href="https://apps.apple.com/app/userscripts/id1463298887"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs font-medium text-foreground hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40"
+                          >
+                            <span>Userscripts（免费开源）</span>
+                            <ExternalLinkIcon className="size-3" aria-hidden="true" />
+                          </a>
+                          <a
+                            href="https://apps.apple.com/app/stay-for-safari/id1591620171"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs font-medium text-foreground hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40"
+                          >
+                            <span>Stay（点 .user.js 自动弹窗导入）</span>
+                            <ExternalLinkIcon className="size-3" aria-hidden="true" />
+                          </a>
+                        </span>
+                      </li>
+                      <li>
+                        打开 iPad「设置 → Safari 浏览器 →
+                        扩展」，开启已安装的扩展，并将「所有网站」权限设为「允许」。
+                      </li>
+                      <li>
+                        回到下方点「一键安装脚本」（Stay 自动识别导入），或点「下载 .user.js /
+                        复制脚本代码」导入到 Userscripts。
+                      </li>
+                    </ol>
+                  ) : (
+                    <ol className="list-decimal space-y-2 pl-5 text-xs leading-relaxed text-muted-foreground">
+                      <li>
+                        <span>安装浏览器脚本管理器扩展（二选一）：</span>
+                        <span className="mt-1 flex flex-wrap gap-2">
+                          <a
+                            href="https://www.tampermonkey.net/"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs font-medium text-foreground hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40"
+                          >
+                            <span>Tampermonkey</span>
+                            <ExternalLinkIcon className="size-3" aria-hidden="true" />
+                          </a>
+                          <a
+                            href="https://violentmonkey.github.io/"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs font-medium text-foreground hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40"
+                          >
+                            <span>Violentmonkey（开源）</span>
+                            <ExternalLinkIcon className="size-3" aria-hidden="true" />
+                          </a>
+                        </span>
+                      </li>
+                      <li>
+                        回到下方点「一键安装脚本
+                        (.user.js)」，扩展会自动拦截并弹出安装确认页，点击安装即可。
+                      </li>
+                    </ol>
+                  )}
+
+                  <p className="rounded-lg border border-border bg-background px-2.5 py-2 text-2xs leading-relaxed text-muted-foreground">
+                    安装后浏览任意需要登录的网页时，点网页右下角悬浮「存
+                    T3」按钮或扩展菜单即可原地预览入库，不再新开 T3
+                    标签页；若尚未安装管理器直接点安装链接只会看到脚本源码。
+                  </p>
+                </div>
+              )}
+
+              {/* Step 2: Clip Token & Script Install */}
+              <div
+                data-clip-token-section="true"
+                className="space-y-3 rounded-xl border border-border bg-card p-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <KeyRoundIcon className="size-3.5 text-primary" aria-hidden="true" />
+                    <span className="text-xs font-semibold text-foreground">
+                      步骤 2：剪藏令牌与脚本安装
+                    </span>
+                  </div>
+                  {tokenLoading ? (
+                    <span className="inline-flex items-center gap-1.5 text-2xs text-muted-foreground">
+                      <Spinner size="xs" aria-hidden="true" />
+                      <span>读取状态中…</span>
+                    </span>
+                  ) : tokenStatus?.configured ? (
+                    <div className="flex items-center gap-1.5">
+                      <Badge variant="success" size="sm">
+                        已启用
+                      </Badge>
+                      {tokenStatus.masked ? (
+                        <span
+                          data-clip-token-masked="true"
+                          className="font-mono text-2xs text-muted-foreground"
+                        >
+                          {tokenStatus.masked}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <Badge variant="secondary" size="sm">
+                      未生成
+                    </Badge>
+                  )}
+                </div>
+
+                {tokenLoading && !tokenStatus ? (
+                  <div className="flex items-center justify-center gap-2 py-4 text-xs text-muted-foreground">
+                    <Spinner size="xs" aria-hidden="true" />
+                    <span>正在读取剪藏令牌状态…</span>
+                  </div>
+                ) : tokenStatus?.configured ? (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={userscriptInstallUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-clip-userscript-install-link="true"
+                        className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md border border-primary bg-primary px-2.5 text-xs font-medium text-primary-foreground shadow-xs transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40"
+                      >
+                        <ExternalLinkIcon className="size-3.5" aria-hidden="true" />
+                        <span>一键安装脚本 (.user.js)</span>
+                      </a>
+
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={tokenBusy !== null}
+                        onClick={() => void handleDownloadUserscript()}
+                      >
+                        {tokenBusy === "download" ? (
+                          <Spinner size="xs" aria-hidden="true" />
+                        ) : (
+                          <DownloadIcon className="size-3.5" aria-hidden="true" />
+                        )}
+                        下载 .user.js
+                      </Button>
+
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={tokenBusy !== null}
+                        onClick={() => void handleCopyUserscript()}
+                      >
+                        {copiedUserscript ? (
+                          <>
+                            <CheckIcon className="size-3.5 text-success" aria-hidden="true" />
+                            已复制
+                          </>
+                        ) : tokenBusy === "copy" ? (
+                          <>
+                            <Spinner size="xs" aria-hidden="true" />
+                            复制中…
+                          </>
+                        ) : (
+                          <>
+                            <CopyIcon className="size-3.5" aria-hidden="true" />
+                            复制脚本代码
+                          </>
+                        )}
+                      </Button>
+                    </div>
+
+                    {confirmTokenAction === "rotate" ? (
+                      <div
+                        role="status"
+                        className="space-y-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground"
+                      >
+                        <p>重置后旧令牌将立即失效，已在各设备安装的脚本需重新安装。</p>
+                        <div className="flex items-center gap-2">
+                          <Button
+                            size="xs"
+                            variant="warning-outline"
+                            disabled={tokenBusy !== null}
+                            onClick={() => void handleRotateClipToken()}
+                          >
+                            {tokenBusy === "rotate" ? (
+                              <>
+                                <Spinner size="xs" aria-hidden="true" />
+                                重置中…
+                              </>
+                            ) : (
+                              "确认重置令牌"
+                            )}
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={tokenBusy !== null}
+                            onClick={() => setConfirmTokenAction(null)}
+                          >
+                            取消
+                          </Button>
+                        </div>
+                      </div>
+                    ) : confirmTokenAction === "revoke" ? (
+                      <div
+                        role="status"
+                        className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground"
+                      >
+                        <p>停用后已安装的剪藏脚本将立即失去写入权限。</p>
+                        <div className="flex items-center gap-2">
+                          <Button
+                            size="xs"
+                            variant="destructive"
+                            disabled={tokenBusy !== null}
+                            onClick={() => void handleRevokeClipToken()}
+                          >
+                            {tokenBusy === "revoke" ? (
+                              <>
+                                <Spinner size="xs" aria-hidden="true" />
+                                停用中…
+                              </>
+                            ) : (
+                              "确认停用令牌"
+                            )}
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={tokenBusy !== null}
+                            onClick={() => setConfirmTokenAction(null)}
+                          >
+                            取消
+                          </Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2 border-t border-border pt-2.5">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={tokenBusy !== null}
+                          onClick={() => setConfirmTokenAction("rotate")}
+                        >
+                          <RefreshCwIcon className="size-3.5" aria-hidden="true" />
+                          重置令牌
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost-destructive"
+                          disabled={tokenBusy !== null}
+                          onClick={() => setConfirmTokenAction("revoke")}
+                        >
+                          <Trash2Icon className="size-3.5" aria-hidden="true" />
+                          停用令牌
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      剪藏脚本使用专用令牌访问资料库剪藏接口，不能读取文档或执行删除操作，可随时重置或停用。
+                    </p>
+                    <Button
+                      size="xs"
+                      disabled={tokenBusy !== null || tokenLoading}
+                      onClick={() => void handleRotateClipToken()}
+                    >
+                      {tokenBusy === "rotate" ? (
+                        <>
+                          <Spinner size="xs" aria-hidden="true" />
+                          生成中…
+                        </>
+                      ) : (
+                        <>
+                          <KeyRoundIcon className="size-3.5" aria-hidden="true" />
+                          生成剪藏令牌并准备脚本
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </div>
           ) : (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border bg-muted/25 p-4">
@@ -838,26 +1363,42 @@ function LibraryClipDialogInner({
             </div>
           ) : null}
 
-          <div className="flex items-center justify-end gap-2">
-            <Button size="xs" variant="ghost" disabled={committing} onClick={onClose}>
-              {activeTab === "bookmarklet" ? "关闭" : "取消"}
-            </Button>
-            {activeTab === "paste" ? (
-              <Button
-                size="xs"
-                disabled={!captureResult || capturing || committing}
-                onClick={() => void handleCommit()}
-              >
-                {committing ? (
-                  <>
-                    <Spinner size="xs" aria-hidden="true" />
-                    保存中…
-                  </>
-                ) : (
-                  "存入资料库"
-                )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              {activeTab === "paste" && openedFromBookmarklet ? (
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={autoCloseAfterCommit}
+                    disabled={committing}
+                    onChange={(event) => setAutoCloseAfterCommit(event.target.checked)}
+                    className="size-3.5 rounded accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40"
+                  />
+                  <span>保存后自动关闭窗口</span>
+                </label>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button size="xs" variant="ghost" disabled={committing} onClick={onClose}>
+                {activeTab === "paste" ? "取消" : "关闭"}
               </Button>
-            ) : null}
+              {activeTab === "paste" ? (
+                <Button
+                  size="xs"
+                  disabled={!captureResult || capturing || committing}
+                  onClick={() => void handleCommit()}
+                >
+                  {committing ? (
+                    <>
+                      <Spinner size="xs" aria-hidden="true" />
+                      保存中…
+                    </>
+                  ) : (
+                    "存入资料库"
+                  )}
+                </Button>
+              ) : null}
+            </div>
           </div>
         </div>
       </div>
