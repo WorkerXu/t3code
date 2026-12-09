@@ -413,4 +413,231 @@ describe("ModelServiceSettingsPanel", () => {
     // Daily quota key is still cooling down
     expect(dailyRow.textContent).toContain("日配额已用尽");
   });
+
+  it("switches active provider manually, saves OpenAI base URL and model, and manages OpenAI keys independently", async () => {
+    using env = stubFetch("env-local");
+    interface MockKey extends GeminiKeySummaryData {
+      raw: string;
+    }
+    let activeProvider: "gemini" | "openai" = "gemini";
+    let openaiBaseUrl = "https://api.openai.com/v1";
+    let openaiModel = "gpt-4o-mini";
+    const geminiKeys: MockKey[] = [
+      {
+        id: "g-1",
+        raw: "AIzaSyntheticGeminiKey0001",
+        label: "G主力",
+        masked: "••••0001",
+        isPrimary: true,
+        cooldownUntil: null,
+        lastErrorCode: null,
+        lastTest: null,
+      },
+    ];
+    let openaiKeys: MockKey[] = [];
+    let nextOpenAIId = 1;
+    const testedOpenAIIds: string[] = [];
+
+    const stripRaw = (items: MockKey[]) =>
+      items.map(({ raw: _raw, ...summary }, index) => ({
+        ...summary,
+        isPrimary: index === 0,
+      }));
+
+    const buildStatus = () => {
+      const gList = stripRaw(geminiKeys);
+      const oList = stripRaw(openaiKeys);
+      return {
+        provider: activeProvider,
+        modelName: activeProvider === "openai" ? openaiModel : "gemini-3.5-flash-lite",
+        timeoutMs: 20_000,
+        configured: activeProvider === "openai" ? oList.length > 0 : gList.length > 0,
+        gemini: {
+          configured: gList.length > 0,
+          masked: gList[0]?.masked ?? null,
+          modelName: "gemini-3.5-flash-lite",
+          keys: gList,
+        },
+        openai: {
+          configured: oList.length > 0,
+          masked: oList[0]?.masked ?? null,
+          baseUrl: openaiBaseUrl,
+          modelName: openaiModel,
+          keys: oList,
+        },
+        keys: gList,
+      };
+    };
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({ ok: true, pid: 123, uptimeMs: 500, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/model-service/status") && method === "GET") {
+        return jsonResponse(buildStatus());
+      }
+      if (url.endsWith("/api/workbench/model-service/config") && method === "PUT") {
+        const payload = JSON.parse(String(init?.body ?? "{}")) as {
+          provider?: "gemini" | "openai";
+          openaiBaseUrl?: string;
+          openaiModel?: string;
+        };
+        if (payload.provider) activeProvider = payload.provider;
+        if (payload.openaiBaseUrl !== undefined) {
+          openaiBaseUrl = payload.openaiBaseUrl.replace(/\/+$/u, "") || "https://api.openai.com/v1";
+        }
+        if (payload.openaiModel !== undefined) {
+          openaiModel = payload.openaiModel || "gpt-4o-mini";
+        }
+        return jsonResponse(buildStatus());
+      }
+      if (url.endsWith("/api/workbench/model-service/keys") && method === "POST") {
+        const payload = JSON.parse(String(init?.body ?? "{}")) as {
+          provider?: "gemini" | "openai";
+          key: string;
+          label?: string;
+        };
+        if (payload.provider === "openai") {
+          openaiKeys.push({
+            id: `o-${nextOpenAIId++}`,
+            raw: payload.key,
+            label: (payload.label ?? "").trim(),
+            masked: `••••${payload.key.slice(-4)}`,
+            isPrimary: openaiKeys.length === 0,
+            cooldownUntil: null,
+            lastErrorCode: null,
+            lastTest: null,
+          });
+        }
+        return jsonResponse(buildStatus());
+      }
+      const promoteMatch = /\/api\/workbench\/model-service\/keys\/([^/?]+)\/promote$/.exec(url);
+      if (promoteMatch && method === "POST") {
+        const payload = JSON.parse(String(init?.body ?? "{}")) as { provider?: string };
+        const targetId = decodeURIComponent(promoteMatch[1]!);
+        if (payload.provider === "openai") {
+          const idx = openaiKeys.findIndex((entry) => entry.id === targetId);
+          if (idx > 0) {
+            const [picked] = openaiKeys.splice(idx, 1);
+            openaiKeys.unshift(picked!);
+          }
+        }
+        return jsonResponse(buildStatus());
+      }
+      const testMatch = /\/api\/workbench\/model-service\/keys\/([^/?]+)\/test$/.exec(url);
+      if (testMatch && method === "POST") {
+        const payload = JSON.parse(String(init?.body ?? "{}")) as { provider?: string };
+        const targetId = decodeURIComponent(testMatch[1]!);
+        if (payload.provider === "openai") {
+          testedOpenAIIds.push(targetId);
+          const idx = openaiKeys.findIndex((entry) => entry.id === targetId);
+          const target = openaiKeys[idx]!;
+          const result: ModelTestResultData =
+            target.masked === "••••9999"
+              ? { ok: false, latencyMs: 75, errorCode: "unauthorized" }
+              : { ok: true, latencyMs: 128, errorCode: null };
+          openaiKeys[idx] = {
+            ...target,
+            lastErrorCode: result.errorCode,
+            lastTest: { ...result, testedAt: "2026-12-09T03:00:00.000Z" },
+          };
+          return jsonResponse({
+            provider: "openai",
+            keyId: targetId,
+            result,
+            status: buildStatus(),
+          });
+        }
+      }
+      const deleteMatch = /\/api\/workbench\/model-service\/keys\/([^/?]+)/.exec(url);
+      if (deleteMatch && method === "DELETE") {
+        const targetId = decodeURIComponent(deleteMatch[1]!);
+        if (url.includes("provider=openai")) {
+          openaiKeys = openaiKeys.filter((entry) => entry.id !== targetId);
+        }
+        return jsonResponse(buildStatus());
+      }
+      return jsonResponse({ error: { code: "not_found" } }, 404);
+    });
+
+    await using _screen = await render(<ModelServiceSettingsPanel />);
+    await vi.waitFor(() => expect(document.body.textContent).toContain("OpenAI API 密钥"));
+
+    // 1. Switch provider manually to OpenAI
+    const openAIProviderBtn = findButton("OpenAI");
+    await act(async () => openAIProviderBtn.click());
+    await vi.waitFor(() => expect(openAIProviderBtn.getAttribute("aria-pressed")).toBe("true"));
+    expect(document.body.textContent).toContain("当前所选提供方尚未配置密钥");
+
+    // 2. Edit and save custom OpenAI Base URL & model name
+    const baseUrlInput = document.querySelector<HTMLInputElement>("#openai-base-url")!;
+    const modelInput = document.querySelector<HTMLInputElement>("#openai-model-name")!;
+    const saveBtn = findButton("保存");
+    expect(saveBtn.disabled).toBe(true);
+
+    await act(async () => {
+      setInputValue(baseUrlInput, "https://relay.example.com/v1/");
+      setInputValue(modelInput, "gpt-4.1-mini");
+    });
+    expect(saveBtn.disabled).toBe(false);
+    await act(async () => saveBtn.click());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("已保存接口地址与模型"));
+    expect(baseUrlInput.value).toBe("https://relay.example.com/v1");
+    expect(modelInput.value).toBe("gpt-4.1-mini");
+
+    // 3. Add two OpenAI keys, test, promote, and delete without affecting Gemini key
+    const openAIKeyInput = document.querySelector<HTMLInputElement>(
+      'input[placeholder="输入 OpenAI API Key"]',
+    )!;
+    const openAISection =
+      openAIKeyInput.closest("section") ??
+      openAIKeyInput.parentElement!.parentElement!.parentElement!;
+    const openAILabelInput = openAISection.querySelector<HTMLInputElement>(
+      'input[placeholder="备注（可选）"]',
+    )!;
+
+    await act(async () => {
+      setInputValue(openAILabelInput, "中转主力");
+      setInputValue(openAIKeyInput, "sk-relay-key-1111");
+    });
+    await act(async () => findButton("添加", openAISection).click());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("••••1111"));
+    expect(document.body.textContent).toContain("OpenAI · gpt-4.1-mini");
+
+    await act(async () => {
+      setInputValue(openAILabelInput, "备用");
+      setInputValue(openAIKeyInput, "sk-relay-key-9999");
+    });
+    await act(async () => findButton("添加", openAISection).click());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("••••9999"));
+
+    const oRow1 = document.querySelector<HTMLElement>('[data-key-id="o-1"]')!;
+    const oRow2 = document.querySelector<HTMLElement>('[data-key-id="o-2"]')!;
+    await act(async () => findButton("测试", oRow1).click());
+    await vi.waitFor(() => expect(oRow1.textContent).toContain("128ms"));
+    await act(async () => findButton("测试", oRow2).click());
+    await vi.waitFor(() => expect(oRow2.textContent).toContain("密钥无效"));
+
+    // Promote o-2 and verify test-all tests both OpenAI keys
+    await act(async () => findButton("设为主用", oRow2).click());
+    await vi.waitFor(() => {
+      const firstOpenAIRow = document.querySelector<HTMLElement>('[data-key-provider="openai"]');
+      expect(firstOpenAIRow?.getAttribute("data-key-id")).toBe("o-2");
+    });
+
+    testedOpenAIIds.length = 0;
+    await act(async () => findButton("全部测试", openAISection).click());
+    await vi.waitFor(() => expect(testedOpenAIIds.sort()).toEqual(["o-1", "o-2"]));
+
+    // Delete o-2 -> Gemini key g-1 remains untouched
+    const deleteBtn = document
+      .querySelector<HTMLElement>('[data-key-id="o-2"]')!
+      .querySelector<HTMLButtonElement>('button[aria-label="删除密钥"]')!;
+    await act(async () => deleteBtn.click());
+    await vi.waitFor(() => expect(document.querySelector('[data-key-id="o-2"]')).toBeNull());
+    expect(document.querySelector('[data-key-id="g-1"]')).not.toBeNull();
+  });
 });

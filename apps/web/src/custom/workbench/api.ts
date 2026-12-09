@@ -4,9 +4,14 @@ import { fetchWorkbenchHealth } from "../skill-search/api";
 
 const WORKBENCH_BASE = "/api/workbench";
 
+export type ModelServiceProvider = "gemini" | "openai";
+
 export interface WorkbenchSettingsData {
+  readonly modelProvider?: ModelServiceProvider;
   readonly geminiModel: string;
   readonly geminiTimeoutMs: number;
+  readonly openaiBaseUrl?: string;
+  readonly openaiModel?: string;
   readonly webPublicUrl: string | null;
   readonly jarvisVersion: string;
   readonly jarvisReleaseApiUrl: string;
@@ -52,21 +57,43 @@ export interface GeminiKeySummaryData {
   readonly lastTest: GeminiKeyLastTestData | null;
 }
 
+export interface ModelProviderStatusData {
+  readonly configured: boolean;
+  readonly masked: string | null;
+  readonly modelName?: string;
+  readonly keys?: readonly GeminiKeySummaryData[];
+}
+
+export interface OpenAIProviderStatusData {
+  readonly configured: boolean;
+  readonly masked: string | null;
+  readonly baseUrl: string;
+  readonly modelName: string;
+  readonly keys: readonly GeminiKeySummaryData[];
+}
+
 export interface ModelServiceStatusData {
-  readonly provider: "gemini";
+  readonly provider: ModelServiceProvider;
   readonly modelName: string;
   readonly timeoutMs: number;
-  readonly gemini: {
-    readonly configured: boolean;
-    readonly masked: string | null;
-  };
+  readonly configured?: boolean;
+  readonly gemini: ModelProviderStatusData;
+  readonly openai?: OpenAIProviderStatusData;
   readonly keys: readonly GeminiKeySummaryData[];
 }
 
 export interface GeminiKeyTestResponseData {
+  readonly provider?: ModelServiceProvider;
   readonly keyId: string;
   readonly result: ModelTestResultData;
   readonly status: ModelServiceStatusData;
+}
+
+export interface ModelServiceConfigUpdate {
+  readonly provider?: ModelServiceProvider;
+  readonly geminiModel?: string;
+  readonly openaiBaseUrl?: string;
+  readonly openaiModel?: string;
 }
 
 export class WorkbenchApiError extends Error {
@@ -84,15 +111,15 @@ export class WorkbenchApiError extends Error {
 export function describeWorkbenchError(code: string, fallback?: string): string {
   switch (code) {
     case "missing_key":
-      return "请先保存 Gemini API 密钥。";
+      return "请先保存模型服务 API 密钥。";
     case "unauthorized":
       return "T3 登录鉴权失败：请刷新页面或重新登录后重试。";
     case "forbidden":
       return "当前会话缺少操作权限，无法修改本机工作台配置。";
     case "quota_exhausted":
-      return "Gemini 配额已用尽，请检查账号配额。";
+      return "模型服务配额已用尽，请检查账号配额。";
     case "rate_limited":
-      return "Gemini 请求过于频繁，请稍后重试。";
+      return "模型服务请求过于频繁，请稍后重试。";
     case "timeout":
       return fallback ?? "请求超时，请检查网络连接后重试。";
     case "network":
@@ -111,7 +138,7 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
     case "invalid_secret":
       return "密钥格式无效";
     case "invalid_model":
-      return "Gemini 模型名称格式无效。";
+      return "模型名称格式无效。";
     case "invalid_setting":
       return fallback ?? "配置项格式无效，请检查后重试。";
     case "firecrawl_not_installed":
@@ -283,8 +310,24 @@ export async function fetchModelServiceStatus(
   });
 }
 
-export async function addGeminiApiKey(
+export async function updateModelServiceConfig(
   environmentId: string,
+  config: ModelServiceConfigUpdate,
+  signal?: AbortSignal,
+): Promise<ModelServiceStatusData> {
+  return requestJson<ModelServiceStatusData>("/model-service/config", {
+    method: "PUT",
+    body: JSON.stringify({
+      environmentId,
+      ...config,
+    }),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function addModelServiceApiKey(
+  environmentId: string,
+  provider: ModelServiceProvider,
   key: string,
   label?: string,
   signal?: AbortSignal,
@@ -293,6 +336,7 @@ export async function addGeminiApiKey(
     method: "POST",
     body: JSON.stringify({
       environmentId,
+      ...(provider === "openai" ? { provider } : {}),
       key,
       ...(label !== undefined ? { label } : {}),
     }),
@@ -300,12 +344,14 @@ export async function addGeminiApiKey(
   });
 }
 
-export async function deleteGeminiApiKey(
+export async function deleteModelServiceApiKey(
   environmentId: string,
+  provider: ModelServiceProvider,
   keyId: string,
   signal?: AbortSignal,
 ): Promise<ModelServiceStatusData> {
   const params = new URLSearchParams({ environmentId });
+  if (provider === "openai") params.set("provider", provider);
   return requestJson<ModelServiceStatusData>(
     `/model-service/keys/${encodeURIComponent(keyId)}?${params.toString()}`,
     {
@@ -315,8 +361,9 @@ export async function deleteGeminiApiKey(
   );
 }
 
-export async function promoteGeminiApiKey(
+export async function promoteModelServiceApiKey(
   environmentId: string,
+  provider: ModelServiceProvider,
   keyId: string,
   signal?: AbortSignal,
 ): Promise<ModelServiceStatusData> {
@@ -324,14 +371,18 @@ export async function promoteGeminiApiKey(
     `/model-service/keys/${encodeURIComponent(keyId)}/promote`,
     {
       method: "POST",
-      body: JSON.stringify({ environmentId }),
+      body: JSON.stringify({
+        environmentId,
+        ...(provider === "openai" ? { provider } : {}),
+      }),
       ...(signal ? { signal } : {}),
     },
   );
 }
 
-export async function testGeminiApiKey(
+export async function testModelServiceApiKey(
   environmentId: string,
+  provider: ModelServiceProvider,
   keyId: string,
   signal?: AbortSignal,
 ): Promise<GeminiKeyTestResponseData> {
@@ -339,7 +390,10 @@ export async function testGeminiApiKey(
     `/model-service/keys/${encodeURIComponent(keyId)}/test`,
     {
       method: "POST",
-      body: JSON.stringify({ environmentId }),
+      body: JSON.stringify({
+        environmentId,
+        ...(provider === "openai" ? { provider } : {}),
+      }),
       ...(signal ? { signal } : {}),
     },
   );

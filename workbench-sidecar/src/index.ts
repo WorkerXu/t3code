@@ -149,6 +149,7 @@ const modelService = new ModelService({
   secrets,
   logger,
   getSettings: () => settingsStore.read(),
+  updateSettings: (patch) => settingsStore.update(patch),
   ...(config.geminiTestOrigin ? { getTestOrigin: async () => config.geminiTestOrigin } : {}),
 });
 const hindsightClient = new HindsightClient({

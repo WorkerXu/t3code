@@ -74,7 +74,15 @@ function makeModelStatus(
     provider: "gemini",
     modelName,
     timeoutMs: 20_000,
+    configured,
     gemini: { configured, masked: configured ? "AIza...1234" : null },
+    openai: {
+      configured: false,
+      masked: null,
+      baseUrl: "https://api.openai.com/v1",
+      modelName: "gpt-4o-mini",
+      keys: [],
+    },
     keys: [],
   };
 }

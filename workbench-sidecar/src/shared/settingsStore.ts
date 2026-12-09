@@ -4,10 +4,15 @@ import path from "node:path";
 
 import { SidecarError } from "../errors.ts";
 import { isRecord } from "../util.ts";
-import { assertModelName } from "./sanitize.ts";
+import { assertModelName, assertOpenAIModelName } from "./sanitize.ts";
 
+export type ModelProvider = "gemini" | "openai";
+
+export const DEFAULT_MODEL_PROVIDER: ModelProvider = "gemini";
 export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 export const DEFAULT_GEMINI_TIMEOUT_MS = 20_000;
+export const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
+export const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
 export const DEFAULT_JARVIS_VERSION = "0.26.0";
 export const DEFAULT_JARVIS_RELEASE_API_URL =
   "https://jarvis.eshetang.com/jarvis.v1.AppUpgradePublicService/ListPublishedReleases";
@@ -24,8 +29,11 @@ export const DEFAULT_GITLAB_BASE_URL = "https://gitlab.xianghuanji.com";
 export const DEFAULT_GITLAB_SSH_HOST = "mac";
 
 export interface WorkbenchSettings {
+  readonly modelProvider: ModelProvider;
   readonly geminiModel: string;
   readonly geminiTimeoutMs: number;
+  readonly openaiBaseUrl: string;
+  readonly openaiModel: string;
   readonly webPublicUrl: string | null;
   readonly jarvisVersion: string;
   readonly jarvisReleaseApiUrl: string;
@@ -43,8 +51,11 @@ export interface WorkbenchSettings {
 }
 
 const ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "modelProvider",
   "geminiModel",
   "geminiTimeoutMs",
+  "openaiBaseUrl",
+  "openaiModel",
   "webPublicUrl",
   "jarvisVersion",
   "jarvisReleaseApiUrl",
@@ -192,6 +203,45 @@ function parseGitLabBaseUrl(value: unknown): string {
   return url.toString().replace(/\/+$/u, "");
 }
 
+function parseModelProvider(value: unknown): ModelProvider {
+  const raw = optionalText(value, "modelProvider");
+  if (raw === null) return DEFAULT_MODEL_PROVIDER;
+  if (raw === "gemini" || raw === "openai") return raw;
+  throw new SidecarError("invalid_setting", 'modelProvider must be "gemini" or "openai".', 400);
+}
+
+export function normalizeOpenAIBaseUrl(value: unknown): string {
+  const raw = optionalText(value, "openaiBaseUrl") ?? DEFAULT_OPENAI_BASE_URL;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new SidecarError("invalid_setting", "openaiBaseUrl must be a valid HTTP(S) URL.", 400);
+  }
+  if (
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    throw new SidecarError(
+      "invalid_setting",
+      "openaiBaseUrl must be an HTTP(S) URL without credentials, query, or fragment.",
+      400,
+    );
+  }
+  let normalized = url.toString().replace(/\/+$/u, "");
+  normalized = normalized.replace(/\/chat\/completions$/iu, "");
+  if (
+    url.hostname.toLowerCase() === "api.openai.com" &&
+    (url.pathname === "" || url.pathname === "/")
+  ) {
+    return `${url.origin}/v1`;
+  }
+  return normalized;
+}
+
 function parseGitLabSshHost(value: unknown): string {
   const raw = optionalText(value, "gitlabSshHost") ?? DEFAULT_GITLAB_SSH_HOST;
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(raw)) {
@@ -232,8 +282,11 @@ export function parseWorkbenchSettings(raw: Readonly<Record<string, unknown>>): 
   }
 
   return {
+    modelProvider: parseModelProvider(raw.modelProvider),
     geminiModel: assertModelName(raw.geminiModel, DEFAULT_GEMINI_MODEL),
     geminiTimeoutMs: parseTimeoutMs(raw.geminiTimeoutMs, DEFAULT_GEMINI_TIMEOUT_MS),
+    openaiBaseUrl: normalizeOpenAIBaseUrl(raw.openaiBaseUrl),
+    openaiModel: assertOpenAIModelName(raw.openaiModel, DEFAULT_OPENAI_MODEL),
     webPublicUrl: parseWebPublicUrl(raw.webPublicUrl),
     jarvisVersion,
     jarvisReleaseApiUrl: parseJarvisUrl(

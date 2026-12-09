@@ -14,7 +14,7 @@ export const WORKBENCH_SETTINGS_SEARCH_ITEMS = [
     to: "/settings/model-service",
     localWorkbenchOnly: true,
     searchTerms: [
-      "workbench model service gemini api key 模型服务 工作台 密钥 调度 提示词预测 冷却",
+      "workbench model service gemini openai api key base url 模型服务 工作台 密钥 调度 提示词预测 冷却 接口地址",
     ],
   },
   {

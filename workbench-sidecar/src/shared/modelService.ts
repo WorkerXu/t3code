@@ -15,14 +15,16 @@ import {
   type ModelTestResult,
 } from "./geminiClient.ts";
 import type { Logger } from "./logger.ts";
+import { OpenAIClient, OpenAIRequestError } from "./openaiClient.ts";
 import { assertSecret, maskSecret, stableErrorCode } from "./sanitize.ts";
 import type { SecretStatus, SecretStore } from "./secrets.ts";
-import type { WorkbenchSettings } from "./settingsStore.ts";
+import type { ModelProvider, WorkbenchSettings } from "./settingsStore.ts";
 
 const LEGACY_GEMINI_SECRET_NAME = "gemini.api-key";
 const GEMINI_KEYS_SECRET_NAME = "gemini.api-keys";
+const OPENAI_KEYS_SECRET_NAME = "openai.api-keys";
 const LEGACY_DEFAULT_KEY_ID = "legacy-default";
-const MAX_GEMINI_KEYS = 20;
+const MAX_PROVIDER_KEYS = 20;
 const MAX_LABEL_LENGTH = 32;
 
 const COOLDOWN_MS_BY_CODE: Readonly<Record<string, number>> = {
@@ -40,16 +42,16 @@ const FAILOVER_CODES: ReadonlySet<string> = new Set([
   "network",
 ]);
 
-interface StoredGeminiKey {
+interface StoredApiKey {
   readonly id: string;
   readonly label: string;
   readonly key: string;
   readonly createdAt: string;
 }
 
-interface StoredGeminiKeyPool {
+interface StoredApiKeyPool {
   readonly version: 1;
-  readonly keys: readonly StoredGeminiKey[];
+  readonly keys: readonly StoredApiKey[];
 }
 
 export type GeminiCooldownSource = "server" | "fallback";
@@ -84,14 +86,27 @@ export interface GeminiKeySummary {
   readonly lastTest: GeminiKeyLastTest | null;
 }
 
+export interface OpenAIProviderStatus extends SecretStatus {
+  readonly baseUrl: string;
+  readonly modelName: string;
+  readonly keys: readonly GeminiKeySummary[];
+}
+
+export interface ModelServiceConfigPatch {
+  readonly provider?: ModelProvider;
+  readonly geminiModel?: string;
+  readonly openaiBaseUrl?: string;
+  readonly openaiModel?: string;
+}
+
 type CandidateSelection =
   | {
       readonly kind: "candidates";
-      readonly candidates: readonly StoredGeminiKey[];
+      readonly candidates: readonly StoredApiKey[];
     }
   | {
       readonly kind: "short_circuit";
-      readonly error: GeminiRequestError;
+      readonly error: GeminiRequestError | OpenAIRequestError;
     };
 
 function normalizePositiveMs(value: number | null | undefined): number | null {
@@ -116,15 +131,28 @@ function resolveCooldown(
   return { cooldownMs: 0, cooldownSource: null };
 }
 
+export function normalizeModelProvider(rawProvider: unknown): ModelProvider {
+  if (rawProvider === undefined || rawProvider === null || rawProvider === "") return "gemini";
+  if (rawProvider === "gemini" || rawProvider === "openai") return rawProvider;
+  throw new SidecarError("invalid_setting", 'provider must be "gemini" or "openai".', 400);
+}
+
+function providerDisplayName(provider: ModelProvider): string {
+  return provider === "openai" ? "OpenAI" : "Gemini";
+}
+
 export interface ModelServiceStatus {
-  readonly provider: "gemini";
+  readonly provider: ModelProvider;
   readonly modelName: string;
   readonly timeoutMs: number;
+  readonly configured: boolean;
   readonly gemini: SecretStatus;
+  readonly openai: OpenAIProviderStatus;
   readonly keys: readonly GeminiKeySummary[];
 }
 
 export interface GeminiKeyTestResponse {
+  readonly provider: ModelProvider;
   readonly keyId: string;
   readonly result: ModelTestResult;
   readonly status: ModelServiceStatus;
@@ -153,12 +181,19 @@ function normalizeLabel(rawLabel: unknown): string {
 
 export class ModelService {
   readonly #gemini: GeminiClient;
+  readonly #openai: OpenAIClient;
   readonly #secrets: SecretStore;
   readonly #logger: Logger;
   readonly #getSettings: () => Promise<WorkbenchSettings>;
+  readonly #updateSettings?: (
+    patch: Readonly<Record<string, unknown>>,
+  ) => Promise<WorkbenchSettings>;
   readonly #now: () => number;
   readonly #random: () => number;
-  readonly #runtimeState = new Map<string, KeyRuntimeState>();
+  readonly #runtimeState: Record<ModelProvider, Map<string, KeyRuntimeState>> = {
+    gemini: new Map<string, KeyRuntimeState>(),
+    openai: new Map<string, KeyRuntimeState>(),
+  };
   #writeChain: Promise<void> = Promise.resolve();
   #testJob: ModelTestJob = { state: "idle" };
   #testPromise: Promise<ModelTestJob> | null = null;
@@ -167,31 +202,280 @@ export class ModelService {
     readonly secrets: SecretStore;
     readonly logger: Logger;
     readonly getSettings: () => Promise<WorkbenchSettings>;
+    readonly updateSettings?: (
+      patch: Readonly<Record<string, unknown>>,
+    ) => Promise<WorkbenchSettings>;
     readonly getTestOrigin?: () => Promise<string | null>;
     readonly gemini?: GeminiClient;
+    readonly openai?: OpenAIClient;
     readonly now?: () => number;
     readonly random?: () => number;
   }) {
     this.#secrets = options.secrets;
     this.#logger = options.logger;
     this.#getSettings = options.getSettings;
+    this.#updateSettings = options.updateSettings;
     this.#now = options.now ?? Date.now;
     this.#random = options.random ?? Math.random;
     this.#gemini =
       options.gemini ??
       new GeminiClient({
-        getApiKey: async () => (await this.#loadKeys())[0]?.key ?? null,
+        getApiKey: async () => (await this.#loadKeys("gemini"))[0]?.key ?? null,
         ...(options.getTestOrigin ? { getTestOrigin: options.getTestOrigin } : {}),
+        logger: options.logger,
+        now: this.#now,
+      });
+    this.#openai =
+      options.openai ??
+      new OpenAIClient({
+        getApiKey: async () => (await this.#loadKeys("openai"))[0]?.key ?? null,
         logger: options.logger,
         now: this.#now,
       });
   }
 
   async status(): Promise<ModelServiceStatus> {
-    const [settings, storedKeys] = await Promise.all([this.#getSettings(), this.#loadKeys()]);
+    const [settings, geminiStored, openaiStored] = await Promise.all([
+      this.#getSettings(),
+      this.#loadKeys("gemini"),
+      this.#loadKeys("openai"),
+    ]);
     const now = this.#now();
-    const keys: GeminiKeySummary[] = storedKeys.map((entry, index) => {
-      const state = this.#runtimeState.get(entry.id);
+    const geminiKeys = this.#summarizeKeys("gemini", geminiStored, now);
+    const openaiKeys = this.#summarizeKeys("openai", openaiStored, now);
+    const activeProvider = settings.modelProvider;
+    const activeConfigured =
+      activeProvider === "openai" ? openaiKeys.length > 0 : geminiKeys.length > 0;
+    return {
+      provider: activeProvider,
+      modelName: activeProvider === "openai" ? settings.openaiModel : settings.geminiModel,
+      timeoutMs: settings.geminiTimeoutMs,
+      configured: activeConfigured,
+      gemini: {
+        configured: geminiKeys.length > 0,
+        masked: geminiKeys[0]?.masked ?? null,
+      },
+      openai: {
+        configured: openaiKeys.length > 0,
+        masked: openaiKeys[0]?.masked ?? null,
+        baseUrl: settings.openaiBaseUrl,
+        modelName: settings.openaiModel,
+        keys: openaiKeys,
+      },
+      keys: geminiKeys,
+    };
+  }
+
+  async updateConfig(patch: ModelServiceConfigPatch): Promise<ModelServiceStatus> {
+    if (!this.#updateSettings) {
+      throw new SidecarError("service_unavailable", "Settings updates are not configured.", 503);
+    }
+    const settingsPatch: Record<string, unknown> = {};
+    if (patch.provider !== undefined) {
+      settingsPatch.modelProvider = normalizeModelProvider(patch.provider);
+    }
+    if (patch.geminiModel !== undefined) {
+      settingsPatch.geminiModel = patch.geminiModel;
+    }
+    if (patch.openaiBaseUrl !== undefined) {
+      settingsPatch.openaiBaseUrl = patch.openaiBaseUrl;
+    }
+    if (patch.openaiModel !== undefined) {
+      settingsPatch.openaiModel = patch.openaiModel;
+    }
+    if (Object.keys(settingsPatch).length === 0) {
+      return this.status();
+    }
+    const previous = await this.#getSettings();
+    const updated = await this.#updateSettings(settingsPatch);
+    if (
+      updated.openaiBaseUrl !== previous.openaiBaseUrl ||
+      updated.openaiModel !== previous.openaiModel
+    ) {
+      this.#clearProviderCooldowns("openai");
+    }
+    if (updated.geminiModel !== previous.geminiModel) {
+      this.#clearProviderCooldowns("gemini");
+    }
+    return this.status();
+  }
+
+  async addKey(
+    rawKey: unknown,
+    rawLabel?: unknown,
+    rawProvider: ModelProvider = "gemini",
+  ): Promise<ModelServiceStatus> {
+    const provider = normalizeModelProvider(rawProvider);
+    const providerLabel = providerDisplayName(provider);
+    const key = assertSecret(rawKey, { min: 8, max: 512, label: `${providerLabel} API key` });
+    const label = normalizeLabel(rawLabel);
+    await this.#withWriteLock(async () => {
+      const existing = await this.#loadKeys(provider);
+      if (existing.some((entry) => entry.key === key)) {
+        throw new SidecarError(
+          "duplicate_key",
+          `This ${providerLabel} API key is already configured.`,
+          409,
+        );
+      }
+      if (existing.length >= MAX_PROVIDER_KEYS) {
+        throw new SidecarError(
+          "too_many_keys",
+          `At most ${String(MAX_PROVIDER_KEYS)} ${providerLabel} API keys can be configured.`,
+          400,
+        );
+      }
+      const next: StoredApiKey[] = [
+        ...existing,
+        {
+          id: randomUUID(),
+          label,
+          key,
+          createdAt: new Date(this.#now()).toISOString(),
+        },
+      ];
+      await this.#saveKeys(provider, next);
+    });
+    return this.status();
+  }
+
+  async deleteKey(id: string, rawProvider: ModelProvider = "gemini"): Promise<ModelServiceStatus> {
+    const provider = normalizeModelProvider(rawProvider);
+    const providerLabel = providerDisplayName(provider);
+    await this.#withWriteLock(async () => {
+      const existing = await this.#loadKeys(provider);
+      const target = existing.find((entry) => entry.id === id);
+      if (!target) {
+        throw new SidecarError("key_not_found", `${providerLabel} API key not found.`, 404);
+      }
+      const next = existing.filter((entry) => entry.id !== id);
+      await this.#saveKeys(provider, next);
+      this.#runtimeState[provider].delete(id);
+      this.#logger.forgetSecret(target.key);
+    });
+    return this.status();
+  }
+
+  async promoteKey(id: string, rawProvider: ModelProvider = "gemini"): Promise<ModelServiceStatus> {
+    const provider = normalizeModelProvider(rawProvider);
+    const providerLabel = providerDisplayName(provider);
+    await this.#withWriteLock(async () => {
+      const existing = await this.#loadKeys(provider);
+      const index = existing.findIndex((entry) => entry.id === id);
+      if (index === -1) {
+        throw new SidecarError("key_not_found", `${providerLabel} API key not found.`, 404);
+      }
+      const promoted = existing[index]!;
+      const next: StoredApiKey[] =
+        index === 0
+          ? [...existing]
+          : [promoted, ...existing.slice(0, index), ...existing.slice(index + 1)];
+      await this.#saveKeys(provider, next);
+    });
+    return this.status();
+  }
+
+  async setKey(
+    rawKey: unknown,
+    rawProvider: ModelProvider = "gemini",
+  ): Promise<ModelServiceStatus> {
+    const provider = normalizeModelProvider(rawProvider);
+    const providerLabel = providerDisplayName(provider);
+    const key = assertSecret(rawKey, { min: 8, max: 512, label: `${providerLabel} API key` });
+    await this.#withWriteLock(async () => {
+      const previous = await this.#loadKeys(provider);
+      const next: StoredApiKey[] = [
+        {
+          id: randomUUID(),
+          label: "",
+          key,
+          createdAt: new Date(this.#now()).toISOString(),
+        },
+      ];
+      await this.#saveKeys(provider, next);
+      this.#runtimeState[provider].clear();
+      for (const old of previous) {
+        if (old.key !== key) this.#logger.forgetSecret(old.key);
+      }
+    });
+    return this.status();
+  }
+
+  async clearKey(rawProvider: ModelProvider = "gemini"): Promise<ModelServiceStatus> {
+    const provider = normalizeModelProvider(rawProvider);
+    await this.#withWriteLock(async () => {
+      const previous = await this.#loadKeys(provider);
+      await this.#saveKeys(provider, []);
+      this.#runtimeState[provider].clear();
+      for (const old of previous) {
+        this.#logger.forgetSecret(old.key);
+      }
+    });
+    return this.status();
+  }
+
+  async testKey(id: string, rawProvider: ModelProvider = "gemini"): Promise<GeminiKeyTestResponse> {
+    const provider = normalizeModelProvider(rawProvider);
+    const providerLabel = providerDisplayName(provider);
+    const [settings, keys] = await Promise.all([this.#getSettings(), this.#loadKeys(provider)]);
+    const target = keys.find((entry) => entry.id === id);
+    if (!target) {
+      throw new SidecarError("key_not_found", `${providerLabel} API key not found.`, 404);
+    }
+    const started = this.#now();
+    const rawResult =
+      provider === "openai"
+        ? await this.#openai.test(
+            settings.geminiTimeoutMs,
+            settings.openaiModel,
+            settings.openaiBaseUrl,
+            target.key,
+          )
+        : await this.#gemini.test(settings.geminiTimeoutMs, settings.geminiModel, target.key);
+    const result: ModelTestResult =
+      rawResult.latencyMs > 0
+        ? { ...rawResult, latencyMs: Math.max(0, this.#now() - started) }
+        : rawResult;
+    this.#recordTestOutcome(provider, target.id, result);
+    return {
+      provider,
+      keyId: target.id,
+      result,
+      status: await this.status(),
+    };
+  }
+
+  async test(): Promise<ModelTestResult> {
+    const settings = await this.#getSettings();
+    const provider = settings.modelProvider;
+    const keys = await this.#loadKeys(provider);
+    const primary = keys[0];
+    const started = this.#now();
+    const result =
+      provider === "openai"
+        ? await this.#openai.test(
+            settings.geminiTimeoutMs,
+            settings.openaiModel,
+            settings.openaiBaseUrl,
+            primary?.key,
+          )
+        : await this.#gemini.test(settings.geminiTimeoutMs, settings.geminiModel, primary?.key);
+    const normalized: ModelTestResult =
+      result.latencyMs > 0 ? { ...result, latencyMs: Math.max(0, this.#now() - started) } : result;
+    if (primary) {
+      this.#recordTestOutcome(provider, primary.id, normalized);
+    }
+    return normalized;
+  }
+
+  #summarizeKeys(
+    provider: ModelProvider,
+    storedKeys: readonly StoredApiKey[],
+    now: number,
+  ): GeminiKeySummary[] {
+    const stateMap = this.#runtimeState[provider];
+    return storedKeys.map((entry, index) => {
+      const state = stateMap.get(entry.id);
       const isCooling =
         state !== undefined && state.cooldownUntil !== null && state.cooldownUntil > now;
       return {
@@ -206,162 +490,30 @@ export class ModelService {
         lastTest: state?.lastTest ?? null,
       };
     });
-    return {
-      provider: "gemini",
-      modelName: settings.geminiModel,
-      timeoutMs: settings.geminiTimeoutMs,
-      gemini: {
-        configured: keys.length > 0,
-        masked: keys[0]?.masked ?? null,
-      },
-      keys,
-    };
   }
 
-  async addKey(rawKey: unknown, rawLabel?: unknown): Promise<ModelServiceStatus> {
-    const key = assertSecret(rawKey, { min: 8, max: 512, label: "Gemini API key" });
-    const label = normalizeLabel(rawLabel);
-    await this.#withWriteLock(async () => {
-      const existing = await this.#loadKeys();
-      if (existing.some((entry) => entry.key === key)) {
-        throw new SidecarError("duplicate_key", "This Gemini API key is already configured.", 409);
-      }
-      if (existing.length >= MAX_GEMINI_KEYS) {
-        throw new SidecarError(
-          "too_many_keys",
-          `At most ${String(MAX_GEMINI_KEYS)} Gemini API keys can be configured.`,
-          400,
-        );
-      }
-      const next: StoredGeminiKey[] = [
-        ...existing,
-        {
-          id: randomUUID(),
-          label,
-          key,
-          createdAt: new Date(this.#now()).toISOString(),
-        },
-      ];
-      await this.#saveKeys(next);
-    });
-    return this.status();
-  }
-
-  async deleteKey(id: string): Promise<ModelServiceStatus> {
-    await this.#withWriteLock(async () => {
-      const existing = await this.#loadKeys();
-      const target = existing.find((entry) => entry.id === id);
-      if (!target) {
-        throw new SidecarError("key_not_found", "Gemini API key not found.", 404);
-      }
-      const next = existing.filter((entry) => entry.id !== id);
-      await this.#saveKeys(next);
-      this.#runtimeState.delete(id);
-      this.#logger.forgetSecret(target.key);
-    });
-    return this.status();
-  }
-
-  async promoteKey(id: string): Promise<ModelServiceStatus> {
-    await this.#withWriteLock(async () => {
-      const existing = await this.#loadKeys();
-      const index = existing.findIndex((entry) => entry.id === id);
-      if (index === -1) {
-        throw new SidecarError("key_not_found", "Gemini API key not found.", 404);
-      }
-      const promoted = existing[index]!;
-      const next: StoredGeminiKey[] =
-        index === 0
-          ? [...existing]
-          : [promoted, ...existing.slice(0, index), ...existing.slice(index + 1)];
-      await this.#saveKeys(next);
-    });
-    return this.status();
-  }
-
-  async setKey(rawKey: unknown): Promise<ModelServiceStatus> {
-    const key = assertSecret(rawKey, { min: 8, max: 512, label: "Gemini API key" });
-    await this.#withWriteLock(async () => {
-      const previous = await this.#loadKeys();
-      const next: StoredGeminiKey[] = [
-        {
-          id: randomUUID(),
-          label: "",
-          key,
-          createdAt: new Date(this.#now()).toISOString(),
-        },
-      ];
-      await this.#saveKeys(next);
-      this.#runtimeState.clear();
-      for (const old of previous) {
-        if (old.key !== key) this.#logger.forgetSecret(old.key);
-      }
-    });
-    return this.status();
-  }
-
-  async clearKey(): Promise<ModelServiceStatus> {
-    await this.#withWriteLock(async () => {
-      const previous = await this.#loadKeys();
-      await this.#saveKeys([]);
-      this.#runtimeState.clear();
-      for (const old of previous) {
-        this.#logger.forgetSecret(old.key);
-      }
-    });
-    return this.status();
-  }
-
-  async testKey(id: string): Promise<GeminiKeyTestResponse> {
-    const [settings, keys] = await Promise.all([this.#getSettings(), this.#loadKeys()]);
-    const target = keys.find((entry) => entry.id === id);
-    if (!target) {
-      throw new SidecarError("key_not_found", "Gemini API key not found.", 404);
+  #clearProviderCooldowns(provider: ModelProvider): void {
+    const stateMap = this.#runtimeState[provider];
+    for (const [id, state] of stateMap.entries()) {
+      stateMap.set(id, {
+        ...state,
+        cooldownUntil: null,
+        cooldownSource: null,
+        quotaScope: null,
+      });
     }
-    const started = this.#now();
-    const rawResult = await this.#gemini.test(
-      settings.geminiTimeoutMs,
-      settings.geminiModel,
-      target.key,
-    );
-    const result: ModelTestResult =
-      rawResult.latencyMs > 0
-        ? { ...rawResult, latencyMs: Math.max(0, this.#now() - started) }
-        : rawResult;
-    this.#recordTestOutcome(target.id, result);
-    return {
-      keyId: target.id,
-      result,
-      status: await this.status(),
-    };
   }
 
-  async test(): Promise<ModelTestResult> {
-    const [settings, keys] = await Promise.all([this.#getSettings(), this.#loadKeys()]);
-    const primary = keys[0];
-    const started = this.#now();
-    const result = await this.#gemini.test(
-      settings.geminiTimeoutMs,
-      settings.geminiModel,
-      primary?.key,
-    );
-    const normalized: ModelTestResult =
-      result.latencyMs > 0 ? { ...result, latencyMs: Math.max(0, this.#now() - started) } : result;
-    if (primary) {
-      this.#recordTestOutcome(primary.id, normalized);
-    }
-    return normalized;
-  }
-
-  #recordTestOutcome(keyId: string, result: ModelTestResult): void {
+  #recordTestOutcome(provider: ModelProvider, keyId: string, result: ModelTestResult): void {
     const now = this.#now();
     const testedAt = new Date(now).toISOString();
-    const existing = this.#runtimeState.get(keyId);
+    const stateMap = this.#runtimeState[provider];
+    const existing = stateMap.get(keyId);
     const retryAfterMs = normalizePositiveMs(result.retryAfterMs);
     const quotaScope = result.quotaScope ?? null;
 
     if (result.ok) {
-      this.#runtimeState.set(keyId, {
+      stateMap.set(keyId, {
         cooldownUntil: null,
         cooldownSource: null,
         quotaScope: null,
@@ -401,7 +553,7 @@ export class ModelService {
       nextQuotaScope = hasActiveExisting ? existing.quotaScope : null;
     }
 
-    this.#runtimeState.set(keyId, {
+    stateMap.set(keyId, {
       cooldownUntil,
       cooldownSource,
       quotaScope: nextQuotaScope,
@@ -446,11 +598,19 @@ export class ModelService {
 
   async decisions(request: GeminiDecisionRequest, timeoutMs?: number): Promise<unknown> {
     const settings = await this.#getSettings();
+    if (settings.modelProvider === "openai") {
+      throw new SidecarError(
+        "unsupported_provider",
+        "The decisions endpoint is only available when Gemini is selected.",
+        400,
+      );
+    }
     const effectiveTimeout = timeoutMs ?? Math.max(settings.geminiTimeoutMs, 30_000);
     const deadlineController = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const run = this.#executeWithFailover({
+        provider: "gemini",
         totalTimeoutMs: effectiveTimeout,
         ...(request.signal ? { signal: request.signal } : {}),
         deadlineSignal: deadlineController.signal,
@@ -478,7 +638,24 @@ export class ModelService {
   async generateContent(input: Omit<GeminiGenerateInput, "model">): Promise<unknown> {
     const settings = await this.#getSettings();
     const totalTimeoutMs = input.timeoutMs ?? settings.geminiTimeoutMs;
+    if (settings.modelProvider === "openai") {
+      return this.#executeWithFailover({
+        provider: "openai",
+        totalTimeoutMs,
+        ...(input.signal ? { signal: input.signal } : {}),
+        invoke: (apiKey, attemptTimeoutMs, attemptSignal) =>
+          this.#openai.generateContent({
+            ...input,
+            baseUrl: settings.openaiBaseUrl,
+            model: settings.openaiModel,
+            timeoutMs: attemptTimeoutMs,
+            apiKey,
+            ...(attemptSignal ? { signal: attemptSignal } : {}),
+          }),
+      });
+    }
     return this.#executeWithFailover({
+      provider: "gemini",
       totalTimeoutMs,
       ...(input.signal ? { signal: input.signal } : {}),
       invoke: (apiKey, attemptTimeoutMs) =>
@@ -494,7 +671,27 @@ export class ModelService {
   async embedContent(input: Omit<GeminiEmbedInput, "apiKey">): Promise<readonly number[]> {
     const settings = await this.#getSettings();
     const totalTimeoutMs = input.timeoutMs ?? Math.min(settings.geminiTimeoutMs, 10_000);
+    if (settings.modelProvider === "openai") {
+      return (await this.#executeWithFailover({
+        provider: "openai",
+        totalTimeoutMs,
+        ...(input.signal ? { signal: input.signal } : {}),
+        invoke: (apiKey, attemptTimeoutMs, attemptSignal) =>
+          this.#openai.embedContent({
+            baseUrl: settings.openaiBaseUrl,
+            ...(input.model ? { model: input.model } : {}),
+            text: input.text,
+            ...(input.outputDimensionality === undefined
+              ? {}
+              : { outputDimensionality: input.outputDimensionality }),
+            timeoutMs: attemptTimeoutMs,
+            apiKey,
+            ...(attemptSignal ? { signal: attemptSignal } : {}),
+          }),
+      })) as readonly number[];
+    }
     return (await this.#executeWithFailover({
+      provider: "gemini",
       totalTimeoutMs,
       ...(input.signal ? { signal: input.signal } : {}),
       invoke: (apiKey, attemptTimeoutMs, attemptSignal) =>
@@ -513,7 +710,29 @@ export class ModelService {
   ): Promise<readonly (readonly number[])[]> {
     const settings = await this.#getSettings();
     const totalTimeoutMs = input.timeoutMs ?? Math.min(settings.geminiTimeoutMs, 15_000);
+    if (settings.modelProvider === "openai") {
+      return (await this.#executeWithFailover({
+        provider: "openai",
+        totalTimeoutMs,
+        ...(input.signal ? { signal: input.signal } : {}),
+        invoke: (apiKey, attemptTimeoutMs, attemptSignal) =>
+          this.#openai.batchEmbedContents({
+            baseUrl: settings.openaiBaseUrl,
+            ...(input.model ? { model: input.model } : {}),
+            items: input.items.map((item) => ({
+              text: item.text,
+              ...(item.outputDimensionality === undefined
+                ? {}
+                : { outputDimensionality: item.outputDimensionality }),
+            })),
+            timeoutMs: attemptTimeoutMs,
+            apiKey,
+            ...(attemptSignal ? { signal: attemptSignal } : {}),
+          }),
+      })) as readonly (readonly number[])[];
+    }
     return (await this.#executeWithFailover({
+      provider: "gemini",
       totalTimeoutMs,
       ...(input.signal ? { signal: input.signal } : {}),
       invoke: (apiKey, attemptTimeoutMs, attemptSignal) =>
@@ -529,7 +748,8 @@ export class ModelService {
 
   async warmUp(): Promise<void> {
     try {
-      const keys = await this.#loadKeys();
+      const settings = await this.#getSettings();
+      const keys = await this.#loadKeys(settings.modelProvider);
       if (keys.length === 0) return;
       await this.generateContent({
         prompt: "ok",
@@ -544,6 +764,7 @@ export class ModelService {
   }
 
   async #executeWithFailover(options: {
+    readonly provider: ModelProvider;
     readonly totalTimeoutMs: number;
     readonly signal?: AbortSignal;
     readonly deadlineSignal?: AbortSignal;
@@ -553,14 +774,21 @@ export class ModelService {
       attemptSignal?: AbortSignal,
     ) => Promise<unknown>;
   }): Promise<unknown> {
+    const providerLabel = providerDisplayName(options.provider);
     if (options.signal?.aborted) {
-      throw new SidecarError("timeout", "The Gemini request was aborted.", 502);
+      throw new SidecarError("timeout", `The ${providerLabel} request was aborted.`, 502);
     }
-    const keys = await this.#loadKeys();
+    const keys = await this.#loadKeys(options.provider);
     if (keys.length === 0) {
-      throw new SidecarError("missing_key", "Save a Gemini API key first.", 400);
+      throw new SidecarError(
+        "missing_key",
+        options.provider === "openai"
+          ? "Save an OpenAI API key first."
+          : "Save a Gemini API key first.",
+        400,
+      );
     }
-    const selection = this.#selectCandidates(keys);
+    const selection = this.#selectCandidates(options.provider, keys);
     if (selection.kind === "short_circuit") {
       throw selection.error;
     }
@@ -570,12 +798,15 @@ export class ModelService {
       options.signal && options.deadlineSignal
         ? AbortSignal.any([options.signal, options.deadlineSignal])
         : (options.signal ?? options.deadlineSignal);
+    const stateMap = this.#runtimeState[options.provider];
     let lastError: SidecarError | null = null;
 
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index]!;
       if (options.signal?.aborted || options.deadlineSignal?.aborted) {
-        throw lastError ?? new SidecarError("timeout", "The Gemini request timed out.", 502);
+        throw (
+          lastError ?? new SidecarError("timeout", `The ${providerLabel} request timed out.`, 502)
+        );
       }
       const remainingMs = deadlineAt - this.#now();
       if (index > 0 && remainingMs <= 0) {
@@ -585,8 +816,8 @@ export class ModelService {
 
       try {
         const result = await options.invoke(candidate.key, attemptTimeoutMs, combinedSignal);
-        const existing = this.#runtimeState.get(candidate.id);
-        this.#runtimeState.set(candidate.id, {
+        const existing = stateMap.get(candidate.id);
+        stateMap.set(candidate.id, {
           cooldownUntil: null,
           cooldownSource: null,
           quotaScope: null,
@@ -600,7 +831,7 @@ export class ModelService {
         const sidecarError =
           error instanceof SidecarError
             ? error
-            : new SidecarError(code, "The Gemini request failed.", 502);
+            : new SidecarError(code, `The ${providerLabel} request failed.`, 502);
 
         if (options.signal?.aborted || options.deadlineSignal?.aborted) {
           throw sidecarError;
@@ -612,10 +843,10 @@ export class ModelService {
         const { retryAfterMs, quotaScope } = readGeminiErrorMetadata(error);
         const { cooldownMs, cooldownSource } = resolveCooldown(code, retryAfterMs);
         const now = this.#now();
-        const existing = this.#runtimeState.get(candidate.id);
+        const existing = stateMap.get(candidate.id);
         const hasActiveExisting =
           existing !== undefined && existing.cooldownUntil !== null && existing.cooldownUntil > now;
-        this.#runtimeState.set(candidate.id, {
+        stateMap.set(candidate.id, {
           cooldownUntil:
             cooldownMs > 0 ? now + cooldownMs : hasActiveExisting ? existing.cooldownUntil : null,
           cooldownSource:
@@ -625,31 +856,38 @@ export class ModelService {
           lastStatus: "error",
           lastTest: existing?.lastTest ?? null,
         });
-        await this.#logger.warn("gemini_key_failover", {
-          keyId: candidate.id,
-          errorCode: code,
-          cooldownMs,
-          cooldownSource,
-          retryAfterMs,
-          quotaScope,
-        });
+        await this.#logger.warn(
+          options.provider === "openai" ? "openai_key_failover" : "gemini_key_failover",
+          {
+            provider: options.provider,
+            keyId: candidate.id,
+            errorCode: code,
+            cooldownMs,
+            cooldownSource,
+            retryAfterMs,
+            quotaScope,
+          },
+        );
         lastError = sidecarError;
       }
     }
 
-    throw lastError ?? new SidecarError("provider_failed", "All Gemini API keys failed.", 502);
+    throw (
+      lastError ?? new SidecarError("provider_failed", `All ${providerLabel} API keys failed.`, 502)
+    );
   }
 
-  #selectCandidates(keys: readonly StoredGeminiKey[]): CandidateSelection {
+  #selectCandidates(provider: ModelProvider, keys: readonly StoredApiKey[]): CandidateSelection {
     const now = this.#now();
-    const available: StoredGeminiKey[] = [];
+    const stateMap = this.#runtimeState[provider];
+    const available: StoredApiKey[] = [];
     const retryableCooling: Array<{
-      readonly entry: StoredGeminiKey;
+      readonly entry: StoredApiKey;
       readonly cooldownUntil: number;
       readonly index: number;
     }> = [];
     const blockedCooling: Array<{
-      readonly entry: StoredGeminiKey;
+      readonly entry: StoredApiKey;
       readonly cooldownUntil: number;
       readonly lastErrorCode: string | null;
       readonly quotaScope: GeminiQuotaScope | null;
@@ -658,7 +896,7 @@ export class ModelService {
 
     for (let index = 0; index < keys.length; index += 1) {
       const entry = keys[index]!;
-      const state = this.#runtimeState.get(entry.id);
+      const state = stateMap.get(entry.id);
       const cooldownUntil = state?.cooldownUntil ?? null;
       if (cooldownUntil !== null && cooldownUntil > now) {
         if (state?.cooldownSource === "server" || state?.lastErrorCode === "quota_exhausted") {
@@ -708,32 +946,44 @@ export class ModelService {
       : allMinuteScope
         ? "minute"
         : null;
+    const providerLabel = providerDisplayName(provider);
     const message =
       code === "quota_exhausted"
-        ? "All Gemini API keys have exhausted their quota."
-        : "All Gemini API keys are cooling down after rate limiting.";
+        ? `All ${providerLabel} API keys have exhausted their quota.`
+        : `All ${providerLabel} API keys are cooling down after rate limiting.`;
+    const ErrorClass = provider === "openai" ? OpenAIRequestError : GeminiRequestError;
     return {
       kind: "short_circuit",
-      error: new GeminiRequestError(code, message, 502, {
+      error: new ErrorClass(code, message, 502, {
         retryAfterMs,
         quotaScope,
       }),
     };
   }
 
-  async #loadKeys(): Promise<readonly StoredGeminiKey[]> {
-    const rawPool = await this.#secrets.readJson<unknown>(GEMINI_KEYS_SECRET_NAME);
+  async #loadKeys(provider: ModelProvider): Promise<readonly StoredApiKey[]> {
+    const secretName = provider === "openai" ? OPENAI_KEYS_SECRET_NAME : GEMINI_KEYS_SECRET_NAME;
+    const providerLabel = providerDisplayName(provider);
+    const rawPool = await this.#secrets.readJson<unknown>(secretName);
     if (rawPool !== null) {
       if (!isRecord(rawPool) || rawPool.version !== 1 || !Array.isArray(rawPool.keys)) {
-        throw new SidecarError("secret_read_failed", "Saved Gemini key pool is invalid.", 500);
+        throw new SidecarError(
+          "secret_read_failed",
+          `Saved ${providerLabel} key pool is invalid.`,
+          500,
+        );
       }
-      const parsed: StoredGeminiKey[] = [];
-      for (const item of rawPool.keys.slice(0, MAX_GEMINI_KEYS)) {
+      const parsed: StoredApiKey[] = [];
+      for (const item of rawPool.keys.slice(0, MAX_PROVIDER_KEYS)) {
         if (!isRecord(item) || typeof item.id !== "string" || item.id.trim().length === 0) {
           continue;
         }
         if (typeof item.key !== "string") continue;
-        const key = assertSecret(item.key, { min: 8, max: 512, label: "Gemini API key" });
+        const key = assertSecret(item.key, {
+          min: 8,
+          max: 512,
+          label: `${providerLabel} API key`,
+        });
         const label =
           typeof item.label === "string" ? item.label.trim().slice(0, MAX_LABEL_LENGTH) : "";
         const createdAt = typeof item.createdAt === "string" ? item.createdAt : "";
@@ -743,6 +993,8 @@ export class ModelService {
       return parsed;
     }
 
+    if (provider === "openai") return [];
+
     const legacy = await this.#secrets.read(LEGACY_GEMINI_SECRET_NAME).catch(() => null);
     if (!legacy) return [];
     const key = assertSecret(legacy, { min: 8, max: 512, label: "Gemini API key" });
@@ -750,17 +1002,21 @@ export class ModelService {
     return [{ id: LEGACY_DEFAULT_KEY_ID, label: "", key, createdAt: "" }];
   }
 
-  async #saveKeys(keys: readonly StoredGeminiKey[]): Promise<void> {
-    const payload: StoredGeminiKeyPool = { version: 1, keys };
-    await this.#secrets.writeJson(GEMINI_KEYS_SECRET_NAME, payload);
-    await this.#secrets.clear(LEGACY_GEMINI_SECRET_NAME);
+  async #saveKeys(provider: ModelProvider, keys: readonly StoredApiKey[]): Promise<void> {
+    const secretName = provider === "openai" ? OPENAI_KEYS_SECRET_NAME : GEMINI_KEYS_SECRET_NAME;
+    const payload: StoredApiKeyPool = { version: 1, keys };
+    await this.#secrets.writeJson(secretName, payload);
+    if (provider === "gemini") {
+      await this.#secrets.clear(LEGACY_GEMINI_SECRET_NAME);
+    }
     const activeIds = new Set<string>();
     for (const entry of keys) {
       this.#logger.registerSecret(entry.key);
       activeIds.add(entry.id);
     }
-    for (const id of this.#runtimeState.keys()) {
-      if (!activeIds.has(id)) this.#runtimeState.delete(id);
+    const stateMap = this.#runtimeState[provider];
+    for (const id of stateMap.keys()) {
+      if (!activeIds.has(id)) stateMap.delete(id);
     }
   }
 

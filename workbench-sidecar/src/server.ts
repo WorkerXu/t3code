@@ -36,7 +36,11 @@ import { handleReposRoute } from "./repos/routes.ts";
 import type { RepositoryService } from "./repos/service.ts";
 import { extractGeminiText } from "./shared/geminiClient.ts";
 import { MentionExpandController, handleMentionRoute } from "./shared/mentionRoutes.ts";
-import type { ModelService } from "./shared/modelService.ts";
+import {
+  normalizeModelProvider,
+  type ModelService,
+  type ModelServiceConfigPatch,
+} from "./shared/modelService.ts";
 import type { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
 import type { ThreadLaunchRelationReader } from "./state/ThreadLaunchRelations.ts";
 import { isRecord, readCookieHeader, readJsonBody, readString, sendJson } from "./util.ts";
@@ -730,6 +734,37 @@ export function createServer(dependencies: ServerDependencies): http.Server {
           sendJson(response, 200, await dependencies.modelService.status());
           return;
         }
+        case "config": {
+          if (request.method !== "PUT") {
+            throw new SidecarError("method_not_allowed", "Use PUT for model service config.", 405);
+          }
+          await requireSessionScope("orchestration:operate");
+          requireJsonContentType(request);
+          const body = await readJsonBody(request);
+          const environmentId = requireString(body, "environmentId");
+          requireLocalEnvironment(environmentId, await localEnvironment.get());
+          const patch: ModelServiceConfigPatch = {
+            ...(body.provider !== undefined
+              ? { provider: normalizeModelProvider(body.provider) }
+              : {}),
+            ...(typeof body.geminiModel === "string" ? { geminiModel: body.geminiModel } : {}),
+            ...(typeof body.openaiBaseUrl === "string"
+              ? { openaiBaseUrl: body.openaiBaseUrl }
+              : {}),
+            ...(typeof body.openaiModel === "string" ? { openaiModel: body.openaiModel } : {}),
+          };
+          if (body.geminiModel !== undefined && typeof body.geminiModel !== "string") {
+            throw new SidecarError("invalid_setting", "geminiModel must be a string.", 400);
+          }
+          if (body.openaiBaseUrl !== undefined && typeof body.openaiBaseUrl !== "string") {
+            throw new SidecarError("invalid_setting", "openaiBaseUrl must be a string.", 400);
+          }
+          if (body.openaiModel !== undefined && typeof body.openaiModel !== "string") {
+            throw new SidecarError("invalid_setting", "openaiModel must be a string.", 400);
+          }
+          sendJson(response, 200, await dependencies.modelService.updateConfig(patch));
+          return;
+        }
         case "key": {
           if (request.method === "POST") {
             await requireSessionScope("orchestration:operate");
@@ -737,14 +772,16 @@ export function createServer(dependencies: ServerDependencies): http.Server {
             const body = await readJsonBody(request);
             const environmentId = requireString(body, "environmentId");
             requireLocalEnvironment(environmentId, await localEnvironment.get());
-            sendJson(response, 200, await dependencies.modelService.setKey(body.key));
+            const provider = normalizeModelProvider(body.provider);
+            sendJson(response, 200, await dependencies.modelService.setKey(body.key, provider));
             return;
           }
           if (request.method === "DELETE") {
             await requireSessionScope("orchestration:operate");
             const environmentId = requireQueryString(url, "environmentId");
             requireLocalEnvironment(environmentId, await localEnvironment.get());
-            sendJson(response, 200, await dependencies.modelService.clearKey());
+            const provider = normalizeModelProvider(url.searchParams.get("provider"));
+            sendJson(response, 200, await dependencies.modelService.clearKey(provider));
             return;
           }
           throw new SidecarError(
@@ -762,7 +799,12 @@ export function createServer(dependencies: ServerDependencies): http.Server {
           const body = await readJsonBody(request);
           const environmentId = requireString(body, "environmentId");
           requireLocalEnvironment(environmentId, await localEnvironment.get());
-          sendJson(response, 200, await dependencies.modelService.addKey(body.key, body.label));
+          const provider = normalizeModelProvider(body.provider);
+          sendJson(
+            response,
+            200,
+            await dependencies.modelService.addKey(body.key, body.label, provider),
+          );
           return;
         }
         case "test/start": {
@@ -811,7 +853,8 @@ export function createServer(dependencies: ServerDependencies): http.Server {
               await requireSessionScope("orchestration:operate");
               const environmentId = requireQueryString(url, "environmentId");
               requireLocalEnvironment(environmentId, await localEnvironment.get());
-              sendJson(response, 200, await dependencies.modelService.deleteKey(keyId));
+              const provider = normalizeModelProvider(url.searchParams.get("provider"));
+              sendJson(response, 200, await dependencies.modelService.deleteKey(keyId, provider));
               return;
             }
             if (request.method !== "POST") {
@@ -826,11 +869,12 @@ export function createServer(dependencies: ServerDependencies): http.Server {
             const body = await readJsonBody(request);
             const environmentId = requireString(body, "environmentId");
             requireLocalEnvironment(environmentId, await localEnvironment.get());
+            const provider = normalizeModelProvider(body.provider);
             if (subAction === "promote") {
-              sendJson(response, 200, await dependencies.modelService.promoteKey(keyId));
+              sendJson(response, 200, await dependencies.modelService.promoteKey(keyId, provider));
               return;
             }
-            sendJson(response, 200, await dependencies.modelService.testKey(keyId));
+            sendJson(response, 200, await dependencies.modelService.testKey(keyId, provider));
             return;
           }
           throw new SidecarError("not_found", "Unknown model service route.", 404);

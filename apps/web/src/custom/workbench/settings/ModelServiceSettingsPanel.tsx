@@ -15,18 +15,23 @@ import { Spinner } from "../../../components/ui/spinner";
 import { localEnvironmentIdAtom } from "../../../state/primaryEnvironment";
 import { resetWorkbenchHealthCache } from "../../skill-search/api";
 import {
-  addGeminiApiKey,
-  deleteGeminiApiKey,
+  addModelServiceApiKey,
+  deleteModelServiceApiKey,
   describeWorkbenchError,
   fetchModelServiceStatus,
-  promoteGeminiApiKey,
+  promoteModelServiceApiKey,
   resolveWorkbenchLocalEnvironment,
-  testGeminiApiKey,
+  testModelServiceApiKey,
+  updateModelServiceConfig,
   WorkbenchApiError,
   type GeminiKeySummaryData,
   type GeminiKeyTestResponseData,
+  type ModelServiceProvider,
   type ModelServiceStatusData,
 } from "../api";
+
+const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
+const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
 
 function shortTestError(errorCode: string | null, quotaScope?: "day" | "minute" | null): string {
   switch (errorCode) {
@@ -36,6 +41,8 @@ function shortTestError(errorCode: string | null, quotaScope?: "day" | "minute" 
       return quotaScope === "day" ? "日配额已用尽" : "配额耗尽";
     case "rate_limited":
       return "限流";
+    case "invalid_params":
+      return "参数或模型无效";
     case "timeout":
       return "超时";
     default:
@@ -116,6 +123,149 @@ function computeCooldownTickIntervalMs(
   return minRemainingMs <= 60_000 ? 1_000 : 15_000;
 }
 
+function readProviderKeys(
+  status: ModelServiceStatusData | null,
+  provider: ModelServiceProvider,
+): readonly GeminiKeySummaryData[] {
+  if (!status) return [];
+  if (provider === "openai") {
+    return status.openai?.keys ?? [];
+  }
+  return status.gemini?.keys ?? status.keys ?? [];
+}
+
+function testToken(provider: ModelServiceProvider, keyId: string): string {
+  return `${provider}:${keyId}`;
+}
+
+interface KeyPoolRowsProps {
+  readonly provider: ModelServiceProvider;
+  readonly keys: readonly GeminiKeySummaryData[];
+  readonly now: number;
+  readonly testingTokens: ReadonlySet<string>;
+  readonly mutatingToken: string | null;
+  readonly adding: boolean;
+  readonly onPromote: (provider: ModelServiceProvider, keyId: string) => void;
+  readonly onTest: (provider: ModelServiceProvider, keyId: string) => void;
+  readonly onDelete: (provider: ModelServiceProvider, keyId: string) => void;
+}
+
+function KeyPoolRows({
+  provider,
+  keys,
+  now,
+  testingTokens,
+  mutatingToken,
+  adding,
+  onPromote,
+  onTest,
+  onDelete,
+}: KeyPoolRowsProps) {
+  if (keys.length === 0) {
+    return <div className="px-3 py-3 text-sm text-muted-foreground sm:px-4">暂无密钥</div>;
+  }
+
+  const anyMutating = mutatingToken !== null || adding;
+
+  return (
+    <>
+      {keys.map((item) => {
+        const token = testToken(provider, item.id);
+        const isTesting = testingTokens.has(token);
+        const isCooling = item.cooldownUntil !== null && item.cooldownUntil > now;
+        const effectiveErrorCode =
+          item.lastErrorCode ??
+          (item.lastTest && !item.lastTest.ok ? item.lastTest.errorCode : null);
+        const isExpiredCooldownTest =
+          item.cooldownUntil !== null &&
+          item.cooldownUntil <= now &&
+          item.lastTest !== null &&
+          !item.lastTest.ok &&
+          (item.lastTest.errorCode === "rate_limited" ||
+            item.lastTest.errorCode === "quota_exhausted");
+
+        return (
+          <div
+            key={item.id}
+            data-key-id={item.id}
+            data-key-provider={provider}
+            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-4"
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+              {keys.length > 1 && item.isPrimary ? (
+                <Badge size="sm" variant="secondary">
+                  主
+                </Badge>
+              ) : null}
+              {item.label ? (
+                <span className="truncate text-sm font-medium text-foreground">{item.label}</span>
+              ) : null}
+              <span className="font-mono text-xs text-muted-foreground">{item.masked}</span>
+              {isTesting ? (
+                <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                  <Spinner size="xs" />
+                  <span>测试中</span>
+                </span>
+              ) : isCooling && effectiveErrorCode !== "unauthorized" ? (
+                <span className="text-xs text-warning">
+                  {describeCooldownStatus(item, item.cooldownUntil!, now)}
+                </span>
+              ) : item.lastTest && !item.lastTest.ok && !isExpiredCooldownTest ? (
+                <span className="inline-flex items-center gap-1 text-xs text-destructive">
+                  <XCircleIcon className="size-3.5" />
+                  <span>{shortTestError(item.lastTest.errorCode, item.lastTest.quotaScope)}</span>
+                </span>
+              ) : effectiveErrorCode === "unauthorized" ? (
+                <span className="inline-flex items-center gap-1 text-xs text-destructive">
+                  <XCircleIcon className="size-3.5" />
+                  <span>密钥无效</span>
+                </span>
+              ) : item.lastTest?.ok ? (
+                <span className="inline-flex items-center gap-1 text-xs text-success">
+                  <CheckCircle2Icon className="size-3.5" />
+                  <span>{item.lastTest.latencyMs}ms</span>
+                </span>
+              ) : null}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {!item.isPrimary ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={anyMutating || isTesting}
+                  onClick={() => onPromote(provider, item.id)}
+                >
+                  设为主用
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={anyMutating || isTesting}
+                onClick={() => onTest(provider, item.id)}
+              >
+                测试
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                aria-label="删除密钥"
+                disabled={anyMutating || isTesting}
+                onClick={() => onDelete(provider, item.id)}
+              >
+                <Trash2Icon className="size-3.5" />
+              </Button>
+            </div>
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 export function ModelServiceSettingsPanel() {
   const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const [phase, setPhase] = useState<"loading" | "unavailable" | "ready" | "error">("loading");
@@ -125,12 +275,27 @@ export function ModelServiceSettingsPanel() {
   const [status, setStatus] = useState<ModelServiceStatusData | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
-  const [labelInput, setLabelInput] = useState("");
-  const [keyInput, setKeyInput] = useState("");
-  const [adding, setAdding] = useState(false);
-  const [mutatingId, setMutatingId] = useState<string | null>(null);
-  const [testingIds, setTestingIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [switchingProvider, setSwitchingProvider] = useState(false);
+  const [providerError, setProviderError] = useState<string | null>(null);
+
+  const [geminiLabelInput, setGeminiLabelInput] = useState("");
+  const [geminiKeyInput, setGeminiKeyInput] = useState("");
+  const [geminiAdding, setGeminiAdding] = useState(false);
+  const [geminiActionError, setGeminiActionError] = useState<string | null>(null);
+
+  const [openaiBaseUrlInput, setOpenaiBaseUrlInput] = useState(DEFAULT_OPENAI_BASE_URL);
+  const [openaiModelInput, setOpenaiModelInput] = useState(DEFAULT_OPENAI_MODEL);
+  const [savingOpenAIConfig, setSavingOpenAIConfig] = useState(false);
+  const [openaiConfigSaved, setOpenaiConfigSaved] = useState(false);
+  const [openaiConfigError, setOpenaiConfigError] = useState<string | null>(null);
+
+  const [openaiLabelInput, setOpenaiLabelInput] = useState("");
+  const [openaiKeyInput, setOpenaiKeyInput] = useState("");
+  const [openaiAdding, setOpenaiAdding] = useState(false);
+  const [openaiActionError, setOpenaiActionError] = useState<string | null>(null);
+
+  const [mutatingToken, setMutatingToken] = useState<string | null>(null);
+  const [testingTokens, setTestingTokens] = useState<ReadonlySet<string>>(() => new Set());
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads local sidecar model-service status on mount or retry
   useEffect(() => {
@@ -150,6 +315,9 @@ export function ModelServiceSettingsPanel() {
         const nextStatus = await fetchModelServiceStatus(verifiedEnv, controller.signal);
         if (!active || controller.signal.aborted) return;
         setStatus(nextStatus);
+        setOpenaiBaseUrlInput(nextStatus.openai?.baseUrl ?? DEFAULT_OPENAI_BASE_URL);
+        setOpenaiModelInput(nextStatus.openai?.modelName ?? DEFAULT_OPENAI_MODEL);
+        setOpenaiConfigSaved(false);
         setNow(Date.now());
         setPhase("ready");
       } catch (error) {
@@ -176,101 +344,217 @@ export function ModelServiceSettingsPanel() {
     setReloadNonce((n) => n + 1);
   };
 
-  const applyTestResponse = (response: GeminiKeyTestResponseData) => {
+  const applyTestResponse = (
+    provider: ModelServiceProvider,
+    response: GeminiKeyTestResponseData,
+  ) => {
     setNow(Date.now());
     setStatus((prev) => {
       if (!prev) return response.status;
-      const updated = response.status.keys.find((entry) => entry.id === response.keyId);
+      if (provider === "openai") {
+        const responseKeys = response.status.openai?.keys;
+        const updated = responseKeys?.find((entry) => entry.id === response.keyId);
+        if (!updated || !prev.openai) return response.status;
+        return {
+          ...prev,
+          openai: {
+            ...prev.openai,
+            keys: prev.openai.keys.map((entry) => (entry.id === response.keyId ? updated : entry)),
+          },
+        };
+      }
+      const responseKeys = response.status.gemini?.keys ?? response.status.keys;
+      const updated = responseKeys.find((entry) => entry.id === response.keyId);
       if (!updated) return response.status;
+      const nextGeminiKeys = (prev.gemini?.keys ?? prev.keys).map((entry) =>
+        entry.id === response.keyId ? updated : entry,
+      );
       return {
         ...prev,
-        keys: prev.keys.map((entry) => (entry.id === response.keyId ? updated : entry)),
+        gemini: {
+          ...prev.gemini,
+          keys: nextGeminiKeys,
+        },
+        keys: nextGeminiKeys,
       };
     });
   };
 
-  const handleAddKey = async () => {
-    if (!localEnvironmentId || adding) return;
-    const trimmedKey = keyInput.trim();
+  const handleSwitchProvider = async (nextProvider: ModelServiceProvider) => {
+    if (!localEnvironmentId || switchingProvider || status?.provider === nextProvider) return;
+    setSwitchingProvider(true);
+    setProviderError(null);
+    try {
+      const next = await updateModelServiceConfig(localEnvironmentId, { provider: nextProvider });
+      setStatus(next);
+      setNow(Date.now());
+    } catch (error) {
+      setProviderError(error instanceof WorkbenchApiError ? error.message : "切换失败");
+    }
+    setSwitchingProvider(false);
+  };
+
+  const handleSaveOpenAIConfig = async () => {
+    if (!localEnvironmentId || savingOpenAIConfig) return;
+    setSavingOpenAIConfig(true);
+    setOpenaiConfigError(null);
+    setOpenaiConfigSaved(false);
+    try {
+      const next = await updateModelServiceConfig(localEnvironmentId, {
+        openaiBaseUrl: openaiBaseUrlInput.trim(),
+        openaiModel: openaiModelInput.trim(),
+      });
+      setStatus(next);
+      setOpenaiBaseUrlInput(next.openai?.baseUrl ?? DEFAULT_OPENAI_BASE_URL);
+      setOpenaiModelInput(next.openai?.modelName ?? DEFAULT_OPENAI_MODEL);
+      setOpenaiConfigSaved(true);
+      setNow(Date.now());
+    } catch (error) {
+      setOpenaiConfigError(error instanceof WorkbenchApiError ? error.message : "保存失败");
+    }
+    setSavingOpenAIConfig(false);
+  };
+
+  const setProviderActionError = (provider: ModelServiceProvider, message: string | null) => {
+    if (provider === "openai") {
+      setOpenaiActionError(message);
+    } else {
+      setGeminiActionError(message);
+    }
+  };
+
+  const handleAddKey = async (provider: ModelServiceProvider) => {
+    if (!localEnvironmentId) return;
+    const isOpenAI = provider === "openai";
+    if (isOpenAI ? openaiAdding : geminiAdding) return;
+    const trimmedKey = (isOpenAI ? openaiKeyInput : geminiKeyInput).trim();
+    const trimmedLabel = (isOpenAI ? openaiLabelInput : geminiLabelInput).trim();
     if (!trimmedKey) {
-      setActionError("请输入 Gemini API 密钥");
+      setProviderActionError(
+        provider,
+        isOpenAI ? "请输入 OpenAI API 密钥" : "请输入 Gemini API 密钥",
+      );
       return;
     }
-    setAdding(true);
-    setActionError(null);
+    if (isOpenAI) setOpenaiAdding(true);
+    else setGeminiAdding(true);
+    setProviderActionError(provider, null);
     try {
-      const next = await addGeminiApiKey(localEnvironmentId, trimmedKey, labelInput.trim());
+      const next = await addModelServiceApiKey(
+        localEnvironmentId,
+        provider,
+        trimmedKey,
+        trimmedLabel,
+      );
       setStatus(next);
       setNow(Date.now());
-      setKeyInput("");
-      setLabelInput("");
+      if (isOpenAI) {
+        setOpenaiKeyInput("");
+        setOpenaiLabelInput("");
+      } else {
+        setGeminiKeyInput("");
+        setGeminiLabelInput("");
+      }
     } catch (error) {
-      setActionError(error instanceof WorkbenchApiError ? error.message : "添加失败");
+      setProviderActionError(
+        provider,
+        error instanceof WorkbenchApiError ? error.message : "添加失败",
+      );
     }
-    setAdding(false);
+    if (isOpenAI) setOpenaiAdding(false);
+    else setGeminiAdding(false);
   };
 
-  const handleDeleteKey = async (keyId: string) => {
-    if (!localEnvironmentId || mutatingId !== null) return;
-    setMutatingId(keyId);
-    setActionError(null);
+  const handleDeleteKey = async (provider: ModelServiceProvider, keyId: string) => {
+    if (!localEnvironmentId || mutatingToken !== null) return;
+    const token = testToken(provider, keyId);
+    setMutatingToken(token);
+    setProviderActionError(provider, null);
     try {
-      const next = await deleteGeminiApiKey(localEnvironmentId, keyId);
+      const next = await deleteModelServiceApiKey(localEnvironmentId, provider, keyId);
       setStatus(next);
       setNow(Date.now());
     } catch (error) {
-      setActionError(error instanceof WorkbenchApiError ? error.message : "删除失败");
+      setProviderActionError(
+        provider,
+        error instanceof WorkbenchApiError ? error.message : "删除失败",
+      );
     }
-    setMutatingId(null);
+    setMutatingToken(null);
   };
 
-  const handlePromoteKey = async (keyId: string) => {
-    if (!localEnvironmentId || mutatingId !== null) return;
-    setMutatingId(keyId);
-    setActionError(null);
+  const handlePromoteKey = async (provider: ModelServiceProvider, keyId: string) => {
+    if (!localEnvironmentId || mutatingToken !== null) return;
+    const token = testToken(provider, keyId);
+    setMutatingToken(token);
+    setProviderActionError(provider, null);
     try {
-      const next = await promoteGeminiApiKey(localEnvironmentId, keyId);
+      const next = await promoteModelServiceApiKey(localEnvironmentId, provider, keyId);
       setStatus(next);
       setNow(Date.now());
     } catch (error) {
-      setActionError(error instanceof WorkbenchApiError ? error.message : "设为主用失败");
+      setProviderActionError(
+        provider,
+        error instanceof WorkbenchApiError ? error.message : "设为主用失败",
+      );
     }
-    setMutatingId(null);
+    setMutatingToken(null);
   };
 
-  const runSingleTest = async (keyId: string) => {
+  const runSingleTest = async (provider: ModelServiceProvider, keyId: string) => {
     if (!localEnvironmentId) return;
-    setTestingIds((prev) => {
+    const token = testToken(provider, keyId);
+    setTestingTokens((prev) => {
       const next = new Set(prev);
-      next.add(keyId);
+      next.add(token);
       return next;
     });
-    setActionError(null);
+    setProviderActionError(provider, null);
     try {
-      const response = await testGeminiApiKey(localEnvironmentId, keyId);
-      applyTestResponse(response);
+      const response = await testModelServiceApiKey(localEnvironmentId, provider, keyId);
+      applyTestResponse(provider, response);
     } catch (error) {
-      setActionError(error instanceof WorkbenchApiError ? error.message : "测试失败");
+      setProviderActionError(
+        provider,
+        error instanceof WorkbenchApiError ? error.message : "测试失败",
+      );
     }
-    setTestingIds((prev) => {
+    setTestingTokens((prev) => {
       const next = new Set(prev);
-      next.delete(keyId);
+      next.delete(token);
       return next;
     });
   };
 
-  const handleTestAll = async () => {
-    if (!localEnvironmentId || !status || status.keys.length === 0 || testingIds.size > 0) return;
-    const ids = status.keys.map((entry) => entry.id);
-    await Promise.all(ids.map((id) => runSingleTest(id)));
+  const handleTestAll = async (provider: ModelServiceProvider) => {
+    const targetKeys = readProviderKeys(status, provider);
+    const hasProviderTesting = [...testingTokens].some((entry) => entry.startsWith(`${provider}:`));
+    if (!localEnvironmentId || targetKeys.length === 0 || hasProviderTesting) return;
+    const ids = targetKeys.map((entry) => entry.id);
+    await Promise.all(ids.map((id) => runSingleTest(provider, id)));
   };
 
-  const keys: readonly GeminiKeySummaryData[] = status?.keys ?? [];
-  const cooldownTickIntervalMs = computeCooldownTickIntervalMs(keys, now);
-  const anyTesting = testingIds.size > 0;
-  const anyMutating = mutatingId !== null || adding;
+  const activeProvider: ModelServiceProvider = status?.provider ?? "gemini";
+  const geminiKeys = readProviderKeys(status, "gemini");
+  const openaiKeys = readProviderKeys(status, "openai");
+  const allKeys = [...geminiKeys, ...openaiKeys];
+  const cooldownTickIntervalMs = computeCooldownTickIntervalMs(allKeys, now);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- ticks display clock while any Gemini key cooldown is active so reset countdowns update and clear automatically
+  const geminiTesting = [...testingTokens].some((entry) => entry.startsWith("gemini:"));
+  const openaiTesting = [...testingTokens].some((entry) => entry.startsWith("openai:"));
+  const geminiMutating = mutatingToken !== null || geminiAdding;
+  const openaiMutating = mutatingToken !== null || openaiAdding;
+
+  const savedOpenAIBaseUrl = status?.openai?.baseUrl ?? DEFAULT_OPENAI_BASE_URL;
+  const savedOpenAIModel = status?.openai?.modelName ?? DEFAULT_OPENAI_MODEL;
+  const openaiConfigDirty =
+    openaiBaseUrlInput.trim() !== savedOpenAIBaseUrl ||
+    openaiModelInput.trim() !== savedOpenAIModel;
+
+  const activeProviderHasKeys =
+    activeProvider === "openai" ? openaiKeys.length > 0 : geminiKeys.length > 0;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- ticks display clock while any API key cooldown is active so reset countdowns update and clear automatically
   useEffect(() => {
     if (cooldownTickIntervalMs === null) return;
     const timer = window.setInterval(() => {
@@ -313,164 +597,285 @@ export function ModelServiceSettingsPanel() {
           />
         </SettingsSection>
       ) : (
-        <SettingsSection
-          title="Gemini API 密钥"
-          headerAction={
-            keys.length > 1 ? (
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                disabled={anyTesting || anyMutating}
-                onClick={() => void handleTestAll()}
-              >
-                {anyTesting ? <Spinner size="xs" /> : null}
-                <span>全部测试</span>
-              </Button>
-            ) : null
-          }
-        >
-          {keys.length === 0 ? (
-            <div className="px-3 py-3 text-sm text-muted-foreground sm:px-4">暂无密钥</div>
-          ) : (
-            keys.map((item) => {
-              const isTesting = testingIds.has(item.id);
-              const isCooling = item.cooldownUntil !== null && item.cooldownUntil > now;
-              const effectiveErrorCode =
-                item.lastErrorCode ??
-                (item.lastTest && !item.lastTest.ok ? item.lastTest.errorCode : null);
-              const isExpiredCooldownTest =
-                item.cooldownUntil !== null &&
-                item.cooldownUntil <= now &&
-                item.lastTest !== null &&
-                !item.lastTest.ok &&
-                (item.lastTest.errorCode === "rate_limited" ||
-                  item.lastTest.errorCode === "quota_exhausted");
-              return (
+        <>
+          <SettingsSection title="默认提供方">
+            <SettingsRow
+              title="当前使用"
+              description={
+                activeProviderHasKeys
+                  ? `${activeProvider === "openai" ? "OpenAI" : "Gemini"} · ${status?.modelName ?? ""}`
+                  : "当前所选提供方尚未配置密钥"
+              }
+              control={
                 <div
-                  key={item.id}
-                  data-key-id={item.id}
-                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-4"
+                  role="group"
+                  aria-label="切换默认模型提供方"
+                  className="inline-flex items-center gap-1"
                 >
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                    {keys.length > 1 && item.isPrimary ? (
-                      <Badge size="sm" variant="secondary">
-                        主
-                      </Badge>
-                    ) : null}
-                    {item.label ? (
-                      <span className="truncate text-sm font-medium text-foreground">
-                        {item.label}
-                      </span>
-                    ) : null}
-                    <span className="font-mono text-xs text-muted-foreground">{item.masked}</span>
-                    {isTesting ? (
-                      <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                        <Spinner size="xs" />
-                        <span>测试中</span>
-                      </span>
-                    ) : isCooling && effectiveErrorCode !== "unauthorized" ? (
-                      <span className="text-xs text-warning">
-                        {describeCooldownStatus(item, item.cooldownUntil!, now)}
-                      </span>
-                    ) : item.lastTest && !item.lastTest.ok && !isExpiredCooldownTest ? (
-                      <span className="inline-flex items-center gap-1 text-xs text-destructive">
-                        <XCircleIcon className="size-3.5" />
-                        <span>
-                          {shortTestError(item.lastTest.errorCode, item.lastTest.quotaScope)}
-                        </span>
-                      </span>
-                    ) : effectiveErrorCode === "unauthorized" ? (
-                      <span className="inline-flex items-center gap-1 text-xs text-destructive">
-                        <XCircleIcon className="size-3.5" />
-                        <span>密钥无效</span>
-                      </span>
-                    ) : item.lastTest?.ok ? (
-                      <span className="inline-flex items-center gap-1 text-xs text-success">
-                        <CheckCircle2Icon className="size-3.5" />
-                        <span>{item.lastTest.latencyMs}ms</span>
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    {!item.isPrimary ? (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        disabled={anyMutating || isTesting}
-                        onClick={() => void handlePromoteKey(item.id)}
-                      >
-                        设为主用
-                      </Button>
-                    ) : null}
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      disabled={anyMutating || isTesting}
-                      onClick={() => void runSingleTest(item.id)}
-                    >
-                      测试
-                    </Button>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      aria-label="删除密钥"
-                      disabled={anyMutating || isTesting}
-                      onClick={() => void handleDeleteKey(item.id)}
-                    >
-                      <Trash2Icon className="size-3.5" />
-                    </Button>
-                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={activeProvider === "gemini" ? "default" : "outline"}
+                    aria-pressed={activeProvider === "gemini"}
+                    disabled={switchingProvider}
+                    onClick={() => void handleSwitchProvider("gemini")}
+                  >
+                    Gemini
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={activeProvider === "openai" ? "default" : "outline"}
+                    aria-pressed={activeProvider === "openai"}
+                    disabled={switchingProvider}
+                    onClick={() => void handleSwitchProvider("openai")}
+                  >
+                    OpenAI
+                  </Button>
                 </div>
-              );
-            })
-          )}
-
-          <div className="px-3 py-3 sm:px-4">
-            <div className="flex items-center gap-2">
-              <Input
-                className="w-28 sm:w-32"
-                autoComplete="off"
-                maxLength={32}
-                placeholder="备注（可选）"
-                value={labelInput}
-                disabled={adding}
-                onChange={(event) => setLabelInput(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") void handleAddKey();
-                }}
-              />
-              <Input
-                className="flex-1"
-                type="password"
-                autoComplete="off"
-                placeholder="输入 Gemini API Key"
-                value={keyInput}
-                disabled={adding}
-                onChange={(event) => setKeyInput(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") void handleAddKey();
-                }}
-              />
-              <Button
-                type="button"
-                size="sm"
-                disabled={adding || keyInput.trim().length === 0}
-                onClick={() => void handleAddKey()}
-              >
-                {adding ? "添加中…" : "添加"}
-              </Button>
-            </div>
-            {actionError ? (
-              <p role="alert" className="mt-2 text-xs text-destructive">
-                {actionError}
-              </p>
+              }
+            />
+            {providerError ? (
+              <div className="px-3 py-2 sm:px-4">
+                <p role="alert" className="text-xs text-destructive">
+                  {providerError}
+                </p>
+              </div>
             ) : null}
-          </div>
-        </SettingsSection>
+          </SettingsSection>
+
+          <SettingsSection
+            title="Gemini API 密钥"
+            headerAction={
+              <div className="flex items-center gap-2">
+                {activeProvider === "gemini" ? (
+                  <Badge size="sm" variant="secondary">
+                    使用中
+                  </Badge>
+                ) : null}
+                {geminiKeys.length > 1 ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={geminiTesting || geminiMutating}
+                    onClick={() => void handleTestAll("gemini")}
+                  >
+                    {geminiTesting ? <Spinner size="xs" /> : null}
+                    <span>全部测试</span>
+                  </Button>
+                ) : null}
+              </div>
+            }
+          >
+            <KeyPoolRows
+              provider="gemini"
+              keys={geminiKeys}
+              now={now}
+              testingTokens={testingTokens}
+              mutatingToken={mutatingToken}
+              adding={geminiAdding}
+              onPromote={(provider, id) => void handlePromoteKey(provider, id)}
+              onTest={(provider, id) => void runSingleTest(provider, id)}
+              onDelete={(provider, id) => void handleDeleteKey(provider, id)}
+            />
+
+            <div className="px-3 py-3 sm:px-4">
+              <div className="flex items-center gap-2">
+                <Input
+                  className="w-28 sm:w-32"
+                  autoComplete="off"
+                  maxLength={32}
+                  placeholder="备注（可选）"
+                  value={geminiLabelInput}
+                  disabled={geminiAdding}
+                  onChange={(event) => setGeminiLabelInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void handleAddKey("gemini");
+                  }}
+                />
+                <Input
+                  className="flex-1"
+                  type="password"
+                  autoComplete="off"
+                  placeholder="输入 Gemini API Key"
+                  value={geminiKeyInput}
+                  disabled={geminiAdding}
+                  onChange={(event) => setGeminiKeyInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void handleAddKey("gemini");
+                  }}
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={geminiAdding || geminiKeyInput.trim().length === 0}
+                  onClick={() => void handleAddKey("gemini")}
+                >
+                  {geminiAdding ? "添加中…" : "添加"}
+                </Button>
+              </div>
+              {geminiActionError ? (
+                <p role="alert" className="mt-2 text-xs text-destructive">
+                  {geminiActionError}
+                </p>
+              ) : null}
+            </div>
+          </SettingsSection>
+
+          <SettingsSection
+            title="OpenAI API 密钥"
+            headerAction={
+              <div className="flex items-center gap-2">
+                {activeProvider === "openai" ? (
+                  <Badge size="sm" variant="secondary">
+                    使用中
+                  </Badge>
+                ) : null}
+                {openaiKeys.length > 1 ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={openaiTesting || openaiMutating}
+                    onClick={() => void handleTestAll("openai")}
+                  >
+                    {openaiTesting ? <Spinner size="xs" /> : null}
+                    <span>全部测试</span>
+                  </Button>
+                ) : null}
+              </div>
+            }
+          >
+            <div className="space-y-2.5 px-3 py-3 sm:px-4">
+              <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_13rem_auto] sm:items-end">
+                <div className="min-w-0 space-y-1">
+                  <label
+                    htmlFor="openai-base-url"
+                    className="block text-xs font-medium text-muted-foreground"
+                  >
+                    接口地址（Base URL）
+                  </label>
+                  <Input
+                    id="openai-base-url"
+                    autoComplete="off"
+                    placeholder={DEFAULT_OPENAI_BASE_URL}
+                    value={openaiBaseUrlInput}
+                    disabled={savingOpenAIConfig}
+                    onChange={(event) => {
+                      setOpenaiBaseUrlInput(event.target.value);
+                      setOpenaiConfigSaved(false);
+                      setOpenaiConfigError(null);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && openaiConfigDirty) {
+                        void handleSaveOpenAIConfig();
+                      }
+                    }}
+                  />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <label
+                    htmlFor="openai-model-name"
+                    className="block text-xs font-medium text-muted-foreground"
+                  >
+                    模型名称
+                  </label>
+                  <Input
+                    id="openai-model-name"
+                    autoComplete="off"
+                    placeholder={DEFAULT_OPENAI_MODEL}
+                    value={openaiModelInput}
+                    disabled={savingOpenAIConfig}
+                    onChange={(event) => {
+                      setOpenaiModelInput(event.target.value);
+                      setOpenaiConfigSaved(false);
+                      setOpenaiConfigError(null);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && openaiConfigDirty) {
+                        void handleSaveOpenAIConfig();
+                      }
+                    }}
+                  />
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={savingOpenAIConfig || !openaiConfigDirty}
+                  onClick={() => void handleSaveOpenAIConfig()}
+                >
+                  {savingOpenAIConfig ? "保存中…" : "保存"}
+                </Button>
+              </div>
+              {openaiConfigError ? (
+                <p role="alert" className="text-xs text-destructive">
+                  {openaiConfigError}
+                </p>
+              ) : openaiConfigSaved ? (
+                <p className="inline-flex items-center gap-1 text-xs text-success">
+                  <CheckCircle2Icon className="size-3.5" />
+                  <span>已保存接口地址与模型</span>
+                </p>
+              ) : null}
+            </div>
+
+            <KeyPoolRows
+              provider="openai"
+              keys={openaiKeys}
+              now={now}
+              testingTokens={testingTokens}
+              mutatingToken={mutatingToken}
+              adding={openaiAdding}
+              onPromote={(provider, id) => void handlePromoteKey(provider, id)}
+              onTest={(provider, id) => void runSingleTest(provider, id)}
+              onDelete={(provider, id) => void handleDeleteKey(provider, id)}
+            />
+
+            <div className="px-3 py-3 sm:px-4">
+              <div className="flex items-center gap-2">
+                <Input
+                  className="w-28 sm:w-32"
+                  autoComplete="off"
+                  maxLength={32}
+                  placeholder="备注（可选）"
+                  value={openaiLabelInput}
+                  disabled={openaiAdding}
+                  onChange={(event) => setOpenaiLabelInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void handleAddKey("openai");
+                  }}
+                />
+                <Input
+                  className="flex-1"
+                  type="password"
+                  autoComplete="off"
+                  placeholder="输入 OpenAI API Key"
+                  value={openaiKeyInput}
+                  disabled={openaiAdding}
+                  onChange={(event) => setOpenaiKeyInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void handleAddKey("openai");
+                  }}
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={openaiAdding || openaiKeyInput.trim().length === 0}
+                  onClick={() => void handleAddKey("openai")}
+                >
+                  {openaiAdding ? "添加中…" : "添加"}
+                </Button>
+              </div>
+              {openaiActionError ? (
+                <p role="alert" className="mt-2 text-xs text-destructive">
+                  {openaiActionError}
+                </p>
+              ) : null}
+            </div>
+          </SettingsSection>
+        </>
       )}
     </SettingsPageContainer>
   );

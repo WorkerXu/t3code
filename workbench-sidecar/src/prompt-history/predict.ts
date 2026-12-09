@@ -1765,7 +1765,13 @@ export class PromptPredictService implements PromptPredictServiceLike {
 
     const status = await this.#modelService.status().catch(() => null);
     const modelName = status?.modelName ?? null;
-    if (status && !status.gemini.configured) {
+    const activeConfigured = status
+      ? (status.configured ??
+        (status.provider === "openai"
+          ? (status.openai?.configured ?? false)
+          : status.gemini.configured))
+      : true;
+    if (status && !activeConfigured) {
       this.#degraded += 1;
       return {
         completion: "",
@@ -1784,6 +1790,7 @@ export class PromptPredictService implements PromptPredictServiceLike {
     const scopeKey = [
       threadId ?? "",
       context.contextVersion,
+      status?.provider ?? "",
       modelName ?? "",
       boundedSuffix,
       draftHead,

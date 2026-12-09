@@ -42,6 +42,18 @@ export function assertModelName(value: unknown, fallback: string): string {
   return raw;
 }
 
+export function assertOpenAIModelName(value: unknown, fallback: string): string {
+  const raw = typeof value === "string" && value.trim() ? value.trim() : fallback;
+  if (
+    !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/u.test(raw) ||
+    raw.includes("..") ||
+    raw.endsWith("/")
+  ) {
+    throw new SidecarError("invalid_model", "The OpenAI model name is invalid.", 400);
+  }
+  return raw;
+}
+
 export function redactSensitiveText(input: string, secrets: Iterable<string> = []): string {
   let output = input;
   for (const secret of [...secrets]
