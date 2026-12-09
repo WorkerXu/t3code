@@ -29,6 +29,10 @@ export function encodeWebpageMentionItemId(url: string): string {
   return `wp:${toBase64Url(JSON.stringify({ url }))}`;
 }
 
+export function encodeWebpageClipMentionItemId(captureId: string): string {
+  return `wpclip:${captureId}`;
+}
+
 export function encodeLibraryFileMentionItemId(path: string): string {
   return `lib:${toBase64Url(JSON.stringify({ kind: "file", path }))}`;
 }
@@ -58,7 +62,19 @@ export type WorkbenchMentionCommandItem = Extract<
 const DINGTALK_KEYWORDS = ["钉钉", "dingtalk", "dt", "群", "消息"];
 const JARVIS_KEYWORDS = ["jarvis", "bug", "jv", "缺陷", "问题"];
 const MEMORY_KEYWORDS = ["记忆", "memory", "hindsight", "hs", "reflect", "反思", "做法", "经验"];
-const WEBPAGE_KEYWORDS = ["网页", "链接", "url", "web", "firecrawl", "抓取", "http", "https"];
+const WEBPAGE_KEYWORDS = [
+  "网页",
+  "链接",
+  "url",
+  "web",
+  "firecrawl",
+  "抓取",
+  "剪藏",
+  "粘贴",
+  "clip",
+  "http",
+  "https",
+];
 const LIBRARY_KEYWORDS = ["资料", "本地资料", "资料库", "library", "docs", "文档", "zvec"];
 
 export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionCommandItem[] {
@@ -114,7 +130,7 @@ export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionC
       type: "workbench-mention",
       source: "webpage",
       label: "抓取网页内容",
-      description: "通过 Firecrawl Local 抓取公开网页并作为附件添加到本轮",
+      description: "抓取公开网页或粘贴已登录网页剪藏，作为附件添加到本轮",
     });
   }
   if (

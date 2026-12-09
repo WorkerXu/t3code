@@ -930,6 +930,68 @@ export class LibraryStorage {
     }
   }
 
+  /**
+   * Atomically overwrites an existing (or target) text file at an exact relative library path.
+   * Strictly validates relative path, rejects symlinks along the path or at the target, and uses
+   * temporary-file + rename replacement.
+   */
+  async overwriteTextFile(rawRelPath: string, content: string): Promise<LibraryEntry> {
+    const { relPath, absPath, realRoot } = await this.resolveSafePath(rawRelPath, {
+      allowEmpty: false,
+    });
+    const fileName = sanitizeLibraryFileName(path.posix.basename(relPath));
+    assertAllowedLibraryFileName(fileName);
+    const buffer = Buffer.from(content, "utf8");
+    if (buffer.byteLength === 0) {
+      throw new SidecarError("empty_upload", "不能写入空文件。", 400);
+    }
+    if (buffer.byteLength > MAX_LIBRARY_UPLOAD_BYTES) {
+      throw new SidecarError("payload_too_large", "单个文件大小不能超过 50 MiB。", 413);
+    }
+    if (containsNulByte(buffer)) {
+      throw new SidecarError("unsupported_file_type", UNSUPPORTED_FILE_TYPE_MESSAGE, 400);
+    }
+
+    const folderRel = parentPosixPath(relPath);
+    const { absPath: targetDir } = await this.ensureFolder(folderRel);
+    const destPath = path.join(targetDir, fileName);
+    if (!isWithinRoot(destPath, realRoot) || path.resolve(destPath) !== path.resolve(absPath)) {
+      throw new SidecarError("invalid_path", "目标路径校验失败。", 400);
+    }
+
+    try {
+      const existing = await fs.lstat(destPath);
+      if (existing.isSymbolicLink()) {
+        throw new SidecarError("invalid_path", "资料库不允许覆盖符号链接文件。", 400);
+      }
+      if (!existing.isFile()) {
+        throw new SidecarError("file_exists", "目标路径存在同名目录。", 409, {
+          conflict: true,
+        });
+      }
+    } catch (error) {
+      if (error instanceof SidecarError) throw error;
+      const errno = error as NodeJS.ErrnoException;
+      if (errno.code !== "ENOENT") throw error;
+    }
+
+    const partPath = path.join(targetDir, `.t3-upload-${randomUUID()}.part`);
+    try {
+      await fs.writeFile(partPath, buffer, { mode: 0o600 });
+      const committed = await this.#commitTempFile({
+        partPath,
+        targetDir,
+        folderRel,
+        fileName,
+        overwrite: true,
+      });
+      return committed.file;
+    } catch (error) {
+      await fs.rm(partPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
   async readFileText(rawPath: string): Promise<{
     readonly relPath: string;
     readonly name: string;

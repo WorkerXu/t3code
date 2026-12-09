@@ -382,6 +382,168 @@ describe("WorkbenchMentionPicker", () => {
     );
   });
 
+  it("switches to paste-clip tab, converts pasted HTML via /library/capture, re-captures on mode toggle, and attaches inline webpage clip chip", async () => {
+    using env = stubFetch();
+    const captureRequests: Array<Record<string, unknown>> = [];
+    let captureSeq = 0;
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/library/capture")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        captureRequests.push(body);
+        if (String(body.text ?? "").trim() === "https://linux.do/t/only-url/1") {
+          return jsonResponse(
+            {
+              error: {
+                code: "clip_url_only",
+                message: "你粘贴的是一条网址，请直接复制网页正文内容，或切回「网址抓取」。",
+              },
+            },
+            400,
+          );
+        }
+        captureSeq += 1;
+        const mode = body.mode === "full" ? "full" : "main";
+        return jsonResponse({
+          captureId: `cap-${String(captureSeq)}`,
+          title: "Linux.do 登录帖子",
+          sourceUrl: "https://linux.do/t/demo/123",
+          capturedUrl: "https://linux.do/t/demo/123",
+          folder: "web/linux-do",
+          fileName: "linux-do-post.md",
+          markdown:
+            mode === "full"
+              ? "# Linux.do 登录帖子\n\n包含侧栏与完整回复正文。"
+              : "# Linux.do 登录帖子\n\n仅核心正文内容。",
+          charCount: mode === "full" ? 26 : 20,
+          mode,
+          selectionOnly: false,
+          postsCaptured: null,
+          conflict: null,
+          warning: null,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    const selected: WorkbenchMentionChip[] = [];
+    const onClose = vi.fn();
+    await using _screen = await render(
+      <WorkbenchMentionPicker
+        source="webpage"
+        environmentId="env-local"
+        onSelect={(chips) => selected.push(...chips)}
+        onClose={onClose}
+      />,
+    );
+
+    // Switch to「粘贴剪藏」tab
+    const clipTab = [...document.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find(
+      (btn) => btn.textContent?.includes("粘贴剪藏"),
+    );
+    expect(clipTab).toBeDefined();
+    await act(async () => {
+      clipTab!.click();
+    });
+
+    const pasteArea = document.querySelector<HTMLTextAreaElement>("#webpage-mention-clip-paste");
+    expect(pasteArea).not.toBeNull();
+
+    // Pasting a bare URL shows Sidecar's Chinese error guidance
+    const urlOnlyDt = new DataTransfer();
+    urlOnlyDt.setData("text/plain", "https://linux.do/t/only-url/1");
+    await act(async () => {
+      pasteArea!.dispatchEvent(
+        new ClipboardEvent("paste", {
+          clipboardData: urlOnlyDt,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("你粘贴的是一条网址"));
+
+    // Fill optional source URL, then paste rich HTML
+    const clipUrlInput = document.querySelector<HTMLInputElement>("#webpage-mention-clip-url");
+    expect(clipUrlInput).not.toBeNull();
+    await userEvent.fill(clipUrlInput!, "https://linux.do/t/demo/123");
+
+    const richDt = new DataTransfer();
+    richDt.setData("text/html", "<article><h1>Linux.do 登录帖子</h1><p>核心正文</p></article>");
+    richDt.setData("text/plain", "Linux.do 登录帖子 核心正文");
+    await act(async () => {
+      pasteArea!.dispatchEvent(
+        new ClipboardEvent("paste", {
+          clipboardData: richDt,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+
+    await vi.waitFor(() => expect(captureRequests).toHaveLength(2));
+    expect(captureRequests[1]).toMatchObject({
+      environmentId: "env-local",
+      source: "paste",
+      url: "https://linux.do/t/demo/123",
+      mode: "main",
+      html: "<article><h1>Linux.do 登录帖子</h1><p>核心正文</p></article>",
+    });
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-webpage-clip-preview="true"]')?.textContent).toContain(
+        "仅核心正文内容。",
+      ),
+    );
+
+    // Switch extraction mode to「保留全页」and verify auto re-capture
+    const fullModeBtn = [...document.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "保留全页",
+    );
+    expect(fullModeBtn).toBeDefined();
+    await act(async () => {
+      fullModeBtn!.click();
+    });
+    await vi.waitFor(() => expect(captureRequests).toHaveLength(3));
+    expect(captureRequests[2]).toMatchObject({ mode: "full" });
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-webpage-clip-preview="true"]')?.textContent).toContain(
+        "包含侧栏与完整回复正文。",
+      ),
+    );
+
+    // Edit attachment title and add to current turn
+    const titleInput = document.querySelector<HTMLInputElement>("#webpage-mention-clip-title");
+    expect(titleInput).not.toBeNull();
+    await userEvent.clear(titleInput!);
+    await userEvent.type(titleInput!, "自定义剪藏标题");
+
+    const addBtn = [...document.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "加入本轮引用",
+    );
+    expect(addBtn).toBeDefined();
+    await act(async () => {
+      addBtn!.click();
+    });
+
+    expect(selected).toHaveLength(1);
+    expect(selected[0]).toMatchObject({
+      sourceId: "webpage",
+      itemId: "wpclip:cap-2",
+      label: "自定义剪藏标题",
+      sublabel: "linux.do",
+      inlineWebpageClip: {
+        filename: "linux-do-post.md",
+        title: "自定义剪藏标题",
+        host: "linux.do",
+        sourceUrl: "https://linux.do/t/demo/123",
+        markdown: "# Linux.do 登录帖子\n\n包含侧栏与完整回复正文。",
+      },
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("portals the picker backdrop to document.body so clipped/transformed ancestors cannot cover it", async () => {
     await using screen = await render(
       <div
@@ -896,7 +1058,7 @@ describe("WorkbenchMentionPicker", () => {
 
       // Poll fires after indexing completes -> shows ready-to-retry prompt instead of empty results
       indexingDone = true;
-      expect(intervals.length).toBeGreaterThan(0);
+      await vi.waitFor(() => expect(intervals.length).toBeGreaterThan(0));
       await act(async () => {
         intervals.at(-1)?.();
       });

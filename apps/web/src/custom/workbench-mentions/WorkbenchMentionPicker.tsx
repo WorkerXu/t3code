@@ -1,9 +1,11 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench mention picker */
 import { useNavigate } from "@tanstack/react-router";
 import {
+  AlertTriangleIcon,
   ArrowLeftIcon,
   BugIcon,
   CheckIcon,
+  ClipboardPasteIcon,
   FileTextIcon,
   GlobeIcon,
   LibraryBigIcon,
@@ -12,7 +14,7 @@ import {
   SearchIcon,
   XIcon,
 } from "lucide-react";
-import { type RefObject, useEffect, useRef, useState } from "react";
+import { type ClipboardEvent, type RefObject, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { Button } from "../../components/ui/button";
@@ -22,6 +24,7 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   WorkbenchApiError,
   cancelJarvisBugSearch,
+  captureLibraryClip,
   fetchDingTalkConversations,
   fetchDingTalkMessages,
   fetchJarvisBugSearchStatus,
@@ -42,6 +45,8 @@ import {
   type JarvisBugData,
   type JarvisConditionData,
   type JarvisProjectData,
+  type LibraryClipCaptureResponse,
+  type LibraryClipMode,
   type LibraryFileEntry,
   type LibraryFolderEntry,
   type LibraryIndexState,
@@ -55,6 +60,7 @@ import {
   encodeJarvisBugItemId,
   encodeLibraryFileMentionItemId,
   encodeLibrarySnippetMentionItemId,
+  encodeWebpageClipMentionItemId,
   encodeWebpageMentionItemId,
 } from "./mentionItems";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
@@ -93,7 +99,7 @@ function usePickerWindowEscape(onEscape: () => void) {
 
 function useFocusPickerInput(
   dialogRef: RefObject<HTMLDivElement | null>,
-  inputRef: RefObject<HTMLInputElement | null>,
+  inputRef: RefObject<HTMLInputElement | HTMLTextAreaElement | null>,
   triggerKey: string,
 ) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves keyboard focus into the portaled picker input on mount and step changes
@@ -1173,6 +1179,12 @@ function formatScrapeEngineLabel(engine: string | null): string | null {
   return engine;
 }
 
+interface WebpageClipDraft {
+  readonly html?: string | undefined;
+  readonly text?: string | undefined;
+  readonly url?: string | undefined;
+}
+
 function WebpageMentionPicker({
   environmentId,
   initialQuery,
@@ -1184,28 +1196,49 @@ function WebpageMentionPicker({
   readonly onSelect: (chips: readonly WorkbenchMentionChip[]) => void;
   readonly onClose: () => void;
 }) {
+  const [activeTab, setActiveTab] = useState<"url" | "clip">("url");
   const [urlInput, setUrlInput] = useState(initialQuery ?? "");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<WebpageScrapeData | null>(null);
+
+  const [clipPasteText, setClipPasteText] = useState("");
+  const [clipUrlInput, setClipUrlInput] = useState("");
+  const [clipTitleInput, setClipTitleInput] = useState("");
+  const [clipMode, setClipMode] = useState<LibraryClipMode>("main");
+  const [clipDraft, setClipDraft] = useState<WebpageClipDraft | null>(null);
+  const [clipLoading, setClipLoading] = useState(false);
+  const [clipError, setClipError] = useState<string | null>(null);
+  const [clipResult, setClipResult] = useState<LibraryClipCaptureResponse | null>(null);
+
   const abortRef = useRef<AbortController | null>(null);
+  const clipAbortRef = useRef<AbortController | null>(null);
+  const clipSeqRef = useRef(0);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const clipPasteRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts any in-flight webpage scrape request when the picker unmounts
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts any in-flight webpage scrape or clip request when the picker unmounts
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      clipAbortRef.current?.abort();
     };
   }, []);
 
   const handleClose = () => {
     abortRef.current?.abort();
     abortRef.current = null;
+    clipAbortRef.current?.abort();
+    clipAbortRef.current = null;
     onClose();
   };
 
-  useFocusPickerInput(dialogRef, urlInputRef, "webpage");
+  useFocusPickerInput(
+    dialogRef,
+    activeTab === "url" ? urlInputRef : clipPasteRef,
+    activeTab === "url" ? "webpage-url" : "webpage-clip",
+  );
   usePickerWindowEscape(handleClose);
 
   const handleScrape = async (refresh = false) => {
@@ -1266,7 +1299,116 @@ function WebpageMentionPicker({
     handleClose();
   };
 
+  const runClipCapture = useStableCallback(
+    async (draft: WebpageClipDraft, targetMode: LibraryClipMode, overrideUrl?: string) => {
+      clipAbortRef.current?.abort();
+      const controller = new AbortController();
+      clipAbortRef.current = controller;
+      const seq = clipSeqRef.current + 1;
+      clipSeqRef.current = seq;
+
+      setClipLoading(true);
+      setClipError(null);
+
+      const effectiveUrl = (overrideUrl !== undefined ? overrideUrl : (draft.url ?? "")).trim();
+      try {
+        const result = await captureLibraryClip(
+          environmentId,
+          {
+            source: "paste",
+            ...(effectiveUrl ? { url: effectiveUrl } : {}),
+            ...(draft.html !== undefined ? { html: draft.html } : {}),
+            ...(draft.text !== undefined ? { text: draft.text } : {}),
+            mode: targetMode,
+          },
+          controller.signal,
+        );
+        if (clipSeqRef.current !== seq || controller.signal.aborted) return;
+        setClipResult(result);
+        setClipTitleInput(result.title);
+        if (result.capturedUrl && !effectiveUrl) {
+          setClipUrlInput(result.capturedUrl);
+        }
+        setClipLoading(false);
+      } catch (err) {
+        if (clipSeqRef.current !== seq || controller.signal.aborted) return;
+        setClipResult(null);
+        setClipError(
+          err instanceof WorkbenchApiError ? err.message : "转换剪藏预览失败，请检查内容后重试。",
+        );
+        setClipLoading(false);
+      }
+    },
+  );
+
+  const handleClipPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const html = event.clipboardData?.getData("text/html") ?? "";
+    const text = event.clipboardData?.getData("text/plain") ?? "";
+    if (!html && !text) return;
+    event.preventDefault();
+    const draft: WebpageClipDraft = {
+      ...(html ? { html } : {}),
+      ...(text ? { text } : {}),
+      ...(clipUrlInput.trim() ? { url: clipUrlInput.trim() } : {}),
+    };
+    setClipDraft(draft);
+    setClipPasteText("");
+    void runClipCapture(draft, clipMode, clipUrlInput);
+  };
+
+  const handleConvertClipManualText = () => {
+    const trimmed = clipPasteText.trim();
+    if (!trimmed) return;
+    const draft: WebpageClipDraft = {
+      text: trimmed,
+      ...(clipUrlInput.trim() ? { url: clipUrlInput.trim() } : {}),
+    };
+    setClipDraft(draft);
+    void runClipCapture(draft, clipMode, clipUrlInput);
+  };
+
+  const handleClipModeChange = (nextMode: LibraryClipMode) => {
+    if (nextMode === clipMode) return;
+    setClipMode(nextMode);
+    if (clipDraft) {
+      void runClipCapture(clipDraft, nextMode, clipUrlInput);
+    }
+  };
+
+  const handleClipReconvert = () => {
+    if (!clipDraft) return;
+    void runClipCapture(clipDraft, clipMode, clipUrlInput);
+  };
+
+  const handleAddClipped = () => {
+    if (!clipResult) return;
+    const finalTitle = clipTitleInput.trim() || clipResult.title || "网页剪藏";
+    const label = finalTitle.length > 40 ? `${finalTitle.slice(0, 40)}…` : finalTitle;
+    const sourceUrl = clipResult.sourceUrl ?? clipResult.capturedUrl;
+    const host = sourceUrl ? normalizeClientWebpageUrl(sourceUrl)?.host : undefined;
+    onSelect([
+      {
+        sourceId: "webpage",
+        itemId: encodeWebpageClipMentionItemId(clipResult.captureId),
+        label,
+        sublabel: host ?? "剪藏网页",
+        inlineWebpageClip: {
+          filename: clipResult.fileName,
+          title: finalTitle,
+          ...(host ? { host } : {}),
+          ...(sourceUrl ? { sourceUrl } : {}),
+          markdown: clipResult.markdown,
+        },
+      },
+    ]);
+    handleClose();
+  };
+
   const engineLabel = preview ? formatScrapeEngineLabel(preview.engine) : null;
+  const clipSourceHost = clipResult
+    ? (normalizeClientWebpageUrl(clipResult.sourceUrl ?? clipResult.capturedUrl ?? "")?.host ??
+      null)
+    : null;
 
   return (
     <div
@@ -1282,130 +1424,374 @@ function WebpageMentionPicker({
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-background/70 p-4 backdrop-blur-xs"
     >
-      <div className="flex max-h-[80vh] w-full max-w-xl flex-col rounded-xl border border-border bg-card shadow-xl">
-        <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
-          <div className="flex items-center gap-2">
-            <GlobeIcon className="size-4 text-primary" aria-hidden="true" />
-            <span className="text-sm font-semibold">抓取网页内容</span>
+      <div className="flex max-h-[82vh] w-full max-w-xl flex-col rounded-xl border border-border bg-card shadow-xl">
+        <div className="shrink-0 border-b border-border px-4 py-2.5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <GlobeIcon className="size-4 text-primary" aria-hidden="true" />
+              <span className="text-sm font-semibold">抓取网页内容</span>
+            </div>
+            <Button size="xs" variant="ghost" aria-label="关闭" onClick={handleClose}>
+              <XIcon className="size-4" />
+            </Button>
           </div>
-          <Button size="xs" variant="ghost" aria-label="关闭" onClick={handleClose}>
-            <XIcon className="size-4" />
-          </Button>
-        </div>
 
-        <div
-          className={`flex items-center gap-1.5 px-4 py-3 ${
-            error || loading || preview ? "border-b border-border" : ""
-          }`}
-        >
-          <Input
-            ref={urlInputRef}
-            autoFocus
-            value={urlInput}
-            onChange={(event) => {
-              setUrlInput(event.target.value);
-              setError(null);
-              setPreview(null);
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                void handleScrape(false);
-              }
-            }}
-            placeholder="https://example.com/article"
-            size="sm"
-          />
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={loading || urlInput.trim().length === 0}
-            onClick={() => void handleScrape(false)}
+          <div
+            role="tablist"
+            aria-label="网页获取方式"
+            className="mt-2 grid grid-cols-2 gap-1 rounded-lg border border-border bg-muted/40 p-0.5"
           >
-            抓取预览
-          </Button>
-          {preview ? (
-            <Button
-              size="xs"
-              variant="ghost"
-              aria-label="重新抓取"
-              disabled={loading}
-              onClick={() => void handleScrape(true)}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "url"}
+              onClick={() => {
+                setActiveTab("url");
+                setError(null);
+              }}
+              className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
+                activeTab === "url"
+                  ? "bg-background font-medium text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
             >
-              <RefreshCwIcon className="size-3.5" />
-            </Button>
-          ) : null}
-        </div>
-
-        {error || loading || preview ? (
-          <div className="flex-1 space-y-2.5 overflow-y-auto p-4">
-            {error ? (
-              <div
-                role="alert"
-                className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-              >
-                {error}
-              </div>
-            ) : null}
-
-            {loading ? (
-              <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground">
-                <Spinner size="xs" aria-hidden="true" />
-                <span>正在抓取网页正文…</span>
-              </div>
-            ) : preview ? (
-              <div className="space-y-2">
-                <div className="space-y-1">
-                  <div className="break-words text-sm font-semibold text-foreground">
-                    {preview.title}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                    <span className="truncate">{preview.host}</span>
-                    {engineLabel ? (
-                      <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-foreground">
-                        {engineLabel}
-                      </span>
-                    ) : null}
-                    <span>{preview.markdown.length.toLocaleString()} 字</span>
-                    {preview.cached ? (
-                      <span className="rounded bg-muted px-1.5 py-0.5 text-2xs">缓存</span>
-                    ) : null}
-                    {preview.truncated ? (
-                      <span className="rounded bg-warning/15 px-1.5 py-0.5 text-2xs text-warning">
-                        已截断
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
-                <div className="max-h-72 overflow-y-auto rounded-lg border border-border bg-background p-3">
-                  <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-foreground">
-                    {preview.markdown}
-                  </pre>
-                </div>
-              </div>
-            ) : null}
+              <GlobeIcon className="size-3.5" aria-hidden="true" />
+              <span>网址抓取</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "clip"}
+              onClick={() => {
+                setActiveTab("clip");
+                setClipError(null);
+              }}
+              className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
+                activeTab === "clip"
+                  ? "bg-background font-medium text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <ClipboardPasteIcon className="size-3.5" aria-hidden="true" />
+              <span>粘贴剪藏</span>
+            </button>
           </div>
-        ) : null}
-
-        <div className="flex items-center justify-end gap-2 border-t border-border px-4 py-2.5 text-xs">
-          <Button size="xs" variant="ghost" onClick={handleClose}>
-            取消
-          </Button>
-          {preview ? (
-            <Button size="xs" disabled={loading} onClick={handleAddPreviewed}>
-              加入本轮引用
-            </Button>
-          ) : (
-            <Button
-              size="xs"
-              variant="outline"
-              disabled={loading || urlInput.trim().length === 0}
-              onClick={handleAddDirectly}
-            >
-              直接加入
-            </Button>
-          )}
         </div>
+
+        {activeTab === "url" ? (
+          <>
+            <div
+              className={`flex items-center gap-1.5 px-4 py-3 ${
+                error || loading || preview ? "border-b border-border" : ""
+              }`}
+            >
+              <Input
+                ref={urlInputRef}
+                autoFocus
+                value={urlInput}
+                onChange={(event) => {
+                  setUrlInput(event.target.value);
+                  setError(null);
+                  setPreview(null);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    void handleScrape(false);
+                  }
+                }}
+                placeholder="https://example.com/article"
+                size="sm"
+              />
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={loading || urlInput.trim().length === 0}
+                onClick={() => void handleScrape(false)}
+              >
+                抓取预览
+              </Button>
+              {preview ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  aria-label="重新抓取"
+                  disabled={loading}
+                  onClick={() => void handleScrape(true)}
+                >
+                  <RefreshCwIcon className="size-3.5" />
+                </Button>
+              ) : null}
+            </div>
+
+            {error || loading || preview ? (
+              <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-4">
+                {error ? (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                  >
+                    {error}
+                  </div>
+                ) : null}
+
+                {loading ? (
+                  <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground">
+                    <Spinner size="xs" aria-hidden="true" />
+                    <span>正在抓取网页正文…</span>
+                  </div>
+                ) : preview ? (
+                  <div className="space-y-2">
+                    <div className="space-y-1">
+                      <div className="break-words text-sm font-semibold text-foreground">
+                        {preview.title}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                        <span className="truncate">{preview.host}</span>
+                        {engineLabel ? (
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-foreground">
+                            {engineLabel}
+                          </span>
+                        ) : null}
+                        <span>{preview.markdown.length.toLocaleString()} 字</span>
+                        {preview.cached ? (
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-2xs">缓存</span>
+                        ) : null}
+                        {preview.truncated ? (
+                          <span className="rounded bg-warning/15 px-1.5 py-0.5 text-2xs text-warning">
+                            已截断
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                    <div className="max-h-72 overflow-y-auto rounded-lg border border-border bg-background p-3">
+                      <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-foreground">
+                        {preview.markdown}
+                      </pre>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border px-4 py-2.5 text-xs">
+              <Button size="xs" variant="ghost" onClick={handleClose}>
+                取消
+              </Button>
+              {preview ? (
+                <Button size="xs" disabled={loading} onClick={handleAddPreviewed}>
+                  加入本轮引用
+                </Button>
+              ) : (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={loading || urlInput.trim().length === 0}
+                  onClick={handleAddDirectly}
+                >
+                  直接加入
+                </Button>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="webpage-mention-clip-paste"
+                    className="text-xs font-medium text-foreground"
+                  >
+                    粘贴已登录网页正文
+                  </label>
+                  {clipDraft ? (
+                    <span className="text-2xs text-muted-foreground">
+                      已捕获内容，可再次粘贴替换
+                    </span>
+                  ) : null}
+                </div>
+                <textarea
+                  id="webpage-mention-clip-paste"
+                  ref={clipPasteRef}
+                  rows={clipResult ? 2 : 4}
+                  value={clipPasteText}
+                  onPaste={handleClipPaste}
+                  onChange={(event) => {
+                    setClipPasteText(event.target.value);
+                    setClipError(null);
+                  }}
+                  placeholder={
+                    clipResult
+                      ? "在此再次按 Ctrl/Cmd+V 粘贴即可替换当前剪藏内容"
+                      : "在浏览器复制需登录网页正文后在此粘贴（自动转成干净 Markdown 作为本轮附件）"
+                  }
+                  className="w-full resize-y rounded-lg border border-dashed border-input bg-muted/20 px-3 py-2 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:bg-background focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30"
+                />
+                {clipPasteText.trim().length > 0 ? (
+                  <div className="flex justify-end">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={clipLoading}
+                      onClick={handleConvertClipManualText}
+                    >
+                      转为 Markdown 预览
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="webpage-mention-clip-url"
+                      className="text-xs font-medium text-foreground"
+                    >
+                      来源网址（可选）
+                    </label>
+                    {clipDraft ? (
+                      <button
+                        type="button"
+                        disabled={clipLoading}
+                        onClick={handleClipReconvert}
+                        className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-2xs text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 disabled:opacity-50"
+                      >
+                        <RefreshCwIcon className="size-3" aria-hidden="true" />
+                        重新解析
+                      </button>
+                    ) : null}
+                  </div>
+                  <Input
+                    id="webpage-mention-clip-url"
+                    value={clipUrlInput}
+                    onChange={(event) => {
+                      setClipUrlInput(event.target.value);
+                      setClipError(null);
+                    }}
+                    placeholder="https://example.com/topic"
+                    size="sm"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="webpage-mention-clip-title"
+                    className="text-xs font-medium text-foreground"
+                  >
+                    附件标题
+                  </label>
+                  <Input
+                    id="webpage-mention-clip-title"
+                    value={clipTitleInput}
+                    onChange={(event) => setClipTitleInput(event.target.value)}
+                    placeholder="粘贴后自动提取，可修改"
+                    size="sm"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">提取模式</span>
+                <div
+                  role="group"
+                  aria-label="提取模式"
+                  className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-muted/40 p-0.5"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={clipMode === "main"}
+                    disabled={clipLoading}
+                    onClick={() => handleClipModeChange("main")}
+                    className={`rounded-md px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
+                      clipMode === "main"
+                        ? "bg-background font-medium text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    正文提取
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={clipMode === "full"}
+                    disabled={clipLoading}
+                    onClick={() => handleClipModeChange("full")}
+                    className={`rounded-md px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
+                      clipMode === "full"
+                        ? "bg-background font-medium text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    保留全页
+                  </button>
+                </div>
+              </div>
+
+              {clipError ? (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                >
+                  {clipError}
+                </div>
+              ) : null}
+
+              {clipResult?.warning ? (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground"
+                >
+                  <AlertTriangleIcon
+                    className="mt-0.5 size-3.5 shrink-0 text-warning-foreground"
+                    aria-hidden="true"
+                  />
+                  <span>{clipResult.warning}</span>
+                </div>
+              ) : null}
+
+              {clipLoading ? (
+                <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+                  <Spinner size="xs" aria-hidden="true" />
+                  <span>正在转换 Markdown 预览…</span>
+                </div>
+              ) : clipResult ? (
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs text-muted-foreground">
+                    <span className="font-medium text-foreground">Markdown 预览</span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {clipSourceHost ? <span>{clipSourceHost}</span> : null}
+                      <span>{clipResult.charCount.toLocaleString()} 字</span>
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-foreground">
+                        {clipResult.fileName}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="max-h-64 overflow-y-auto rounded-lg border border-border bg-background p-3">
+                    <pre
+                      data-webpage-clip-preview="true"
+                      className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-foreground"
+                    >
+                      {clipResult.markdown}
+                    </pre>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-xs">
+              <span className="text-muted-foreground">仅随本轮消息发送，不自动存入资料库</span>
+              <div className="flex items-center gap-2">
+                <Button size="xs" variant="ghost" onClick={handleClose}>
+                  取消
+                </Button>
+                <Button size="xs" disabled={clipLoading || !clipResult} onClick={handleAddClipped}>
+                  加入本轮引用
+                </Button>
+              </div>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

@@ -18,6 +18,7 @@ import {
   type LibraryHistoricalAttachmentData,
   type LibraryStatusData,
 } from "../workbench/api";
+import { LIBRARY_CLIP_PAYLOAD_MESSAGE, LIBRARY_CLIP_READY_MESSAGE } from "./clipBookmarklet";
 import { LibraryPage } from "./LibraryPage";
 import { SaveAttachmentToLibraryButton } from "./SaveAttachmentToLibraryButton";
 
@@ -1393,6 +1394,557 @@ describe("LibraryPage", () => {
       expect(searchCalls).toBe(2);
     } finally {
       setIntervalSpy.mockRestore();
+    }
+  });
+
+  it("clips pasted rich HTML via clip dialog, switches extraction mode, previews Markdown, and saves to chosen collection", async () => {
+    using env = stubFetch("env-local");
+    const folders: LibraryFolderEntry[] = [
+      {
+        path: "guides",
+        name: "guides",
+        parentPath: "",
+        fileCount: 0,
+        updatedAt: 1760000000000,
+      },
+    ];
+    const files: LibraryFileEntry[] = [];
+    const captureRequests: Array<Record<string, unknown>> = [];
+    const commitRequests: Array<Record<string, unknown>> = [];
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/library/status")) {
+        return jsonResponse(
+          makeStatus({
+            index: {
+              state: files.length > 0 ? "ready" : "empty",
+              indexedFiles: files.length,
+              totalFiles: files.length,
+              activeModel: "bge-small-zh-v1.5",
+              ftsInfo: "ok",
+              lastIndexedAt: 1760000000000,
+              lastError: null,
+            },
+          }),
+        );
+      }
+      if (url.includes("/api/workbench/library/tree")) {
+        return jsonResponse({
+          folders,
+          files,
+          totalFiles: files.length,
+          totalSizeBytes: files.reduce((sum, f) => sum + f.sizeBytes, 0),
+        });
+      }
+      if (url.includes("/api/workbench/library/crawl")) {
+        return jsonResponse({ jobs: [] });
+      }
+      if (url.includes("/api/workbench/library/capture/commit") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        commitRequests.push(body);
+        const folder = typeof body.folder === "string" ? body.folder : "";
+        const entry: LibraryFileEntry = {
+          path: folder ? `${folder}/剪藏架构笔记.md` : "剪藏架构笔记.md",
+          name: "剪藏架构笔记.md",
+          folder,
+          extension: ".md",
+          sizeBytes: 256,
+          updatedAt: 1760000002000,
+        };
+        files.push(entry);
+        return jsonResponse({
+          ok: true,
+          entry,
+          skipped: false,
+          overwritten: false,
+          indexTriggered: true,
+        });
+      }
+      if (url.includes("/api/workbench/library/capture") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        captureRequests.push(body);
+        const mode = body.mode === "full" ? "full" : "main";
+        const markdown =
+          mode === "full"
+            ? "# 剪藏指南（全页）\n\n含导航与完整正文内容"
+            : "# 剪藏指南\n\n精简后的正文内容";
+        return jsonResponse({
+          captureId: `cap-${captureRequests.length}`,
+          title: "剪藏指南",
+          sourceUrl: null,
+          capturedUrl: null,
+          folder: typeof body.folder === "string" ? body.folder : "",
+          fileName: "剪藏指南.md",
+          markdown,
+          charCount: markdown.length,
+          mode,
+          selectionOnly: false,
+          postsCaptured: null,
+          conflict: null,
+          warning: null,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <SidebarProvider defaultOpen>
+        <ToastProvider>
+          <LibraryPage />
+        </ToastProvider>
+      </SidebarProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("本地资料库"));
+
+    // Click「剪藏网页」in toolbar
+    const clipBtn = [...document.querySelectorAll<HTMLButtonElement>("header button")].find((btn) =>
+      btn.textContent?.includes("剪藏网页"),
+    );
+    expect(clipBtn).toBeDefined();
+    await act(async () => {
+      clipBtn!.click();
+    });
+
+    const dialog = document.querySelector('[role="dialog"][aria-label="剪藏网页入库"]');
+    expect(dialog).not.toBeNull();
+
+    // Dispatch rich HTML paste into textarea
+    const pasteArea = dialog!.querySelector<HTMLTextAreaElement>("#library-clip-paste");
+    expect(pasteArea).not.toBeNull();
+    const dt = new DataTransfer();
+    dt.setData("text/html", "<article><h1>剪藏指南</h1><p>富文本正文</p></article>");
+    dt.setData("text/plain", "剪藏指南 富文本正文");
+    await act(async () => {
+      pasteArea!.dispatchEvent(
+        new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }),
+      );
+    });
+
+    await vi.waitFor(() => expect(captureRequests).toHaveLength(1));
+    expect(captureRequests[0]).toMatchObject({
+      environmentId: "env-local",
+      source: "paste",
+      mode: "main",
+      html: "<article><h1>剪藏指南</h1><p>富文本正文</p></article>",
+    });
+    await vi.waitFor(() =>
+      expect(dialog!.querySelector('[data-clip-preview="true"]')?.textContent).toContain(
+        "精简后的正文内容",
+      ),
+    );
+
+    // Toggle extraction mode to「保留全页」-> automatically re-captures
+    const fullModeBtn = [...dialog!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "保留全页",
+    );
+    expect(fullModeBtn).toBeDefined();
+    await act(async () => {
+      fullModeBtn!.click();
+    });
+
+    await vi.waitFor(() => expect(captureRequests).toHaveLength(2));
+    expect(captureRequests[1]).toMatchObject({ mode: "full" });
+    await vi.waitFor(() =>
+      expect(dialog!.querySelector('[data-clip-preview="true"]')?.textContent).toContain(
+        "含导航与完整正文内容",
+      ),
+    );
+
+    // Choose collection chip「guides」and edit title, then commit
+    const guidesChip = [...dialog!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "guides",
+    );
+    expect(guidesChip).toBeDefined();
+    await act(async () => {
+      guidesChip!.click();
+    });
+    const titleInput = dialog!.querySelector<HTMLInputElement>("#library-clip-title");
+    expect(titleInput).not.toBeNull();
+    await userEvent.clear(titleInput!);
+    await userEvent.type(titleInput!, "剪藏架构笔记");
+
+    const saveBtn = [...dialog!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "存入资料库",
+    );
+    expect(saveBtn).toBeDefined();
+    await act(async () => {
+      saveBtn!.click();
+    });
+
+    await vi.waitFor(() => expect(commitRequests).toHaveLength(1));
+    expect(commitRequests[0]).toMatchObject({
+      environmentId: "env-local",
+      captureId: "cap-2",
+      folder: "guides",
+      title: "剪藏架构笔记",
+    });
+
+    await vi.waitFor(() =>
+      expect(document.querySelector('[role="dialog"][aria-label="剪藏网页入库"]')).toBeNull(),
+    );
+    await vi.waitFor(() => expect(document.body.textContent).toContain("剪藏架构笔记.md"));
+  });
+
+  it("handles duplicate source conflicts with overwrite and save_as_new strategies", async () => {
+    using env = stubFetch("env-local");
+    const files: LibraryFileEntry[] = [
+      {
+        path: "web/linux-do/topic.md",
+        name: "topic.md",
+        folder: "web/linux-do",
+        extension: ".md",
+        sizeBytes: 120,
+        updatedAt: 1760000000000,
+      },
+    ];
+    const commitPayloads: Array<Record<string, unknown>> = [];
+    let captureSeq = 0;
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/library/status")) {
+        return jsonResponse(makeStatus());
+      }
+      if (url.includes("/api/workbench/library/tree")) {
+        return jsonResponse({
+          folders: [
+            {
+              path: "web/linux-do",
+              name: "linux-do",
+              parentPath: "web",
+              fileCount: files.length,
+              updatedAt: 1760000000000,
+            },
+          ],
+          files,
+          totalFiles: files.length,
+          totalSizeBytes: 240,
+        });
+      }
+      if (url.includes("/api/workbench/library/crawl")) {
+        return jsonResponse({ jobs: [] });
+      }
+      if (url.includes("/api/workbench/library/capture/commit") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        commitPayloads.push(body);
+        const isOverwrite = body.onConflict === "overwrite";
+        const entry: LibraryFileEntry = isOverwrite
+          ? files[0]!
+          : {
+              path: "web/linux-do/topic-2.md",
+              name: "topic-2.md",
+              folder: "web/linux-do",
+              extension: ".md",
+              sizeBytes: 180,
+              updatedAt: 1760000005000,
+            };
+        if (!isOverwrite) files.push(entry);
+        return jsonResponse({
+          ok: true,
+          entry,
+          skipped: false,
+          overwritten: isOverwrite,
+          indexTriggered: true,
+        });
+      }
+      if (url.includes("/api/workbench/library/capture") && method === "POST") {
+        captureSeq += 1;
+        return jsonResponse({
+          captureId: `cap-conflict-${captureSeq}`,
+          title: "原帖更新",
+          sourceUrl: "https://linux.do/t/demo/123",
+          capturedUrl: "https://linux.do/t/demo/123/20",
+          folder: "web/linux-do",
+          fileName: "topic.md",
+          markdown: "# 原帖更新\n\n新增楼层内容",
+          charCount: 15,
+          mode: "main",
+          selectionOnly: false,
+          postsCaptured: null,
+          conflict: {
+            existingPath: "web/linux-do/topic.md",
+            existingTitle: "原帖",
+            sameContent: false,
+          },
+          warning: null,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <SidebarProvider defaultOpen>
+        <ToastProvider>
+          <LibraryPage />
+        </ToastProvider>
+      </SidebarProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("topic.md"));
+
+    const openAndPaste = async () => {
+      const clipBtn = [...document.querySelectorAll<HTMLButtonElement>("header button")].find(
+        (btn) => btn.textContent?.includes("剪藏网页"),
+      );
+      await act(async () => {
+        clipBtn!.click();
+      });
+      const dialog = document.querySelector('[role="dialog"][aria-label="剪藏网页入库"]')!;
+      const pasteArea = dialog.querySelector<HTMLTextAreaElement>("#library-clip-paste")!;
+      const dt = new DataTransfer();
+      dt.setData("text/html", "<p>新增楼层内容</p>");
+      await act(async () => {
+        pasteArea.dispatchEvent(
+          new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }),
+        );
+      });
+      await vi.waitFor(() =>
+        expect(dialog.querySelector('[data-clip-conflict="true"]')?.textContent).toContain(
+          "web/linux-do/topic.md",
+        ),
+      );
+      return dialog;
+    };
+
+    // 1. Overwrite existing document
+    const dialog1 = await openAndPaste();
+    const overwriteRadio = [...dialog1.querySelectorAll('[role="radio"]')].find(
+      (el) => el.textContent?.trim() === "覆盖更新",
+    ) as HTMLButtonElement | undefined;
+    expect(overwriteRadio).toBeDefined();
+    expect(overwriteRadio!.getAttribute("aria-checked")).toBe("true");
+    const saveBtn1 = [...dialog1.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "存入资料库",
+    );
+    await act(async () => {
+      saveBtn1!.click();
+    });
+    await vi.waitFor(() => expect(commitPayloads).toHaveLength(1));
+    expect(commitPayloads[0]).toMatchObject({ onConflict: "overwrite" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("剪藏文档已覆盖更新"));
+
+    // 2. Save as new document
+    const dialog2 = await openAndPaste();
+    const saveAsNewRadio = [...dialog2.querySelectorAll('[role="radio"]')].find(
+      (el) => el.textContent?.trim() === "另存为新文档",
+    ) as HTMLButtonElement | undefined;
+    expect(saveAsNewRadio).toBeDefined();
+    await act(async () => {
+      saveAsNewRadio!.click();
+    });
+    expect(saveAsNewRadio!.getAttribute("aria-checked")).toBe("true");
+    const saveBtn2 = [...dialog2.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "存入资料库",
+    );
+    await act(async () => {
+      saveBtn2!.click();
+    });
+    await vi.waitFor(() => expect(commitPayloads).toHaveLength(2));
+    expect(commitPayloads[1]).toMatchObject({ onConflict: "save_as_new" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("topic-2.md"));
+  });
+
+  it("auto-opens clip dialog on ?clip=1&clipNonce=..., completes postMessage handshake, cleans URL, and renders bookmarklet tab with copy", async () => {
+    using env = stubFetch("env-local");
+    const originalHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    const originalOpenerDescriptor = Object.getOwnPropertyDescriptor(window, "opener");
+    const openerIframe = document.createElement("iframe");
+    document.body.appendChild(openerIframe);
+    const fakeOpener = openerIframe.contentWindow!;
+    const openerPostMessage = vi
+      .spyOn(fakeOpener, "postMessage")
+      .mockImplementation(() => undefined);
+    const captureRequests: Array<Record<string, unknown>> = [];
+
+    window.history.replaceState(
+      null,
+      "",
+      `${window.location.pathname}?clip=1&clipNonce=nonce-test-42`,
+    );
+    Object.defineProperty(window, "opener", {
+      configurable: true,
+      get: () => fakeOpener,
+    });
+
+    const writeTextSpy = vi.fn(async () => undefined);
+    const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: writeTextSpy },
+    });
+
+    try {
+      env.fetchMock.mockImplementation(async (input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? "GET").toUpperCase();
+
+        if (url.includes("/api/workbench/health")) {
+          return jsonResponse({
+            ok: true,
+            pid: 100,
+            uptimeMs: 100,
+            localEnvironmentId: "env-local",
+          });
+        }
+        if (url.includes("/api/workbench/library/status")) {
+          return jsonResponse(makeStatus());
+        }
+        if (url.includes("/api/workbench/library/tree")) {
+          return jsonResponse({ folders: [], files: [], totalFiles: 0, totalSizeBytes: 0 });
+        }
+        if (url.includes("/api/workbench/library/crawl")) {
+          return jsonResponse({ jobs: [] });
+        }
+        if (url.includes("/api/workbench/library/capture") && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          captureRequests.push(body);
+          return jsonResponse({
+            captureId: "cap-bm-1",
+            title: "Discourse 精华帖",
+            sourceUrl: "https://linux.do/t/demo/123",
+            capturedUrl: "https://linux.do/t/demo/123/8",
+            folder: "web/linux-do",
+            fileName: "Discourse-精华帖.md",
+            markdown: "# Discourse 精华帖\n\n> alice:\n> 精华总结",
+            charCount: 28,
+            mode: "main",
+            selectionOnly: body.selectionOnly === true,
+            postsCaptured: typeof body.postsCaptured === "number" ? body.postsCaptured : null,
+            conflict: null,
+            warning: null,
+          });
+        }
+        return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+      });
+
+      await using _screen = await render(
+        <SidebarProvider defaultOpen>
+          <ToastProvider>
+            <LibraryPage />
+          </ToastProvider>
+        </SidebarProvider>,
+      );
+
+      // Ready handshake message sent to window.opener with matching nonce
+      await vi.waitFor(() =>
+        expect(openerPostMessage).toHaveBeenCalledWith(
+          { type: LIBRARY_CLIP_READY_MESSAGE, nonce: "nonce-test-42" },
+          "*",
+        ),
+      );
+
+      // Dialog opens automatically once envId resolves
+      await vi.waitFor(() =>
+        expect(document.querySelector('[role="dialog"][aria-label="剪藏网页入库"]')).not.toBeNull(),
+      );
+
+      // Wrong nonce is ignored
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: fakeOpener,
+            origin: "https://linux.do",
+            data: {
+              type: LIBRARY_CLIP_PAYLOAD_MESSAGE,
+              nonce: "wrong-nonce",
+              payload: { html: "<p>ignored</p>" },
+            },
+          }),
+        );
+      });
+      expect(captureRequests).toHaveLength(0);
+
+      // Valid payload from window.opener with matching nonce triggers capture & cleans URL
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: fakeOpener,
+            origin: "https://linux.do",
+            data: {
+              type: LIBRARY_CLIP_PAYLOAD_MESSAGE,
+              nonce: "nonce-test-42",
+              payload: {
+                url: "https://linux.do/t/demo/123/8",
+                title: "Discourse 精华帖 - LINUX DO",
+                html: "<article><p>精华总结</p></article>",
+                text: "精华总结",
+                selectionOnly: true,
+                postsCaptured: 6,
+              },
+            },
+          }),
+        );
+      });
+
+      await vi.waitFor(() => expect(captureRequests).toHaveLength(1));
+      expect(captureRequests[0]).toMatchObject({
+        source: "bookmarklet",
+        url: "https://linux.do/t/demo/123/8",
+        selectionOnly: true,
+        postsCaptured: 6,
+      });
+      expect(window.location.search).toBe("");
+
+      const dialog = document.querySelector('[role="dialog"][aria-label="剪藏网页入库"]')!;
+      await vi.waitFor(() => expect(dialog.textContent).toContain("精华总结"));
+      expect(dialog.textContent).toContain("仅选区");
+      expect(dialog.textContent).toContain("已捕获 6 楼");
+
+      // Switch to「浏览器书签」tab -> verify draggable href and copy button
+      const bookmarkletTab = [...dialog.querySelectorAll('[role="tab"]')].find((el) =>
+        el.textContent?.includes("浏览器书签"),
+      ) as HTMLButtonElement | undefined;
+      expect(bookmarkletTab).toBeDefined();
+      await act(async () => {
+        bookmarkletTab!.click();
+      });
+
+      const bookmarkletLink = dialog.querySelector<HTMLAnchorElement>(
+        'a[data-clip-bookmarklet-link="true"]',
+      );
+      expect(bookmarkletLink).not.toBeNull();
+      const href = bookmarkletLink!.getAttribute("href") ?? "";
+      expect(href.startsWith("javascript:(function(){")).toBe(true);
+      expect(href).toContain(window.location.origin);
+      expect(href).toContain("/library?clip=1&clipNonce=");
+      expect(href).toContain("ClipboardItem");
+
+      const copyBtn = [...dialog.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("复制书签代码"),
+      );
+      expect(copyBtn).toBeDefined();
+      await act(async () => {
+        copyBtn!.click();
+      });
+      await vi.waitFor(() => expect(writeTextSpy).toHaveBeenCalledWith(href));
+      await vi.waitFor(() => expect(dialog.textContent).toContain("已复制"));
+    } finally {
+      openerPostMessage.mockRestore();
+      openerIframe.remove();
+      if (originalOpenerDescriptor) {
+        Object.defineProperty(window, "opener", originalOpenerDescriptor);
+      } else {
+        Object.defineProperty(window, "opener", { configurable: true, value: null });
+      }
+      if (originalClipboardDescriptor) {
+        Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+      }
+      window.history.replaceState(null, "", originalHref);
     }
   });
 });

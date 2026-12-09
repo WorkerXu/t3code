@@ -254,12 +254,13 @@ export function defaultSpawnCrawl(input: CrawlSpawnInput): CrawlProcessHandle {
   };
 }
 
-function escapeYamlString(value: string): string {
+export function escapeYamlString(value: string): string {
   return JSON.stringify(value.replace(/[\u0000-\u001f\u007f]+/gu, " ").trim());
 }
 
-function safeTitleFileName(title: string, fallbackUrl: URL): string {
-  const raw = title.trim() || `${fallbackUrl.hostname}${fallbackUrl.pathname}`;
+export function safeTitleFileName(title: string, fallbackUrl?: URL | null): string {
+  const fallback = fallbackUrl ? `${fallbackUrl.hostname}${fallbackUrl.pathname}` : "";
+  const raw = title.trim() || fallback;
   const cleaned = raw
     .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]+/gu, " ")
     .replace(/\s+/gu, "-")
@@ -274,7 +275,7 @@ function safeTitleFileName(title: string, fallbackUrl: URL): string {
   return stem.toLowerCase().endsWith(".md") ? stem : `${stem}.md`;
 }
 
-function defaultCrawlFolderForUrl(parsedUrl: URL): string {
+export function defaultCrawlFolderForUrl(parsedUrl: URL): string {
   const hostSlug = parsedUrl.hostname
     .toLowerCase()
     .replace(/[^a-z0-9-]+/gu, "-")

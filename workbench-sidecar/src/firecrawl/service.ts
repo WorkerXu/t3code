@@ -319,6 +319,27 @@ async function isExecutableFile(filePath: string): Promise<boolean> {
   }
 }
 
+export async function resolveFirecrawlExecutable(
+  options: {
+    readonly executable?: string | undefined;
+    readonly homeDir?: string | undefined;
+  } = {},
+): Promise<string> {
+  const configured = options.executable?.trim();
+  if (configured) return configured;
+  const envBin = process.env.FIRECRAWL_LOCAL_BIN?.trim();
+  if (envBin) return envBin;
+  const homeDir = options.homeDir ?? os.homedir();
+  const candidates = [
+    "/usr/local/bin/firecrawl-local",
+    path.join(homeDir, ".cargo", "bin", "firecrawl-local"),
+  ];
+  for (const candidate of candidates) {
+    if (await isExecutableFile(candidate)) return candidate;
+  }
+  return "firecrawl-local";
+}
+
 function runFirecrawlCli(input: FirecrawlScrapeRunInput): Promise<FirecrawlCliOutput> {
   return new Promise<FirecrawlCliOutput>((resolve, reject) => {
     if (input.signal?.aborted) {
@@ -555,17 +576,10 @@ export class FirecrawlService {
   }
 
   async #resolveExecutable(): Promise<string> {
-    if (this.#executableOption) return this.#executableOption;
-    const envBin = process.env.FIRECRAWL_LOCAL_BIN?.trim();
-    if (envBin) return envBin;
-    const candidates = [
-      "/usr/local/bin/firecrawl-local",
-      path.join(this.#homeDir, ".cargo", "bin", "firecrawl-local"),
-    ];
-    for (const candidate of candidates) {
-      if (await isExecutableFile(candidate)) return candidate;
-    }
-    return "firecrawl-local";
+    return resolveFirecrawlExecutable({
+      executable: this.#executableOption,
+      homeDir: this.#homeDir,
+    });
   }
 
   #getCached(normalizedUrl: string): FirecrawlScrapeResult | null {

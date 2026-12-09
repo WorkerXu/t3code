@@ -151,6 +151,17 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
       return fallback ?? "抓取网页失败，请确认链接可公开访问后重试。";
     case "invalid_url":
       return fallback ?? "请输入有效的 http 或 https 公开网页链接。";
+    case "clip_expired":
+      return fallback ?? "剪藏预览已过期，请重新粘贴或再次点击书签剪藏。";
+    case "clip_empty":
+      return fallback ?? "剪藏内容为空，请先复制网页正文后再粘贴。";
+    case "clip_url_only":
+      return (
+        fallback ?? "检测到只粘贴了网页链接而无正文内容，请复制网页正文后粘贴，或改用「抓取入库」。"
+      );
+    case "body_too_large":
+    case "payload_too_large":
+      return fallback ?? "提交内容体积超出限制，请精简选区后重试。";
     case "unsupported_file_type":
       return fallback ?? "暂不支持该文件格式，仅支持 Markdown、纯文本和常见代码文档。";
     case "file_too_large":
@@ -2590,4 +2601,130 @@ export async function importLibraryHistoricalAttachments(
     ? (raw.skipped as readonly { readonly attachmentId: string; readonly reason: string }[])
     : [];
   return { ok: true, imported, skipped };
+}
+
+export type LibraryClipMode = "main" | "full";
+export type LibraryClipConflictStrategy = "overwrite" | "save_as_new";
+
+interface LibraryClipConflictData {
+  readonly existingPath: string;
+  readonly existingTitle: string;
+  readonly sameContent: boolean;
+}
+
+export interface LibraryClipCaptureResponse {
+  readonly captureId: string;
+  readonly title: string;
+  readonly sourceUrl: string | null;
+  readonly capturedUrl: string | null;
+  readonly folder: string;
+  readonly fileName: string;
+  readonly markdown: string;
+  readonly charCount: number;
+  readonly mode: LibraryClipMode;
+  readonly selectionOnly: boolean;
+  readonly postsCaptured: number | null;
+  readonly conflict: LibraryClipConflictData | null;
+  readonly warning: string | null;
+}
+
+export interface LibraryClipCommitResponse {
+  readonly ok: true;
+  readonly entry: LibraryFileEntry;
+  readonly skipped: boolean;
+  readonly overwritten: boolean;
+  readonly indexTriggered: boolean;
+}
+
+function normalizeLibraryClipConflict(raw: unknown): LibraryClipConflictData | null {
+  if (!isRecord(raw)) return null;
+  const existingPath = typeof raw.existingPath === "string" ? raw.existingPath : "";
+  if (!existingPath) return null;
+  return {
+    existingPath,
+    existingTitle: typeof raw.existingTitle === "string" ? raw.existingTitle : existingPath,
+    sameContent: raw.sameContent === true,
+  };
+}
+
+export async function captureLibraryClip(
+  environmentId: string,
+  input: {
+    readonly source: "paste" | "bookmarklet";
+    readonly url?: string | undefined;
+    readonly title?: string | undefined;
+    readonly html?: string | undefined;
+    readonly text?: string | undefined;
+    readonly folder?: string | undefined;
+    readonly mode?: LibraryClipMode | undefined;
+    readonly selectionOnly?: boolean | undefined;
+    readonly postsCaptured?: number | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<LibraryClipCaptureResponse> {
+  const raw = await requestJson<Record<string, unknown>>("/library/capture", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      source: input.source,
+      ...(input.url ? { url: input.url } : {}),
+      ...(input.title ? { title: input.title } : {}),
+      ...(input.html !== undefined ? { html: input.html } : {}),
+      ...(input.text !== undefined ? { text: input.text } : {}),
+      ...(input.folder ? { folder: input.folder } : {}),
+      ...(input.mode ? { mode: input.mode } : {}),
+      ...(input.selectionOnly !== undefined ? { selectionOnly: input.selectionOnly } : {}),
+      ...(input.postsCaptured !== undefined ? { postsCaptured: input.postsCaptured } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  const markdown = typeof raw.markdown === "string" ? raw.markdown : "";
+  return {
+    captureId: typeof raw.captureId === "string" ? raw.captureId : "",
+    title: typeof raw.title === "string" ? raw.title : "",
+    sourceUrl: typeof raw.sourceUrl === "string" ? raw.sourceUrl : null,
+    capturedUrl: typeof raw.capturedUrl === "string" ? raw.capturedUrl : null,
+    folder: typeof raw.folder === "string" ? raw.folder : "",
+    fileName: typeof raw.fileName === "string" ? raw.fileName : "webpage.md",
+    markdown,
+    charCount: typeof raw.charCount === "number" ? raw.charCount : markdown.length,
+    mode: raw.mode === "full" ? "full" : "main",
+    selectionOnly: raw.selectionOnly === true,
+    postsCaptured:
+      typeof raw.postsCaptured === "number" && Number.isFinite(raw.postsCaptured)
+        ? raw.postsCaptured
+        : null,
+    conflict: normalizeLibraryClipConflict(raw.conflict),
+    warning: typeof raw.warning === "string" ? raw.warning : null,
+  };
+}
+
+export async function commitLibraryClip(
+  environmentId: string,
+  input: {
+    readonly captureId: string;
+    readonly folder?: string | undefined;
+    readonly title?: string | undefined;
+    readonly onConflict?: LibraryClipConflictStrategy | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<LibraryClipCommitResponse> {
+  const raw = await requestJson<Record<string, unknown>>("/library/capture/commit", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      captureId: input.captureId,
+      ...(input.folder !== undefined ? { folder: input.folder } : {}),
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.onConflict !== undefined ? { onConflict: input.onConflict } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  return {
+    ok: true,
+    entry: normalizeLibraryFileEntry(raw.entry),
+    skipped: raw.skipped === true,
+    overwritten: raw.overwritten === true,
+    indexTriggered: raw.indexTriggered === true,
+  };
 }

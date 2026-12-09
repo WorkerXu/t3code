@@ -14,6 +14,7 @@ import {
   PaperclipIcon,
   PencilIcon,
   RefreshCwIcon,
+  ScissorsIcon,
   SearchIcon,
   Trash2Icon,
   UploadIcon,
@@ -45,6 +46,7 @@ import {
   resolveWorkbenchLocalEnvironment,
   searchLibrary,
   uploadLibraryFile,
+  type LibraryClipCommitResponse,
   type LibraryCrawlJobData,
   type LibraryFileContentResponse,
   type LibraryFileEntry,
@@ -56,8 +58,16 @@ import {
   type LibraryStatusData,
   type LibraryTreeResponse,
 } from "../workbench/api";
+import { LibraryClipDialog } from "./LibraryClipDialog";
 import { LibraryCrawlDialog } from "./LibraryCrawlDialog";
 import { LibraryImportAttachmentsDialog } from "./LibraryImportAttachmentsDialog";
+import {
+  LIBRARY_CLIP_ACK_MESSAGE,
+  LIBRARY_CLIP_PAYLOAD_MESSAGE,
+  LIBRARY_CLIP_READY_MESSAGE,
+  parseLibraryBookmarkletPayload,
+  type LibraryBookmarkletPayload,
+} from "./clipBookmarklet";
 import {
   LIBRARY_UPLOAD_ACCEPT,
   formatLibraryBytes,
@@ -70,6 +80,36 @@ import {
 
 const POLL_INTERVAL_MS = 1_500;
 const FOLDER_INDENT_CLASSES = ["pl-2.5", "pl-5", "pl-7", "pl-9", "pl-11"] as const;
+
+function clearClipQueryParams(): void {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("clip") && !url.searchParams.has("clipNonce")) return;
+  url.searchParams.delete("clip");
+  url.searchParams.delete("clipNonce");
+  const next = `${url.pathname}${url.search}${url.hash}`;
+  window.history.replaceState(window.history.state, "", next);
+}
+
+function readInitialClipLaunchState(): {
+  readonly open: boolean;
+  readonly status: "idle" | "waiting";
+  readonly nonce: string;
+} {
+  if (typeof window === "undefined") {
+    return { open: false, status: "idle", nonce: "" };
+  }
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("clip") !== "1") {
+    return { open: false, status: "idle", nonce: "" };
+  }
+  const nonce = params.get("clipNonce")?.trim() ?? "";
+  const opener = window.opener as Window | null;
+  if (!nonce || !opener || opener === window) {
+    return { open: true, status: "idle", nonce: "" };
+  }
+  return { open: true, status: "waiting", nonce };
+}
 
 function folderIndentClass(folderPath: string): string {
   const depth = Math.max(0, folderPath.split("/").length - 1);
@@ -392,7 +432,16 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
   const [reindexing, setReindexing] = useState(false);
 
   // Modals
+  const [initialClipLaunch] = useState(readInitialClipLaunchState);
   const [crawlDialogOpen, setCrawlDialogOpen] = useState(false);
+  const [clipDialogOpen, setClipDialogOpen] = useState(() => initialClipLaunch.open);
+  const [incomingClipStatus, setIncomingClipStatus] = useState<"idle" | "waiting" | "timeout">(
+    () => initialClipLaunch.status,
+  );
+  const [incomingClipPayload, setIncomingClipPayload] = useState<LibraryBookmarkletPayload | null>(
+    null,
+  );
+  const [incomingClipVersion, setIncomingClipVersion] = useState(0);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [previewModal, setPreviewModal] = useState<PreviewModalState | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
@@ -461,6 +510,70 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
       previewAbortRef.current?.abort();
     };
   }, []);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- handles ?clip=1&clipNonce=... bookmarklet postMessage handshake with window.opener
+  useEffect(() => {
+    if (!initialClipLaunch.open) return;
+    const nonce = initialClipLaunch.nonce;
+    const opener = typeof window !== "undefined" ? (window.opener as Window | null) : null;
+    if (!nonce || !opener || opener === window) {
+      clearClipQueryParams();
+      return;
+    }
+
+    let settled = false;
+
+    const onMessage = (event: MessageEvent) => {
+      if (settled) return;
+      if (event.source !== opener) return;
+      const data: unknown = event.data;
+      if (typeof data !== "object" || data === null || Array.isArray(data)) return;
+      const rec = data as Record<string, unknown>;
+      if (rec.type !== LIBRARY_CLIP_PAYLOAD_MESSAGE || rec.nonce !== nonce) return;
+      const payload = parseLibraryBookmarkletPayload(rec.payload);
+      if (!payload) return;
+
+      settled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener("message", onMessage);
+      clearClipQueryParams();
+      setIncomingClipStatus("idle");
+      setIncomingClipPayload(payload);
+      setIncomingClipVersion((prev) => prev + 1);
+      if (event.origin && event.origin !== "null") {
+        try {
+          opener.postMessage({ type: LIBRARY_CLIP_ACK_MESSAGE, nonce }, event.origin);
+        } catch {
+          // Ignore closed opener window.
+        }
+      }
+    };
+
+    window.addEventListener("message", onMessage);
+    let timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener("message", onMessage);
+      clearClipQueryParams();
+      setIncomingClipStatus("timeout");
+    }, 3_000);
+
+    try {
+      opener.postMessage({ type: LIBRARY_CLIP_READY_MESSAGE, nonce }, "*");
+    } catch {
+      window.clearTimeout(timer);
+      window.removeEventListener("message", onMessage);
+      clearClipQueryParams();
+      timer = window.setTimeout(() => {
+        setIncomingClipStatus("timeout");
+      }, 0);
+    }
+
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("message", onMessage);
+    };
+  }, [initialClipLaunch]);
 
   const hasActiveCrawlJob = crawlJobs.some(
     (job) => job.state === "running" || job.state === "indexing",
@@ -1028,6 +1141,35 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
     );
   };
 
+  const handleClipCommitted = (result: LibraryClipCommitResponse) => {
+    if (envId) {
+      void refreshLibraryData(envId).catch(() => undefined);
+    }
+    if (result.skipped) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "info",
+          title: "资料库已有相同内容",
+          description: result.entry.path,
+        }),
+      );
+      return;
+    }
+    toastManager.add(
+      stackedThreadToast({
+        type: "success",
+        title: result.overwritten ? "剪藏文档已覆盖更新" : "网页剪藏已存入资料库",
+        description: `${result.entry.path}${result.indexTriggered ? "（后台更新索引中）" : ""}`,
+      }),
+    );
+  };
+
+  const handleCloseClipDialog = () => {
+    setClipDialogOpen(false);
+    setIncomingClipStatus("idle");
+    setIncomingClipPayload(null);
+  };
+
   const sortedFolders = [...tree.folders].toSorted((left, right) =>
     left.path.localeCompare(right.path),
   );
@@ -1153,6 +1295,11 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                 <Button size="xs" variant="outline" onClick={() => setCrawlDialogOpen(true)}>
                   <GlobeIcon className="size-3.5" />
                   抓取入库
+                </Button>
+
+                <Button size="xs" variant="outline" onClick={() => setClipDialogOpen(true)}>
+                  <ScissorsIcon className="size-3.5" />
+                  剪藏网页
                 </Button>
 
                 <Button size="xs" variant="outline" onClick={() => setImportDialogOpen(true)}>
@@ -1724,6 +1871,10 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                           <GlobeIcon className="size-3.5" />
                           抓取网页或整站
                         </Button>
+                        <Button size="sm" variant="outline" onClick={() => setClipDialogOpen(true)}>
+                          <ScissorsIcon className="size-3.5" />
+                          剪藏网页
+                        </Button>
                         <Button size="sm" variant="ghost" onClick={() => setImportDialogOpen(true)}>
                           <PaperclipIcon className="size-3.5" />
                           导入历史附件
@@ -1896,6 +2047,17 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
             defaultFolder={selectedFolder}
             onStarted={handleCrawlStarted}
             onClose={() => setCrawlDialogOpen(false)}
+          />
+          <LibraryClipDialog
+            open={clipDialogOpen}
+            environmentId={envId}
+            folders={sortedFolders}
+            defaultFolder={selectedFolder}
+            incomingStatus={incomingClipStatus}
+            incomingPayload={incomingClipPayload}
+            incomingVersion={incomingClipVersion}
+            onCommitted={handleClipCommitted}
+            onClose={handleCloseClipDialog}
           />
           <LibraryImportAttachmentsDialog
             open={importDialogOpen}

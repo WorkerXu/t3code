@@ -2,11 +2,20 @@ import { create } from "zustand";
 
 export const MAX_WORKBENCH_MENTIONS_PER_DRAFT = 4;
 
+interface InlineWebpageClipPayload {
+  readonly filename: string;
+  readonly title: string;
+  readonly host?: string | undefined;
+  readonly sourceUrl?: string | null | undefined;
+  readonly markdown: string;
+}
+
 export interface WorkbenchMentionChip {
   readonly sourceId: "dingtalk" | "jarvis" | "webpage" | "library";
   readonly itemId: string;
   readonly label: string;
   readonly sublabel?: string;
+  readonly inlineWebpageClip?: InlineWebpageClipPayload | undefined;
 }
 
 interface WorkbenchMentionState {

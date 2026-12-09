@@ -9,6 +9,7 @@ import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/
 import {
   encodeLibraryFileMentionItemId,
   encodeLibrarySnippetMentionItemId,
+  encodeWebpageClipMentionItemId,
   encodeWebpageMentionItemId,
 } from "./mentionItems";
 import { useWorkbenchMentionStore, type WorkbenchMentionChip } from "./workbenchMentionStore";
@@ -851,6 +852,109 @@ describe("workbenchSendContext", () => {
     expect(prepared.attachments.every((item) => item.mimeType === "text/markdown")).toBe(true);
     expect(await prepared.attachments[0]?.file?.text()).toContain("Snippet body.");
     expect(await prepared.attachments[1]?.file?.text()).toContain("Full document body.");
+    expect(uploadMocks.started).toHaveLength(2);
+  });
+
+  it("uploads inline pasted webpage clip mentions directly as markdown attachments without calling /mentions/expand", async () => {
+    const draftKey = "draft:webpage-inline-clip";
+    const clipA: WorkbenchMentionChip = {
+      sourceId: "webpage",
+      itemId: encodeWebpageClipMentionItemId("cap-a"),
+      label: "Linux.do 讨论帖",
+      sublabel: "linux.do",
+      inlineWebpageClip: {
+        filename: "linux-do-topic.md",
+        title: "Linux.do 讨论帖",
+        host: "linux.do",
+        sourceUrl: "https://linux.do/t/topic/12345",
+        markdown: "## 1楼\n\n这是粘贴剪藏的正文内容。",
+      },
+    };
+    const clipB: WorkbenchMentionChip = {
+      sourceId: "webpage",
+      itemId: encodeWebpageClipMentionItemId("cap-b"),
+      label: "Linux.do 讨论帖",
+      sublabel: "linux.do",
+      inlineWebpageClip: {
+        filename: "linux-do-topic.md",
+        title: "Linux.do 讨论帖",
+        host: "linux.do",
+        sourceUrl: null,
+        markdown: "第二份剪藏正文。",
+      },
+    };
+    useWorkbenchMentionStore.getState().setMentions(draftKey, [clipA, clipB]);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+      atom === localEnvironmentIdAtom ? ENV_ID : undefined,
+    );
+
+    const requestedUrls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
+      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/prepare-send")) {
+        return new Response(JSON.stringify({ shouldInject: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const localSnapshot = snapshotWorkbenchExtras(draftKey, ENV_ID);
+
+    // Fails closed without calling fetch when attachment uploads are disabled
+    const rejected = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-clip",
+      draftKey,
+      promptText: "总结这两段剪藏",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: false,
+      extrasSnapshot: localSnapshot,
+    });
+    expect(rejected).toEqual({
+      ok: false,
+      message: "当前连接不支持文件附件上传，无法发送工作台引用上下文。",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Uploads inline clips as deduplicated .md files and skips /api/workbench/mentions/expand
+    const prepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-clip",
+      draftKey,
+      promptText: "总结这两段剪藏",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: true,
+      extrasSnapshot: localSnapshot,
+    });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    expect(requestedUrls.some((url) => url.includes("/api/workbench/mentions/expand"))).toBe(false);
+    expect(prepared.contextRecords).toEqual([]);
+    expect(prepared.attachments).toHaveLength(2);
+    expect(prepared.attachments.map((item) => item.name)).toEqual([
+      "webpage-Linux.do-讨论帖.md",
+      "webpage-Linux.do-讨论帖-2.md",
+    ]);
+    expect(prepared.attachments.every((item) => item.mimeType === "text/markdown")).toBe(true);
+    const firstText = await prepared.attachments[0]?.file?.text();
+    expect(firstText).toContain("# Linux.do 讨论帖");
+    expect(firstText).toContain("来源：https://linux.do/t/topic/12345");
+    expect(firstText).toContain("这是粘贴剪藏的正文内容。");
+    const secondText = await prepared.attachments[1]?.file?.text();
+    expect(secondText).toContain("# Linux.do 讨论帖");
+    expect(secondText).not.toContain("来源：");
+    expect(secondText).toContain("第二份剪藏正文。");
     expect(uploadMocks.started).toHaveLength(2);
   });
 });

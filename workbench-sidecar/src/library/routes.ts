@@ -4,6 +4,12 @@ import path from "node:path";
 import { SidecarError } from "../errors.ts";
 import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
 import {
+  type LibraryClipConflictStrategy,
+  type LibraryClipService,
+  type LibraryClipSource,
+} from "./clipService.ts";
+import type { LibraryClipMode } from "./firecrawlHtml.ts";
+import {
   type LibraryCrawlService,
   validateCrawlBooleanOption,
   validateCrawlBrowserMode,
@@ -122,6 +128,54 @@ export interface LibraryRouteDeps {
   readonly runner: ZvecLibraryRunner;
   readonly crawl: LibraryCrawlService;
   readonly mentions: LibraryMentionService;
+  readonly clip?: LibraryClipService;
+}
+
+const MAX_CAPTURE_BODY_BYTES = 5 * 1024 * 1024;
+
+async function readBoundedJsonBody(
+  request: IncomingMessage,
+  maxBytes: number,
+): Promise<Readonly<Record<string, unknown>>> {
+  const rawLength = request.headers["content-length"];
+  if (typeof rawLength === "string" && /^\d+$/u.test(rawLength.trim())) {
+    if (Number(rawLength.trim()) > maxBytes) {
+      throw new SidecarError("body_too_large", "剪藏提交体积超出 5 MiB 上限。", 413);
+    }
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+    total += buffer.byteLength;
+    if (total > maxBytes) {
+      throw new SidecarError("body_too_large", "剪藏提交体积超出 5 MiB 上限。", 413);
+    }
+    chunks.push(buffer);
+  }
+  if (total === 0) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new SidecarError("invalid_json", "Request body must be JSON.", 400);
+  }
+  if (!isRecord(parsed)) {
+    throw new SidecarError("invalid_json", "Request body must be a JSON object.", 400);
+  }
+  return parsed;
+}
+
+function optionalRawBodyString(
+  source: Readonly<Record<string, unknown>>,
+  key: string,
+): string | undefined {
+  const raw = source[key];
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") {
+    throw new SidecarError("invalid_request", `"${key}" must be a string.`, 400);
+  }
+  return raw;
 }
 
 export interface LibraryRouteHelpers {
@@ -642,6 +696,120 @@ export async function handleLibraryRoute(
       imported: result.imported.map(serializeFileEntry),
       skipped: result.skipped,
       indexingTriggered,
+    });
+    return;
+  }
+
+  if (action === "capture") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for library capture.", 405);
+    }
+    if (!deps.clip) {
+      throw new SidecarError("service_unavailable", "网页剪藏服务未启用。", 503);
+    }
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!response.writableFinished) controller.abort();
+    };
+    if (response.destroyed || response.writableEnded) {
+      controller.abort();
+    } else {
+      response.once("close", onClose);
+    }
+    try {
+      await helpers.requireSessionScope("orchestration:operate");
+      helpers.requireJsonContentType(request);
+      const body = await readBoundedJsonBody(request, MAX_CAPTURE_BODY_BYTES);
+      await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+      const rawSource = requireBodyString(body, "source", 32);
+      if (rawSource !== "paste" && rawSource !== "bookmarklet") {
+        throw new SidecarError(
+          "invalid_request",
+          '"source" must be "paste" or "bookmarklet".',
+          400,
+        );
+      }
+      const source: LibraryClipSource = rawSource;
+      const targetUrl = optionalBodyString(body, "url", 2_048);
+      const title = optionalBodyString(body, "title", 512);
+      const html = optionalRawBodyString(body, "html");
+      const text = optionalRawBodyString(body, "text");
+      const folder = optionalBodyString(body, "folder", 512);
+      const rawMode = optionalBodyString(body, "mode", 32);
+      let mode: LibraryClipMode | undefined;
+      if (rawMode !== undefined) {
+        if (rawMode !== "main" && rawMode !== "full") {
+          throw new SidecarError("invalid_request", '"mode" must be "main" or "full".', 400);
+        }
+        mode = rawMode;
+      }
+      const selectionOnly = optionalBodyBoolean(body, "selectionOnly");
+      const postsCaptured = optionalBodyNumber(body, "postsCaptured");
+      if (controller.signal.aborted) return;
+      const result = await deps.clip.capture({
+        source,
+        ...(targetUrl !== undefined ? { url: targetUrl } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(html !== undefined ? { html } : {}),
+        ...(text !== undefined ? { text } : {}),
+        ...(folder !== undefined ? { folder } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        ...(selectionOnly !== undefined ? { selectionOnly } : {}),
+        ...(postsCaptured !== undefined ? { postsCaptured } : {}),
+        signal: controller.signal,
+      });
+      if (!response.writableEnded && !response.destroyed) {
+        sendJson(response, 200, result);
+      }
+    } catch (error) {
+      if (controller.signal.aborted && (response.destroyed || response.writableEnded)) {
+        return;
+      }
+      throw error;
+    } finally {
+      response.off("close", onClose);
+    }
+    return;
+  }
+
+  if (action === "capture/commit") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for library capture commit.", 405);
+    }
+    if (!deps.clip) {
+      throw new SidecarError("service_unavailable", "网页剪藏服务未启用。", 503);
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+    const captureId = requireBodyString(body, "captureId", 128);
+    const folder = optionalBodyString(body, "folder", 512);
+    const title = optionalBodyString(body, "title", 512);
+    const rawOnConflict = optionalBodyString(body, "onConflict", 32);
+    let onConflict: LibraryClipConflictStrategy | undefined;
+    if (rawOnConflict !== undefined) {
+      if (rawOnConflict !== "overwrite" && rawOnConflict !== "save_as_new") {
+        throw new SidecarError(
+          "invalid_request",
+          '"onConflict" must be "overwrite" or "save_as_new".',
+          400,
+        );
+      }
+      onConflict = rawOnConflict;
+    }
+    const result = await deps.clip.commit({
+      captureId,
+      ...(folder !== undefined ? { folder } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(onConflict !== undefined ? { onConflict } : {}),
+    });
+    sendJson(response, 200, {
+      ok: true,
+      entry: serializeFileEntry(result.entry),
+      skipped: result.skipped,
+      overwritten: result.overwritten,
+      indexTriggered: result.indexTriggered,
     });
     return;
   }

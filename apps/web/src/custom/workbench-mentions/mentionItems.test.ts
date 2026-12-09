@@ -6,6 +6,7 @@ import {
   encodeJarvisBugItemId,
   encodeLibraryFileMentionItemId,
   encodeLibrarySnippetMentionItemId,
+  encodeWebpageClipMentionItemId,
   encodeWebpageMentionItemId,
   matchWorkbenchMentionMenuItems,
 } from "./mentionItems";
@@ -27,6 +28,9 @@ describe("workbench mention items & store", () => {
 
     const webpageId = encodeWebpageMentionItemId("https://example.com/article");
     expect(webpageId.startsWith("wp:")).toBe(true);
+
+    const webpageClipId = encodeWebpageClipMentionItemId("cap-123");
+    expect(webpageClipId).toBe("wpclip:cap-123");
 
     const libraryFileId = encodeLibraryFileMentionItemId("guides/auth.md");
     expect(libraryFileId.startsWith("lib:")).toBe(true);
@@ -52,6 +56,8 @@ describe("workbench mention items & store", () => {
     expect(matchWorkbenchMentionMenuItems("钉钉").map((i) => i.source)).toEqual(["dingtalk"]);
     expect(matchWorkbenchMentionMenuItems("jarvis").map((i) => i.source)).toEqual(["jarvis"]);
     expect(matchWorkbenchMentionMenuItems("网页").map((i) => i.source)).toEqual(["webpage"]);
+    expect(matchWorkbenchMentionMenuItems("剪藏").map((i) => i.source)).toEqual(["webpage"]);
+    expect(matchWorkbenchMentionMenuItems("粘贴").map((i) => i.source)).toEqual(["webpage"]);
     expect(matchWorkbenchMentionMenuItems("firecrawl").map((i) => i.source)).toEqual(["webpage"]);
     expect(
       matchWorkbenchMentionMenuItems("https://docs.example.com/guide").map((i) => i.source),

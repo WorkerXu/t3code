@@ -86,6 +86,20 @@ function buildWebpageAttachmentFilename(
   return candidate;
 }
 
+function formatInlineWebpageClipMarkdown(
+  clip: NonNullable<WorkbenchMentionChip["inlineWebpageClip"]>,
+): string {
+  const title = clip.title.trim();
+  const sourceUrl = clip.sourceUrl?.trim();
+  const body = clip.markdown.trim();
+  if (!title && !sourceUrl) return body;
+  const lines: string[] = [];
+  if (title) lines.push(`# ${title}`);
+  if (sourceUrl) lines.push(`来源：${sourceUrl}`);
+  lines.push("", body);
+  return lines.join("\n");
+}
+
 function buildLibraryAttachmentFilename(
   block: {
     readonly filename: string;
@@ -146,11 +160,19 @@ export async function expandWorkbenchMentionsForSend(input: {
 
   expandSeq += 1;
   const requestId = `wm-${Date.now()}-${expandSeq}`;
-  const payload: WorkbenchMentionExpandItem[] = input.mentions.map((chip) => ({
-    sourceId: chip.sourceId,
-    itemId: chip.itemId,
-    label: chip.label,
-  }));
+  const inlineWebpageChips: WorkbenchMentionChip[] = [];
+  const payload: WorkbenchMentionExpandItem[] = [];
+  for (const chip of input.mentions) {
+    if (chip.sourceId === "webpage" && chip.inlineWebpageClip) {
+      inlineWebpageChips.push(chip);
+      continue;
+    }
+    payload.push({
+      sourceId: chip.sourceId,
+      itemId: chip.itemId,
+      label: chip.label,
+    });
+  }
   for (const item of memoryItems) {
     payload.push({
       sourceId: "memory",
@@ -159,18 +181,20 @@ export async function expandWorkbenchMentionsForSend(input: {
     });
   }
 
-  let blocks;
-  try {
-    const response = await expandWorkbenchMentions(input.environmentId, payload, requestId);
-    blocks = response.blocks;
-  } catch (error) {
-    return {
-      ok: false,
-      message:
-        error instanceof WorkbenchApiError
-          ? error.message
-          : "展开工作台引用上下文失败，消息未发送，请重试。",
-    };
+  let blocks: Awaited<ReturnType<typeof expandWorkbenchMentions>>["blocks"] = [];
+  if (payload.length > 0) {
+    try {
+      const response = await expandWorkbenchMentions(input.environmentId, payload, requestId);
+      blocks = response.blocks;
+    } catch (error) {
+      return {
+        ok: false,
+        message:
+          error instanceof WorkbenchApiError
+            ? error.message
+            : "展开工作台引用上下文失败，消息未发送，请重试。",
+      };
+    }
   }
 
   const contextRecords: ComposerContextRecord[] = [];
@@ -257,6 +281,30 @@ export async function expandWorkbenchMentionsForSend(input: {
       id: `wb-mention-${requestId}-${index}`,
       name: block.filename,
       mimeType: "text/plain",
+      sizeBytes: file.size,
+      file,
+    });
+  }
+
+  for (const [clipIndex, chip] of inlineWebpageChips.entries()) {
+    const clip = chip.inlineWebpageClip;
+    if (!clip) continue;
+    const text = formatInlineWebpageClipMarkdown(clip);
+    if (text.trim().length === 0) continue;
+    const filename = buildWebpageAttachmentFilename(
+      {
+        filename: clip.filename,
+        title: clip.title,
+        host: clip.host,
+      },
+      usedAttachmentNames,
+    );
+    const file = new File([text], filename, { type: "text/markdown;charset=utf-8" });
+    attachments.push({
+      type: "file",
+      id: `wb-mention-${requestId}-clip-${clipIndex}`,
+      name: filename,
+      mimeType: "text/markdown",
       sizeBytes: file.size,
       file,
     });

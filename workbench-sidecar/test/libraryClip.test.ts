@@ -1,0 +1,739 @@
+import assert from "node:assert/strict";
+import { constants as fsConstants } from "node:fs";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, test } from "node:test";
+
+import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
+import type { SidecarConfig } from "../src/config.ts";
+import { SidecarError } from "../src/errors.ts";
+import {
+  FirecrawlService,
+  resolveFirecrawlExecutable,
+  type FirecrawlCliOutput,
+} from "../src/firecrawl/service.ts";
+import {
+  LibraryClipService,
+  MAX_CLIP_HTML_BYTES,
+  normalizeClipUrl,
+  stripSiteSuffixForFileName,
+} from "../src/library/clipService.ts";
+import { LibraryCrawlService } from "../src/library/crawlService.ts";
+import {
+  MAX_CLIP_MARKDOWN_BYTES,
+  convertHtmlToMarkdown,
+  preprocessClipHtml,
+  sanitizeClipMarkdown,
+  type FirecrawlHtmlCliInput,
+} from "../src/library/firecrawlHtml.ts";
+import { LibraryMentionService } from "../src/library/mentions.ts";
+import { LibraryStorage } from "../src/library/storage.ts";
+import { ZvecLibraryRunner } from "../src/library/zvecRunner.ts";
+import { createServer } from "../src/server.ts";
+import type { Installer } from "../src/skills/installer.ts";
+import type { SkillsShService } from "../src/skills/skills-sh.ts";
+import type { ThreadLaunchRelationReader } from "../src/state/ThreadLaunchRelations.ts";
+import { jsonResponse, recordingFetch } from "./helpers.ts";
+
+function makeConfig(overrides: Partial<SidecarConfig> = {}): SidecarConfig {
+  return {
+    host: "127.0.0.1",
+    port: 0,
+    t3ServerOrigin: "http://127.0.0.1:5733",
+    t3StateDir: "/nonexistent",
+    t3DatabasePath: "/nonexistent/statev2.sqlite",
+    workbenchDataDir: "/nonexistent-workbench",
+    homeDir: "/home/tester",
+    magpieBaseUrl: "http://127.0.0.1:3881",
+    magpieWebKey: null,
+    magpieConfigDir: "/nonexistent-magpie",
+    magpieLibraryDir: "/nonexistent-magpie",
+    allowedOrigins: [],
+    trustedProxyProto: false,
+    githubToken: null,
+    geminiTestOrigin: null,
+    fetchTimeoutMs: 5000,
+    ...overrides,
+  };
+}
+
+function makeFirecrawlJsonOutput(
+  markdown: string,
+  title = "Clipped Title",
+  links: readonly string[] = [],
+): FirecrawlCliOutput {
+  return {
+    stdout: JSON.stringify({
+      success: true,
+      data: {
+        markdown,
+        links,
+        metadata: {
+          title,
+          statusCode: 200,
+          contentType: "text/html; charset=utf-8",
+          engine: "local-fetch",
+        },
+      },
+      source: "local",
+    }),
+    stderr: "",
+    exitCode: 0,
+    signal: null,
+    timedOut: false,
+  };
+}
+
+describe("Library clip HTML preprocessing, loopback firecrawl-local & Markdown sanitization", () => {
+  test("strips dangerous tags & meta refresh, rewrites Discourse aside quote/onebox, and merges base href", () => {
+    const rawHtml = `
+      <html>
+        <head>
+          <meta http-equiv="Refresh" content="0;url=https://evil.example/steal">
+          <meta content="1;url=https://evil2.example" http-equiv=' refresh '>
+          <base href="/docs/v2/">
+          <style>.hidden { display: none; }</style>
+          <script>alert("xss")</script>
+        </head>
+        <body>
+          <noscript>enable js</noscript>
+          <iframe src="https://evil.example/frame"></iframe>
+          <object data="x.swf"></object>
+          <embed src="y.swf">
+          <aside class="quote no-group" data-username="alice">
+            <p>Quoted paragraph</p>
+          </aside>
+          <aside class="onebox allowlistedgeneric">
+            <a href="guide.html">Guide Card</a>
+          </aside>
+        </body>
+      </html>
+    `;
+
+    const processed = preprocessClipHtml(rawHtml, "https://linux.do/t/demo/123");
+
+    assert.doesNotMatch(processed, /<script/iu);
+    assert.doesNotMatch(processed, /<noscript/iu);
+    assert.doesNotMatch(processed, /<iframe/iu);
+    assert.doesNotMatch(processed, /<object/iu);
+    assert.doesNotMatch(processed, /<embed/iu);
+    assert.doesNotMatch(processed, /<style/iu);
+    assert.doesNotMatch(processed, /http-equiv\s*=\s*['"]?\s*refresh/iu);
+
+    // Original <base href="/docs/v2/"> resolved against sourceUrl and deduplicated to exactly 1 <base>
+    const baseMatches = processed.match(/<base\b[^>]*>/giu) ?? [];
+    assert.equal(baseMatches.length, 1);
+    assert.ok(baseMatches[0]!.includes('href="https://linux.do/docs/v2/"'));
+
+    // Discourse quote & onebox conversions
+    assert.match(processed, /<blockquote\s+data-username="alice">/u);
+    assert.match(processed, /<strong>alice<\/strong>:/u);
+    assert.match(processed, /<div class="onebox-preserved">/u);
+    assert.doesNotMatch(processed, /<aside\b/iu);
+
+    // Fragment without <head> gets wrapped with standard HTML skeleton and <base href>
+    const fragment = preprocessClipHtml(
+      "<p>Hello <a href='/a'>A</a></p>",
+      "https://example.com/p/1",
+    );
+    assert.match(
+      fragment,
+      /<!doctype html><html><head><meta charset="utf-8"><base href="https:\/\/example\.com\/p\/1"><\/head><body>/u,
+    );
+
+    // Credentialed sourceUrl must not be injected into <base>
+    const credHtml = preprocessClipHtml("<p>Hi</p>", "https://user:pass@example.com/secret");
+    assert.doesNotMatch(credHtml, /<base\b/iu);
+  });
+
+  test("serves HTML on one-shot loopback, forces FIRECRAWL_CLOUD=off + --browser never, scrubs loopback URLs, and degrades cleanly on CLI failure", async () => {
+    const cliCalls: FirecrawlHtmlCliInput[] = [];
+    let firstFetchStatus = 0;
+    let firstFetchBody = "";
+    let secondFetchFailedOr404 = false;
+
+    const result = await convertHtmlToMarkdown({
+      html: '<article><h1>测试文章</h1><p>内容 <a href="/doc">文档</a></p></article>',
+      sourceUrl: "https://docs.example.com/start",
+      mode: "full",
+      executable: "/fake/firecrawl-local",
+      runCli: async (input) => {
+        cliCalls.push(input);
+        const loopbackUrl = input.args.at(-1)!;
+        const parsed = new URL(loopbackUrl);
+        assert.equal(parsed.hostname, "127.0.0.1");
+        assert.match(parsed.pathname, /^\/[0-9a-f]{32}\.html$/u);
+
+        // First GET succeeds and receives preprocessed HTML with <base href>
+        const res1 = await fetch(loopbackUrl);
+        firstFetchStatus = res1.status;
+        firstFetchBody = await res1.text();
+
+        // Second GET must be rejected (404 or closed server connection refused)
+        try {
+          const res2 = await fetch(loopbackUrl);
+          secondFetchFailedOr404 = res2.status === 404;
+        } catch {
+          secondFetchFailedOr404 = true;
+        }
+
+        return makeFirecrawlJsonOutput(
+          `# 测试文章\n\n安全链接 [文档](https://docs.example.com/doc) 与泄露 [内部](${parsed.origin}/leak.html) 和 ![图](${parsed.origin}/pic.png) 及 ${parsed.origin}/raw`,
+          "测试文章",
+          ["https://docs.example.com/doc", `${parsed.origin}/leak.html`],
+        );
+      },
+    });
+
+    assert.equal(cliCalls.length, 1);
+    assert.equal(cliCalls[0]!.executable, "/fake/firecrawl-local");
+    assert.equal(cliCalls[0]!.env.FIRECRAWL_CLOUD, "off");
+    assert.deepEqual(cliCalls[0]!.args.slice(0, 6), [
+      "scrape",
+      "--browser",
+      "never",
+      "--format",
+      "markdown,links",
+      "--full-page",
+    ]);
+    assert.ok(!cliCalls[0]!.args.includes("--public-only"));
+    assert.equal(firstFetchStatus, 200);
+    assert.ok(firstFetchBody.includes('<base href="https://docs.example.com/start">'));
+    assert.equal(secondFetchFailedOr404, true);
+
+    assert.equal(result.degraded, false);
+    assert.equal(result.warning, null);
+    assert.ok(result.markdown.includes("[文档](https://docs.example.com/doc)"));
+    assert.ok(result.markdown.includes("内部"));
+    assert.doesNotMatch(result.markdown, /127\.0\.0\.1/u);
+    assert.deepEqual(result.links, ["https://docs.example.com/doc"]);
+
+    // Degradation test when firecrawl-local binary is missing (ENOENT)
+    const degraded = await convertHtmlToMarkdown({
+      html: "<h1>降级标题</h1><p>正文段落内容</p>",
+      mode: "main",
+      executable: "/fake/missing-firecrawl",
+      runCli: async () => {
+        const err = new Error("spawn ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+    });
+    assert.equal(degraded.degraded, true);
+    assert.ok(degraded.warning && degraded.warning.includes("firecrawl-local"));
+    assert.ok(degraded.markdown.includes("# 降级标题"));
+    assert.ok(degraded.markdown.includes("正文段落内容"));
+  });
+
+  test("sanitizes dangerous tags, javascript/vbscript/data:text/html links, and enforces 2 MiB cap", () => {
+    const dirty = [
+      "# 标题",
+      "",
+      "<script>alert(1)</script><iframe src='https://x'></iframe><style>body{}</style><embed src='x'>",
+      "危险链接：[点我](javascript:alert(1))、[VB](vbscript:msgbox(1))、[HTML](data:text/html;base64,PHNjcmlwdD4=)",
+      "混淆链接：[绕过](java\tscript:alert(2)) 和 <javascript:evil()> 和 ![图](javascript:bad())",
+      "保留链接：[官方文档](https://example.com/docs_(v1))",
+      "",
+      "[badref]: javascript:alert(3)",
+      "[goodref]: https://example.com/safe",
+    ].join("\n");
+
+    const { markdown, truncated } = sanitizeClipMarkdown(dirty);
+    assert.equal(truncated, false);
+    assert.doesNotMatch(markdown, /<script|<iframe|<style|<embed/iu);
+    assert.doesNotMatch(markdown, /javascript:|vbscript:|data:text\/html/iu);
+    assert.ok(markdown.includes("点我"));
+    assert.ok(markdown.includes("VB"));
+    assert.ok(markdown.includes("HTML"));
+    assert.ok(markdown.includes("绕过"));
+    assert.ok(markdown.includes("[官方文档](https://example.com/docs_(v1))"));
+    assert.ok(markdown.includes("[goodref]: https://example.com/safe"));
+    assert.ok(!markdown.includes("[badref]:"));
+
+    // 2 MiB output cap
+    const huge = "A".repeat(MAX_CLIP_MARKDOWN_BYTES + 2_048);
+    const capped = sanitizeClipMarkdown(huge);
+    assert.equal(capped.truncated, true);
+    assert.ok(Buffer.byteLength(capped.markdown, "utf8") <= MAX_CLIP_MARKDOWN_BYTES);
+  });
+
+  test("runs real firecrawl-local conversion on Discourse HTML when binary is installed on host", async () => {
+    const resolved = await resolveFirecrawlExecutable();
+    let binaryExists = false;
+    if (path.isAbsolute(resolved)) {
+      try {
+        await fs.access(resolved, fsConstants.X_OK);
+        binaryExists = true;
+      } catch {
+        binaryExists = false;
+      }
+    }
+    if (!binaryExists) {
+      return;
+    }
+
+    const sampleHtml = `
+      <!doctype html>
+      <html>
+        <head><title>本地资料库剪藏实测 - LINUX DO</title></head>
+        <body>
+          <article>
+            <h1>本地资料库剪藏实测</h1>
+            <aside class="quote" data-username="bob"><p>引用楼层内容</p></aside>
+            <aside class="onebox"><a href="/t/other/456">关联帖子</a></aside>
+            <p>查看 <a href="/t/guide/789">教程</a> 和 <img src="/uploads/demo.png" alt="示意图">。</p>
+          </article>
+        </body>
+      </html>
+    `;
+    const result = await convertHtmlToMarkdown({
+      html: sampleHtml,
+      sourceUrl: "https://linux.do/t/demo/123/5",
+      mode: "main",
+      executable: resolved,
+    });
+    assert.equal(result.degraded, false);
+    assert.ok(result.markdown.includes("引用楼层内容"));
+    assert.ok(result.markdown.includes("bob"));
+    assert.ok(result.markdown.includes("https://linux.do/t/guide/789"));
+    assert.ok(result.markdown.includes("https://linux.do/uploads/demo.png"));
+    assert.doesNotMatch(result.markdown, /127\.0\.0\.1/u);
+  });
+});
+
+describe("LibraryClipService capture, dedup, conflict strategies, TTL & HTTP routes", () => {
+  test("normalizes URLs (tracking params + Discourse floor) and strips site suffixes for filenames", () => {
+    const discourse = normalizeClipUrl(
+      "https://linux.do/t/some-topic/98765/42?utm_source=share&fbclid=xyz&page=2#post_42",
+    );
+    assert.equal(
+      discourse.capturedUrl,
+      "https://linux.do/t/some-topic/98765/42?utm_source=share&fbclid=xyz&page=2#post_42",
+    );
+    assert.equal(discourse.sourceUrl, "https://linux.do/t/some-topic/98765?page=2");
+
+    assert.equal(
+      stripSiteSuffixForFileName("如何优雅配置本地知识库 - LINUX DO", discourse.parsed),
+      "如何优雅配置本地知识库",
+    );
+    assert.equal(
+      stripSiteSuffixForFileName("HTTP/2 - 性能优化实战", new URL("https://example.com/post")),
+      "HTTP/2 - 性能优化实战",
+    );
+  });
+
+  test("handles plain-text fallback without firecrawl-local and rejects bare URL or empty input with 400", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-clip-plain-"));
+    try {
+      const storage = new LibraryStorage({ libraryDir: path.join(tmp, "library") });
+      let cliCallCount = 0;
+      let indexCallCount = 0;
+      const clip = new LibraryClipService({
+        storage,
+        runner: {
+          triggerIndex: async () => {
+            indexCallCount += 1;
+            return { started: true, waited: false };
+          },
+        },
+        runHtmlCli: async () => {
+          cliCallCount += 1;
+          return makeFirecrawlJsonOutput("# Should not run");
+        },
+      });
+
+      // Plain text -> no firecrawl-local invoked
+      const plainPreview = await clip.capture({
+        source: "paste",
+        text: "第一段内容\r\n\r\n\r\n第二段内容  ",
+      });
+      assert.equal(cliCallCount, 0);
+      assert.equal(plainPreview.markdown, "第一段内容\n\n第二段内容");
+      assert.equal(plainPreview.folder, "");
+      assert.equal(plainPreview.title, "网页剪藏");
+
+      const saved = await clip.commit({ captureId: plainPreview.captureId, title: "随手剪藏" });
+      assert.equal(saved.ok, true);
+      assert.equal(saved.skipped, false);
+      assert.equal(saved.indexTriggered, true);
+      assert.equal(indexCallCount, 1);
+
+      // Bare URL in plain text -> 400 clip_url_only
+      await assert.rejects(
+        () => clip.capture({ source: "paste", text: "https://linux.do/t/topic/123" }),
+        (err: unknown) =>
+          err instanceof SidecarError &&
+          err.status === 400 &&
+          err.code === "clip_url_only" &&
+          err.message.includes("抓取入库"),
+      );
+
+      // Bare URL wrapped in HTML link -> 400 clip_url_only
+      await assert.rejects(
+        () =>
+          clip.capture({
+            source: "paste",
+            html: '<a href="https://linux.do/t/topic/123">https://linux.do/t/topic/123</a>',
+          }),
+        (err: unknown) =>
+          err instanceof SidecarError && err.status === 400 && err.code === "clip_url_only",
+      );
+
+      // Empty payload -> 400 clip_empty
+      await assert.rejects(
+        () => clip.capture({ source: "paste", text: "   " }),
+        (err: unknown) =>
+          err instanceof SidecarError && err.status === 400 && err.code === "clip_empty",
+      );
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("detects duplicate source conflicts (sameContent skip / overwrite / save_as_new), enforces TTL, and protects overwriteTextFile against symlinks", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-clip-conflict-"));
+    try {
+      const libraryDir = path.join(tmp, "library");
+      const storage = new LibraryStorage({ libraryDir });
+      let nowMs = 1_760_000_000_000;
+      let indexTriggers = 0;
+
+      const clip = new LibraryClipService({
+        storage,
+        runner: {
+          triggerIndex: async () => {
+            indexTriggers += 1;
+            return { started: true, waited: false };
+          },
+        },
+        now: () => nowMs,
+        previewTtlMs: 60_000,
+        maxPreviewEntries: 3,
+        runHtmlCli: async (input) => {
+          const res = await fetch(input.args.at(-1)!);
+          const html = await res.text();
+          const bodyMatch = /<p>([^<]+)<\/p>/u.exec(html);
+          const body = bodyMatch?.[1] ?? "默认正文";
+          return makeFirecrawlJsonOutput(`# 剪藏测试帖\n\n${body}`, "剪藏测试帖 - LINUX DO");
+        },
+      });
+
+      // 1. Initial capture & commit
+      const first = await clip.capture({
+        source: "bookmarklet",
+        url: "https://linux.do/t/clip-test/123/1?utm_source=wechat",
+        html: "<article><p>第一版正文内容</p></article>",
+        postsCaptured: 8,
+      });
+      assert.equal(first.sourceUrl, "https://linux.do/t/clip-test/123");
+      assert.equal(first.capturedUrl, "https://linux.do/t/clip-test/123/1?utm_source=wechat");
+      assert.equal(first.folder, "web/linux-do");
+      assert.equal(first.fileName, "剪藏测试帖.md");
+      assert.equal(first.conflict, null);
+      assert.equal(first.postsCaptured, 8);
+
+      const firstCommit = await clip.commit({ captureId: first.captureId });
+      assert.equal(firstCommit.entry.path, "web/linux-do/剪藏测试帖.md");
+      assert.equal(firstCommit.skipped, false);
+      assert.equal(firstCommit.overwritten, false);
+      assert.equal(firstCommit.indexTriggered, true);
+      assert.equal(indexTriggers, 1);
+
+      const diskFirst = await storage.readFileText(firstCommit.entry.path);
+      assert.match(diskFirst.text, /source_url: "https:\/\/linux\.do\/t\/clip-test\/123"/u);
+      assert.match(
+        diskFirst.text,
+        /captured_url: "https:\/\/linux\.do\/t\/clip-test\/123\/1\?utm_source=wechat"/u,
+      );
+      assert.match(diskFirst.text, /capture_method: "bookmarklet"/u);
+      assert.match(diskFirst.text, /trust: web-untrusted/u);
+      assert.match(diskFirst.text, /posts_captured: 8/u);
+
+      // 2. Re-capture identical content from a different floor number -> sameContent: true -> skipped
+      nowMs += 5_000;
+      const sameCap = await clip.capture({
+        source: "bookmarklet",
+        url: "https://linux.do/t/clip-test/123/29",
+        html: "<article><p>第一版正文内容</p></article>",
+      });
+      assert.deepEqual(sameCap.conflict, {
+        existingPath: "web/linux-do/剪藏测试帖.md",
+        existingTitle: "剪藏测试帖 - LINUX DO",
+        sameContent: true,
+      });
+
+      const skippedCommit = await clip.commit({ captureId: sameCap.captureId });
+      assert.equal(skippedCommit.skipped, true);
+      assert.equal(skippedCommit.overwritten, false);
+      assert.equal(skippedCommit.indexTriggered, false);
+      assert.equal(skippedCommit.entry.path, "web/linux-do/剪藏测试帖.md");
+      assert.equal(indexTriggers, 1);
+
+      // 3. Re-capture updated content -> conflict sameContent: false -> overwrite updates file in place
+      nowMs += 5_000;
+      const updatedCap = await clip.capture({
+        source: "bookmarklet",
+        url: "https://linux.do/t/clip-test/123/45",
+        html: "<article><p>第二版新增回复内容</p></article>",
+        postsCaptured: 15,
+      });
+      assert.equal(updatedCap.conflict?.existingPath, "web/linux-do/剪藏测试帖.md");
+      assert.equal(updatedCap.conflict?.sameContent, false);
+
+      const overwriteCommit = await clip.commit({
+        captureId: updatedCap.captureId,
+        onConflict: "overwrite",
+      });
+      assert.equal(overwriteCommit.overwritten, true);
+      assert.equal(overwriteCommit.skipped, false);
+      assert.equal(overwriteCommit.indexTriggered, true);
+      assert.equal(overwriteCommit.entry.path, "web/linux-do/剪藏测试帖.md");
+      assert.equal(indexTriggers, 2);
+
+      const diskUpdated = await storage.readFileText("web/linux-do/剪藏测试帖.md");
+      assert.ok(diskUpdated.text.includes("第二版新增回复内容"));
+      assert.match(diskUpdated.text, /posts_captured: 15/u);
+
+      // 4. Re-capture with updated content -> save_as_new creates deduplicated -2.md
+      nowMs += 5_000;
+      const saveNewCap = await clip.capture({
+        source: "paste",
+        url: "https://linux.do/t/clip-test/123",
+        html: "<article><p>第三版另存副本</p></article>",
+      });
+      const saveNewCommit = await clip.commit({
+        captureId: saveNewCap.captureId,
+        onConflict: "save_as_new",
+      });
+      assert.equal(saveNewCommit.overwritten, false);
+      assert.equal(saveNewCommit.skipped, false);
+      assert.equal(saveNewCommit.entry.path, "web/linux-do/剪藏测试帖-2.md");
+      assert.equal(indexTriggers, 3);
+
+      // 5. Expired captureId returns clip_expired
+      const expCap = await clip.capture({ source: "paste", text: "即将过期的剪藏正文" });
+      nowMs += 61_000;
+      await assert.rejects(
+        () => clip.commit({ captureId: expCap.captureId }),
+        (err: unknown) =>
+          err instanceof SidecarError && err.code === "clip_expired" && err.status === 404,
+      );
+
+      // 6. Capacity eviction (maxPreviewEntries = 3) evicts oldest preview
+      const c1 = await clip.capture({ source: "paste", text: "缓存条目一" });
+      await clip.capture({ source: "paste", text: "缓存条目二" });
+      await clip.capture({ source: "paste", text: "缓存条目三" });
+      await clip.capture({ source: "paste", text: "缓存条目四" });
+      await assert.rejects(
+        () => clip.commit({ captureId: c1.captureId }),
+        (err: unknown) => err instanceof SidecarError && err.code === "clip_expired",
+      );
+
+      // 7. overwriteTextFile refuses symlinks
+      const outside = path.join(tmp, "outside.md");
+      await fs.writeFile(outside, "secret", "utf8");
+      await fs.symlink(outside, path.join(libraryDir, "link.md"));
+      await assert.rejects(
+        () => storage.overwriteTextFile("link.md", "hijack"),
+        (err: unknown) => err instanceof SidecarError && err.code === "invalid_path",
+      );
+      assert.equal(await fs.readFile(outside, "utf8"), "secret");
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("HTTP /library/capture & /library/capture/commit enforce auth, local env, and 5 MiB vs 64 KiB body limits", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-clip-http-"));
+    const wbDir = path.join(tmp, "wb");
+    const libraryDir = path.join(wbDir, "library");
+
+    let currentPermissions = ["orchestration:read", "orchestration:operate"];
+    const config = makeConfig({ workbenchDataDir: wbDir, libraryDir, homeDir: tmp });
+    const localEnvironment = new LocalEnvironmentResolver({
+      origin: config.t3ServerOrigin,
+      fetchImpl: recordingFetch(() => jsonResponse({ environmentId: "env-local" })).fetch,
+      cacheTtlMs: 10,
+    });
+    const auth = new SessionAuthenticator({
+      origin: config.t3ServerOrigin,
+      fetchImpl: recordingFetch((req) => {
+        if (!req.headers.cookie?.includes("t3_session=ok")) {
+          return jsonResponse({ authenticated: false }, 401);
+        }
+        return jsonResponse({
+          authenticated: true,
+          permissions: currentPermissions,
+        });
+      }).fetch,
+    });
+
+    const storage = new LibraryStorage({ libraryDir });
+    const runner = new ZvecLibraryRunner({
+      storage,
+      workbenchDataDir: wbDir,
+      zgBin: "/fake/zg",
+      execCommand: async () => ({
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+      }),
+    });
+    const firecrawl = new FirecrawlService({ executable: "/fake/firecrawl-local" });
+    const crawl = new LibraryCrawlService({ storage, runner, firecrawl });
+    const mentions = new LibraryMentionService({ storage });
+    const clip = new LibraryClipService({
+      storage,
+      runner,
+      firecrawl,
+      runHtmlCli: async () =>
+        makeFirecrawlJsonOutput("# 路由剪藏\n\n通过接口剪藏的正文内容。", "路由剪藏"),
+    });
+
+    const server = createServer({
+      config,
+      skills: { search: async () => ({ query: "", items: [] }) } as unknown as SkillsShService,
+      installer: {} as unknown as Installer,
+      auth,
+      localEnvironment,
+      threadLaunchRelations: {
+        listForThread: async () => ({ launched: [], launchedBy: null }),
+      } as unknown as ThreadLaunchRelationReader,
+      firecrawl,
+      library: { storage, runner, crawl, mentions, clip },
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const baseUrl = `http://127.0.0.1:${String(address.port)}`;
+    const authedHeaders = {
+      cookie: "t3_session=ok",
+      origin: baseUrl,
+      "content-type": "application/json",
+    };
+
+    try {
+      // 1. Unauthenticated -> 401
+      const unauthRes = await fetch(`${baseUrl}/api/workbench/library/capture`, {
+        method: "POST",
+        headers: { origin: baseUrl, "content-type": "application/json" },
+        body: JSON.stringify({ environmentId: "env-local", source: "paste", text: "正文" }),
+      });
+      assert.equal(unauthRes.status, 401);
+
+      // 2. Missing operate permission -> 403
+      currentPermissions = ["orchestration:read"];
+      const readOnlyRes = await fetch(`${baseUrl}/api/workbench/library/capture`, {
+        method: "POST",
+        headers: authedHeaders,
+        body: JSON.stringify({ environmentId: "env-local", source: "paste", text: "正文" }),
+      });
+      assert.equal(readOnlyRes.status, 403);
+      currentPermissions = ["orchestration:read", "orchestration:operate"];
+
+      // 3. Non-local environmentId -> 400 not_local_environment
+      const remoteEnvRes = await fetch(`${baseUrl}/api/workbench/library/capture`, {
+        method: "POST",
+        headers: authedHeaders,
+        body: JSON.stringify({ environmentId: "env-remote", source: "paste", text: "正文" }),
+      });
+      assert.equal(remoteEnvRes.status, 400);
+      const remoteEnvBody = (await remoteEnvRes.json()) as { error?: { code?: string } };
+      assert.equal(remoteEnvBody.error?.code, "not_local_environment");
+
+      // 4. Large HTML (> 64 KiB, < 4 MiB) is accepted on /library/capture
+      const largeHtml = `<article><h1>大文档</h1><p>${"测试内容".repeat(25_000)}</p></article>`;
+      assert.ok(Buffer.byteLength(largeHtml, "utf8") > 100 * 1024);
+      const captureRes = await fetch(`${baseUrl}/api/workbench/library/capture`, {
+        method: "POST",
+        headers: authedHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          source: "paste",
+          url: "https://example.com/large",
+          html: largeHtml,
+        }),
+      });
+      assert.equal(captureRes.status, 200);
+      const captureBody = (await captureRes.json()) as {
+        captureId: string;
+        title: string;
+        folder: string;
+        markdown: string;
+      };
+      assert.equal(captureBody.title, "路由剪藏");
+      assert.equal(captureBody.folder, "web/example-com");
+
+      // 5. Commit saves file and returns serialized entry
+      const commitRes = await fetch(`${baseUrl}/api/workbench/library/capture/commit`, {
+        method: "POST",
+        headers: authedHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          captureId: captureBody.captureId,
+          folder: "clips",
+          title: "HTTP 剪藏文档",
+        }),
+      });
+      assert.equal(commitRes.status, 200);
+      const commitBody = (await commitRes.json()) as {
+        ok: boolean;
+        entry: { path: string; name: string; folder: string };
+        skipped: boolean;
+        overwritten: boolean;
+        indexTriggered: boolean;
+      };
+      assert.equal(commitBody.ok, true);
+      assert.equal(commitBody.entry.path, "clips/HTTP-剪藏文档.md");
+      assert.equal(commitBody.skipped, false);
+      assert.equal(commitBody.overwritten, false);
+      assert.equal(commitBody.indexTriggered, true);
+
+      // 6. HTML > 4 MiB rejected with 413 payload_too_large
+      const overHtmlRes = await fetch(`${baseUrl}/api/workbench/library/capture`, {
+        method: "POST",
+        headers: authedHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          source: "paste",
+          html: "x".repeat(MAX_CLIP_HTML_BYTES + 1024),
+        }),
+      });
+      assert.equal(overHtmlRes.status, 413);
+
+      // 7. Total JSON body > 5 MiB rejected with 413 body_too_large
+      const overBodyRes = await fetch(`${baseUrl}/api/workbench/library/capture`, {
+        method: "POST",
+        headers: authedHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          source: "paste",
+          html: "a".repeat(5 * 1024 * 1024 + 2048),
+        }),
+      });
+      assert.equal(overBodyRes.status, 413);
+
+      // 8. /library/capture/commit still keeps the 64 KiB JSON limit
+      const overCommitRes = await fetch(`${baseUrl}/api/workbench/library/capture/commit`, {
+        method: "POST",
+        headers: authedHeaders,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          captureId: "x",
+          title: "b".repeat(70 * 1024),
+        }),
+      });
+      assert.equal(overCommitRes.status, 413);
+    } finally {
+      crawl.dispose();
+      runner.dispose();
+      await runner.waitForIdle();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+});

@@ -20,6 +20,7 @@ import type { FsPickerService } from "./fs-picker/service.ts";
 import { HostDiskService, type HostDiskServiceLike } from "./host-disk/service.ts";
 import type { JarvisRouteDeps } from "./jarvis/routes.ts";
 import { handleJarvisRoute } from "./jarvis/routes.ts";
+import { LibraryClipService } from "./library/clipService.ts";
 import { handleLibraryRoute, type LibraryRouteDeps } from "./library/routes.ts";
 import { handleMemoryRoute } from "./memory/routes.ts";
 import { HindsightPageDraftStore } from "./memory/pageDrafts.ts";
@@ -590,6 +591,19 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       homeDir: config.homeDir,
       now,
     });
+  const libraryDeps: LibraryRouteDeps | undefined = dependencies.library
+    ? {
+        ...dependencies.library,
+        clip:
+          dependencies.library.clip ??
+          new LibraryClipService({
+            storage: dependencies.library.storage,
+            runner: dependencies.library.runner,
+            firecrawl,
+            now,
+          }),
+      }
+    : undefined;
   const pageDrafts =
     dependencies.pageDrafts ??
     new HindsightPageDraftStore({
@@ -1306,7 +1320,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         request,
         response,
         url,
-        dependencies.library,
+        libraryDeps ?? dependencies.library,
         {
           requireSessionScope,
           requireLocalEnv: async (environmentId) => {
