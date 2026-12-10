@@ -965,11 +965,15 @@ export function SkillSearchDialog(props: {
                 )}
               </div>
             )}
-
-            {installError === null ? null : (
-              <p className="text-sm text-destructive">{installError}</p>
-            )}
           </DialogPanel>
+          {installError === null ? null : (
+            <div
+              role="alert"
+              className="border-t border-destructive/30 bg-destructive/10 px-6 py-2.5 text-sm text-destructive"
+            >
+              {installError}
+            </div>
+          )}
           <DialogFooter>
             <Button variant="ghost" size="sm" disabled={busy} onClick={props.onClose}>
               {gt`关闭`}

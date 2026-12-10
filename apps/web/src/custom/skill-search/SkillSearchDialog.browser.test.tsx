@@ -1,3 +1,4 @@
+import "~/index.css";
 import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import { useLayoutEffect, useState } from "react";
 import { expect, it, vi } from "vite-plus/test";
@@ -858,4 +859,81 @@ it("supports manual-only install toggle, preserves toggle across selections, sho
     manualOnly: true,
   });
   expect(onInstalled).toHaveBeenCalledOnce();
+});
+
+it("keeps install errors visible above the footer even when preview content overflows", async () => {
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "antigravity",
+    agentSkillsDir: "/home/tester/.gemini/config/skills",
+    magpie: { available: true, sharedMode: false, agentId: "agy", libraryDir: "/tmp/magpie" },
+  });
+  api.search.mockReset().mockResolvedValue({
+    query: "impeccable",
+    items: [
+      {
+        id: "pbakaus/impeccable/impeccable",
+        source: "pbakaus/impeccable",
+        skillId: "impeccable",
+        name: "impeccable",
+        installs: 1000,
+      },
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        id: `extra-${idx}`,
+        source: `acme/repo-${idx}`,
+        skillId: `skill-${idx}`,
+        name: `Skill ${idx}`,
+        installs: idx,
+      })),
+    ],
+  });
+  api.preview.mockReset().mockResolvedValue({
+    ...previewFor("impeccable", "c".repeat(40)),
+    source: "pbakaus/impeccable",
+    markdown: Array.from({ length: 40 }, (_, idx) => `## Section ${idx}\nLong preview text.`).join(
+      "\n\n",
+    ),
+  });
+  api.conflict.mockReset().mockResolvedValue({
+    conflict: false,
+    skillName: "impeccable",
+    targetPath: "/tmp/magpie/skills/impeccable",
+    canOverwrite: true,
+  });
+  api.install.mockReset().mockRejectedValue(new Error("Magpie 未在该仓库中识别到该 Skill"));
+
+  await using _screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="impeccable"
+      onClose={() => {}}
+      onInstalled={() => {}}
+    />,
+  );
+
+  await vi.waitFor(() => expect(buttonsWithText("impeccable")).toHaveLength(1));
+  await act(async () => buttonsWithText("impeccable")[0]!.click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Section 0"));
+
+  const installButton = buttonsWithText("安装").find(
+    (button) => button.textContent?.trim() === "安装",
+  )!;
+  await act(async () => installButton.click());
+
+  await vi.waitFor(() => {
+    const alert = document.querySelector<HTMLElement>('[role="alert"]');
+    expect(alert?.textContent).toContain("Magpie 未在该仓库中识别到该 Skill");
+  });
+
+  const alert = document.querySelector<HTMLElement>('[role="alert"]')!;
+  const panel = document.querySelector<HTMLElement>('[data-slot="dialog-panel"]')!;
+  const footer = document.querySelector<HTMLElement>('[data-slot="dialog-footer"]')!;
+  expect(panel.contains(alert)).toBe(false);
+  const alertRect = alert.getBoundingClientRect();
+  const footerRect = footer.getBoundingClientRect();
+  expect(alertRect.height).toBeGreaterThan(0);
+  expect(alertRect.top).toBeGreaterThanOrEqual(0);
+  expect(alertRect.bottom).toBeLessThanOrEqual(footerRect.top + 1);
+  expect(alertRect.bottom).toBeLessThanOrEqual(window.innerHeight);
 });

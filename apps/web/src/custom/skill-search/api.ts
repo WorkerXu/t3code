@@ -123,6 +123,11 @@ async function readError(response: Response): Promise<WorkbenchRequestError> {
     message = "当前会话缺少操作权限，无法访问本机技能服务。";
   } else if (code === "not_local_environment") {
     message = "此配置仅在运行工作台 Sidecar 的本机环境可用。";
+  } else if (code === "magpie_skill_not_found") {
+    message =
+      "Magpie 未在该仓库中识别到该 Skill，可关闭「安装到 Magpie 资源库」后直接安装到当前智能体。";
+  } else if (code === "magpie_http_error") {
+    message = `Magpie 安装请求被拒绝（${message}），请重试或关闭「安装到 Magpie 资源库」直接安装。`;
   }
   return new WorkbenchRequestError(code, message, response.status);
 }
