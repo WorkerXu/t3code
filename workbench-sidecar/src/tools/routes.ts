@@ -371,6 +371,7 @@ export async function handleToolsRoute(
     const body = await readJsonBody(request);
     const environmentId = readString(body, "environmentId") ?? "";
     const projectId = readString(body, "projectId") ?? "";
+    const threadId = readString(body, "threadId");
     if (!environmentId || !projectId) {
       throw new SidecarError(
         "invalid_request",
@@ -395,10 +396,16 @@ export async function handleToolsRoute(
         (item): item is string => typeof item === "string",
       );
     }
-    const data = await deps.antigravitySkillsSync.syncProject({
-      projectId,
-      ...(disabledSkills !== undefined ? { disabledSkills } : {}),
-    });
+    const data = threadId
+      ? await deps.antigravitySkillsSync.syncThreadWorktree({
+          projectId,
+          threadId,
+          ...(disabledSkills !== undefined ? { disabledSkills } : {}),
+        })
+      : await deps.antigravitySkillsSync.syncProject({
+          projectId,
+          ...(disabledSkills !== undefined ? { disabledSkills } : {}),
+        });
     sendJson(response, 200, { ok: true, data });
     return;
   }

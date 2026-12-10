@@ -5,6 +5,7 @@ import {
   ProjectWorkspacesReader,
   type ProjectWorkspacesReaderLike,
   type ProjectWorkspacesSnapshot,
+  type ThreadWorktreeSnapshot,
 } from "./ProjectWorkspacesReader.ts";
 import {
   ThreadLaunchRelations,
@@ -32,11 +33,21 @@ type ProjectWorkspacesRequest = {
   kind: "project_workspaces";
   projectId: string;
 };
-type Request = LaunchRequest | ProgressRequest | ProjectWorkspacesRequest;
+type ThreadWorktreeRequest = {
+  id: number;
+  kind: "thread_worktree";
+  projectId: string;
+  threadId: string;
+};
+type Request = LaunchRequest | ProgressRequest | ProjectWorkspacesRequest | ThreadWorktreeRequest;
 type Reply =
   | {
       id: number;
-      result: ThreadLaunchRelationsResult | ThreadProgressSnapshot | ProjectWorkspacesSnapshot;
+      result:
+        | ThreadLaunchRelationsResult
+        | ThreadProgressSnapshot
+        | ProjectWorkspacesSnapshot
+        | ThreadWorktreeSnapshot;
     }
   | { id: number; error: string };
 
@@ -64,6 +75,14 @@ export function serveReadOnlyWorker(databasePath: string) {
           id: request.id,
           result: await projectWorkspacesReader.readProjectWorkspaces({
             projectId: request.projectId,
+          }),
+        };
+      } else if (request.kind === "thread_worktree") {
+        reply = {
+          id: request.id,
+          result: await projectWorkspacesReader.readThreadWorktree({
+            projectId: request.projectId,
+            threadId: request.threadId,
           }),
         };
       } else {
@@ -136,11 +155,23 @@ export class ReadOnlyRelationWorker
     })) as ProjectWorkspacesSnapshot;
   }
 
+  async readThreadWorktree(input: {
+    readonly projectId: string;
+    readonly threadId: string;
+  }): Promise<ThreadWorktreeSnapshot> {
+    return (await this.#call({
+      kind: "thread_worktree",
+      projectId: input.projectId,
+      threadId: input.threadId,
+    })) as ThreadWorktreeSnapshot;
+  }
+
   #call(
     payload:
       | Omit<LaunchRequest, "id">
       | Omit<ProgressRequest, "id">
-      | Omit<ProjectWorkspacesRequest, "id">,
+      | Omit<ProjectWorkspacesRequest, "id">
+      | Omit<ThreadWorktreeRequest, "id">,
   ): Promise<unknown> {
     if (this.#closed) return Promise.reject(unavailable());
     const child = this.#child ?? this.#start();

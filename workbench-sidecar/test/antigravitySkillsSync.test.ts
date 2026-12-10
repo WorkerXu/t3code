@@ -49,6 +49,9 @@ function createStateDb(
       readonly projectId: string;
       readonly worktreePath: string | null;
       readonly deletedAt?: string | null;
+      readonly archivedAt?: string | null;
+      readonly updatedAt?: string | null;
+      readonly toolOverrides?: { readonly skills?: Readonly<Record<string, boolean>> };
     }[];
   },
 ): void {
@@ -69,6 +72,8 @@ function createStateDb(
       CREATE TABLE orchestration_v2_projection_threads (
         thread_id TEXT PRIMARY KEY,
         project_id TEXT,
+        updated_at TEXT,
+        archived_at TEXT,
         deleted_at TEXT,
         payload_json TEXT NOT NULL
       );
@@ -86,14 +91,19 @@ function createStateDb(
       insertFolder.run(f.root, f.projectId, f.projectPath);
     }
     const insertThread = db.prepare(
-      "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, deleted_at, payload_json) VALUES (?, ?, ?, ?)",
+      "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, updated_at, archived_at, deleted_at, payload_json) VALUES (?, ?, ?, ?, ?, ?)",
     );
     for (const t of seed.threads ?? []) {
       insertThread.run(
         t.threadId,
         t.projectId,
+        t.updatedAt ?? "2026-12-10T00:00:00Z",
+        t.archivedAt ?? null,
         t.deletedAt ?? null,
-        JSON.stringify({ worktreePath: t.worktreePath }),
+        JSON.stringify({
+          worktreePath: t.worktreePath,
+          ...(t.toolOverrides ? { toolOverrides: t.toolOverrides } : {}),
+        }),
       );
     }
   } finally {
@@ -140,6 +150,70 @@ describe("ProjectWorkspacesReader", () => {
       const deletedSnap = await reader.readProjectWorkspaces({ projectId: "proj-del" });
       assert.equal(deletedSnap.workspaceRoot, null);
       assert.deepEqual(deletedSnap.worktreePaths, []);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts active non-subagent worktreeSkillOverrides and reads single thread worktree info", async () => {
+    const tmp = makeTempDir("ag-ws-thread-");
+    try {
+      const dbPath = path.join(tmp, "statev2.sqlite");
+      createStateDb(dbPath, {
+        projects: [{ projectId: "proj-1", workspaceRoot: "/repo/main" }],
+        threads: [
+          {
+            threadId: "t-old",
+            projectId: "proj-1",
+            worktreePath: "/wt/a",
+            updatedAt: "2026-12-10T01:00:00Z",
+            toolOverrides: { skills: { brainstorming: false } },
+          },
+          {
+            threadId: "t-new",
+            projectId: "proj-1",
+            worktreePath: "/wt/a",
+            updatedAt: "2026-12-10T02:00:00Z",
+            toolOverrides: { skills: { impeccable: true } },
+          },
+          {
+            threadId: "thread:subagent:abc",
+            projectId: "proj-1",
+            worktreePath: "/wt/a",
+            updatedAt: "2026-12-10T03:00:00Z",
+            toolOverrides: { skills: { grilling: false } },
+          },
+          {
+            threadId: "t-archived",
+            projectId: "proj-1",
+            worktreePath: "/wt/b",
+            archivedAt: "2026-12-10T03:00:00Z",
+            toolOverrides: { skills: { grilling: false } },
+          },
+          {
+            threadId: "t-local",
+            projectId: "proj-1",
+            worktreePath: null,
+          },
+        ],
+      });
+
+      const reader = new ProjectWorkspacesReader(dbPath);
+      const projSnap = await reader.readProjectWorkspaces({ projectId: "proj-1" });
+      assert.deepEqual(projSnap.worktreeSkillOverrides, {
+        "/wt/a": { impeccable: true },
+      });
+
+      const wtThread = await reader.readThreadWorktree({ projectId: "proj-1", threadId: "t-new" });
+      assert.equal(wtThread.workspaceRoot, "/repo/main");
+      assert.equal(wtThread.worktreePath, "/wt/a");
+      assert.deepEqual(wtThread.skillOverrides, { impeccable: true });
+
+      const localThread = await reader.readThreadWorktree({
+        projectId: "proj-1",
+        threadId: "t-local",
+      });
+      assert.equal(localThread.worktreePath, null);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -393,6 +467,135 @@ describe("AntigravitySkillsSyncService", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("syncs single worktree thread without touching project root, rejects local threads, and preserves worktree overrides on project sync", async () => {
+    const tmp = makeTempDir("ag-sync-thread-wt-");
+    try {
+      const rootDir = path.join(tmp, "main-ws");
+      const wt1Dir = path.join(tmp, "wt-1");
+      const wt2Dir = path.join(tmp, "wt-2");
+      const stateDir = path.join(tmp, "t3");
+      const dataDir = path.join(tmp, "data");
+      fs.mkdirSync(rootDir, { recursive: true });
+      fs.mkdirSync(wt1Dir, { recursive: true });
+      fs.mkdirSync(wt2Dir, { recursive: true });
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(stateDir, "settings.json"),
+        JSON.stringify({
+          projectSettingsOverrides: {
+            "proj-wt": {
+              disabledSkills: { brainstorming: true, impeccable: true },
+            },
+          },
+        }),
+      );
+
+      const service = new AntigravitySkillsSyncService({
+        t3StateDir: stateDir,
+        workbenchDataDir: dataDir,
+        homeDir: path.join(tmp, "home"),
+        projectWorkspaces: {
+          readProjectWorkspaces: async () => ({
+            projectId: "proj-wt",
+            workspaceRoot: rootDir,
+            worktreePaths: [wt1Dir, wt2Dir],
+            worktreeSkillOverrides: {
+              [wt1Dir]: { impeccable: true, grilling: false },
+            },
+          }),
+          readThreadWorktree: async ({ threadId }) => {
+            if (threadId === "t-local") {
+              return {
+                projectId: "proj-wt",
+                threadId,
+                workspaceRoot: rootDir,
+                worktreePath: null,
+                skillOverrides: null,
+              };
+            }
+            if (threadId === "t-same-as-root") {
+              return {
+                projectId: "proj-wt",
+                threadId,
+                workspaceRoot: rootDir,
+                worktreePath: rootDir,
+                skillOverrides: null,
+              };
+            }
+            return {
+              projectId: "proj-wt",
+              threadId,
+              workspaceRoot: rootDir,
+              worktreePath: wt1Dir,
+              skillOverrides: { impeccable: true, grilling: false },
+            };
+          },
+        },
+      });
+
+      // Local threads must be rejected with worktree_required (400).
+      await assert.rejects(
+        () =>
+          service.syncThreadWorktree({
+            projectId: "proj-wt",
+            threadId: "t-local",
+            disabledSkills: ["grilling"],
+          }),
+        (error: unknown) =>
+          typeof error === "object" &&
+          error !== null &&
+          (error as { code?: string; status?: number }).code === "worktree_required" &&
+          (error as { status?: number }).status === 400,
+      );
+      await assert.rejects(
+        () =>
+          service.syncThreadWorktree({
+            projectId: "proj-wt",
+            threadId: "t-same-as-root",
+            disabledSkills: ["grilling"],
+          }),
+        (error: unknown) =>
+          typeof error === "object" &&
+          error !== null &&
+          (error as { code?: string }).code === "worktree_required",
+      );
+
+      // Syncing thread wt1 updates ONLY wt1 (project root and wt2 remain untouched).
+      const threadRes = await service.syncThreadWorktree({
+        projectId: "proj-wt",
+        threadId: "t-wt1",
+      });
+      assert.deepEqual(threadRes.excludedSkills, ["brainstorming", "grilling"]);
+      assert.deepEqual(threadRes.syncedDirectories, [fs.realpathSync(wt1Dir)]);
+      assert.equal(fs.existsSync(path.join(rootDir, ".agent")), false);
+      assert.equal(fs.existsSync(path.join(wt2Dir, ".agent")), false);
+
+      // Later project-level sync updates root + wt2 with project defaults, while preserving wt1's thread override!
+      const projRes = await service.syncProject({
+        projectId: "proj-wt",
+        disabledSkills: ["brainstorming", "impeccable", "quarkclouddrive"],
+      });
+      assert.deepEqual(projRes.excludedSkills, ["brainstorming", "impeccable", "quarkclouddrive"]);
+
+      const rootManifest = JSON.parse(
+        fs.readFileSync(path.join(rootDir, ".agent", "skills.json"), "utf8"),
+      ) as { exclude: string[] };
+      const wt1Manifest = JSON.parse(
+        fs.readFileSync(path.join(wt1Dir, ".agent", "skills.json"), "utf8"),
+      ) as { exclude: string[] };
+      const wt2Manifest = JSON.parse(
+        fs.readFileSync(path.join(wt2Dir, ".agent", "skills.json"), "utf8"),
+      ) as { exclude: string[] };
+
+      assert.deepEqual(rootManifest.exclude, ["brainstorming", "impeccable", "quarkclouddrive"]);
+      assert.deepEqual(wt2Manifest.exclude, ["brainstorming", "impeccable", "quarkclouddrive"]);
+      // wt1 inherits quarkclouddrive from project, keeps impeccable enabled (not excluded), and keeps grilling excluded!
+      assert.deepEqual(wt1Manifest.exclude, ["brainstorming", "grilling", "quarkclouddrive"]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("handleToolsRoute antigravity-skills-sync", () => {
@@ -424,8 +627,16 @@ describe("handleToolsRoute antigravity-skills-sync", () => {
             workspaceRoot: wsDir,
             worktreePaths: [],
           }),
+          readThreadWorktree: async () => ({
+            projectId: "proj-route",
+            threadId: "t-wt",
+            workspaceRoot: wsDir,
+            worktreePath: path.join(tmp, "wt-route"),
+            skillOverrides: null,
+          }),
         },
       });
+      fs.mkdirSync(path.join(tmp, "wt-route"), { recursive: true });
 
       const server = http.createServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -492,6 +703,27 @@ describe("handleToolsRoute antigravity-skills-sync", () => {
         assert.equal(body.ok, true);
         assert.deepEqual(body.data.excludedSkills, ["impeccable"]);
         assert.equal(body.data.syncedDirectories.length, 1);
+
+        const threadResp = await fetch(`${base}/api/workbench/tools/antigravity-skills-sync`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            environmentId: "env-local",
+            projectId: "proj-route",
+            threadId: "t-wt",
+            disabledSkills: ["brainstorming"],
+          }),
+        });
+        assert.equal(threadResp.status, 200);
+        const threadBody = (await threadResp.json()) as {
+          ok: boolean;
+          data: { excludedSkills: string[]; syncedDirectories: string[] };
+        };
+        assert.equal(threadBody.ok, true);
+        assert.deepEqual(threadBody.data.excludedSkills, ["brainstorming"]);
+        assert.deepEqual(threadBody.data.syncedDirectories, [
+          fs.realpathSync(path.join(tmp, "wt-route")),
+        ]);
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }

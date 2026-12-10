@@ -214,6 +214,43 @@ function readProjectDisabledSkillsFromSettings(t3StateDir: string, projectId: st
   return dedupeCaseInsensitive(result);
 }
 
+function mergeThreadSkillOverrides(
+  baseDisabled: readonly string[],
+  skillOverrides: Readonly<Record<string, boolean>> | null | undefined,
+): string[] {
+  const result = dedupeCaseInsensitive(baseDisabled);
+  if (!skillOverrides) return result;
+  for (const [rawName, enabled] of Object.entries(skillOverrides)) {
+    const name = rawName.trim();
+    if (!name || typeof enabled !== "boolean") continue;
+    const lower = name.toLowerCase();
+    for (let i = result.length - 1; i >= 0; i -= 1) {
+      if (result[i]!.toLowerCase() === lower) {
+        result.splice(i, 1);
+      }
+    }
+    if (!enabled) {
+      result.push(name);
+    }
+  }
+  return dedupeCaseInsensitive(result);
+}
+
+function mapExcludedSkillNames(
+  rawDisabled: readonly string[],
+  folderMap: ReadonlyMap<string, string>,
+): string[] {
+  const mappedNames: string[] = [];
+  for (const raw of rawDisabled) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!isSafeAntigravitySkillName(trimmed)) continue;
+    const resolved = folderMap.get(trimmed.toLowerCase()) ?? trimmed;
+    mappedNames.push(resolved);
+  }
+  return dedupeCaseInsensitive(mappedNames).sort((a, b) => a.localeCompare(b));
+}
+
 async function runGit(
   cwd: string,
   args: readonly string[],
@@ -367,6 +404,19 @@ export class AntigravitySkillsSyncService {
     return run;
   }
 
+  syncThreadWorktree(input: {
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly disabledSkills?: readonly string[];
+  }): Promise<AntigravitySkillsSyncResult> {
+    const run = this.#queue.then(() => this.#syncThreadWorktreeUnlocked(input));
+    this.#queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   async #syncProjectUnlocked(input: {
     readonly projectId: string;
     readonly disabledSkills?: readonly string[];
@@ -387,15 +437,29 @@ export class AntigravitySkillsSyncService {
         : readProjectDisabledSkillsFromSettings(this.#t3StateDir, projectId);
 
     const folderMap = buildAntigravitySkillFolderMap(this.#homeDir);
-    const mappedNames: string[] = [];
-    for (const raw of rawDisabled) {
-      if (typeof raw !== "string") continue;
-      const trimmed = raw.trim();
-      if (!isSafeAntigravitySkillName(trimmed)) continue;
-      const resolved = folderMap.get(trimmed.toLowerCase()) ?? trimmed;
-      mappedNames.push(resolved);
+    const projectExcludedSkills = mapExcludedSkillNames(rawDisabled, folderMap);
+
+    let realWorkspaceRoot: string | null = null;
+    try {
+      const resolved = fs.realpathSync(workspaces.workspaceRoot);
+      if (fs.statSync(resolved).isDirectory()) {
+        realWorkspaceRoot = resolved;
+      }
+    } catch {
+      realWorkspaceRoot = null;
     }
-    const excludedSkills = dedupeCaseInsensitive(mappedNames).sort((a, b) => a.localeCompare(b));
+
+    const overridesByRealDir = new Map<string, Readonly<Record<string, boolean>>>();
+    for (const [wtPath, overrides] of Object.entries(workspaces.worktreeSkillOverrides ?? {})) {
+      try {
+        const realWt = fs.realpathSync(wtPath);
+        if (realWt !== realWorkspaceRoot && !overridesByRealDir.has(realWt)) {
+          overridesByRealDir.set(realWt, overrides);
+        }
+      } catch {
+        // Skip deleted worktrees
+      }
+    }
 
     const targetRealDirs: string[] = [];
     const seenRealDirs = new Set<string>();
@@ -420,9 +484,18 @@ export class AntigravitySkillsSyncService {
     const failedDirectories: AntigravitySkillsSyncFailure[] = [];
 
     for (const realDir of targetRealDirs) {
+      const worktreeOverrides =
+        realDir !== realWorkspaceRoot ? overridesByRealDir.get(realDir) : undefined;
+      const dirExcludedSkills = worktreeOverrides
+        ? mapExcludedSkillNames(
+            mergeThreadSkillOverrides(rawDisabled, worktreeOverrides),
+            folderMap,
+          )
+        : projectExcludedSkills;
+
       const outcome = await this.#syncSingleDirectory(
         realDir,
-        excludedSkills,
+        dirExcludedSkills,
         state.byDirectory[realDir] ?? [],
       );
       if (outcome.status === "skipped_tracked") {
@@ -440,13 +513,13 @@ export class AntigravitySkillsSyncService {
       }
 
       const prevTracked = state.byDirectory[realDir] ?? [];
-      if (excludedSkills.length === 0) {
+      if (dirExcludedSkills.length === 0) {
         if (prevTracked.length > 0) {
           delete state.byDirectory[realDir];
           stateChanged = true;
         }
-      } else if (!arraysEqual(prevTracked, excludedSkills)) {
-        state.byDirectory[realDir] = excludedSkills;
+      } else if (!arraysEqual(prevTracked, dirExcludedSkills)) {
+        state.byDirectory[realDir] = dirExcludedSkills;
         stateChanged = true;
       }
     }
@@ -458,6 +531,121 @@ export class AntigravitySkillsSyncService {
         this.#logger?.(
           `Failed to save Antigravity skill sync state: ${error instanceof Error ? error.message : String(error)}`,
         );
+      }
+    }
+
+    return {
+      projectId,
+      excludedSkills: projectExcludedSkills,
+      syncedDirectories,
+      unchangedDirectories,
+      skippedTracked,
+      failedDirectories,
+    };
+  }
+
+  async #syncThreadWorktreeUnlocked(input: {
+    readonly projectId: string;
+    readonly threadId: string;
+    readonly disabledSkills?: readonly string[];
+  }): Promise<AntigravitySkillsSyncResult> {
+    const projectId = input.projectId.trim();
+    const threadId = input.threadId.trim();
+    if (!projectId || !threadId) {
+      throw new SidecarError("invalid_request", '"projectId" and "threadId" are required.', 400);
+    }
+    if (!this.#projectWorkspaces.readThreadWorktree) {
+      throw new SidecarError("unavailable", "当前环境不支持按会话读取 worktree 信息。", 503);
+    }
+
+    const threadWs = await this.#projectWorkspaces.readThreadWorktree({ projectId, threadId });
+    if (!threadWs.workspaceRoot) {
+      throw new SidecarError("not_found", "未找到对应的本地项目。", 404);
+    }
+    if (!threadWs.worktreePath) {
+      throw new SidecarError(
+        "worktree_required",
+        "Antigravity 会话级 Skill 覆盖仅支持 worktree 会话。",
+        400,
+      );
+    }
+
+    let realWorktreeDir: string;
+    try {
+      realWorktreeDir = fs.realpathSync(threadWs.worktreePath);
+      if (!fs.statSync(realWorktreeDir).isDirectory()) {
+        throw new Error("not a directory");
+      }
+    } catch {
+      throw new SidecarError("not_found", "当前会话对应的 worktree 目录不存在。", 404);
+    }
+
+    let realWorkspaceRoot: string | null = null;
+    try {
+      realWorkspaceRoot = fs.realpathSync(threadWs.workspaceRoot);
+    } catch {
+      realWorkspaceRoot = null;
+    }
+    if (realWorkspaceRoot !== null && realWorktreeDir === realWorkspaceRoot) {
+      throw new SidecarError(
+        "worktree_required",
+        "Antigravity 会话级 Skill 覆盖仅支持独立 worktree 会话。",
+        400,
+      );
+    }
+
+    const rawDisabled =
+      input.disabledSkills !== undefined
+        ? [...input.disabledSkills]
+        : mergeThreadSkillOverrides(
+            readProjectDisabledSkillsFromSettings(this.#t3StateDir, projectId),
+            threadWs.skillOverrides,
+          );
+
+    const folderMap = buildAntigravitySkillFolderMap(this.#homeDir);
+    const excludedSkills = mapExcludedSkillNames(rawDisabled, folderMap);
+
+    const state = loadSyncState(this.#statePath);
+    const outcome = await this.#syncSingleDirectory(
+      realWorktreeDir,
+      excludedSkills,
+      state.byDirectory[realWorktreeDir] ?? [],
+    );
+
+    const syncedDirectories: string[] = [];
+    const unchangedDirectories: string[] = [];
+    const skippedTracked: string[] = [];
+    const failedDirectories: AntigravitySkillsSyncFailure[] = [];
+
+    if (outcome.status === "skipped_tracked") {
+      skippedTracked.push(realWorktreeDir);
+    } else if (outcome.status === "failed") {
+      failedDirectories.push({ directory: realWorktreeDir, error: outcome.error });
+    } else {
+      if (outcome.status === "synced") {
+        syncedDirectories.push(realWorktreeDir);
+      } else {
+        unchangedDirectories.push(realWorktreeDir);
+      }
+      const prevTracked = state.byDirectory[realWorktreeDir] ?? [];
+      let stateChanged = false;
+      if (excludedSkills.length === 0) {
+        if (prevTracked.length > 0) {
+          delete state.byDirectory[realWorktreeDir];
+          stateChanged = true;
+        }
+      } else if (!arraysEqual(prevTracked, excludedSkills)) {
+        state.byDirectory[realWorktreeDir] = excludedSkills;
+        stateChanged = true;
+      }
+      if (stateChanged) {
+        try {
+          saveSyncState(this.#statePath, state.byDirectory);
+        } catch (error) {
+          this.#logger?.(
+            `Failed to save Antigravity skill sync state: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
     }
 
