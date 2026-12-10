@@ -68,6 +68,13 @@ function fakeMagpie(): { client: MagpieClient; calls: MagpieCall[] } {
   const client = {
     call: async (callPath: string, body: unknown) => {
       calls.push({ path: callPath, body });
+      if (callPath === "/api/library/skills/probe") {
+        return {
+          source: (body as { source?: string } | null)?.source ?? "anthropics/skills",
+          kind: "github",
+          candidates: [{ path: "pdf", name: "pdf", have: false }],
+        };
+      }
       return {};
     },
   } as unknown as MagpieClient;
@@ -345,6 +352,10 @@ test("a fresh Magpie install only distributes to the selected agent", async () =
   });
   assert.equal(result.status, "installed");
   assert.deepEqual(magpie.calls, [
+    {
+      path: "/api/library/skills/probe",
+      body: { source: "anthropics/skills" },
+    },
     {
       path: "/api/library/skills/install",
       body: { source: "anthropics/skills", paths: ["pdf"], agents: ["codex"] },
@@ -876,6 +887,13 @@ test("manualOnly: true applies manual-only config after Magpie install, overwrit
     const client = {
       call: async (callPath: string, body: unknown) => {
         calls.push({ path: callPath, body });
+        if (callPath === "/api/library/skills/probe") {
+          return {
+            source: "anthropics/skills",
+            kind: "github",
+            candidates: [{ path: "pdf", name: "pdf", have: false }],
+          };
+        }
         if (
           callPath === "/api/library/skills/install" ||
           callPath === "/api/library/skills/update"
@@ -992,25 +1010,11 @@ test("manualOnly: true applies manual-only config after Magpie install, overwrit
   }
 });
 
-test("Magpie install falls back to /api/library/skills/probe when Magpie rejects the previewed path", async () => {
+test("Magpie install probes Magpie first and installs using Magpie's authoritative path", async () => {
   const calls: MagpieCall[] = [];
   const client = {
     call: async (callPath: string, body: unknown) => {
       calls.push({ path: callPath, body });
-      if (
-        callPath === "/api/library/skills/install" &&
-        Array.isArray((body as { paths?: unknown }).paths) &&
-        (body as { paths: string[] }).paths[0] === ".agent/skills/impeccable"
-      ) {
-        throw new SidecarError(
-          "magpie_http_error",
-          "Magpie rejected the request (HTTP 400).",
-          502,
-          {
-            httpStatus: 400,
-          },
-        );
-      }
       if (callPath === "/api/library/skills/probe") {
         return {
           source: "pbakaus/impeccable",
@@ -1055,14 +1059,6 @@ test("Magpie install falls back to /api/library/skills/probe when Magpie rejects
   assert.equal(result.skillName, "impeccable");
   assert.deepEqual(calls, [
     {
-      path: "/api/library/skills/install",
-      body: {
-        source: "pbakaus/impeccable",
-        paths: [".agent/skills/impeccable"],
-        agents: ["agy"],
-      },
-    },
-    {
       path: "/api/library/skills/probe",
       body: { source: "pbakaus/impeccable" },
     },
@@ -1077,21 +1073,11 @@ test("Magpie install falls back to /api/library/skills/probe when Magpie rejects
   ]);
 });
 
-test("Magpie install reports magpie_skill_not_found when probe returns no matching candidate", async () => {
+test("Magpie install fails without calling install when probe finds no matching candidate", async () => {
   const calls: MagpieCall[] = [];
   const client = {
     call: async (callPath: string, body: unknown) => {
       calls.push({ path: callPath, body });
-      if (callPath === "/api/library/skills/install") {
-        throw new SidecarError(
-          "magpie_http_error",
-          "Magpie rejected the request (HTTP 400).",
-          502,
-          {
-            httpStatus: 400,
-          },
-        );
-      }
       if (callPath === "/api/library/skills/probe") {
         return { source: "acme/dot-only", kind: "github", candidates: [] };
       }
@@ -1131,5 +1117,88 @@ test("Magpie install reports magpie_skill_not_found when probe returns no matchi
       error instanceof SidecarError &&
       error.code === "magpie_skill_not_found" &&
       error.status === 422,
+  );
+  assert.deepEqual(calls, [
+    {
+      path: "/api/library/skills/probe",
+      body: { source: "acme/dot-only" },
+    },
+  ]);
+});
+
+test("Magpie conflict check and overwrite match via Magpie probe when preview path differs within same repo", async () => {
+  const calls: MagpieCall[] = [];
+  const client = {
+    call: async (callPath: string, body: unknown) => {
+      calls.push({ path: callPath, body });
+      if (callPath === "/api/library/skills/probe") {
+        return {
+          source: "pbakaus/impeccable",
+          kind: "github",
+          candidates: [{ path: "cursor-plugin/skills/impeccable", name: "impeccable", have: true }],
+        };
+      }
+      return { result: { changed: ["agy"] } };
+    },
+  } as unknown as MagpieClient;
+
+  const { installer } = makeInstaller({
+    target: target("/tmp/unused", {
+      available: true,
+      sharedMode: false,
+      agentId: "agy",
+      libraryDir: "/tmp/library",
+      routerEnabled: false,
+    }),
+    magpie: { client, calls },
+    library: {
+      skills: [
+        {
+          name: "impeccable",
+          source: {
+            kind: "github",
+            repo: "pbakaus/impeccable",
+            path: "cursor-plugin/skills/impeccable",
+          },
+          agents: ["claude"],
+        },
+      ],
+    },
+    preview: {
+      name: "impeccable",
+      source: "pbakaus/impeccable",
+      skillPath: "plugin/skills/impeccable",
+    },
+  });
+
+  const conflict = await installer.checkConflict({
+    environmentId: "env-local",
+    instanceId: "agy",
+    targetMode: "magpie",
+    source: "pbakaus/impeccable",
+    skillId: "impeccable",
+  });
+  assert.equal(conflict.conflict, true);
+  assert.equal(conflict.sourceMatches, true);
+  assert.equal(conflict.canOverwrite, true);
+
+  const overwritten = await installer.install({
+    environmentId: "env-local",
+    instanceId: "agy",
+    targetMode: "magpie",
+    source: "pbakaus/impeccable",
+    skillId: "impeccable",
+    commitSha: SHA,
+    resolution: "overwrite",
+  });
+  assert.equal(overwritten.status, "overwritten");
+  assert.deepEqual(
+    calls.map((call) => call.path),
+    [
+      "/api/library/skills/probe",
+      "/api/library/skills/probe",
+      "/api/library/skills/update",
+      "/api/library/skills/agents",
+    ],
   );
 });
