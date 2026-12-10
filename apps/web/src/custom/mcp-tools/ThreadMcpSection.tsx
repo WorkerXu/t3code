@@ -9,6 +9,8 @@ import {
   type ThreadId,
   type ThreadToolOverrides,
 } from "@t3tools/contracts";
+import { applyThreadToolOverrides } from "@t3tools/shared/agentTools";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { useMessages } from "gt-react";
 import { ChevronDownIcon, ChevronUpIcon, PlugIcon, PlusIcon, XIcon, ZapIcon } from "lucide-react";
 import { useContext, useEffect, useId, useRef, useState } from "react";
@@ -42,7 +44,11 @@ import {
   type ThreadToolsPickerSavePayload,
 } from "./ThreadToolsPickerDialog";
 import { LocalSkillDetailDialog, type LocalSkillDetailTarget } from "./LocalSkillDetailDialog";
-import { fetchToolsMetadata, type McpServerMetadataData } from "./toolsApi";
+import {
+  fetchToolsMetadata,
+  syncAntigravityProjectSkills,
+  type McpServerMetadataData,
+} from "./toolsApi";
 import { useLocalSkillPolicies } from "./useLocalSkillPolicies";
 
 const THREAD_TOOLS_DEFAULT_VISIBLE = 3;
@@ -144,16 +150,26 @@ export function ThreadMcpSection({
       ? (providers?.find((provider) => provider.instanceId === resolvedProviderInstanceId) ?? null)
       : null;
 
+  const isLocalWorkbench = localEnvironmentId !== null && localEnvironmentId === environmentId;
+  const threadWorktreePath =
+    projection?.thread.worktreePath ?? threadShell?.source.worktreePath ?? null;
+  const isLocalAntigravityWorktree =
+    isLocalWorkbench &&
+    activeProvider?.driver === "antigravity" &&
+    !draftId &&
+    typeof threadWorktreePath === "string" &&
+    threadWorktreePath.trim().length > 0 &&
+    threadWorktreePath.trim() !== (workspaceRoot?.trim() ?? "");
+
   const supportsNativeSkillControl =
     activeProvider?.driver === "claudeAgent" || activeProvider?.driver === "codex";
+  const supportsSkillControl = supportsNativeSkillControl || isLocalAntigravityWorktree;
 
   const snapshotRefresh = useProviderWorkspaceSnapshotRefresh({
     environmentId,
     gitCwd: effectiveCwd,
-    instanceId: supportsNativeSkillControl ? activeProvider?.instanceId : undefined,
+    instanceId: supportsSkillControl ? activeProvider?.instanceId : undefined,
   });
-
-  const isLocalWorkbench = localEnvironmentId !== null && localEnvironmentId === environmentId;
 
   const contextKey = `${environmentId}\0${threadId}\0${projectId}\0${effectiveCwd ?? ""}\0${resolvedProviderInstanceId ?? ""}`;
 
@@ -186,8 +202,10 @@ export function ThreadMcpSection({
       : null;
   const metadataKey = isLocalWorkbench ? `${environmentId}\0${projectId}` : null;
 
-  const codexSkillPaths =
-    activeProvider?.driver === "codex"
+  const localPolicyMode: "codex" | "antigravity" =
+    activeProvider?.driver === "antigravity" ? "antigravity" : "codex";
+  const localPolicySkillPaths =
+    activeProvider && (activeProvider.driver === "codex" || isLocalAntigravityWorktree)
       ? resolveEffectiveProviderSkillsForCwd(activeProvider, effectiveCwd)
           .filter(
             (skill) =>
@@ -195,8 +213,8 @@ export function ThreadMcpSection({
           )
           .map((skill) => skill.path)
       : [];
-  const codexRefreshKey =
-    activeProvider?.driver === "codex"
+  const localPolicyRefreshKey =
+    activeProvider && (activeProvider.driver === "codex" || isLocalAntigravityWorktree)
       ? `${activeProvider.checkedAt ?? ""}|${
           (effectiveCwd
             ? activeProvider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === effectiveCwd)
@@ -204,11 +222,12 @@ export function ThreadMcpSection({
             : undefined) ?? ""
         }`
       : "";
-  const codexManualOnlyPaths = useLocalSkillPolicies({
+  const localManualOnlyPaths = useLocalSkillPolicies({
     environmentId,
-    enabled: isLocalWorkbench && codexSkillPaths.length > 0,
-    skillPaths: codexSkillPaths,
-    refreshKey: codexRefreshKey,
+    enabled: isLocalWorkbench && localPolicySkillPaths.length > 0,
+    skillPaths: localPolicySkillPaths,
+    refreshKey: localPolicyRefreshKey,
+    mode: localPolicyMode,
   });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads cached MCP tool metadata and triggers background auto-probe when local workbench metadata is needed
@@ -277,7 +296,10 @@ export function ThreadMcpSection({
     settings,
     projectId,
     threadToolOverrides: effectiveOverrides,
-    codexManualOnlyPaths,
+    codexManualOnlyPaths: localPolicyMode === "codex" ? localManualOnlyPaths : undefined,
+    antigravityManualOnlyPaths:
+      localPolicyMode === "antigravity" ? localManualOnlyPaths : undefined,
+    includeAntigravitySkills: isLocalAntigravityWorktree,
   });
 
   const hasAnyTools = mcpRows.length > 0 || skillRows.length > 0 || snapshotRefresh.scanning;
@@ -386,6 +408,55 @@ export function ThreadMcpSection({
         };
         acknowledgedRef.current = nextAck;
         setAcknowledgedState(nextAck);
+
+        if (
+          isLocalAntigravityWorktree &&
+          delta.skills !== undefined &&
+          Object.keys(delta.skills).length > 0
+        ) {
+          const liveSettings =
+            registry.get(serverEnvironment.settingsValueAtom(targetRef.environmentId)) ?? settings;
+          const projectEffective = resolveProjectSettings(liveSettings, projectId).settings;
+          const threadEffective = applyThreadToolOverrides(projectEffective, nextOverrides);
+          const disabledSkills = [
+            ...new Set(
+              threadEffective.disabledSkills
+                .map((item) => item.trim())
+                .filter((item) => item.length > 0 && !item.includes(":")),
+            ),
+          ].sort((left, right) => left.localeCompare(right));
+          try {
+            const syncRes = await syncAntigravityProjectSkills({
+              environmentId: targetRef.environmentId,
+              projectId,
+              threadId: targetRef.threadId,
+              disabledSkills,
+            });
+            const failed = Array.isArray(syncRes?.failedDirectories)
+              ? syncRes.failedDirectories
+              : [];
+            const skipped = Array.isArray(syncRes?.skippedTracked) ? syncRes.skippedTracked : [];
+            if (failed.length > 0) {
+              toastManager.add({
+                type: "error",
+                title: "Antigravity Skill 同步失败",
+                description: failed[0]!.error,
+              });
+            } else if (skipped.length > 0) {
+              toastManager.add({
+                type: "warning",
+                title: "当前 worktree 未同步到 Antigravity",
+                description: ".agent/skills.json 已被 Git 跟踪，已跳过以避免污染仓库",
+              });
+            }
+          } catch (error: unknown) {
+            toastManager.add({
+              type: "error",
+              title: "Antigravity Skill 同步失败",
+              description: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
         return;
       }
       failureMessage = formatEnvironmentQueryError(result.cause, m);

@@ -296,6 +296,7 @@ export interface AntigravitySkillsSyncResponseData {
 export async function syncAntigravityProjectSkills(input: {
   readonly environmentId: string;
   readonly projectId: string;
+  readonly threadId?: string | undefined;
   readonly disabledSkills?: readonly string[];
   readonly signal?: AbortSignal;
 }): Promise<AntigravitySkillsSyncResponseData> {
@@ -304,6 +305,7 @@ export async function syncAntigravityProjectSkills(input: {
     body: JSON.stringify({
       environmentId: input.environmentId,
       projectId: input.projectId,
+      ...(input.threadId ? { threadId: input.threadId } : {}),
       ...(input.disabledSkills !== undefined ? { disabledSkills: input.disabledSkills } : {}),
     }),
     ...(input.signal ? { signal: input.signal } : {}),

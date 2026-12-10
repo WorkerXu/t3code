@@ -1814,5 +1814,49 @@ describe("skill filtering, overrides, and local lexical search", () => {
       includeAntigravitySkills: true,
     });
     expect(included.map((row) => row.name)).toEqual(["impeccable", "workspace-only"]);
+
+    expect(
+      deriveProviderSkillRows({
+        provider: antigravity,
+        cwd: "/repo",
+        settings: makeSettings(),
+        projectId,
+      }),
+    ).toEqual([]);
+
+    const providerIncluded = deriveProviderSkillRows({
+      provider: antigravity,
+      cwd: "/repo",
+      settings: makeSettings({
+        projectSettingsOverrides: {
+          [projectId]: { disabledSkills: { impeccable: true } },
+        },
+      }),
+      projectId,
+      threadToolOverrides: { skills: { impeccable: true, "workspace-only": false } },
+      antigravityManualOnlyPaths: new Set(["/home/u/.gemini/config/skills/impeccable/SKILL.md"]),
+      includeAntigravitySkills: true,
+    });
+    expect(
+      providerIncluded.map((row) => ({
+        name: row.name,
+        userInvocationOnly: row.userInvocationOnly,
+        projectEffectiveEnabled: row.projectEffectiveEnabled,
+        threadEffectiveEnabled: row.threadEffectiveEnabled,
+      })),
+    ).toEqual([
+      {
+        name: "impeccable",
+        userInvocationOnly: true,
+        projectEffectiveEnabled: false,
+        threadEffectiveEnabled: true,
+      },
+      {
+        name: "workspace-only",
+        userInvocationOnly: false,
+        projectEffectiveEnabled: true,
+        threadEffectiveEnabled: false,
+      },
+    ]);
   });
 });

@@ -10,12 +10,13 @@ export function useLocalSkillPolicies(input: {
   readonly enabled: boolean;
   readonly skillPaths: ReadonlyArray<string>;
   readonly refreshKey?: string | undefined;
+  readonly mode?: "codex" | "antigravity" | undefined;
 }): ReadonlySet<string> {
-  const { environmentId, enabled, skillPaths, refreshKey = "" } = input;
+  const { environmentId, enabled, skillPaths, refreshKey = "", mode = "codex" } = input;
   const [policyState, setPolicyState] = useState<{
     readonly environmentId: string;
     readonly key: string;
-    readonly codexManualOnlyPaths: ReadonlySet<string>;
+    readonly manualOnlyPaths: ReadonlySet<string>;
   } | null>(null);
 
   const uniquePaths = new Set<string>();
@@ -26,7 +27,9 @@ export function useLocalSkillPolicies(input: {
   }
   const sortedPaths = [...uniquePaths].sort((left, right) => left.localeCompare(right));
   const pathsPayload = enabled && sortedPaths.length > 0 ? JSON.stringify(sortedPaths) : "";
-  const requestKey = pathsPayload ? `${environmentId}\0${refreshKey}\0${pathsPayload}` : "";
+  const requestKey = pathsPayload
+    ? `${environmentId}\0${mode}\0${refreshKey}\0${pathsPayload}`
+    : "";
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads Codex local skill manual-only policies from Sidecar when local skills or provider snapshots change
   useEffect(() => {
@@ -64,7 +67,11 @@ export function useLocalSkillPolicies(input: {
           if (!map || typeof map !== "object") continue;
           validResponse = true;
           for (const [skillPath, policy] of Object.entries(map)) {
-            if (policy && typeof policy === "object" && policy.codexManualOnly === true) {
+            const isManualOnly =
+              mode === "antigravity"
+                ? policy && typeof policy === "object" && policy.disableModelInvocation === true
+                : policy && typeof policy === "object" && policy.codexManualOnly === true;
+            if (isManualOnly) {
               nextManualPaths.add(skillPath);
             }
           }
@@ -73,7 +80,7 @@ export function useLocalSkillPolicies(input: {
         setPolicyState({
           environmentId,
           key: requestKey,
-          codexManualOnlyPaths: nextManualPaths,
+          manualOnlyPaths: nextManualPaths,
         });
       })
       .catch(() => {
@@ -83,13 +90,13 @@ export function useLocalSkillPolicies(input: {
     return () => {
       controller.abort();
     };
-  }, [enabled, environmentId, pathsPayload, requestKey]);
+  }, [enabled, environmentId, mode, pathsPayload, requestKey]);
 
   if (!enabled || sortedPaths.length === 0) {
     return EMPTY_POLICY_PATH_SET;
   }
   if (policyState !== null && policyState.environmentId === environmentId) {
-    return policyState.codexManualOnlyPaths;
+    return policyState.manualOnlyPaths;
   }
   return EMPTY_POLICY_PATH_SET;
 }

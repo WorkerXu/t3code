@@ -891,10 +891,14 @@ export function deriveProviderSkillRows(input: {
   readonly projectId: ProjectId | null;
   readonly threadToolOverrides?: ThreadToolOverrides | undefined;
   readonly codexManualOnlyPaths?: ReadonlySet<string> | undefined;
+  readonly antigravityManualOnlyPaths?: ReadonlySet<string> | undefined;
+  readonly includeAntigravitySkills?: boolean | undefined;
 }): ReadonlyArray<EffectiveSkillRow> {
   if (!input.provider) return [];
   const driver = input.provider.driver;
-  if (driver !== "claudeAgent" && driver !== "codex") return [];
+  const isNativeSkillDriver = driver === "claudeAgent" || driver === "codex";
+  const isAntigravityDriver = input.includeAntigravitySkills === true && driver === "antigravity";
+  if (!isNativeSkillDriver && !isAntigravityDriver) return [];
   const rawSkills = resolveEffectiveProviderSkillsForCwd(input.provider, input.cwd);
   if (rawSkills.length === 0) return [];
 
@@ -925,6 +929,7 @@ export function deriveProviderSkillRows(input: {
 
   for (const skill of rawSkills) {
     if (isAlwaysHiddenSkill(skill)) continue;
+    if (driver === "antigravity" && !isAntigravityExcludableUserSkill(skill, driver)) continue;
     const lowerKey = skill.name.trim().toLowerCase();
     if (seen.has(lowerKey)) continue;
     seen.add(lowerKey);
@@ -953,7 +958,10 @@ export function deriveProviderSkillRows(input: {
       builtIn,
       userInvocationOnly:
         skill.userInvocationOnly === true ||
-        (driver === "codex" && Boolean(skill.path && input.codexManualOnlyPaths?.has(skill.path))),
+        (driver === "codex" &&
+          Boolean(skill.path && input.codexManualOnlyPaths?.has(skill.path))) ||
+        (driver === "antigravity" &&
+          Boolean(skill.path && input.antigravityManualOnlyPaths?.has(skill.path))),
       syncedAliasCollision:
         !pluginManaged && !skill.name.includes(":") && syncedAliasNames.has(lowerKey),
       pluginManaged,

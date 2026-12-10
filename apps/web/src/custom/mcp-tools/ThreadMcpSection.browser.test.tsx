@@ -97,6 +97,7 @@ vi.mock(import("../../state/entities"), async (original) => ({
       source: {
         archivedAt: projection?.thread.archivedAt ?? null,
         creationSource: projection?.thread.creationSource ?? "web",
+        worktreePath: projection?.thread.worktreePath ?? null,
         lineage: projection?.thread.lineage ?? {
           rootThreadId: ref.threadId,
           parentThreadId: null,
@@ -187,6 +188,7 @@ function makeProjection(
     readonly toolOverrides?: ThreadToolOverrides | undefined;
     readonly archivedAt?: DateTime.Utc | null;
     readonly nativeSubagent?: boolean;
+    readonly worktreePath?: string | null;
   } = {},
 ): OrchestrationV2ThreadProjection {
   const base = makeThreadProjectionFixture();
@@ -198,6 +200,7 @@ function makeProjection(
       id: threadId,
       projectId,
       archivedAt: overrides.archivedAt ?? null,
+      worktreePath: overrides.worktreePath ?? null,
       creationSource: overrides.nativeSubagent ? "provider" : "web",
       lineage: overrides.nativeSubagent
         ? { rootThreadId: threadA, parentThreadId: threadA, relationshipToParent: "subagent" }
@@ -1180,5 +1183,221 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
     );
     expect(document.querySelector('[data-local-skill-detail-dialog="true"]')).toBeNull();
     expect(detailCalls).toHaveLength(0);
+  });
+
+  it("enables session-level Antigravity user skill overrides and single-worktree sync ONLY for local worktree threads", async () => {
+    const remoteEnvId = EnvironmentId.make("env-remote");
+    const syncCalls: Array<{
+      readonly environmentId: string;
+      readonly projectId: string;
+      readonly threadId?: string;
+      readonly disabledSkills?: readonly string[];
+    }> = [];
+    let syncMode: "ok" | "tracked" = "ok";
+
+    const recallPath = "/home/u/.gemini/config/skills/hindsight-recall/SKILL.md";
+    const manualPath = "/home/u/.gemini/config/skills/grill-me/SKILL.md";
+    const impeccablePath = "/home/u/.gemini/config/skills/impeccable/SKILL.md";
+    const cliOnlyPath = "/home/u/.gemini/antigravity-cli/skills/codexhost-delegation/SKILL.md";
+    const builtinPath =
+      "/home/u/.t3/userdata/providers/antigravity/h/antigravity-acp/builtin/skills/swarm_pane/SKILL.md";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/metadata")) {
+        return new Response(
+          JSON.stringify({ ok: true, data: { servers: {}, probingMcpNames: [] } }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      if (url.includes("/api/workbench/tools/skill-policies")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              policiesByPath: {
+                [recallPath]: { disableModelInvocation: false, codexManualOnly: false },
+                [manualPath]: { disableModelInvocation: true, codexManualOnly: false },
+                [impeccablePath]: { disableModelInvocation: false, codexManualOnly: false },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/antigravity-skills-sync")) {
+        const payload = JSON.parse(String(init?.body ?? "{}")) as {
+          environmentId: string;
+          projectId: string;
+          threadId?: string;
+          disabledSkills?: string[];
+        };
+        syncCalls.push(payload);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              projectId: payload.projectId,
+              excludedSkills: payload.disabledSkills ?? [],
+              syncedDirectories: syncMode === "tracked" ? [] : ["/wt/agent/t3-wt1"],
+              unchangedDirectories: [],
+              skippedTracked: syncMode === "tracked" ? ["/wt/agent/t3-wt1"] : [],
+              failedDirectories: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, data: { translations: {}, degraded: false } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const agyProvider = makeProvider("antigravity", [
+      {
+        name: "hindsight-recall",
+        path: recallPath,
+        description: "回顾历史对话",
+        scope: "user",
+      },
+      {
+        name: "grill-me",
+        path: manualPath,
+        description: "追问规划",
+        scope: "user",
+      },
+      {
+        name: "impeccable",
+        path: impeccablePath,
+        description: "前端视觉润色",
+        scope: "user",
+      },
+      {
+        name: "codexhost-delegation",
+        path: cliOnlyPath,
+        description: "CLI-only skill",
+        scope: "user",
+      },
+      {
+        name: "swarm_pane",
+        path: builtinPath,
+        description: "Built-in",
+        scope: "system",
+      },
+    ]);
+
+    using ctx = setup(
+      makeSettings([{ name: "exa", enabled: true }], {
+        projectSettingsOverrides: {
+          [projectId]: {
+            disabledSkills: { impeccable: true },
+          },
+        },
+      }),
+      [agyProvider],
+    );
+    mocks.projectionByThread.set(
+      threadA,
+      makeProjection(threadA, { worktreePath: "/wt/agent/t3-wt1" }),
+    );
+    mocks.projectionByThread.set(
+      threadB,
+      makeProjection(threadB, { worktreePath: "/wt/agent/t3-remote-wt" }),
+    );
+
+    await using screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <div className="w-[280px]">
+            <ThreadMcpSection
+              environmentId={envId}
+              threadId={threadA}
+              projectId={projectId}
+              gitCwd="/wt/agent/t3-wt1"
+              workspaceRoot="/repo"
+              providerInstanceId={ProviderInstanceId.make("antigravity")}
+            />
+          </div>
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // Local worktree Antigravity thread shows enabled user skills (excluding project-disabled impeccable, CLI-only, and built-ins)
+    // and marks disable-model-invocation skill with 仅手动.
+    expect(document.querySelector('[data-thread-tool-name="hindsight-recall"]')).not.toBeNull();
+    expect(document.querySelector('[data-thread-tool-name="grill-me"]')).not.toBeNull();
+    expect(document.querySelector('[data-thread-tool-name="impeccable"]')).toBeNull();
+    expect(document.querySelector('[data-thread-tool-name="codexhost-delegation"]')).toBeNull();
+    expect(document.querySelector('[data-thread-tool-name="swarm_pane"]')).toBeNull();
+    await vi.waitFor(() => {
+      expect(
+        document.querySelector(
+          '[data-thread-tool-name="grill-me"] [data-thread-tool-manual-only="true"]',
+        )?.textContent,
+      ).toBe("仅手动");
+    });
+
+    // Quick-remove hindsight-recall -> saves thread override and syncs ONLY this worktree thread with merged disabled skills.
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>(
+        '[data-thread-tool-remove="skill:hindsight-recall"]',
+      )!,
+    );
+    await vi.waitFor(() => expect(syncCalls).toHaveLength(1));
+    expect(mocks.setToolOverrides).toHaveBeenCalledWith({
+      environmentId: envId,
+      input: {
+        threadId: threadA,
+        toolOverrides: { skills: { "hindsight-recall": false } },
+      },
+    });
+    expect(syncCalls[0]).toEqual({
+      environmentId: envId,
+      projectId,
+      threadId: threadA,
+      disabledSkills: ["hindsight-recall", "impeccable"],
+    });
+
+    // Re-enable project-disabled impeccable in picker -> triggers worktree sync with skippedTracked warning toast.
+    syncMode = "tracked";
+    await userEvent.click(page.getByRole("button", { name: "添加工具" }));
+    await expect.element(page.getByRole("dialog", { name: "添加工具" })).toBeVisible();
+    await userEvent.click(page.getByRole("tab", { name: /^Skill/ }));
+    await userEvent.click(
+      document.querySelector<HTMLElement>('[data-tools-picker-item="skill:impeccable"]')!,
+    );
+    await userEvent.click(page.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(syncCalls).toHaveLength(2));
+    expect(syncCalls[1]).toEqual({
+      environmentId: envId,
+      projectId,
+      threadId: threadA,
+      disabledSkills: ["hindsight-recall"],
+    });
+    await expect.element(page.getByText("当前 worktree 未同步到 Antigravity")).toBeVisible();
+
+    // Remote Antigravity worktree thread stays MCP-only and does NOT expose Antigravity skills.
+    await screen.rerender(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <div className="w-[280px]">
+            <ThreadMcpSection
+              environmentId={remoteEnvId}
+              threadId={threadB}
+              projectId={projectId}
+              gitCwd="/wt/agent/t3-remote-wt"
+              workspaceRoot="/remote/repo"
+              providerInstanceId={ProviderInstanceId.make("antigravity")}
+            />
+          </div>
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+    expect(document.querySelector('[data-thread-tool-kind="skill"]')).toBeNull();
+    expect(document.querySelector('[data-thread-tool-name="exa"]')).not.toBeNull();
   });
 });
