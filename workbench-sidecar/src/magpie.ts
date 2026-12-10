@@ -98,6 +98,10 @@ export interface MagpieClientOptions {
   readonly timeoutMs?: number;
 }
 
+interface MagpieCallOptions {
+  readonly timeoutMs?: number;
+}
+
 export class MagpieClient {
   readonly #baseUrl: string;
   readonly #getWebKey: () => Promise<string>;
@@ -113,9 +117,10 @@ export class MagpieClient {
     this.#timeoutMs = options.timeoutMs ?? 15000;
   }
 
-  async call(pathname: string, body: unknown): Promise<unknown> {
+  async call(pathname: string, body: unknown, options?: MagpieCallOptions): Promise<unknown> {
+    const timeoutMs = options?.timeoutMs ?? this.#timeoutMs;
     const result = await this.#withSession((cookie) =>
-      this.#request("POST", pathname, body, cookie),
+      this.#request("POST", pathname, body, cookie, timeoutMs),
     );
     // A 200 with no JSON body is not proof that Magpie stored the change.
     if (result === null) {
@@ -130,7 +135,9 @@ export class MagpieClient {
 
   /** Read-only Magpie endpoints, used to verify the authoritative library state. */
   async get(pathname: string): Promise<unknown> {
-    return this.#withSession((cookie) => this.#request("GET", pathname, undefined, cookie));
+    return this.#withSession((cookie) =>
+      this.#request("GET", pathname, undefined, cookie, this.#timeoutMs),
+    );
   }
 
   async #withSession(send: (cookie: string | null) => Promise<Response>): Promise<unknown> {
@@ -190,6 +197,7 @@ export class MagpieClient {
     pathname: string,
     body: unknown,
     cookie: string | null,
+    timeoutMs: number,
   ): Promise<Response> {
     const headers: Record<string, string> = {
       ...jsonRequestHeaders(),
@@ -204,7 +212,7 @@ export class MagpieClient {
         // API calls never redirect; an unexpected one is a misconfiguration we
         // must not treat as a successful write.
         redirect: "manual",
-        signal: AbortSignal.timeout(this.#timeoutMs),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch {
       throw upstream("magpie_unreachable", "Could not reach Magpie.");

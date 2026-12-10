@@ -306,3 +306,38 @@ test("SerialQueue runs writes one at a time in order", async () => {
   assert.deepEqual(await Promise.all([first, second]), [1, 2]);
   assert.deepEqual(events, ["first:start", "first:end", "second:start", "second:end"]);
 });
+
+test("supports per-call timeout override for long-running Magpie requests", async () => {
+  const seenTimeouts: number[] = [];
+  const originalTimeout = AbortSignal.timeout;
+  AbortSignal.timeout = ((ms: number) => {
+    seenTimeouts.push(ms);
+    return originalTimeout.call(AbortSignal, ms);
+  }) as typeof AbortSignal.timeout;
+  try {
+    const { fetch } = recordingFetch((request) => {
+      if (request.url.includes("?k=")) {
+        return new Response("ok", {
+          status: 303,
+          headers: { location: "/", "set-cookie": "magpie_web_3881=s; Path=/" },
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+    const client = new MagpieClient({
+      baseUrl: "http://127.0.0.1:3881",
+      getWebKey: async () => KEY,
+      fetchImpl: fetch,
+      timeoutMs: 1500,
+    });
+    const result = await client.call(
+      "/api/library/skills/install",
+      { source: "pbakaus/impeccable" },
+      { timeoutMs: 60_000 },
+    );
+    assert.deepEqual(result, { ok: true });
+    assert.deepEqual(seenTimeouts, [1500, 60_000]);
+  } finally {
+    AbortSignal.timeout = originalTimeout;
+  }
+});

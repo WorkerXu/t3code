@@ -361,3 +361,59 @@ test("falls back to bounded front matter scan when folder name differs from skil
     "skills/taste-skill",
   );
 });
+
+test("prefers non-hidden, non-test skill paths over dot-directories like .agent/skills/*", async () => {
+  const markdown = "---\nname: impeccable\ndescription: Design craft.\n---\n# Impeccable\n";
+  const { fetch } = recordingFetch((request) => {
+    if (request.url === "https://api.github.com/repos/pbakaus/impeccable") {
+      return jsonResponse({ default_branch: "main" });
+    }
+    if (request.url === "https://api.github.com/repos/pbakaus/impeccable/commits/main") {
+      return textResponse(SHA);
+    }
+    if (request.url.startsWith("https://api.github.com/repos/pbakaus/impeccable/git/trees/")) {
+      return jsonResponse({
+        tree: [
+          { path: ".agent/skills/impeccable/SKILL.md", type: "blob", sha: "1".repeat(40) },
+          { path: ".agents/skills/impeccable/SKILL.md", type: "blob", sha: "2".repeat(40) },
+          { path: "tests/impeccable/SKILL.md", type: "blob", sha: "3".repeat(40) },
+          { path: "cursor-plugin/skills/impeccable/SKILL.md", type: "blob", sha: "4".repeat(40) },
+          { path: "plugin/skills/impeccable/SKILL.md", type: "blob", sha: "5".repeat(40) },
+        ],
+      });
+    }
+    if (request.url.endsWith("/cursor-plugin/skills/impeccable/SKILL.md")) {
+      return textResponse(markdown);
+    }
+    return textResponse("Not Found", 404);
+  });
+
+  const service = new SkillsShService({ fetchImpl: fetch });
+  const preview = await service.preview({
+    source: "pbakaus/impeccable",
+    skillId: "impeccable",
+  });
+  assert.equal(preview.skillPath, "cursor-plugin/skills/impeccable");
+
+  // Still resolves dot-directory skills when no non-hidden path exists.
+  const { fetch: dotOnlyFetch } = recordingFetch((request) => {
+    if (request.url === "https://api.github.com/repos/acme/dot-only") {
+      return jsonResponse({ default_branch: "main" });
+    }
+    if (request.url === "https://api.github.com/repos/acme/dot-only/commits/main") {
+      return textResponse(SHA);
+    }
+    if (request.url.startsWith("https://api.github.com/repos/acme/dot-only/git/trees/")) {
+      return jsonResponse({
+        tree: [{ path: ".agents/skills/helper/SKILL.md", type: "blob", sha: "6".repeat(40) }],
+      });
+    }
+    if (request.url.endsWith("/.agents/skills/helper/SKILL.md")) {
+      return textResponse("---\nname: helper\ndescription: Dot skill.\n---\nBody");
+    }
+    return textResponse("Not Found", 404);
+  });
+  const dotService = new SkillsShService({ fetchImpl: dotOnlyFetch });
+  const dotPreview = await dotService.preview({ source: "acme/dot-only", skillId: "helper" });
+  assert.equal(dotPreview.skillPath, ".agents/skills/helper");
+});

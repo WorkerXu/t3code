@@ -991,3 +991,145 @@ test("manualOnly: true applies manual-only config after Magpie install, overwrit
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("Magpie install falls back to /api/library/skills/probe when Magpie rejects the previewed path", async () => {
+  const calls: MagpieCall[] = [];
+  const client = {
+    call: async (callPath: string, body: unknown) => {
+      calls.push({ path: callPath, body });
+      if (
+        callPath === "/api/library/skills/install" &&
+        Array.isArray((body as { paths?: unknown }).paths) &&
+        (body as { paths: string[] }).paths[0] === ".agent/skills/impeccable"
+      ) {
+        throw new SidecarError(
+          "magpie_http_error",
+          "Magpie rejected the request (HTTP 400).",
+          502,
+          {
+            httpStatus: 400,
+          },
+        );
+      }
+      if (callPath === "/api/library/skills/probe") {
+        return {
+          source: "pbakaus/impeccable",
+          kind: "github",
+          candidates: [
+            { path: "cursor-plugin/skills/impeccable", name: "impeccable", have: false },
+          ],
+        };
+      }
+      return { result: { installed: ["impeccable"] } };
+    },
+  } as unknown as MagpieClient;
+
+  const { installer } = makeInstaller({
+    target: target("/tmp/unused", {
+      available: true,
+      sharedMode: false,
+      agentId: "agy",
+      libraryDir: "/tmp/library",
+      routerEnabled: false,
+    }),
+    magpie: { client, calls },
+    library: { skills: [] },
+    preview: {
+      name: "impeccable",
+      source: "pbakaus/impeccable",
+      skillPath: ".agent/skills/impeccable",
+    },
+  });
+
+  const result = await installer.install({
+    environmentId: "env-local",
+    instanceId: "agy",
+    targetMode: "magpie",
+    source: "pbakaus/impeccable",
+    skillId: "impeccable",
+    commitSha: SHA,
+    resolution: "ask",
+  });
+
+  assert.equal(result.status, "installed");
+  assert.equal(result.skillName, "impeccable");
+  assert.deepEqual(calls, [
+    {
+      path: "/api/library/skills/install",
+      body: {
+        source: "pbakaus/impeccable",
+        paths: [".agent/skills/impeccable"],
+        agents: ["agy"],
+      },
+    },
+    {
+      path: "/api/library/skills/probe",
+      body: { source: "pbakaus/impeccable" },
+    },
+    {
+      path: "/api/library/skills/install",
+      body: {
+        source: "pbakaus/impeccable",
+        paths: ["cursor-plugin/skills/impeccable"],
+        agents: ["agy"],
+      },
+    },
+  ]);
+});
+
+test("Magpie install reports magpie_skill_not_found when probe returns no matching candidate", async () => {
+  const calls: MagpieCall[] = [];
+  const client = {
+    call: async (callPath: string, body: unknown) => {
+      calls.push({ path: callPath, body });
+      if (callPath === "/api/library/skills/install") {
+        throw new SidecarError(
+          "magpie_http_error",
+          "Magpie rejected the request (HTTP 400).",
+          502,
+          {
+            httpStatus: 400,
+          },
+        );
+      }
+      if (callPath === "/api/library/skills/probe") {
+        return { source: "acme/dot-only", kind: "github", candidates: [] };
+      }
+      return {};
+    },
+  } as unknown as MagpieClient;
+
+  const { installer } = makeInstaller({
+    target: target("/tmp/unused", {
+      available: true,
+      sharedMode: false,
+      agentId: "agy",
+      libraryDir: "/tmp/library",
+      routerEnabled: false,
+    }),
+    magpie: { client, calls },
+    library: { skills: [] },
+    preview: {
+      name: "helper",
+      source: "acme/dot-only",
+      skillPath: ".agents/skills/helper",
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      installer.install({
+        environmentId: "env-local",
+        instanceId: "agy",
+        targetMode: "magpie",
+        source: "acme/dot-only",
+        skillId: "helper",
+        commitSha: SHA,
+        resolution: "ask",
+      }),
+    (error: unknown) =>
+      error instanceof SidecarError &&
+      error.code === "magpie_skill_not_found" &&
+      error.status === 422,
+  );
+});

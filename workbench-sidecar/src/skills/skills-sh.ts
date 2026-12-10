@@ -214,6 +214,25 @@ function sanitizeSkillDirPath(raw: string): string {
   return trimmed;
 }
 
+function hasHiddenSegment(directory: string): boolean {
+  return directory.split("/").some((segment) => segment.startsWith("."));
+}
+
+function compareSkillCandidateDirs(left: string, right: string): number {
+  const leftTest = TEST_PATH_SEGMENT_PATTERN.test(left) ? 1 : 0;
+  const rightTest = TEST_PATH_SEGMENT_PATTERN.test(right) ? 1 : 0;
+  if (leftTest !== rightTest) return leftTest - rightTest;
+  const leftHidden = hasHiddenSegment(left) ? 1 : 0;
+  const rightHidden = hasHiddenSegment(right) ? 1 : 0;
+  if (leftHidden !== rightHidden) return leftHidden - rightHidden;
+  const leftSkillsPrefix = left === "skills" || left.startsWith("skills/") ? 0 : 1;
+  const rightSkillsPrefix = right === "skills" || right.startsWith("skills/") ? 0 : 1;
+  if (leftSkillsPrefix !== rightSkillsPrefix) return leftSkillsPrefix - rightSkillsPrefix;
+  const leftDepth = left.length === 0 ? 0 : left.split("/").length;
+  const rightDepth = right.length === 0 ? 0 : right.split("/").length;
+  return leftDepth - rightDepth || left.localeCompare(right);
+}
+
 function pickSkillPath(tree: readonly TreeEntry[], skillId: string): string | null {
   const candidates = tree
     .filter((entry) => entry.type === "blob" && entry.path.endsWith("/SKILL.md"))
@@ -227,7 +246,7 @@ function pickSkillPath(tree: readonly TreeEntry[], skillId: string): string | nu
   candidates.sort((left, right) => {
     if (left === skillId) return -1;
     if (right === skillId) return 1;
-    return left.split("/").length - right.split("/").length || left.localeCompare(right);
+    return compareSkillCandidateDirs(left, right);
   });
   return candidates[0] ?? null;
 }
@@ -255,17 +274,7 @@ function listSkillCandidates(tree: readonly TreeEntry[]): string[] {
     seen.add(dir);
     dirs.push(dir);
   }
-  dirs.sort((left, right) => {
-    const leftTest = TEST_PATH_SEGMENT_PATTERN.test(left) ? 1 : 0;
-    const rightTest = TEST_PATH_SEGMENT_PATTERN.test(right) ? 1 : 0;
-    if (leftTest !== rightTest) return leftTest - rightTest;
-    const leftSkillsPrefix = left === "skills" || left.startsWith("skills/") ? 0 : 1;
-    const rightSkillsPrefix = right === "skills" || right.startsWith("skills/") ? 0 : 1;
-    if (leftSkillsPrefix !== rightSkillsPrefix) return leftSkillsPrefix - rightSkillsPrefix;
-    const leftDepth = left.length === 0 ? 0 : left.split("/").length;
-    const rightDepth = right.length === 0 ? 0 : right.split("/").length;
-    return leftDepth - rightDepth || left.localeCompare(right);
-  });
+  dirs.sort(compareSkillCandidateDirs);
   return dirs;
 }
 

@@ -72,6 +72,45 @@ export type ResolveTarget = (
 ) => Promise<TargetDescription>;
 
 const SKILL_DIR_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+const MAGPIE_INSTALL_TIMEOUT_MS = 60_000;
+
+function pickMagpieProbePath(
+  probeResponse: unknown,
+  skillName: string,
+  skillId: string,
+): string | null {
+  if (!isRecord(probeResponse) || !Array.isArray(probeResponse.candidates)) return null;
+  const candidates = probeResponse.candidates
+    .filter(isRecord)
+    .map((entry) => ({
+      path: typeof entry.path === "string" ? entry.path.trim() : null,
+      name: typeof entry.name === "string" ? entry.name.trim() : "",
+    }))
+    .filter(
+      (entry): entry is { readonly path: string; readonly name: string } => entry.path !== null,
+    );
+  if (candidates.length === 0) return null;
+
+  const exactCaseName = candidates.find((entry) => entry.name === skillName.trim());
+  if (exactCaseName !== undefined) return exactCaseName.path;
+
+  const targetName = skillName.trim().toLowerCase();
+  const targetSkillId = (skillId.split("/").pop() ?? skillId).trim().toLowerCase();
+
+  const exactName = candidates.find((entry) => entry.name.toLowerCase() === targetName);
+  if (exactName !== undefined) return exactName.path;
+
+  const skillIdName = candidates.find((entry) => entry.name.toLowerCase() === targetSkillId);
+  if (skillIdName !== undefined) return skillIdName.path;
+
+  const pathMatches = candidates.filter((entry) => {
+    if (entry.path.length === 0) return false;
+    const base = (entry.path.split("/").pop() ?? entry.path).toLowerCase();
+    return base === targetName || base === targetSkillId;
+  });
+  if (pathMatches.length === 1) return pathMatches[0]!.path;
+  return null;
+}
 
 export function safeSkillDirName(name: string, fallback: string): string {
   const candidate = name.trim();
@@ -613,10 +652,14 @@ export class Installer {
           { sourceMatches: false },
         );
       }
-      await this.#magpie.call("/api/library/skills/update", {
-        name: input.skillName,
-        replace: true,
-      });
+      await this.#magpie.call(
+        "/api/library/skills/update",
+        {
+          name: input.skillName,
+          replace: true,
+        },
+        { timeoutMs: MAGPIE_INSTALL_TIMEOUT_MS },
+      );
       await this.#magpie.call("/api/library/skills/agents", {
         name: input.skillName,
         agents: [...agents],
@@ -635,10 +678,12 @@ export class Installer {
       };
     }
 
-    await this.#magpie.call("/api/library/skills/install", {
+    await this.#installNewToMagpie({
       source: input.input.source,
-      paths: [input.preview.skillPath],
-      agents: [agentId],
+      skillId: input.input.skillId,
+      skillName: input.skillName,
+      skillPath: input.preview.skillPath,
+      agentId,
     });
     await this.#ensureRouterTurnedOn(routerEnabled, input.skillName);
     if (manualOnly) {
@@ -652,6 +697,65 @@ export class Installer {
       commitSha: null,
       manualOnly,
     };
+  }
+
+  async #installNewToMagpie(input: {
+    readonly source: string;
+    readonly skillId: string;
+    readonly skillName: string;
+    readonly skillPath: string;
+    readonly agentId: string;
+  }): Promise<void> {
+    try {
+      await this.#magpie.call(
+        "/api/library/skills/install",
+        {
+          source: input.source,
+          paths: [input.skillPath],
+          agents: [input.agentId],
+        },
+        { timeoutMs: MAGPIE_INSTALL_TIMEOUT_MS },
+      );
+      return;
+    } catch (error) {
+      if (
+        !(error instanceof SidecarError) ||
+        error.code !== "magpie_http_error" ||
+        error.details?.httpStatus !== 400
+      ) {
+        throw error;
+      }
+      // Magpie's repository scanner may skip hidden directories or deduplicate
+      // multi-agent copies to a different canonical path than skills.sh preview.
+      // Ask Magpie directly for the paths it recognizes in this repository.
+      let probed: unknown;
+      try {
+        probed = await this.#magpie.call(
+          "/api/library/skills/probe",
+          { source: input.source },
+          { timeoutMs: MAGPIE_INSTALL_TIMEOUT_MS },
+        );
+      } catch {
+        throw error;
+      }
+      const fallbackPath = pickMagpieProbePath(probed, input.skillName, input.skillId);
+      if (fallbackPath === null || fallbackPath === input.skillPath) {
+        throw new SidecarError(
+          "magpie_skill_not_found",
+          `Magpie could not find skill "${input.skillName}" in ${input.source}.`,
+          422,
+        );
+      }
+      await this.#magpie.call(
+        "/api/library/skills/install",
+        {
+          source: input.source,
+          paths: [fallbackPath],
+          agents: [input.agentId],
+        },
+        { timeoutMs: MAGPIE_INSTALL_TIMEOUT_MS },
+      );
+    }
   }
 
   async #applyManualOnlyToExistingDir(
