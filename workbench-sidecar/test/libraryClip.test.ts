@@ -28,8 +28,10 @@ import { WorkbenchSettingsStore } from "../src/shared/settingsStore.ts";
 import {
   MAX_CLIP_MARKDOWN_BYTES,
   convertHtmlToMarkdown,
+  extractHtmlTitleFallback,
   preprocessClipHtml,
   sanitizeClipMarkdown,
+  stripInvisibleWatermarkChars,
   type FirecrawlHtmlCliInput,
 } from "../src/library/firecrawlHtml.ts";
 import { LibraryMentionService } from "../src/library/mentions.ts";
@@ -261,6 +263,91 @@ describe("Library clip HTML preprocessing, loopback firecrawl-local & Markdown s
     const capped = sanitizeClipMarkdown(huge);
     assert.equal(capped.truncated, true);
     assert.ok(Buffer.byteLength(capped.markdown, "utf8") <= MAX_CLIP_MARKDOWN_BYTES);
+  });
+
+  test("strips invisible watermark characters from titles and markdown while preserving compound ZWJ emojis", async () => {
+    const watermarkPool = [
+      "\u200B",
+      "\u200C",
+      "\u200D",
+      "\u200E",
+      "\u200F",
+      "\u202A",
+      "\u202B",
+      "\u202C",
+      "\u202D",
+      "\u202E",
+      "\u2060",
+      "\u2061",
+      "\u2062",
+      "\u2063",
+      "\u2064",
+      "\uFEFF",
+    ];
+    let seventyWatermarks = "";
+    for (let i = 0; i < 70; i += 1) {
+      seventyWatermarks += watermarkPool[i % watermarkPool.length]!;
+    }
+    assert.equal(seventyWatermarks.length, 70);
+
+    const watermarkedTitle = `架构${seventyWatermarks.slice(0, 35)}设计方案 👨‍💻${seventyWatermarks.slice(35)} - 钉钉文档`;
+    assert.equal(stripInvisibleWatermarkChars(watermarkedTitle), "架构设计方案 👨‍💻 - 钉钉文档");
+    assert.equal(
+      stripInvisibleWatermarkChars("复合表情：👨‍💻 👩‍❤️‍👨 🏳️‍🌈 🧑🏻‍💻 与孤立\u200D零宽\u200B字符"),
+      "复合表情：👨‍💻 👩‍❤️‍👨 🏳️‍🌈 🧑🏻‍💻 与孤立零宽字符",
+    );
+
+    // extractHtmlTitleFallback cleans watermark chars (including HTML entities) before truncating.
+    const fallbackTitle = extractHtmlTitleFallback(
+      `<html><head><title>${watermarkedTitle}</title></head><body><h1>忽略</h1></body></html>`,
+    );
+    assert.equal(fallbackTitle, "架构设计方案 👨‍💻 - 钉钉文档");
+
+    // sanitizeClipMarkdown strips BOM (\uFEFF) around links and watermarks in body while keeping 👨‍💻.
+    const dirtyMd = [
+      `# 研发\u200B手册 👨‍💻`,
+      "",
+      `参考 \uFEFF[接口规范](https://docs.example.com/api)\uFEFF 与\u200D隐形\u2060水印。`,
+    ].join("\n");
+    const sanitized = sanitizeClipMarkdown(dirtyMd);
+    assert.equal(
+      sanitized.markdown,
+      "# 研发手册 👨‍💻\n\n参考 [接口规范](https://docs.example.com/api) 与隐形水印。",
+    );
+
+    // stripSiteSuffixForFileName strips "钉钉文档" suffix even when watermarks were present.
+    assert.equal(
+      stripSiteSuffixForFileName(watermarkedTitle, new URL("https://alidocs.example.com/r/1")),
+      "架构设计方案 👨‍💻",
+    );
+
+    // LibraryClipService.capture normalizes watermarked title + markdown end-to-end.
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-clip-watermark-"));
+    try {
+      const storage = new LibraryStorage({ libraryDir: path.join(tmp, "library") });
+      const clip = new LibraryClipService({
+        storage,
+        runner: {
+          triggerIndex: async () => ({ started: true, waited: false }),
+        },
+        runHtmlCli: async () =>
+          makeFirecrawlJsonOutput(
+            `正文 \uFEFF[链接](https://docs.example.com/spec)\uFEFF 👨‍💻\u200B`,
+            watermarkedTitle,
+          ),
+      });
+      const preview = await clip.capture({
+        source: "userscript",
+        url: "https://alidocs.example.com/r/doc-1",
+        title: watermarkedTitle,
+        html: "<article><p>内容</p></article>",
+      });
+      assert.equal(preview.title, "架构设计方案 👨‍💻 - 钉钉文档");
+      assert.equal(preview.fileName, "架构设计方案-👨‍💻.md");
+      assert.equal(preview.markdown, "正文 [链接](https://docs.example.com/spec) 👨‍💻");
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
   });
 
   test("runs real firecrawl-local conversion on Discourse HTML when binary is installed on host", async () => {
@@ -809,7 +896,7 @@ describe("Library clip token store, userscript generator, and scoped external ro
     assert.match(script, /^\/\/ ==UserScript==/u);
     assert.match(script, /\/\/ @name\s+T3 资料库网页剪藏/u);
     assert.match(script, /\/\/ @namespace\s+https:\/\/t3\.example\.com\//u);
-    assert.match(script, /\/\/ @version\s+1\.1\.0/u);
+    assert.match(script, /\/\/ @version\s+1\.2\.0/u);
     assert.match(script, /\/\/ @match\s+http:\/\/\*\/\*/u);
     assert.match(script, /\/\/ @match\s+https:\/\/\*\/\*/u);
     assert.match(script, /\/\/ @exclude\s+https:\/\/t3\.example\.com\/\*/u);
@@ -831,8 +918,19 @@ describe("Library clip token store, userscript generator, and scoped external ro
     assert.ok(script.includes("/api/workbench/library/ext/folders"));
     assert.ok(script.includes("/api/workbench/library/ext/commit"));
     assert.ok(script.includes("t3_clip_hide_fab"));
-    assert.ok(script.includes("function pickContentRoot()"));
+    assert.ok(script.includes("function stripInvisibleWatermarkChars(value)"));
+    assert.ok(script.includes("function collectAccessibleDocuments(rootDoc, maxDepth)"));
+    assert.ok(script.includes("function pickContentRootInDoc(doc)"));
+    assert.ok(script.includes("function findScrollContainer(targetEl, targetDoc)"));
+    assert.ok(script.includes("function findBlockListRoot(targetEl, scrollContainer)"));
     assert.ok(script.includes("function resolveSnapshotForMode(targetMode)"));
+    assert.ok(script.includes("重选区域"));
+    assert.ok(script.includes("滚动采全"));
+    assert.ok(script.includes("点选内容区"));
+    assert.ok(script.includes("扩大一层"));
+    assert.ok(script.includes("缩小一层"));
+    assert.ok(script.includes("已选区域"));
+    assert.ok(script.includes("停止并预览"));
 
     // Syntax check via JS parser
     const parsed = new Function(script);

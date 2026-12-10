@@ -12,6 +12,7 @@ import {
   isBareHttpUrl,
   isHtmlBareUrlOnly,
   normalizePlainTextToMarkdown,
+  stripInvisibleWatermarkChars,
   type FirecrawlHtmlCliRunner,
   type LibraryClipMode,
 } from "./firecrawlHtml.ts";
@@ -129,6 +130,7 @@ const KNOWN_SITE_SUFFIXES: readonly string[] = [
   "Stack Overflow",
   "Hacker News",
   "Discourse",
+  "钉钉文档",
 ];
 
 function isTrackingParam(name: string): boolean {
@@ -215,7 +217,7 @@ function tryNormalizeUrlSilent(rawUrl: string | null | undefined): string | null
 }
 
 function normalizeTitleText(raw: string): string {
-  return raw
+  return stripInvisibleWatermarkChars(raw)
     .replace(/[\u0000-\u001f\u007f]+/gu, " ")
     .replace(/\s+/gu, " ")
     .trim()
@@ -500,10 +502,7 @@ export class LibraryClipService {
       throw new SidecarError("clip_empty", "未能从剪藏内容中提取到有效正文。", 400);
     }
 
-    const explicitTitle =
-      typeof input.title === "string" && input.title.trim().length > 0
-        ? normalizeTitleText(input.title)
-        : "";
+    const explicitTitle = typeof input.title === "string" ? normalizeTitleText(input.title) : "";
     const urlFallbackTitle = urlInfo
       ? normalizeTitleText(
           `${urlInfo.parsed.hostname}${urlInfo.parsed.pathname === "/" ? "" : urlInfo.parsed.pathname}`,
@@ -594,10 +593,9 @@ export class LibraryClipService {
       input.folder !== undefined
         ? validateLibraryRelativePath(input.folder, { allowEmpty: true })
         : cached.folder;
-    const finalTitle =
-      typeof input.title === "string" && input.title.trim().length > 0
-        ? normalizeTitleText(input.title)
-        : cached.title;
+    const normalizedCommitTitle =
+      typeof input.title === "string" ? normalizeTitleText(input.title) : "";
+    const finalTitle = normalizedCommitTitle || cached.title;
 
     const conflict = cached.sourceUrl
       ? await this.#findConflictInFolder(finalFolder, cached.sourceUrl, cached.contentSha256)

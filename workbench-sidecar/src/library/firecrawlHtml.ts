@@ -45,6 +45,53 @@ export interface ConvertHtmlToMarkdownResult {
   readonly degraded: boolean;
 }
 
+const INVISIBLE_WATERMARK_RE = /[\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2064\uFEFF]+/gu;
+const EXTENDED_PICTOGRAPHIC_RE = /^\p{Extended_Pictographic}$/u;
+
+function readPrevCodePointChar(source: string, offset: number): string {
+  if (offset <= 0) return "";
+  const lo = source.charCodeAt(offset - 1);
+  if (offset >= 2 && lo >= 0xdc00 && lo <= 0xdfff) {
+    const hi = source.charCodeAt(offset - 2);
+    if (hi >= 0xd800 && hi <= 0xdbff) {
+      return source.slice(offset - 2, offset);
+    }
+  }
+  return source.slice(offset - 1, offset);
+}
+
+function readNextCodePointChar(source: string, offset: number): string {
+  if (offset >= source.length) return "";
+  const hi = source.charCodeAt(offset);
+  if (offset + 1 < source.length && hi >= 0xd800 && hi <= 0xdbff) {
+    const lo = source.charCodeAt(offset + 1);
+    if (lo >= 0xdc00 && lo <= 0xdfff) {
+      return source.slice(offset, offset + 2);
+    }
+  }
+  return source.slice(offset, offset + 1);
+}
+
+function isEmojiZwjPrevChar(ch: string): boolean {
+  if (!ch) return false;
+  const cp = ch.codePointAt(0);
+  if (cp === 0xfe0f || (cp !== undefined && cp >= 0x1f3fb && cp <= 0x1f3ff)) {
+    return true;
+  }
+  return EXTENDED_PICTOGRAPHIC_RE.test(ch);
+}
+
+export function stripInvisibleWatermarkChars(value: string): string {
+  if (!value) return "";
+  const cleaned = value.replace(INVISIBLE_WATERMARK_RE, "");
+  if (!cleaned.includes("\u200D")) return cleaned;
+  return cleaned.replace(/\u200D/gu, (_match, offset: number, source: string) => {
+    const prev = readPrevCodePointChar(source, offset);
+    const next = readNextCodePointChar(source, offset + 1);
+    return isEmojiZwjPrevChar(prev) && EXTENDED_PICTOGRAPHIC_RE.test(next) ? "\u200D" : "";
+  });
+}
+
 function escapeHtmlAttr(value: string): string {
   return value
     .replace(/&/gu, "&amp;")
@@ -109,12 +156,9 @@ function readTagAttribute(openTag: string, attrName: string): string | null {
 }
 
 function stripTagsToPlainText(html: string): string {
-  return decodeBasicHtmlEntities(
-    html
-      .replace(/<[^>]+>/gu, " ")
-      .replace(/\s+/gu, " ")
-      .trim(),
-  );
+  return stripInvisibleWatermarkChars(decodeBasicHtmlEntities(html.replace(/<[^>]+>/gu, " ")))
+    .replace(/\s+/gu, " ")
+    .trim();
 }
 
 /**
@@ -214,12 +258,16 @@ function rewriteDiscourseAsides(html: string): string {
 export function extractHtmlTitleFallback(rawHtml: string): string | null {
   const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title\s*>/iu.exec(rawHtml);
   if (titleMatch?.[1]) {
-    const cleaned = stripTagsToPlainText(titleMatch[1]);
+    const cleaned = stripInvisibleWatermarkChars(stripTagsToPlainText(titleMatch[1]))
+      .replace(/\s+/gu, " ")
+      .trim();
     if (cleaned.length > 0) return cleaned.slice(0, 200);
   }
   const h1Match = /<h1\b[^>]*>([\s\S]*?)<\/h1\s*>/iu.exec(rawHtml);
   if (h1Match?.[1]) {
-    const cleaned = stripTagsToPlainText(h1Match[1]);
+    const cleaned = stripInvisibleWatermarkChars(stripTagsToPlainText(h1Match[1]))
+      .replace(/\s+/gu, " ")
+      .trim();
     if (cleaned.length > 0) return cleaned.slice(0, 200);
   }
   return null;
@@ -329,7 +377,7 @@ export function sanitizeClipMarkdown(
   rawMarkdown: string,
   options: { readonly loopbackOrigin?: string | undefined } = {},
 ): { readonly markdown: string; readonly truncated: boolean } {
-  let md = rawMarkdown.replace(/\r\n?/gu, "\n");
+  let md = stripInvisibleWatermarkChars(rawMarkdown).replace(/\r\n?/gu, "\n");
 
   // Strip any residual dangerous HTML tags.
   md = md
@@ -738,7 +786,10 @@ export async function convertHtmlToMarkdown(
       const sanitized = sanitizeClipMarkdown(rawMarkdown, { loopbackOrigin });
       if (sanitized.markdown.length > 0) {
         const metadata = isRecord(parsed.data.metadata) ? parsed.data.metadata : {};
-        const metaTitle = readString(metadata, "title")?.replace(/\s+/gu, " ").trim() ?? null;
+        const rawMetaTitle = readString(metadata, "title");
+        const metaTitle = rawMetaTitle
+          ? stripInvisibleWatermarkChars(rawMetaTitle).replace(/\s+/gu, " ").trim() || null
+          : null;
         const links = Array.isArray(parsed.data.links)
           ? parsed.data.links.filter(
               (link): link is string =>

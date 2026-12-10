@@ -53,7 +53,7 @@ describe("detectClipperGuidePlatform", () => {
   });
 });
 
-describe("buildLibraryClipBookmarklet popup enhancements", () => {
+describe("buildLibraryClipBookmarklet popup and iframe enhancements", () => {
   it("appends clipPopup=1 and opens a centered desktop popup with mobile _blank fallback", () => {
     const href = buildLibraryClipBookmarklet("https://t3.example.com");
     expect(href.startsWith("javascript:(function(){")).toBe(true);
@@ -66,6 +66,22 @@ describe("buildLibraryClipBookmarklet popup enhancements", () => {
     expect(href).toContain("querySelectorAll('article')");
 
     // Generated script body parses cleanly as JavaScript.
+    const body = href.slice("javascript:".length);
+    expect(() => new Function(body)).not.toThrow();
+  });
+
+  it("includes generic same-origin iframe traversal, baseURI resolution, and watermark stripping", () => {
+    const href = buildLibraryClipBookmarklet("https://t3.example.com");
+    expect(href).toContain("querySelectorAll('iframe')");
+    expect(href).toContain("contentDocument");
+    expect(href).toContain("contentWindow");
+    expect(href).toContain("defaultView");
+    expect(href).toContain("baseURI");
+    expect(href).toContain("getComputedStyle");
+    expect(href).toContain("Extended_Pictographic");
+    expect(href).toContain("\\uFEFF");
+    expect(href).toContain("data-placeholder");
+
     const body = href.slice("javascript:".length);
     expect(() => new Function(body)).not.toThrow();
   });

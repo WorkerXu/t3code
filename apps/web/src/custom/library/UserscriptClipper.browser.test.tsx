@@ -1,0 +1,573 @@
+import { describe, expect, it, vi } from "vite-plus/test";
+
+import userscriptTemplateSource from "../../../../../workbench-sidecar/src/library/userscriptTemplate.ts?raw";
+
+const TEST_ORIGIN = "https://t3.clip.test";
+const TEST_TOKEN = "t3clip_browser_test_token_0123456789abcdef";
+
+interface CaptureRequestRecord {
+  readonly url: string;
+  readonly method: string;
+  readonly body: {
+    readonly source?: string;
+    readonly url?: string;
+    readonly title?: string;
+    readonly html?: string;
+    readonly text?: string;
+    readonly mode?: "main" | "full";
+    readonly selectionOnly?: boolean;
+  };
+}
+
+interface GmRequestOptions {
+  readonly method?: string;
+  readonly url: string;
+  readonly headers?: Record<string, string>;
+  readonly data?: string;
+  readonly onload?: (res: { status: number; responseText: string }) => void;
+  readonly onerror?: () => void;
+}
+
+interface UserscriptWindowGlobals {
+  __T3_LIBRARY_CLIPPER_LOADED__?: boolean;
+  GM_xmlhttpRequest?: (options: GmRequestOptions) => void;
+  GM_getValue?: (key: string, defaultValue: unknown) => unknown;
+  GM_setValue?: (key: string, value: unknown) => void;
+  GM_registerMenuCommand?: (label: string, fn: () => void) => void;
+}
+
+function buildRealUserscriptFromTemplate(origin: string, token: string): string {
+  const startMarker = "const USERSCRIPT_TEMPLATE = `";
+  const startIdx = userscriptTemplateSource.indexOf(startMarker);
+  if (startIdx === -1) {
+    throw new Error("Could not locate USERSCRIPT_TEMPLATE in userscriptTemplate.ts");
+  }
+  const literalStart = startIdx + "const USERSCRIPT_TEMPLATE = ".length;
+  const endMarker = "\n`;\n";
+  const endIdx = userscriptTemplateSource.indexOf(endMarker, literalStart);
+  if (endIdx === -1) {
+    throw new Error("Could not locate end of USERSCRIPT_TEMPLATE literal");
+  }
+  const literalExpr = userscriptTemplateSource.slice(literalStart, endIdx + 2);
+  const templateText = new Function(`return ${literalExpr};`)() as string;
+  const connectHost = new URL(origin).hostname.replace(/^\[|\]$/gu, "");
+  const script = templateText
+    .replaceAll("__T3_ORIGIN__", () => origin)
+    .replaceAll("__T3_CONNECT_HOST__", () => connectHost)
+    .replaceAll("__T3_ORIGIN_LITERAL__", () => JSON.stringify(origin))
+    .replaceAll("__T3_CLIP_TOKEN_LITERAL__", () => JSON.stringify(token));
+
+  if (
+    script.includes("__T3_ORIGIN__") ||
+    script.includes("__T3_CONNECT_HOST__") ||
+    script.includes("__T3_ORIGIN_LITERAL__") ||
+    script.includes("__T3_CLIP_TOKEN_LITERAL__")
+  ) {
+    throw new Error("Unreplaced template placeholder found in generated userscript");
+  }
+  return script;
+}
+
+interface UserscriptHarness extends Disposable {
+  readonly stage: HTMLDivElement;
+  readonly shadow: ShadowRoot;
+  readonly captureRequests: CaptureRequestRecord[];
+  readonly clickFab: () => void;
+  readonly queryButtonByText: (label: string) => HTMLButtonElement | null;
+  readonly getBadgeTexts: () => string[];
+}
+
+function mountUserscriptHarness(
+  setupStage: (stage: HTMLDivElement) => void | Promise<void>,
+): Promise<UserscriptHarness> {
+  return (async () => {
+    const globals = window as unknown as UserscriptWindowGlobals;
+    const origTitle = document.title;
+    const origAttachShadow = Element.prototype.attachShadow;
+    const origWinAdd = window.addEventListener.bind(window);
+    const trackedWinListeners: Array<{
+      readonly type: string;
+      readonly listener: EventListenerOrEventListenerObject;
+      readonly options: boolean | AddEventListenerOptions | undefined;
+    }> = [];
+
+    const stage = document.createElement("div");
+    stage.setAttribute("data-testid", "clipper-browser-stage");
+    document.body.appendChild(stage);
+    await setupStage(stage);
+
+    const captureRequests: CaptureRequestRecord[] = [];
+    let captureSeq = 0;
+
+    globals.GM_getValue = (_key, defaultValue) => defaultValue;
+    globals.GM_setValue = () => undefined;
+    globals.GM_registerMenuCommand = () => undefined;
+    globals.GM_xmlhttpRequest = (opts) => {
+      const method = (opts.method ?? "GET").toUpperCase();
+      if (opts.url.endsWith("/api/workbench/library/ext/folders")) {
+        opts.onload?.({
+          status: 200,
+          responseText: JSON.stringify({
+            ok: true,
+            folders: [{ path: "web/test", name: "test", fileCount: 1 }],
+          }),
+        });
+        return;
+      }
+      if (opts.url.endsWith("/api/workbench/library/ext/capture")) {
+        captureSeq += 1;
+        const parsed = opts.data ? (JSON.parse(opts.data) as CaptureRequestRecord["body"]) : {};
+        captureRequests.push({ url: opts.url, method, body: parsed });
+        const previewText = (parsed.text ?? "").trim() || "preview";
+        opts.onload?.({
+          status: 200,
+          responseText: JSON.stringify({
+            captureId: `cap-${String(captureSeq)}`,
+            title: parsed.title || "Untitled",
+            sourceUrl: parsed.url ?? window.location.href,
+            capturedUrl: parsed.url ?? window.location.href,
+            folder: "web/test",
+            fileName: "preview.md",
+            markdown: `# ${parsed.title || "Untitled"}\n\n${previewText.slice(0, 500)}`,
+            charCount: previewText.length,
+            mode: parsed.mode ?? "main",
+            selectionOnly: parsed.selectionOnly === true,
+            postsCaptured: null,
+            conflict: null,
+            warning: null,
+          }),
+        });
+        return;
+      }
+      opts.onload?.({
+        status: 404,
+        responseText: JSON.stringify({ error: { code: "not_found", message: "Not Found" } }),
+      });
+    };
+
+    let capturedShadow: ShadowRoot | null = null;
+    Element.prototype.attachShadow = function (init: ShadowRootInit): ShadowRoot {
+      const root = origAttachShadow.call(this, init);
+      if (this.getAttribute("data-t3-library-clipper-host") === "1") {
+        capturedShadow = root;
+      }
+      return root;
+    };
+
+    window.addEventListener = ((
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | AddEventListenerOptions,
+    ) => {
+      trackedWinListeners.push({ type, listener, options });
+      return origWinAdd(type, listener, options);
+    }) as typeof window.addEventListener;
+
+    delete globals.__T3_LIBRARY_CLIPPER_LOADED__;
+    const rawScript = buildRealUserscriptFromTemplate(TEST_ORIGIN, TEST_TOKEN);
+    const topFrameGuard = "if (window.top !== window.self) return;";
+    if (!rawScript.includes(topFrameGuard)) {
+      throw new Error("Expected top-frame guard in generated userscript");
+    }
+    // Vitest browser mode executes tests inside a runner iframe, so bypass only the @noframes top-frame guard here.
+    const runnableScript = rawScript.replace(topFrameGuard, "");
+    new Function(runnableScript)();
+
+    Element.prototype.attachShadow = origAttachShadow;
+    window.addEventListener = origWinAdd;
+
+    if (!capturedShadow) {
+      throw new Error("Userscript failed to attach closed Shadow DOM host");
+    }
+    const shadow: ShadowRoot = capturedShadow;
+
+    const queryButtonByText = (label: string): HTMLButtonElement | null => {
+      const buttons = shadow.querySelectorAll("button");
+      for (const btn of buttons) {
+        if ((btn.textContent ?? "").trim() === label) {
+          return btn;
+        }
+      }
+      return null;
+    };
+
+    const getBadgeTexts = (): string[] =>
+      Array.from(shadow.querySelectorAll(".t3-badge")).map((node) =>
+        (node.textContent ?? "").trim(),
+      );
+
+    const dispose = () => {
+      const closeBtn = shadow.querySelector<HTMLButtonElement>(".t3-close");
+      if (closeBtn) closeBtn.click();
+      for (const entry of trackedWinListeners) {
+        window.removeEventListener(entry.type, entry.listener, entry.options);
+      }
+      document.querySelectorAll("[data-t3-library-clipper-host]").forEach((node) => node.remove());
+      stage.remove();
+      document.title = origTitle;
+      delete globals.__T3_LIBRARY_CLIPPER_LOADED__;
+      delete globals.GM_xmlhttpRequest;
+      delete globals.GM_getValue;
+      delete globals.GM_setValue;
+      delete globals.GM_registerMenuCommand;
+    };
+
+    return {
+      stage,
+      shadow,
+      captureRequests,
+      clickFab: () => {
+        const fab = shadow.querySelector<HTMLButtonElement>(".t3-fab-btn");
+        if (!fab) throw new Error("Floating clip button not found");
+        fab.click();
+      },
+      queryButtonByText,
+      getBadgeTexts,
+      [Symbol.dispose]: dispose,
+    };
+  })();
+}
+
+async function mountSameOriginIframe(
+  parent: HTMLElement,
+  srcdoc: string,
+  styleText = "width: 720px; height: 480px; border: 2px solid #999; display: block;",
+): Promise<HTMLIFrameElement> {
+  const iframe = document.createElement("iframe");
+  iframe.style.cssText = styleText;
+  const loaded = new Promise<void>((resolve) => {
+    iframe.addEventListener("load", () => resolve(), { once: true });
+  });
+  iframe.srcdoc = srcdoc;
+  parent.appendChild(iframe);
+  await loaded;
+  return iframe;
+}
+
+describe("UserscriptClipper v1.2.0 in Chromium", () => {
+  it("pierces same-origin iframe, strips title watermarks, resolves relative URLs, and keeps iframe doc on full mode", async () => {
+    const baseHref = `${window.location.origin}/frames/nested/`;
+
+    using harness = await mountUserscriptHarness(async (stage) => {
+      document.title = "";
+      const sidebar = document.createElement("aside");
+      sidebar.id = "top-sidebar";
+      sidebar.textContent = "项目导航目录与工具栏设置入口页";
+      stage.appendChild(sidebar);
+
+      const watermarkedIframeTitle = "嵌\u200B\u200C\uFEFF套\u200D文\u200E\u2060档标题 👨‍💻";
+      await mountSameOriginIframe(
+        stage,
+        `<!doctype html>
+        <html>
+          <head>
+            <base href="${baseHref}">
+            <title>${watermarkedIframeTitle}</title>
+          </head>
+          <body>
+            <div id="iframe-extra">iframe 额外目录附录说明</div>
+            <article>
+              <h1>同源子文档核心标题</h1>
+              <p>这是一段位于同源子框架内部的正文内容，用于验证剪藏脚本会自动穿透顶层极简侧栏并抓取真实子文档内容。</p>
+              <table>
+                <thead><tr><th>能力</th><th>结果</th></tr></thead>
+                <tbody><tr><td>同源穿透</td><td>通过</td></tr></tbody>
+              </table>
+              <img src="./diagram.png" alt="架构图">
+              <div data-src="./lazy-figure.webp" data-placeholder="true"></div>
+              <a href="appendix.html">查看附录</a>
+            </article>
+          </body>
+        </html>`,
+      );
+    });
+
+    harness.clickFab();
+
+    await vi.waitFor(() => {
+      expect(harness.captureRequests.length).toBe(1);
+    });
+
+    const mainReq = harness.captureRequests[0]!.body;
+    expect(mainReq.mode).toBe("main");
+    expect(mainReq.url).toBe(window.location.href);
+    expect(mainReq.title).toBe("嵌套文档标题 👨‍💻");
+    expect(mainReq.html).toContain("同源子文档核心标题");
+    expect(mainReq.html).toContain("<table>");
+    expect(mainReq.html).toContain("同源穿透");
+    expect(mainReq.html).toContain(`${baseHref}diagram.png`);
+    expect(mainReq.html).toContain(`${baseHref}lazy-figure.webp`);
+    expect(mainReq.html).toContain(`${baseHref}appendix.html`);
+    expect(mainReq.html).not.toContain("项目导航目录与工具栏设置入口页");
+
+    // Switching to full mode must extract iframe body, never falling back to top-level sidebar.
+    await vi.waitFor(() => {
+      expect(harness.queryButtonByText("保留全页")).not.toBeNull();
+    });
+    harness.queryButtonByText("保留全页")!.click();
+
+    await vi.waitFor(() => {
+      expect(harness.captureRequests.length).toBe(2);
+    });
+
+    const fullReq = harness.captureRequests[1]!.body;
+    expect(fullReq.mode).toBe("full");
+    expect(fullReq.html).toContain("同源子文档核心标题");
+    expect(fullReq.html).toContain("iframe 额外目录附录说明");
+    expect(fullReq.html).not.toContain("项目导航目录与工具栏设置入口页");
+  });
+
+  it("supports visual region picking across same-origin iframes with expand, shrink, confirm, cancel, and clean listener teardown", async () => {
+    let iframeLinkClickCount = 0;
+    let iframeEl: HTMLIFrameElement | null = null;
+
+    using harness = await mountUserscriptHarness(async (stage) => {
+      document.title = "可视化选区实测页";
+      const topShell = document.createElement("div");
+      topShell.textContent = "外层极简壳";
+      stage.appendChild(topShell);
+
+      iframeEl = await mountSameOriginIframe(
+        stage,
+        `<!doctype html>
+        <html>
+          <head><title>子页</title></head>
+          <body style="margin:0;padding:12px;">
+            <section id="outer-section" style="padding:10px;">
+              <h2>外层区块标题</h2>
+              <div id="inner-box" style="padding:8px;">
+                <p id="target-para">这是目标段落文本，用来验证穿透同源 iframe 选区与层级微调能力。</p>
+                <a id="trapped-link" href="#blocked">阻止误触链接</a>
+              </div>
+              <p id="sibling-para">外层区块的补充段落内容，扩大一层后会一起选中。</p>
+            </section>
+          </body>
+        </html>`,
+      );
+      const link = iframeEl.contentDocument!.getElementById("trapped-link")!;
+      link.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        iframeLinkClickCount += 1;
+      });
+    });
+
+    const frameDoc = iframeEl!.contentDocument!;
+
+    harness.clickFab();
+    await vi.waitFor(() => {
+      expect(harness.queryButtonByText("重选区域")).not.toBeNull();
+    });
+
+    // Enter visual picker mode.
+    harness.queryButtonByText("重选区域")!.click();
+
+    await vi.waitFor(() => {
+      expect(harness.shadow.querySelector(".t3-picker-bar")).not.toBeNull();
+    });
+    expect(harness.shadow.querySelector<HTMLElement>(".t3-backdrop")?.style.display).toBe("none");
+    expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toBe("点选内容区");
+
+    // Click inside iframe on trapped link: page handler must NOT fire, picker locks link.
+    const trappedLink = frameDoc.getElementById("trapped-link")!;
+    trappedLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(iframeLinkClickCount).toBe(0);
+
+    // Click on target paragraph inside iframe to lock it.
+    const targetPara = frameDoc.getElementById("target-para")!;
+    targetPara.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+
+    const statusEl = harness.shadow.querySelector(".t3-picker-status")!;
+    expect(statusEl.textContent).toMatch(/^p · \d+ 字$/u);
+
+    // Highlight box must map iframe coordinates into top-level viewport coordinates.
+    const highlightEl = harness.shadow.querySelector<HTMLElement>(".t3-picker-highlight")!;
+    expect(highlightEl.style.display).toBe("block");
+    const frameRect = iframeEl!.getBoundingClientRect();
+    const paraRect = targetPara.getBoundingClientRect();
+    const expectedLeft = Math.round(frameRect.left + 2 + paraRect.left);
+    const expectedTop = Math.round(frameRect.top + 2 + paraRect.top);
+    expect(Math.abs(Number.parseFloat(highlightEl.style.left) - expectedLeft)).toBeLessThanOrEqual(
+      4,
+    );
+    expect(Math.abs(Number.parseFloat(highlightEl.style.top) - expectedTop)).toBeLessThanOrEqual(4);
+
+    // Expand up to #inner-box (div), then to #outer-section (section), then shrink back to #inner-box.
+    const expandBtn = harness.queryButtonByText("扩大一层")!;
+    const shrinkBtn = harness.queryButtonByText("缩小一层")!;
+    expect(shrinkBtn.disabled).toBe(true);
+
+    expandBtn.click();
+    expect(statusEl.textContent).toMatch(/^div · \d+ 字$/u);
+    expect(shrinkBtn.disabled).toBe(false);
+
+    expandBtn.click();
+    expect(statusEl.textContent).toMatch(/^section · \d+ 字$/u);
+
+    shrinkBtn.click();
+    expect(statusEl.textContent).toMatch(/^div · \d+ 字$/u);
+
+    // Confirm selection -> re-captures only #inner-box and displays "已选区域" badge.
+    harness.queryButtonByText("确认")!.click();
+
+    await vi.waitFor(() => {
+      expect(harness.captureRequests.length).toBe(2);
+    });
+    expect(harness.shadow.querySelector(".t3-picker-bar")).toBeNull();
+    expect(harness.shadow.querySelector<HTMLElement>(".t3-backdrop")?.style.display).toBe("");
+
+    const pickedReq = harness.captureRequests[1]!.body;
+    expect(pickedReq.html).toContain("这是目标段落文本");
+    expect(pickedReq.html).not.toContain("外层区块标题");
+    expect(pickedReq.html).not.toContain("外层区块的补充段落内容");
+    await vi.waitFor(() => {
+      expect(harness.getBadgeTexts()).toContain("已选区域");
+    });
+
+    // Switching to full mode after manual pick must preserve the picked HTML instead of falling back to body.
+    harness.queryButtonByText("保留全页")!.click();
+    await vi.waitFor(() => {
+      expect(harness.captureRequests.length).toBe(3);
+    });
+    expect(harness.captureRequests[2]!.body.mode).toBe("full");
+    expect(harness.captureRequests[2]!.body.html).toContain("这是目标段落文本");
+    expect(harness.captureRequests[2]!.body.html).not.toContain("外层区块标题");
+
+    // Re-enter picker and cancel via Escape key -> restores modal cleanly without closing it.
+    await vi.waitFor(() => {
+      expect(harness.queryButtonByText("重选区域")).not.toBeNull();
+    });
+    harness.queryButtonByText("重选区域")!.click();
+    await vi.waitFor(() => {
+      expect(harness.shadow.querySelector(".t3-picker-bar")).not.toBeNull();
+    });
+    frameDoc.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      expect(harness.shadow.querySelector(".t3-picker-bar")).toBeNull();
+    });
+    expect(harness.shadow.querySelector<HTMLElement>(".t3-backdrop")?.style.display).toBe("");
+    expect(harness.queryButtonByText("重选区域")).not.toBeNull();
+
+    // Verify all capture-phase listeners on the iframe were torn down: clicking link now triggers page handler.
+    trappedLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(iframeLinkClickCount).toBe(1);
+  });
+
+  it("collects all virtualized blocks in order on scroll-collect without duplicates and restores scrollTop", async () => {
+    const TOTAL_BLOCKS = 9;
+    const BLOCK_HEIGHT = 240;
+    const INITIAL_SCROLL_TOP = 480;
+    let scrollerEl: HTMLDivElement | null = null;
+
+    using harness = await mountUserscriptHarness((stage) => {
+      document.title = "虚拟滚动文档测试";
+      const scroller = document.createElement("div");
+      scroller.id = "virtual-scroller";
+      scroller.style.cssText =
+        "width: 680px; height: 320px; overflow-y: auto; border: 1px solid #cbd5e1; background: #fff;";
+
+      const header = document.createElement("header");
+      header.className = "doc-static-header";
+      header.style.cssText = "height: 60px; padding: 8px 12px;";
+      const h1 = document.createElement("h1");
+      h1.textContent = "虚拟长文档总标题";
+      header.appendChild(h1);
+      scroller.appendChild(header);
+
+      const list = document.createElement("div");
+      list.id = "virtual-list";
+      list.style.cssText = `position: relative; height: ${String(TOTAL_BLOCKS * BLOCK_HEIGHT)}px;`;
+      scroller.appendChild(list);
+
+      const renderWindow = () => {
+        const scrollTop = scroller.scrollTop;
+        const viewportBottom = scrollTop + scroller.clientHeight;
+        while (list.firstChild) {
+          list.removeChild(list.firstChild);
+        }
+
+        // Include an empty virtual placeholder node to verify it is skipped.
+        const spacer = document.createElement("div");
+        spacer.setAttribute("data-virtual-placeholder", "true");
+        spacer.style.cssText = "height: 1px;";
+        list.appendChild(spacer);
+
+        for (let idx = 0; idx < TOTAL_BLOCKS; idx += 1) {
+          const blockTop = 60 + idx * BLOCK_HEIGHT;
+          const blockBottom = blockTop + BLOCK_HEIGHT;
+          if (blockBottom < scrollTop - 120 || blockTop > viewportBottom + 120) {
+            continue;
+          }
+          const block = document.createElement("div");
+          block.setAttribute("data-block-id", `block-${String(idx + 1)}`);
+          block.style.cssText = `position: absolute; left: 0; right: 0; top: ${String(idx * BLOCK_HEIGHT)}px; height: ${String(BLOCK_HEIGHT - 8)}px; padding: 8px;`;
+          const para = document.createElement("p");
+          para.textContent = `VIRTUAL_BLOCK_${String(idx + 1)}：这是第 ${String(idx + 1)} 屏的虚拟滚动内容块，只有滚入视口才会挂载。`;
+          block.appendChild(para);
+          list.appendChild(block);
+        }
+      };
+
+      scroller.addEventListener("scroll", renderWindow);
+      stage.appendChild(scroller);
+      scroller.scrollTop = INITIAL_SCROLL_TOP;
+      renderWindow();
+      scrollerEl = scroller;
+    });
+
+    const scroller = scrollerEl!;
+
+    // Confirm real virtualization: top block 1 and bottom block 9 are not mounted simultaneously.
+    expect(scroller.querySelector('[data-block-id="block-1"]')).toBeNull();
+    expect(scroller.querySelector('[data-block-id="block-9"]')).toBeNull();
+    expect(scroller.scrollTop).toBe(INITIAL_SCROLL_TOP);
+
+    harness.clickFab();
+    await vi.waitFor(() => {
+      expect(harness.captureRequests.length).toBe(1);
+    });
+    expect(harness.captureRequests[0]!.body.html).not.toContain("VIRTUAL_BLOCK_1");
+    expect(harness.captureRequests[0]!.body.html).not.toContain("VIRTUAL_BLOCK_9");
+
+    // Click "滚动采全" to sweep from top to bottom and deduplicate every block.
+    await vi.waitFor(() => {
+      expect(harness.queryButtonByText("滚动采全")).not.toBeNull();
+    });
+    harness.queryButtonByText("滚动采全")!.click();
+
+    await vi.waitFor(
+      () => {
+        expect(harness.captureRequests.length).toBe(2);
+      },
+      { timeout: 10_000 },
+    );
+
+    const collectedHtml = harness.captureRequests[1]!.body.html ?? "";
+    expect(collectedHtml).toContain("虚拟长文档总标题");
+    expect(collectedHtml).not.toContain("data-virtual-placeholder");
+
+    let prevIndex = -1;
+    for (let idx = 1; idx <= TOTAL_BLOCKS; idx += 1) {
+      const marker = `VIRTUAL_BLOCK_${String(idx)}：`;
+      const firstPos = collectedHtml.indexOf(marker);
+      const lastPos = collectedHtml.lastIndexOf(marker);
+      expect(firstPos).toBeGreaterThan(prevIndex);
+      expect(lastPos).toBe(firstPos);
+      prevIndex = firstPos;
+    }
+
+    // Preview badge reports collected block count and original scrollTop is restored.
+    expect(harness.getBadgeTexts()).toContain(`滚动采全 · ${String(TOTAL_BLOCKS)} 块`);
+    expect(scroller.scrollTop).toBe(INITIAL_SCROLL_TOP);
+
+    // Switching to full mode keeps the scroll-collected blocks intact.
+    harness.queryButtonByText("保留全页")!.click();
+    await vi.waitFor(() => {
+      expect(harness.captureRequests.length).toBe(3);
+    });
+    expect(harness.captureRequests[2]!.body.mode).toBe("full");
+    expect(harness.captureRequests[2]!.body.html).toContain("VIRTUAL_BLOCK_1：");
+    expect(harness.captureRequests[2]!.body.html).toContain("VIRTUAL_BLOCK_9：");
+  });
+});
