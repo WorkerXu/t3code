@@ -13,9 +13,9 @@ export interface TarLimits {
 }
 
 export const DEFAULT_TAR_LIMITS: TarLimits = {
-  maxArchiveBytes: 32 * 1024 * 1024,
-  maxExpandedBytes: 128 * 1024 * 1024,
-  maxEntries: 4096,
+  maxArchiveBytes: 96 * 1024 * 1024,
+  maxExpandedBytes: 256 * 1024 * 1024,
+  maxEntries: 16384,
   maxFileBytes: 16 * 1024 * 1024,
   maxPathDepth: 32,
 };

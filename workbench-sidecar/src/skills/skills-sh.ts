@@ -14,6 +14,10 @@ const MAX_SNAPSHOT_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_MARKDOWN_BYTES = 256 * 1024;
 const MAX_TREE_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_LISTED_SKILL_FILES = 64;
+const MAX_FRONTMATTER_SCAN_CANDIDATES = 24;
+const DEFAULT_MAX_ARCHIVE_BYTES = 96 * 1024 * 1024;
+const ARCHIVE_DOWNLOAD_TIMEOUT_MS = 60_000;
+const TEST_PATH_SEGMENT_PATTERN = /(?:^|\/)(?:tests?|__tests__|fixtures?)(?:\/|$)/iu;
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/u;
 const SOURCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/u;
 const SKILL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/u;
@@ -236,6 +240,35 @@ function pickRootSkillPath(tree: readonly TreeEntry[]): string | null {
   return tree.some((entry) => entry.type === "blob" && entry.path === "SKILL.md") ? "" : null;
 }
 
+function listSkillCandidates(tree: readonly TreeEntry[]): string[] {
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  for (const entry of tree) {
+    if (entry.type !== "blob") continue;
+    let dir: string | null = null;
+    if (entry.path === "SKILL.md") {
+      dir = "";
+    } else if (entry.path.endsWith("/SKILL.md")) {
+      dir = entry.path.slice(0, -"/SKILL.md".length);
+    }
+    if (dir === null || seen.has(dir)) continue;
+    seen.add(dir);
+    dirs.push(dir);
+  }
+  dirs.sort((left, right) => {
+    const leftTest = TEST_PATH_SEGMENT_PATTERN.test(left) ? 1 : 0;
+    const rightTest = TEST_PATH_SEGMENT_PATTERN.test(right) ? 1 : 0;
+    if (leftTest !== rightTest) return leftTest - rightTest;
+    const leftSkillsPrefix = left === "skills" || left.startsWith("skills/") ? 0 : 1;
+    const rightSkillsPrefix = right === "skills" || right.startsWith("skills/") ? 0 : 1;
+    if (leftSkillsPrefix !== rightSkillsPrefix) return leftSkillsPrefix - rightSkillsPrefix;
+    const leftDepth = left.length === 0 ? 0 : left.split("/").length;
+    const rightDepth = right.length === 0 ? 0 : right.split("/").length;
+    return leftDepth - rightDepth || left.localeCompare(right);
+  });
+  return dirs;
+}
+
 export interface SkillsShOptions {
   readonly fetchImpl?: FetchLike;
   readonly timeoutMs?: number;
@@ -266,7 +299,7 @@ export class SkillsShService {
     this.#githubToken = options.githubToken ?? null;
     this.#now = options.now ?? Date.now;
     this.#cacheTtlMs = options.cacheTtlMs ?? 5 * 60 * 1000;
-    this.#maxArchiveBytes = options.maxArchiveBytes ?? 32 * 1024 * 1024;
+    this.#maxArchiveBytes = options.maxArchiveBytes ?? DEFAULT_MAX_ARCHIVE_BYTES;
   }
 
   async search(
@@ -373,6 +406,17 @@ export class SkillsShService {
       this.#resolvedPathCache.set(pathKey, viaSnapshot.skillPath);
       return viaSnapshot.skillPath;
     }
+    const viaFrontmatter = await this.#lookupViaFrontmatterScan(
+      normalizedSource,
+      commitSha,
+      normalizedSkillId,
+      tree,
+      new Set(),
+    );
+    if (viaFrontmatter !== null) {
+      this.#resolvedPathCache.set(pathKey, viaFrontmatter.skillPath);
+      return viaFrontmatter.skillPath;
+    }
     const fallback = pickRootSkillPath(tree) ?? normalizedSkillId;
     return fallback;
   }
@@ -400,9 +444,13 @@ export class SkillsShService {
   async downloadArchive(source: string, commitSha: string): Promise<Buffer> {
     const normalizedSource = parseGithubSource(source);
     const sha = requireCommitSha(commitSha);
-    const response = await this.#request(new URL(archiveUrlFor(normalizedSource, sha)), {
-      accept: "application/x-gzip",
-    });
+    const response = await this.#request(
+      new URL(archiveUrlFor(normalizedSource, sha)),
+      {
+        accept: "application/x-gzip",
+      },
+      Math.max(this.#timeoutMs, ARCHIVE_DOWNLOAD_TIMEOUT_MS),
+    );
     const body = await readBoundedResponse(
       response,
       this.#maxArchiveBytes,
@@ -590,10 +638,12 @@ export class SkillsShService {
     }
 
     // 1. Fast path: directory name matches skillId (verify front matter name when present).
+    const checkedPaths = new Set<string>();
     const dirCandidate = pickSkillPath(tree, skillId);
     let fallbackCandidate: { readonly skillPath: string; readonly markdownText: string } | null =
       null;
     if (dirCandidate !== null) {
+      checkedPaths.add(dirCandidate);
       const text = await this.#fetchRawMarkdown(source, commitSha, dirCandidate);
       if (text !== null) {
         const parsed = parseSkillMarkdown(text);
@@ -606,6 +656,7 @@ export class SkillsShService {
     } else {
       const rootCandidate = pickRootSkillPath(tree);
       if (rootCandidate !== null) {
+        checkedPaths.add(rootCandidate);
         const text = await this.#fetchRawMarkdown(source, commitSha, rootCandidate);
         if (text !== null) {
           const parsed = parseSkillMarkdown(text);
@@ -625,7 +676,20 @@ export class SkillsShService {
       return viaSnapshot;
     }
 
-    // 3. No fallback scan: keep existing behavior for unmatched skills.
+    // 3. Bounded front matter scan when directory name differs from skillId and snapshot SHA is stale.
+    const viaFrontmatter = await this.#lookupViaFrontmatterScan(
+      source,
+      commitSha,
+      skillId,
+      tree,
+      checkedPaths,
+    );
+    if (viaFrontmatter !== null) {
+      this.#resolvedPathCache.set(pathKey, viaFrontmatter.skillPath);
+      return viaFrontmatter;
+    }
+
+    // 4. Fall back to the directory/root match if one was readable despite mismatched front matter.
     if (fallbackCandidate !== null) {
       this.#resolvedPathCache.set(pathKey, fallbackCandidate.skillPath);
       return fallbackCandidate;
@@ -638,6 +702,32 @@ export class SkillsShService {
     );
   }
 
+  async #lookupViaFrontmatterScan(
+    source: string,
+    commitSha: string,
+    skillId: string,
+    tree: readonly TreeEntry[],
+    checkedPaths: ReadonlySet<string>,
+  ): Promise<{ readonly skillPath: string; readonly markdownText: string } | null> {
+    const candidates = listSkillCandidates(tree)
+      .filter((candidate) => !checkedPaths.has(candidate))
+      .slice(0, MAX_FRONTMATTER_SCAN_CANDIDATES);
+    for (const candidate of candidates) {
+      let text: string | null;
+      try {
+        text = await this.#fetchRawMarkdown(source, commitSha, candidate);
+      } catch {
+        continue;
+      }
+      if (text === null) continue;
+      const parsed = parseSkillMarkdown(text);
+      if (parsed.name !== null && skillNamesMatch(parsed.name, skillId)) {
+        return { skillPath: candidate, markdownText: text };
+      }
+    }
+    return null;
+  }
+
   #githubHeaders(accept = "application/vnd.github+json"): Readonly<Record<string, string>> {
     return {
       accept,
@@ -646,12 +736,16 @@ export class SkillsShService {
     };
   }
 
-  async #request(url: URL, headers: Readonly<Record<string, string>>): Promise<Response> {
+  async #request(
+    url: URL,
+    headers: Readonly<Record<string, string>>,
+    timeoutMs: number = this.#timeoutMs,
+  ): Promise<Response> {
     try {
       return await this.#fetch(url, {
         headers,
         redirect: "follow",
-        signal: AbortSignal.timeout(this.#timeoutMs),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch {
       throw upstream("network_failed", "Could not reach the skill service.");

@@ -296,3 +296,68 @@ test("resolves mismatched directory name via skills.sh snapshot Git blob SHA and
     (error: unknown) => error instanceof SidecarError && error.code === "invalid_request",
   );
 });
+
+test("falls back to bounded front matter scan when folder name differs from skillId and snapshot SHA is stale", async () => {
+  const currentMarkdown = [
+    "---",
+    "name: design-taste-frontend",
+    "description: Anti-slop frontend skill.",
+    "---",
+    "",
+    "# Taste Skill",
+  ].join("\n");
+  const staleSnapshotMarkdown = [
+    "---",
+    "name: design-taste-frontend",
+    "description: Older cached snapshot.",
+    "---",
+    "",
+    "# Old Body",
+  ].join("\n");
+
+  const { fetch } = recordingFetch((request) => {
+    if (request.url === "https://api.github.com/repos/leonxlnx/taste-skill") {
+      return jsonResponse({ default_branch: "main" });
+    }
+    if (request.url === "https://api.github.com/repos/leonxlnx/taste-skill/commits/main") {
+      return textResponse(SHA);
+    }
+    if (request.url.startsWith("https://api.github.com/repos/leonxlnx/taste-skill/git/trees/")) {
+      return jsonResponse({
+        tree: [
+          { path: "tests/fixture/SKILL.md", type: "blob", sha: "1".repeat(40) },
+          { path: "skills/taste-skill/SKILL.md", type: "blob", sha: "2".repeat(40) },
+          { path: "skills/taste-skill/references/layout.md", type: "blob", sha: "3".repeat(40) },
+        ],
+      });
+    }
+    if (
+      request.url === "https://skills.sh/api/download/leonxlnx/taste-skill/design-taste-frontend"
+    ) {
+      return jsonResponse({
+        files: [{ path: "SKILL.md", contents: staleSnapshotMarkdown }],
+      });
+    }
+    if (request.url.endsWith("/skills/taste-skill/SKILL.md")) {
+      return textResponse(currentMarkdown);
+    }
+    return textResponse("Not Found", 404);
+  });
+
+  const service = new SkillsShService({ fetchImpl: fetch });
+  const preview = await service.preview({
+    source: "leonxlnx/taste-skill",
+    skillId: "design-taste-frontend",
+  });
+  assert.equal(preview.skillPath, "skills/taste-skill");
+  assert.equal(preview.name, "design-taste-frontend");
+  assert.equal(preview.description, "Anti-slop frontend skill.");
+  assert.deepEqual(preview.files, ["SKILL.md", "references/layout.md"]);
+
+  // Cold service instance without preview cache also resolves skillPath cleanly for install.
+  const cold = new SkillsShService({ fetchImpl: fetch });
+  assert.equal(
+    await cold.resolveSkillPath("leonxlnx/taste-skill", SHA, "design-taste-frontend"),
+    "skills/taste-skill",
+  );
+});
