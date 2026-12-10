@@ -8,10 +8,12 @@ import {
   isManagedSettingPath,
   type AuthEnvironmentScope,
   type EnvironmentId,
+  type ProjectId,
   type ProviderInstanceId,
   type ServerProvider,
   type ServerSettings,
 } from "@t3tools/contracts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { useMessages } from "gt-react";
 import { FileTextIcon, LanguagesIcon, SearchIcon, XIcon, ZapIcon } from "lucide-react";
 import { useContext, useEffect, useRef, useState } from "react";
@@ -56,6 +58,7 @@ import {
 } from "./mcpOverrides";
 import {
   searchWorkbenchTools,
+  syncAntigravityProjectSkills,
   type ToolSearchCandidatePayload,
   type ToolSearchResultItemData,
 } from "./toolsApi";
@@ -116,8 +119,61 @@ function matchKindBadge(hit: ToolSearchResultItemData): string {
   }
 }
 
-function isScannableProjectSkillProvider(provider: ServerProvider): boolean {
-  return provider.enabled && (provider.driver === "claudeAgent" || provider.driver === "codex");
+function isScannableProjectSkillProvider(
+  provider: ServerProvider,
+  includeAntigravity: boolean,
+): boolean {
+  if (!provider.enabled) return false;
+  if (provider.driver === "claudeAgent" || provider.driver === "codex") return true;
+  return includeAntigravity && provider.driver === "antigravity";
+}
+
+function resolveAntigravityDisabledSkills(
+  settings: ServerSettings,
+  projectId: ProjectId,
+  builtInOnlyLowerNames: ReadonlySet<string>,
+): string[] {
+  const resolved = resolveProjectSettings(settings, projectId).settings.disabledSkills;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of resolved) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.includes(":")) continue;
+    const lower = trimmed.toLowerCase();
+    if (builtInOnlyLowerNames.has(lower) || seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(trimmed);
+  }
+  return out.sort((left, right) => left.localeCompare(right));
+}
+
+function stringListsEqual(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function reportAntigravitySyncIssues(syncRes: {
+  readonly failedDirectories?: readonly { readonly directory: string; readonly error: string }[];
+  readonly skippedTracked?: readonly string[];
+}): void {
+  const failed = Array.isArray(syncRes?.failedDirectories) ? syncRes.failedDirectories : [];
+  const skipped = Array.isArray(syncRes?.skippedTracked) ? syncRes.skippedTracked : [];
+  if (failed.length > 0) {
+    toastManager.add({
+      type: "error",
+      title: "Antigravity Skill 同步部分失败",
+      description: failed[0]!.error,
+    });
+  } else if (skipped.length > 0) {
+    toastManager.add({
+      type: "warning",
+      title: "部分目录未同步到 Antigravity",
+      description: ".agent/skills.json 已被 Git 跟踪，已跳过以避免污染仓库",
+    });
+  }
 }
 
 function ProjectProviderWorkspaceScanner({
@@ -232,6 +288,7 @@ export function ProjectMcpSettings({
   readonly members: ReadonlyArray<SidebarProjectGroupMember>;
 }) {
   const { environments } = useEnvironments();
+  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const seenKeys = new Set<string>();
   const uniqueMembers: SidebarProjectGroupMember[] = [];
   for (const member of members) {
@@ -257,6 +314,8 @@ export function ProjectMcpSettings({
     const settings = settingsList[index];
     if (!settings) continue;
     const providers = providersList[index] ?? [];
+    const isLocalMember =
+      localEnvironmentId !== null && localEnvironmentId === member.environmentId;
     const mcpRows = deriveGlobalMcpRows({ settings, projectId: member.id });
     const skillRows =
       mcpRows.length > 0
@@ -266,12 +325,13 @@ export function ProjectMcpSettings({
             cwd: member.workspaceRoot,
             settings,
             projectId: member.id,
+            includeAntigravitySkills: isLocalMember,
           });
     if (mcpRows.length > 0 || skillRows.length > 0) {
       membersWithTools.push(member);
     } else {
       const providerIds = providers
-        .filter(isScannableProjectSkillProvider)
+        .filter((provider) => isScannableProjectSkillProvider(provider, isLocalMember))
         .map((provider) => provider.instanceId);
       if (providerIds.length > 0) {
         const env = environments.find((entry) => entry.environmentId === member.environmentId);
@@ -383,33 +443,51 @@ function MemberProjectToolSummaryRow({
     refreshKey: codexRefreshParts.join("|"),
   });
 
-  if (settings === null) return null;
+  const hasAntigravityProvider = providers.some(
+    (provider) => provider.enabled && provider.driver === "antigravity",
+  );
 
   const confirmedSettings =
+    settings !== null &&
     acknowledgedState !== null &&
     acknowledgedState.environmentId === environmentId &&
     acknowledgedState.streamed === settings
       ? acknowledgedState.settings
       : settings;
 
-  const effectiveSettings = pendingActions
-    .filter((item) => item.memberKey === memberKey)
-    .reduce(
-      (current, item) =>
-        item.category === "mcp"
-          ? applyProjectMcpOverrideActionToSettings(current, projectId, item.action)
-          : applyProjectSkillOverrideActionToSettings(current, projectId, item.action),
-      confirmedSettings,
-    );
+  const effectiveSettings =
+    confirmedSettings === null
+      ? null
+      : pendingActions
+          .filter((item) => item.memberKey === memberKey)
+          .reduce(
+            (current, item) =>
+              item.category === "mcp"
+                ? applyProjectMcpOverrideActionToSettings(current, projectId, item.action)
+                : applyProjectSkillOverrideActionToSettings(current, projectId, item.action),
+            confirmedSettings,
+          );
 
-  const mcpRows = deriveGlobalMcpRows({ settings: effectiveSettings, projectId });
-  const skillRows = deriveProjectSkillRows({
-    providers,
-    cwd: member.workspaceRoot,
-    settings: effectiveSettings,
-    projectId,
-    codexManualOnlyPaths,
-  });
+  const mcpRows =
+    effectiveSettings === null
+      ? []
+      : deriveGlobalMcpRows({ settings: effectiveSettings, projectId });
+  const skillRows =
+    effectiveSettings === null
+      ? []
+      : deriveProjectSkillRows({
+          providers,
+          cwd: member.workspaceRoot,
+          settings: effectiveSettings,
+          projectId,
+          codexManualOnlyPaths,
+          includeAntigravitySkills: isLocalWorkbench,
+        });
+  const builtInOnlySkillNames = new Set(
+    skillRows.filter((row) => row.builtIn).map((row) => row.name.trim().toLowerCase()),
+  );
+
+  if (settings === null || effectiveSettings === null) return null;
 
   if (mcpRows.length === 0 && skillRows.length === 0) return null;
 
@@ -464,6 +542,11 @@ function MemberProjectToolSummaryRow({
           : buildProjectSkillOverridePatch(liveSettings, projectId, payload.action);
       if (!built.changed) return;
 
+      const prevAntigravityDisabled =
+        payload.category === "skill" && isLocalWorkbench && hasAntigravityProvider
+          ? resolveAntigravityDisabledSkills(liveSettings, projectId, builtInOnlySkillNames)
+          : null;
+
       const result = await updateSettings({
         environmentId,
         input: { patch: built.patch },
@@ -477,6 +560,30 @@ function MemberProjectToolSummaryRow({
         };
         acknowledgedRef.current = nextAck;
         setAcknowledgedState(nextAck);
+
+        if (prevAntigravityDisabled !== null) {
+          const nextAntigravityDisabled = resolveAntigravityDisabledSkills(
+            result.value,
+            projectId,
+            builtInOnlySkillNames,
+          );
+          if (!stringListsEqual(prevAntigravityDisabled, nextAntigravityDisabled)) {
+            try {
+              const syncRes = await syncAntigravityProjectSkills({
+                environmentId,
+                projectId,
+                disabledSkills: nextAntigravityDisabled,
+              });
+              reportAntigravitySyncIssues(syncRes);
+            } catch (error: unknown) {
+              toastManager.add({
+                type: "error",
+                title: "Antigravity Skill 同步失败",
+                description: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+        }
         return;
       }
       const actionLabel = formatProjectToolActionLabel(payload);
@@ -499,17 +606,57 @@ function MemberProjectToolSummaryRow({
   };
 
   const scannableProviderIds = providers
-    .filter(isScannableProjectSkillProvider)
+    .filter((provider) => isScannableProjectSkillProvider(provider, isLocalWorkbench))
     .map((provider) => provider.instanceId);
-  const hasAntigravityProvider = providers.some(
-    (provider) => provider.enabled && provider.driver === "antigravity",
-  );
 
   const overrideCount =
     mcpRows.filter((row) => row.projectHasOverride).length +
     skillRows.filter((row) => row.projectHasOverride).length;
   const summaryText = summarizeProjectTools(mcpRows, skillRows);
   const labelSuffix = showMemberHeading ? ` (${environmentLabel})` : "";
+
+  const handleOpenDialog = () => {
+    setDialogOpen(true);
+    if (!isLocalWorkbench || !hasAntigravityProvider || !canWriteSettings || isDisconnected) {
+      return;
+    }
+    const initialDisabled = resolveAntigravityDisabledSkills(
+      effectiveSettings,
+      projectId,
+      builtInOnlySkillNames,
+    );
+    if (initialDisabled.length === 0) return;
+    const builtInSnapshot = new Set(builtInOnlySkillNames);
+    const runReconcile = async () => {
+      const streamed = registry.get(serverEnvironment.settingsValueAtom(environmentId));
+      const saved = acknowledgedRef.current;
+      const liveSettings =
+        saved !== null && saved.environmentId === environmentId && saved.streamed === streamed
+          ? saved.settings
+          : (streamed ?? effectiveSettings);
+      const nextDisabled = resolveAntigravityDisabledSkills(
+        liveSettings,
+        projectId,
+        builtInSnapshot,
+      );
+      if (nextDisabled.length === 0) return;
+      try {
+        const syncRes = await syncAntigravityProjectSkills({
+          environmentId,
+          projectId,
+          disabledSkills: nextDisabled,
+        });
+        reportAntigravitySyncIssues(syncRes);
+      } catch (error: unknown) {
+        toastManager.add({
+          type: "error",
+          title: "Antigravity Skill 同步失败",
+          description: error instanceof Error ? error.message : String(error),
+        });
+      }
+    };
+    queueRef.current = queueRef.current.then(runReconcile, runReconcile);
+  };
 
   return (
     <>
@@ -552,7 +699,7 @@ function MemberProjectToolSummaryRow({
             variant="outline"
             data-project-tools-manage={`${environmentId}:${projectId}`}
             aria-label={`管理默认工具${labelSuffix}`}
-            onClick={() => setDialogOpen(true)}
+            onClick={handleOpenDialog}
           >
             管理
           </Button>
@@ -1189,7 +1336,9 @@ function ProjectToolsManagerDialog({
               data-project-tools-antigravity-note="true"
               className="text-2xs text-muted-foreground"
             >
-              Skill 开关仅对 Claude / Codex 生效，Antigravity 暂仅支持 MCP
+              {isLocalWorkbench
+                ? "Antigravity 用户 Skill 下轮生效；新建 worktree 首轮不自动同步"
+                : "远程环境 Skill 开关仅对 Claude / Codex 生效，Antigravity 仅支持 MCP"}
             </p>
           ) : null}
         </div>

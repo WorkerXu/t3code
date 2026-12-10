@@ -617,7 +617,7 @@ describe("ProjectMcpSettings", () => {
       </RegistryContext.Provider>,
     );
 
-    // Auto-refreshes workspace snapshots for enabled Claude & Codex providers with member.workspaceRoot (never Antigravity).
+    // Auto-refreshes workspace snapshots for enabled Claude, Codex, and local Antigravity providers.
     expect(mocks.snapshotRefresh).toHaveBeenCalledWith({
       environmentId: envLocal,
       gitCwd: "/local/repo",
@@ -628,11 +628,11 @@ describe("ProjectMcpSettings", () => {
       gitCwd: "/local/repo",
       instanceId: claudeProvider.instanceId,
     });
-    expect(
-      mocks.snapshotRefresh.mock.calls.some(
-        ([call]) => call.instanceId === antigravityProvider.instanceId,
-      ),
-    ).toBe(false);
+    expect(mocks.snapshotRefresh).toHaveBeenCalledWith({
+      environmentId: envLocal,
+      gitCwd: "/local/repo",
+      instanceId: antigravityProvider.instanceId,
+    });
 
     // Compact summary row distinguishes regular and built-in (including Codex plugin) skill counts.
     await expect.element(page.getByText("1 个 Skill（已开 1） · 3 个内置（已开 3）")).toBeVisible();
@@ -1093,10 +1093,10 @@ describe("ProjectMcpSettings", () => {
 
     await page.getByRole("button", { name: "管理默认工具" }).click();
 
-    // Antigravity capability notice is shown when Antigravity is enabled.
+    // Antigravity capability notice reflects local .agent/skills.json sync support.
     const antigravityNote = document.querySelector('[data-project-tools-antigravity-note="true"]');
     expect(antigravityNote?.textContent).toBe(
-      "Skill 开关仅对 Claude / Codex 生效，Antigravity 暂仅支持 MCP",
+      "Antigravity 用户 Skill 下轮生效；新建 worktree 首轮不自动同步",
     );
 
     // Claude binary-bundled `simplify` (ignoring `compact`) appears immediately on default Claude pill;
@@ -1568,6 +1568,179 @@ describe("ProjectMcpSettings", () => {
         '[data-project-skill-row="brainstorming"] [data-project-skill-manual-only="true"]',
       ),
     ).toBeNull();
+    vi.restoreAllMocks();
+  });
+
+  it("syncs project user skills to Antigravity on local workbench, shows warning/error toasts, and skips sync on remote environments", async () => {
+    const syncCalls: Array<{
+      readonly environmentId: string;
+      readonly projectId: string;
+      readonly disabledSkills?: readonly string[];
+    }> = [];
+    let syncMode: "ok" | "tracked" | "fail" = "ok";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/antigravity-skills-sync")) {
+        const payload = JSON.parse(String(init?.body ?? "{}")) as {
+          environmentId: string;
+          projectId: string;
+          disabledSkills?: string[];
+        };
+        syncCalls.push(payload);
+        if (syncMode === "fail") {
+          return new Response(
+            JSON.stringify({ error: { code: "internal_error", message: "磁盘不可写" } }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              projectId: payload.projectId,
+              excludedSkills: payload.disabledSkills ?? [],
+              syncedDirectories: syncMode === "tracked" ? [] : ["/local/repo"],
+              unchangedDirectories: [],
+              skippedTracked: syncMode === "tracked" ? ["/local/repo"] : [],
+              failedDirectories: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, data: { translations: {}, degraded: false } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const antigravityLocal = makeProvider("antigravity", [
+      {
+        name: "impeccable",
+        path: "/home/u/.gemini/config/skills/impeccable/SKILL.md",
+        description: "Frontend design polish",
+        scope: "user",
+      },
+      {
+        name: "codexhost-delegation",
+        path: "/home/u/.gemini/antigravity-cli/skills/codexhost-delegation/SKILL.md",
+        description: "CLI-only skill",
+        scope: "user",
+      },
+    ]);
+    const claudeRemote = makeProvider("claudeAgent", [
+      {
+        name: "impeccable",
+        path: "/remote/.claude/skills/impeccable/SKILL.md",
+        description: "Frontend design polish",
+        scope: "user",
+      },
+    ]);
+    const antigravityRemote = makeProvider("antigravity", []);
+
+    let localSaved: ServerSettings = DEFAULT_SERVER_SETTINGS;
+    let remoteSaved: ServerSettings = DEFAULT_SERVER_SETTINGS;
+
+    using ctx = setup([
+      {
+        environmentId: envLocal,
+        label: "本机",
+        settings: localSaved,
+        providers: [antigravityLocal],
+        scopes: [AuthSettingsWriteScope],
+      },
+      {
+        environmentId: envRemote,
+        label: "远程",
+        settings: remoteSaved,
+        providers: [claudeRemote, antigravityRemote],
+        scopes: [AuthSettingsWriteScope],
+      },
+    ]);
+
+    mocks.updateSettings.mockImplementation(async (req) => {
+      if (req.environmentId === envLocal) {
+        localSaved = {
+          ...localSaved,
+          projectSettingsOverrides: {
+            ...localSaved.projectSettingsOverrides,
+            ...(req.input.patch
+              .projectSettingsOverrides as ServerSettings["projectSettingsOverrides"]),
+          },
+        };
+        return AsyncResult.success(localSaved);
+      }
+      remoteSaved = {
+        ...remoteSaved,
+        projectSettingsOverrides: {
+          ...remoteSaved.projectSettingsOverrides,
+          ...(req.input.patch
+            .projectSettingsOverrides as ServerSettings["projectSettingsOverrides"]),
+        },
+      };
+      return AsyncResult.success(remoteSaved);
+    });
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <ProjectMcpSettings
+            members={[
+              makeMember(envLocal, projLocal, "本机", "/local/repo"),
+              makeMember(envRemote, projRemote, "远程", "/remote/repo"),
+            ]}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // 1. Open local member dialog: Antigravity-only config/skills user skill appears, CLI-only skill is excluded.
+    await page.getByRole("button", { name: "管理默认工具 (本机)" }).click();
+    expect(document.querySelector('[data-project-skill-row="impeccable"]')).not.toBeNull();
+    expect(document.querySelector('[data-project-skill-row="codexhost-delegation"]')).toBeNull();
+    expect(
+      document.querySelector('[data-project-tools-antigravity-note="true"]')?.textContent,
+    ).toBe("Antigravity 用户 Skill 下轮生效；新建 worktree 首轮不自动同步");
+
+    // Toggle off -> triggers local Antigravity sync with ["impeccable"].
+    await page.getByRole("switch", { name: "切换 Skill impeccable (本机)" }).click();
+    await vi.waitFor(() => expect(syncCalls).toHaveLength(1));
+    expect(syncCalls[0]).toEqual({
+      environmentId: envLocal,
+      projectId: projLocal,
+      disabledSkills: ["impeccable"],
+    });
+
+    // Toggle back on with skippedTracked -> shows warning toast.
+    syncMode = "tracked";
+    await page.getByRole("switch", { name: "切换 Skill impeccable (本机)" }).click();
+    await vi.waitFor(() => expect(syncCalls).toHaveLength(2));
+    expect(syncCalls[1]).toEqual({
+      environmentId: envLocal,
+      projectId: projLocal,
+      disabledSkills: [],
+    });
+    await expect.element(page.getByText("部分目录未同步到 Antigravity")).toBeVisible();
+
+    // Toggle off again with failure -> shows error toast.
+    syncMode = "fail";
+    await page.getByRole("switch", { name: "切换 Skill impeccable (本机)" }).click();
+    await vi.waitFor(() => expect(syncCalls).toHaveLength(3));
+    await expect.element(page.getByText("Antigravity Skill 同步失败")).toBeVisible();
+
+    await page.getByRole("button", { name: "完成" }).click();
+
+    // 2. Open remote member dialog: shows remote-only notice and NEVER calls local Sidecar sync.
+    await page.getByRole("button", { name: "管理默认工具 (远程)" }).click();
+    expect(
+      document.querySelector('[data-project-tools-antigravity-note="true"]')?.textContent,
+    ).toBe("远程环境 Skill 开关仅对 Claude / Codex 生效，Antigravity 仅支持 MCP");
+
+    await page.getByRole("switch", { name: "切换 Skill impeccable (远程)" }).click();
+    await vi.waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(4));
+    expect(syncCalls).toHaveLength(3);
+
     vi.restoreAllMocks();
   });
 });

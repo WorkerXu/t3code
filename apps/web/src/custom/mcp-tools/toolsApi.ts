@@ -278,3 +278,34 @@ export async function translateToolDescriptions(input: {
     ...(input.signal ? { signal: input.signal } : {}),
   });
 }
+
+export interface AntigravitySkillsSyncFailureData {
+  readonly directory: string;
+  readonly error: string;
+}
+
+export interface AntigravitySkillsSyncResponseData {
+  readonly projectId: string;
+  readonly excludedSkills: readonly string[];
+  readonly syncedDirectories: readonly string[];
+  readonly unchangedDirectories: readonly string[];
+  readonly skippedTracked: readonly string[];
+  readonly failedDirectories: readonly AntigravitySkillsSyncFailureData[];
+}
+
+export async function syncAntigravityProjectSkills(input: {
+  readonly environmentId: string;
+  readonly projectId: string;
+  readonly disabledSkills?: readonly string[];
+  readonly signal?: AbortSignal;
+}): Promise<AntigravitySkillsSyncResponseData> {
+  return requestToolsJson<AntigravitySkillsSyncResponseData>("/antigravity-skills-sync", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      projectId: input.projectId,
+      ...(input.disabledSkills !== undefined ? { disabledSkills: input.disabledSkills } : {}),
+    }),
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+}

@@ -985,8 +985,27 @@ export interface ProjectSkillRow {
   readonly projectEffectiveEnabled: boolean;
 }
 
+function isAntigravityExcludableUserSkill(
+  skill: Pick<ServerProviderSkill, "name" | "path" | "scope" | "enabled" | "userInvocable">,
+  driver: ProviderDriverKind,
+): boolean {
+  if (isHiddenOrBuiltInSkill(skill, driver)) return false;
+  const trimmedName = skill.name.trim();
+  if (!trimmedName || trimmedName.includes(":")) return false;
+  const normPath = normalizePath(skill.path).toLowerCase();
+  // Antigravity manifest `exclude` does not filter CLI-only directories (~/.gemini/antigravity-cli/skills and ~/.gemini/skills).
+  if (
+    normPath.includes("/.gemini/antigravity-cli/skills/") ||
+    normPath.includes("/.gemini/skills/")
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
- * Aggregates visible and built-in natively toggleable skills (Claude & Codex) for project-level default settings.
+ * Aggregates visible and built-in toggleable skills for project-level default settings.
+ * Includes Antigravity user skills when `includeAntigravitySkills` is enabled (local Sidecar `.agent/skills.json` sync).
  */
 export function deriveProjectSkillRows(input: {
   readonly providers: ReadonlyArray<ServerProvider>;
@@ -994,6 +1013,7 @@ export function deriveProjectSkillRows(input: {
   readonly settings: ServerSettings;
   readonly projectId: ProjectId;
   readonly codexManualOnlyPaths?: ReadonlySet<string> | undefined;
+  readonly includeAntigravitySkills?: boolean | undefined;
 }): ReadonlyArray<ProjectSkillRow> {
   const projectResolved = resolveProjectSettings(input.settings, input.projectId).settings;
   const rawProjectDisabled = Object.hasOwn(input.settings.projectSettingsOverrides, input.projectId)
@@ -1017,13 +1037,21 @@ export function deriveProjectSkillRows(input: {
 
   for (const provider of input.providers) {
     if (!provider.enabled) continue;
-    // Project disabledSkills only take effect on providers that honor tools.disabledSkills.
-    if (provider.driver !== "claudeAgent" && provider.driver !== "codex") continue;
+    const isNativeSkillDriver = provider.driver === "claudeAgent" || provider.driver === "codex";
+    const isAntigravityDriver =
+      input.includeAntigravitySkills === true && provider.driver === "antigravity";
+    if (!isNativeSkillDriver && !isAntigravityDriver) continue;
     const skills = resolveEffectiveProviderSkillsForCwd(provider, input.cwd);
     const providerLabel = provider.displayName || provider.instanceId;
     for (const skill of skills) {
       if (isAlwaysHiddenSkill(skill)) continue;
       if (isPluginManagedSkill(skill, provider.driver)) continue;
+      if (
+        provider.driver === "antigravity" &&
+        !isAntigravityExcludableUserSkill(skill, provider.driver)
+      ) {
+        continue;
+      }
       const builtIn = isBuiltInToggleableSkill(skill, provider.driver);
       const key = skill.name.trim().toLowerCase();
       const existing = map.get(key);

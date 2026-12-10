@@ -1749,4 +1749,70 @@ describe("skill filtering, overrides, and local lexical search", () => {
       ),
     ).toEqual([]);
   });
+
+  it("includes excludable Antigravity user skills only when includeAntigravitySkills is enabled", () => {
+    const antigravity = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: "antigravity",
+      displayName: "Antigravity",
+      enabled: true,
+      skills: [
+        {
+          name: "impeccable",
+          path: "/home/u/.gemini/config/skills/impeccable/SKILL.md",
+          description: "Frontend design polish",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "workspace-only",
+          path: "/repo/.agents/skills/workspace-only/SKILL.md",
+          description: "Repo skill",
+          scope: "project",
+          enabled: true,
+        },
+        {
+          name: "codexhost-delegation",
+          path: "/home/u/.gemini/antigravity-cli/skills/codexhost-delegation/SKILL.md",
+          description: "CLI-only skill not filterable by skills.json",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "legacy-cli",
+          path: "/home/u/.gemini/skills/legacy-cli/SKILL.md",
+          description: "Legacy CLI skill",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "agy-customizations",
+          path: "/home/u/antigravity-acp/builtin/skills/agy-customizations/SKILL.md",
+          description: "Built-in skill",
+          scope: "system",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    expect(
+      deriveProjectSkillRows({
+        providers: [antigravity],
+        cwd: "/repo",
+        settings: makeSettings(),
+        projectId,
+      }),
+    ).toEqual([]);
+
+    const included = deriveProjectSkillRows({
+      providers: [antigravity],
+      cwd: "/repo",
+      settings: makeSettings(),
+      projectId,
+      includeAntigravitySkills: true,
+    });
+    expect(included.map((row) => row.name)).toEqual(["impeccable", "workspace-only"]);
+  });
 });
