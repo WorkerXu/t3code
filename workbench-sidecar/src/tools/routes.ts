@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { SidecarError } from "../errors.ts";
 import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
+import type { AntigravitySkillsSyncService } from "./antigravitySkillsSync.ts";
 import type { McpSchemaService } from "./mcpSchemas.ts";
 import type { ToolSearchService } from "./search.ts";
 import { sanitizeFrontmatterEntries, type LocalSkillDetailService } from "./skillDetails.ts";
@@ -11,6 +12,7 @@ export interface ToolsRouteDeps {
   readonly mcpSchemas: McpSchemaService;
   readonly search: ToolSearchService;
   readonly skillDetails?: LocalSkillDetailService;
+  readonly antigravitySkillsSync?: AntigravitySkillsSyncService;
 }
 
 export interface ToolsRouteHelpers {
@@ -23,6 +25,7 @@ export interface ToolsRouteHelpers {
 
 const MAX_SEARCH_CANDIDATES = 256;
 const MAX_SKILL_POLICY_PATHS = 256;
+const MAX_DISABLED_SKILLS = 512;
 const MAX_QUERY_CHARS = 256;
 
 function parseSearchCandidates(raw: unknown): ToolSearchCandidate[] {
@@ -349,6 +352,54 @@ export async function handleToolsRoute(
     } finally {
       disconnect.cleanup();
     }
+    return;
+  }
+
+  if (action === "antigravity-skills-sync") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for Antigravity skills sync.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    if (!deps.antigravitySkillsSync) {
+      throw new SidecarError(
+        "unavailable",
+        "Antigravity skills sync service is not configured.",
+        503,
+      );
+    }
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId") ?? "";
+    const projectId = readString(body, "projectId") ?? "";
+    if (!environmentId || !projectId) {
+      throw new SidecarError(
+        "invalid_request",
+        '"environmentId" and "projectId" are required.',
+        400,
+      );
+    }
+    await helpers.requireLocalEnv(environmentId);
+    let disabledSkills: readonly string[] | undefined;
+    if (body.disabledSkills !== undefined) {
+      if (!Array.isArray(body.disabledSkills)) {
+        throw new SidecarError("invalid_request", '"disabledSkills" must be an array.', 400);
+      }
+      if (body.disabledSkills.length > MAX_DISABLED_SKILLS) {
+        throw new SidecarError(
+          "invalid_request",
+          `At most ${String(MAX_DISABLED_SKILLS)} disabledSkills are allowed.`,
+          400,
+        );
+      }
+      disabledSkills = body.disabledSkills.filter(
+        (item): item is string => typeof item === "string",
+      );
+    }
+    const data = await deps.antigravitySkillsSync.syncProject({
+      projectId,
+      ...(disabledSkills !== undefined ? { disabledSkills } : {}),
+    });
+    sendJson(response, 200, { ok: true, data });
     return;
   }
 

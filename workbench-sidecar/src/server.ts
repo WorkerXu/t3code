@@ -50,8 +50,10 @@ import {
 } from "./shared/modelService.ts";
 import { SecretStore } from "./shared/secrets.ts";
 import type { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
+import { ProjectWorkspacesReader } from "./state/ProjectWorkspacesReader.ts";
 import type { ThreadLaunchRelationReader } from "./state/ThreadLaunchRelations.ts";
 import { isRecord, readCookieHeader, readJsonBody, readString, sendJson } from "./util.ts";
+import { AntigravitySkillsSyncService } from "./tools/antigravitySkillsSync.ts";
 import { McpSchemaService } from "./tools/mcpSchemas.ts";
 import { handleToolsRoute, type ToolsRouteDeps } from "./tools/routes.ts";
 import { ToolSearchService } from "./tools/search.ts";
@@ -703,7 +705,13 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         ...(modelService ? { modelService } : {}),
         now,
       });
-      return { mcpSchemas, search, skillDetails };
+      const antigravitySkillsSync = new AntigravitySkillsSyncService({
+        t3StateDir: config.t3StateDir,
+        workbenchDataDir: config.workbenchDataDir,
+        homeDir: config.homeDir,
+        projectWorkspaces: new ProjectWorkspacesReader(config.t3DatabasePath),
+      });
+      return { mcpSchemas, search, skillDetails, antigravitySkillsSync };
     })();
   const skillTranslations = new Map<
     string,

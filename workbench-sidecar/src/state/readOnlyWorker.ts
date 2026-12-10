@@ -2,6 +2,11 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { SidecarError } from "../errors.ts";
 import {
+  ProjectWorkspacesReader,
+  type ProjectWorkspacesReaderLike,
+  type ProjectWorkspacesSnapshot,
+} from "./ProjectWorkspacesReader.ts";
+import {
   ThreadLaunchRelations,
   type ThreadLaunchRelationReader,
   type ThreadLaunchRelationsResult,
@@ -22,9 +27,17 @@ type ProgressRequest = {
   threadId: string;
   runId?: string | null;
 };
-type Request = LaunchRequest | ProgressRequest;
+type ProjectWorkspacesRequest = {
+  id: number;
+  kind: "project_workspaces";
+  projectId: string;
+};
+type Request = LaunchRequest | ProgressRequest | ProjectWorkspacesRequest;
 type Reply =
-  | { id: number; result: ThreadLaunchRelationsResult | ThreadProgressSnapshot }
+  | {
+      id: number;
+      result: ThreadLaunchRelationsResult | ThreadProgressSnapshot | ProjectWorkspacesSnapshot;
+    }
   | { id: number; error: string };
 
 function unavailable(code = "state_unavailable") {
@@ -34,6 +47,7 @@ function unavailable(code = "state_unavailable") {
 export function serveReadOnlyWorker(databasePath: string) {
   const relationsReader = new ThreadLaunchRelations({ databasePath });
   const progressReader = new ThreadProgressReader(databasePath);
+  const projectWorkspacesReader = new ProjectWorkspacesReader(databasePath);
   process.on("message", async (request: Request) => {
     let reply: Reply;
     try {
@@ -43,6 +57,13 @@ export function serveReadOnlyWorker(databasePath: string) {
           result: await progressReader.readThreadProgress({
             threadId: request.threadId,
             runId: request.runId ?? null,
+          }),
+        };
+      } else if (request.kind === "project_workspaces") {
+        reply = {
+          id: request.id,
+          result: await projectWorkspacesReader.readProjectWorkspaces({
+            projectId: request.projectId,
           }),
         };
       } else {
@@ -74,7 +95,7 @@ export function serveReadOnlyWorker(databasePath: string) {
 }
 
 export class ReadOnlyRelationWorker
-  implements ThreadLaunchRelationReader, ThreadProgressReaderLike
+  implements ThreadLaunchRelationReader, ThreadProgressReaderLike, ProjectWorkspacesReaderLike
 {
   readonly #databasePath: string;
   readonly #pending = new Map<
@@ -106,7 +127,21 @@ export class ReadOnlyRelationWorker
     })) as ThreadProgressSnapshot;
   }
 
-  #call(payload: Omit<LaunchRequest, "id"> | Omit<ProgressRequest, "id">): Promise<unknown> {
+  async readProjectWorkspaces(input: {
+    readonly projectId: string;
+  }): Promise<ProjectWorkspacesSnapshot> {
+    return (await this.#call({
+      kind: "project_workspaces",
+      projectId: input.projectId,
+    })) as ProjectWorkspacesSnapshot;
+  }
+
+  #call(
+    payload:
+      | Omit<LaunchRequest, "id">
+      | Omit<ProgressRequest, "id">
+      | Omit<ProjectWorkspacesRequest, "id">,
+  ): Promise<unknown> {
     if (this.#closed) return Promise.reject(unavailable());
     const child = this.#child ?? this.#start();
     const id = this.#nextId++;

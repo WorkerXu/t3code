@@ -48,6 +48,7 @@ import {
   type MagpieLibrarySnapshot,
 } from "./skills/targets.ts";
 import { isRecord } from "./util.ts";
+import { AntigravitySkillsSyncService } from "./tools/antigravitySkillsSync.ts";
 import { McpSchemaService } from "./tools/mcpSchemas.ts";
 import { ToolSearchService } from "./tools/search.ts";
 import { SiliconFlowToolClient } from "./tools/siliconflowClient.ts";
@@ -340,6 +341,15 @@ const localSkillDetailService = new LocalSkillDetailService({
   modelService,
   logger,
 });
+const antigravitySkillsSyncService = new AntigravitySkillsSyncService({
+  t3StateDir: config.t3StateDir,
+  workbenchDataDir: config.workbenchDataDir,
+  homeDir: config.homeDir,
+  projectWorkspaces: threadLaunchRelations,
+  logger: (message) => {
+    void logger.warn("tools.antigravity_skills_sync", { message });
+  },
+});
 const siliconflowToolClient = new SiliconFlowToolClient({
   hindsightEnvPath: config.hindsightEnvPath,
   homeDir: config.homeDir,
@@ -407,6 +417,7 @@ const server = createServer({
     mcpSchemas: mcpSchemaService,
     search: toolSearchService,
     skillDetails: localSkillDetailService,
+    antigravitySkillsSync: antigravitySkillsSyncService,
   },
 });
 

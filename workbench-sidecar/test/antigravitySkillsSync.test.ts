@@ -1,0 +1,502 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+
+import { ProjectWorkspacesReader } from "../src/state/ProjectWorkspacesReader.ts";
+import { AntigravitySkillsSyncService } from "../src/tools/antigravitySkillsSync.ts";
+import { McpSchemaService } from "../src/tools/mcpSchemas.ts";
+import { handleToolsRoute } from "../src/tools/routes.ts";
+import { ToolSearchService } from "../src/tools/search.ts";
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function git(cwd: string, args: readonly string[]): string {
+  return execFileSync("git", ["-C", cwd, ...args], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+      GIT_TERMINAL_PROMPT: "0",
+    },
+  }).trim();
+}
+
+function createStateDb(
+  dbPath: string,
+  seed: {
+    readonly projects: readonly {
+      readonly projectId: string;
+      readonly workspaceRoot: string;
+      readonly deletedAt?: string | null;
+    }[];
+    readonly taskFolders?: readonly {
+      readonly root: string;
+      readonly projectId: string;
+      readonly projectPath: string;
+    }[];
+    readonly threads?: readonly {
+      readonly threadId: string;
+      readonly projectId: string;
+      readonly worktreePath: string | null;
+      readonly deletedAt?: string | null;
+    }[];
+  },
+): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE projection_projects (
+        project_id TEXT PRIMARY KEY,
+        title TEXT,
+        workspace_root TEXT NOT NULL,
+        deleted_at TEXT
+      );
+      CREATE TABLE task_folders (
+        root TEXT PRIMARY KEY,
+        project_id TEXT,
+        project_path TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        project_id TEXT,
+        deleted_at TEXT,
+        payload_json TEXT NOT NULL
+      );
+    `);
+    const insertProj = db.prepare(
+      "INSERT INTO projection_projects (project_id, title, workspace_root, deleted_at) VALUES (?, ?, ?, ?)",
+    );
+    for (const p of seed.projects) {
+      insertProj.run(p.projectId, p.projectId, p.workspaceRoot, p.deletedAt ?? null);
+    }
+    const insertFolder = db.prepare(
+      "INSERT INTO task_folders (root, project_id, project_path) VALUES (?, ?, ?)",
+    );
+    for (const f of seed.taskFolders ?? []) {
+      insertFolder.run(f.root, f.projectId, f.projectPath);
+    }
+    const insertThread = db.prepare(
+      "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, deleted_at, payload_json) VALUES (?, ?, ?, ?)",
+    );
+    for (const t of seed.threads ?? []) {
+      insertThread.run(
+        t.threadId,
+        t.projectId,
+        t.deletedAt ?? null,
+        JSON.stringify({ worktreePath: t.worktreePath }),
+      );
+    }
+  } finally {
+    db.close();
+  }
+}
+
+describe("ProjectWorkspacesReader", () => {
+  it("reads project workspaceRoot and deduplicates active task_folders and thread worktrees", async () => {
+    const tmp = makeTempDir("ag-ws-reader-");
+    try {
+      const dbPath = path.join(tmp, "statev2.sqlite");
+      createStateDb(dbPath, {
+        projects: [
+          { projectId: "proj-1", workspaceRoot: "/repo/main" },
+          {
+            projectId: "proj-del",
+            workspaceRoot: "/repo/deleted",
+            deletedAt: "2026-12-01T00:00:00Z",
+          },
+        ],
+        taskFolders: [
+          { root: "/wt/a", projectId: "proj-1", projectPath: "/wt/a" },
+          { root: "/wt/b", projectId: "proj-1", projectPath: "/wt/b" },
+        ],
+        threads: [
+          { threadId: "t1", projectId: "proj-1", worktreePath: "/wt/b" },
+          { threadId: "t2", projectId: "proj-1", worktreePath: "/wt/c" },
+          {
+            threadId: "t3",
+            projectId: "proj-1",
+            worktreePath: "/wt/deleted",
+            deletedAt: "2026-12-02T00:00:00Z",
+          },
+          { threadId: "t4", projectId: "proj-1", worktreePath: null },
+        ],
+      });
+
+      const reader = new ProjectWorkspacesReader(dbPath);
+      const snap = await reader.readProjectWorkspaces({ projectId: "proj-1" });
+      assert.equal(snap.workspaceRoot, "/repo/main");
+      assert.deepEqual([...snap.worktreePaths].sort(), ["/wt/a", "/wt/b", "/wt/c"]);
+
+      const deletedSnap = await reader.readProjectWorkspaces({ projectId: "proj-del" });
+      assert.equal(deletedSnap.workspaceRoot, null);
+      assert.deepEqual(deletedSnap.worktreePaths, []);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("AntigravitySkillsSyncService", () => {
+  it("syncs main git repo and git worktree cleanly with .git/info/exclude and cleans up on re-enable", async () => {
+    const tmp = makeTempDir("ag-sync-git-");
+    try {
+      const repoDir = path.join(tmp, "repo");
+      const wtDir = path.join(tmp, "wt-1");
+      const stateDir = path.join(tmp, "t3-state");
+      const dataDir = path.join(tmp, "sidecar-data");
+      const homeDir = path.join(tmp, "home");
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.mkdirSync(dataDir, { recursive: true });
+
+      git(repoDir, ["init", "-b", "main"]);
+      fs.writeFileSync(path.join(repoDir, "README.md"), "# demo\n");
+      git(repoDir, ["add", "README.md"]);
+      git(repoDir, ["commit", "-m", "init"]);
+      git(repoDir, ["worktree", "add", "-b", "feat-1", wtDir]);
+
+      // Create a skill whose directory name differs from its SKILL.md frontmatter name.
+      const renamedDir = path.join(homeDir, ".gemini", "config", "skills", "custom-folder-name");
+      fs.mkdirSync(renamedDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(renamedDir, "SKILL.md"),
+        "---\nname: display-frontmatter-name\ndescription: demo\n---\n",
+      );
+
+      const service = new AntigravitySkillsSyncService({
+        t3StateDir: stateDir,
+        workbenchDataDir: dataDir,
+        homeDir,
+        projectWorkspaces: {
+          readProjectWorkspaces: async () => ({
+            projectId: "proj-1",
+            workspaceRoot: repoDir,
+            worktreePaths: [wtDir, path.join(tmp, "missing-wt")],
+          }),
+        },
+      });
+
+      const res = await service.syncProject({
+        projectId: "proj-1",
+        disabledSkills: [
+          "brainstorming",
+          "display-frontmatter-name",
+          "anthropic-skills:pdf",
+          "../evil",
+        ],
+      });
+
+      assert.deepEqual(res.excludedSkills, ["brainstorming", "custom-folder-name"]);
+      assert.equal(res.syncedDirectories.length, 2);
+      assert.equal(res.skippedTracked.length, 0);
+      assert.equal(res.failedDirectories.length, 0);
+
+      for (const dir of [repoDir, wtDir]) {
+        const manifest = JSON.parse(
+          fs.readFileSync(path.join(dir, ".agent", "skills.json"), "utf8"),
+        ) as { exclude: string[] };
+        assert.deepEqual(manifest.exclude, ["brainstorming", "custom-folder-name"]);
+        // Git status must remain completely clean in both main repo and worktree.
+        assert.equal(git(dir, ["status", "--porcelain"]), "");
+      }
+
+      // Idempotent second call reports unchanged.
+      const res2 = await service.syncProject({
+        projectId: "proj-1",
+        disabledSkills: ["brainstorming", "display-frontmatter-name"],
+      });
+      assert.equal(res2.syncedDirectories.length, 0);
+      assert.equal(res2.unchangedDirectories.length, 2);
+
+      // Re-enabling all skills removes .agent/skills.json and empty .agent/ directory.
+      const res3 = await service.syncProject({
+        projectId: "proj-1",
+        disabledSkills: [],
+      });
+      assert.equal(res3.syncedDirectories.length, 2);
+      for (const dir of [repoDir, wtDir]) {
+        assert.equal(fs.existsSync(path.join(dir, ".agent")), false);
+        assert.equal(git(dir, ["status", "--porcelain"]), "");
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves existing entries, inherits, and hand-authored exclude items while managing only T3 items", async () => {
+    const tmp = makeTempDir("ag-sync-merge-");
+    try {
+      const wsDir = path.join(tmp, "workspace");
+      const agentDir = path.join(wsDir, ".agent");
+      fs.mkdirSync(agentDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(agentDir, "skills.json"),
+        JSON.stringify(
+          {
+            entries: [{ path: "tools/skills" }],
+            exclude: ["manual-team-exclude"],
+          },
+          null,
+          2,
+        ) + "\n",
+      );
+
+      const service = new AntigravitySkillsSyncService({
+        t3StateDir: path.join(tmp, "t3"),
+        workbenchDataDir: path.join(tmp, "data"),
+        homeDir: path.join(tmp, "home"),
+        projectWorkspaces: {
+          readProjectWorkspaces: async () => ({
+            projectId: "proj-merge",
+            workspaceRoot: wsDir,
+            worktreePaths: [],
+          }),
+        },
+      });
+
+      await service.syncProject({
+        projectId: "proj-merge",
+        disabledSkills: ["impeccable", "brainstorming"],
+      });
+      const afterAdd = JSON.parse(
+        fs.readFileSync(path.join(agentDir, "skills.json"), "utf8"),
+      ) as Record<string, unknown>;
+      assert.deepEqual(afterAdd.entries, [{ path: "tools/skills" }]);
+      assert.deepEqual(afterAdd.exclude, ["manual-team-exclude", "brainstorming", "impeccable"]);
+
+      // Re-enable brainstorming; keep impeccable and manual-team-exclude.
+      await service.syncProject({
+        projectId: "proj-merge",
+        disabledSkills: ["impeccable"],
+      });
+      const afterPartial = JSON.parse(
+        fs.readFileSync(path.join(agentDir, "skills.json"), "utf8"),
+      ) as Record<string, unknown>;
+      assert.deepEqual(afterPartial.exclude, ["manual-team-exclude", "impeccable"]);
+
+      // Re-enable everything; manual-team-exclude and entries must still remain intact!
+      await service.syncProject({
+        projectId: "proj-merge",
+        disabledSkills: [],
+      });
+      const afterClear = JSON.parse(
+        fs.readFileSync(path.join(agentDir, "skills.json"), "utf8"),
+      ) as Record<string, unknown>;
+      assert.deepEqual(afterClear.entries, [{ path: "tools/skills" }]);
+      assert.deepEqual(afterClear.exclude, ["manual-team-exclude"]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("skips git-tracked .agent/skills.json without modifying it and reports corrupt JSON safely", async () => {
+    const tmp = makeTempDir("ag-sync-guards-");
+    try {
+      const trackedRepo = path.join(tmp, "tracked-repo");
+      const brokenWs = path.join(tmp, "broken-ws");
+      fs.mkdirSync(path.join(trackedRepo, ".agent"), { recursive: true });
+      fs.mkdirSync(path.join(brokenWs, ".agent"), { recursive: true });
+
+      git(trackedRepo, ["init", "-b", "main"]);
+      const originalTracked = '{"entries":[{"path":"team-skills"}]}\n';
+      fs.writeFileSync(path.join(trackedRepo, ".agent", "skills.json"), originalTracked);
+      git(trackedRepo, ["add", ".agent/skills.json"]);
+      git(trackedRepo, ["commit", "-m", "track skills.json"]);
+
+      fs.writeFileSync(path.join(brokenWs, ".agent", "skills.json"), "{ invalid json");
+
+      const service = new AntigravitySkillsSyncService({
+        t3StateDir: path.join(tmp, "t3"),
+        workbenchDataDir: path.join(tmp, "data"),
+        homeDir: path.join(tmp, "home"),
+        projectWorkspaces: {
+          readProjectWorkspaces: async () => ({
+            projectId: "proj-guard",
+            workspaceRoot: trackedRepo,
+            worktreePaths: [brokenWs],
+          }),
+        },
+      });
+
+      const res = await service.syncProject({
+        projectId: "proj-guard",
+        disabledSkills: ["impeccable"],
+      });
+      assert.deepEqual(res.skippedTracked, [fs.realpathSync(trackedRepo)]);
+      assert.equal(res.failedDirectories.length, 1);
+      assert.equal(res.failedDirectories[0]!.directory, fs.realpathSync(brokenWs));
+      assert.equal(
+        fs.readFileSync(path.join(trackedRepo, ".agent", "skills.json"), "utf8"),
+        originalTracked,
+      );
+      assert.equal(
+        fs.readFileSync(path.join(brokenWs, ".agent", "skills.json"), "utf8"),
+        "{ invalid json",
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to reading merged global + project disabledSkills from settings.json when omitted", async () => {
+    const tmp = makeTempDir("ag-sync-settings-");
+    try {
+      const wsDir = path.join(tmp, "ws");
+      const stateDir = path.join(tmp, "t3");
+      fs.mkdirSync(wsDir, { recursive: true });
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(stateDir, "settings.json"),
+        JSON.stringify({
+          disabledSkills: ["global-off", "re-enabled-in-project"],
+          projectSettingsOverrides: {
+            "proj-s": {
+              disabledSkills: {
+                "re-enabled-in-project": false,
+                "project-off": true,
+              },
+            },
+          },
+        }),
+      );
+
+      const service = new AntigravitySkillsSyncService({
+        t3StateDir: stateDir,
+        workbenchDataDir: path.join(tmp, "data"),
+        homeDir: path.join(tmp, "home"),
+        projectWorkspaces: {
+          readProjectWorkspaces: async () => ({
+            projectId: "proj-s",
+            workspaceRoot: wsDir,
+            worktreePaths: [],
+          }),
+        },
+      });
+
+      const res = await service.syncProject({ projectId: "proj-s" });
+      assert.deepEqual(res.excludedSkills, ["global-off", "project-off"]);
+      const manifest = JSON.parse(
+        fs.readFileSync(path.join(wsDir, ".agent", "skills.json"), "utf8"),
+      ) as { exclude: string[] };
+      assert.deepEqual(manifest.exclude, ["global-off", "project-off"]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("handleToolsRoute antigravity-skills-sync", () => {
+  it("enforces local environment guard and syncs on POST", async () => {
+    const tmp = makeTempDir("ag-route-");
+    try {
+      const wsDir = path.join(tmp, "ws");
+      const stateDir = path.join(tmp, "t3");
+      const dataDir = path.join(tmp, "data");
+      fs.mkdirSync(wsDir, { recursive: true });
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.mkdirSync(dataDir, { recursive: true });
+
+      const mcpSchemas = new McpSchemaService({
+        t3StateDir: stateDir,
+        workbenchDataDir: dataDir,
+      });
+      const search = new ToolSearchService({
+        workbenchDataDir: dataDir,
+        mcpSchemas,
+      });
+      const antigravitySkillsSync = new AntigravitySkillsSyncService({
+        t3StateDir: stateDir,
+        workbenchDataDir: dataDir,
+        homeDir: path.join(tmp, "home"),
+        projectWorkspaces: {
+          readProjectWorkspaces: async () => ({
+            projectId: "proj-route",
+            workspaceRoot: wsDir,
+            worktreePaths: [],
+          }),
+        },
+      });
+
+      const server = http.createServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        handleToolsRoute(
+          url.pathname.replace(/^\/api\/workbench\/tools\//, ""),
+          req,
+          res,
+          url,
+          { mcpSchemas, search, antigravitySkillsSync },
+          {
+            requireSessionScope: async () => null,
+            requireLocalEnv: async (envId) => {
+              if (envId !== "env-local") {
+                const err = Object.assign(new Error("remote rejected"), {
+                  code: "remote_environment_unsupported",
+                  status: 400,
+                });
+                throw err;
+              }
+            },
+            requireJsonContentType: () => {},
+          },
+        ).catch((error: unknown) => {
+          const status =
+            typeof error === "object" && error !== null && "status" in error
+              ? Number((error as { status: unknown }).status)
+              : 500;
+          res.statusCode = status;
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({ error: { message: String(error) } }));
+        });
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      assert(address && typeof address === "object");
+      const base = `http://127.0.0.1:${String(address.port)}`;
+      try {
+        const remoteResp = await fetch(`${base}/api/workbench/tools/antigravity-skills-sync`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            environmentId: "env-remote",
+            projectId: "proj-route",
+            disabledSkills: ["impeccable"],
+          }),
+        });
+        assert.equal(remoteResp.status, 400);
+
+        const okResp = await fetch(`${base}/api/workbench/tools/antigravity-skills-sync`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            environmentId: "env-local",
+            projectId: "proj-route",
+            disabledSkills: ["impeccable"],
+          }),
+        });
+        assert.equal(okResp.status, 200);
+        const body = (await okResp.json()) as {
+          ok: boolean;
+          data: { excludedSkills: string[]; syncedDirectories: string[] };
+        };
+        assert.equal(body.ok, true);
+        assert.deepEqual(body.data.excludedSkills, ["impeccable"]);
+        assert.equal(body.data.syncedDirectories.length, 1);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
