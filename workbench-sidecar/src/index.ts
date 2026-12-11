@@ -12,6 +12,7 @@ import type { DingTalkSettingsView } from "./dingtalk/types.ts";
 import { FirecrawlService } from "./firecrawl/service.ts";
 import { FsPickerService } from "./fs-picker/service.ts";
 import { HostDiskService } from "./host-disk/service.ts";
+import { InstructionFilesService } from "./instruction-files/service.ts";
 import { JarvisMentionService } from "./jarvis/mentions.ts";
 import { JarvisPickerStore } from "./jarvis/pickerStore.ts";
 import { JarvisService } from "./jarvis/service.ts";
@@ -314,6 +315,9 @@ const fsPickerService = new FsPickerService({
   modelService,
   logger,
 });
+const instructionFilesService = new InstructionFilesService({
+  homeDir: config.homeDir,
+});
 const hostDiskService = new HostDiskService({
   t3StateDir: config.t3StateDir,
   homeDir: config.homeDir,
@@ -403,6 +407,7 @@ const server = createServer({
   worktreeAddBranch: worktreeAddBranchService,
   worktreeSafety: worktreeSafetyService,
   fsPicker: fsPickerService,
+  instructionFiles: instructionFilesService,
   firecrawl: firecrawlService,
   library: {
     storage: libraryStorage,

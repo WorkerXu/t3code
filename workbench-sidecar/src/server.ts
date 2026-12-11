@@ -18,6 +18,8 @@ import { FirecrawlService } from "./firecrawl/service.ts";
 import { handleFsPickerRoute } from "./fs-picker/routes.ts";
 import type { FsPickerService } from "./fs-picker/service.ts";
 import { HostDiskService, type HostDiskServiceLike } from "./host-disk/service.ts";
+import { handleInstructionFilesRoute } from "./instruction-files/routes.ts";
+import { InstructionFilesService } from "./instruction-files/service.ts";
 import type { JarvisRouteDeps } from "./jarvis/routes.ts";
 import { handleJarvisRoute } from "./jarvis/routes.ts";
 import { LibraryClipService } from "./library/clipService.ts";
@@ -91,6 +93,7 @@ export interface ServerDependencies {
   readonly worktreeAddBranch?: WorktreeAddBranchService;
   readonly worktreeSafety?: WorktreeSafetyService;
   readonly fsPicker?: FsPickerService;
+  readonly instructionFiles?: InstructionFilesService;
   readonly firecrawl?: FirecrawlService;
   readonly library?: LibraryRouteDeps;
   readonly hostDisk?: HostDiskServiceLike;
@@ -147,6 +150,7 @@ const HINDSIGHT_PREFIX = "/api/workbench/hindsight/";
 const REPOS_PREFIX = "/api/workbench/repos/";
 const WORKTREE_PREFIX = "/api/workbench/worktree/";
 const FS_PICKER_PREFIX = "/api/workbench/fs-picker/";
+const INSTRUCTION_FILES_PREFIX = "/api/workbench/instruction-files/";
 const LIBRARY_PREFIX = "/api/workbench/library/";
 const LIBRARY_EXT_PREFIX = "/api/workbench/library/ext/";
 const WEBPAGE_SCRAPE_PATH = "/api/workbench/webpage/scrape";
@@ -633,6 +637,11 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       t3StateDir: config.t3StateDir,
       homeDir: config.homeDir,
       now,
+    });
+  const instructionFiles =
+    dependencies.instructionFiles ??
+    new InstructionFilesService({
+      homeDir: config.homeDir,
     });
   const firecrawl =
     dependencies.firecrawl ??
@@ -1393,6 +1402,24 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         response,
         url,
         dependencies.fsPicker,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
+      );
+      return;
+    }
+
+    if (pathname.startsWith(INSTRUCTION_FILES_PREFIX)) {
+      await handleInstructionFilesRoute(
+        pathname.slice(INSTRUCTION_FILES_PREFIX.length),
+        request,
+        response,
+        url,
+        instructionFiles,
         {
           requireSessionScope,
           requireLocalEnv: async (environmentId) => {

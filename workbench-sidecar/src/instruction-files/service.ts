@@ -1,0 +1,808 @@
+import { randomBytes } from "node:crypto";
+import {
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+  rename,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import path from "node:path";
+
+import { SidecarError } from "../errors.ts";
+import {
+  INSTRUCTION_FILE_NAMES,
+  type InstructionFileEntry,
+  type InstructionFileName,
+  type InstructionFilesInspectResponse,
+  type InstructionFilesScanResponse,
+  type InstructionFilesSymlinkInput,
+  type InstructionFilesTarget,
+  type InstructionFilesUnlinkInput,
+  type InstructionFilesWriteInput,
+  type InstructionScannedFile,
+} from "./types.ts";
+
+const MAX_PATH_LENGTH = 4096;
+const MAX_FILE_BYTES = 512 * 1024;
+const MTIME_TOLERANCE_MS = 1;
+const MAX_SCAN_SUBDIRS = 64;
+const SCAN_SKIP_DIRS: ReadonlySet<string> = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  "target",
+  "__pycache__",
+  ".venv",
+  ".cache",
+]);
+
+const ALLOWED_NAME_SET: ReadonlySet<string> = new Set(INSTRUCTION_FILE_NAMES);
+
+const PROTECTED_SYSTEM_DIRS: ReadonlySet<string> = new Set([
+  "/",
+  "/bin",
+  "/boot",
+  "/dev",
+  "/etc",
+  "/home",
+  "/lib",
+  "/lib64",
+  "/mnt",
+  "/opt",
+  "/proc",
+  "/root",
+  "/run",
+  "/sbin",
+  "/srv",
+  "/sys",
+  "/tmp",
+  "/usr",
+  "/var",
+]);
+
+const SENSITIVE_HOME_SUBDIRS: readonly string[] = [
+  ".ssh",
+  ".gnupg",
+  ".hindsight",
+  ".local",
+  ".config",
+  ".cache",
+  ".npm",
+  ".pnpm-store",
+  path.join(".t3", "userdata"),
+  path.join(".t3", "runtime"),
+  path.join(".t3", "bin"),
+];
+
+export interface InstructionFilesServiceOptions {
+  readonly homeDir: string;
+}
+
+function isSameOrWithin(ancestor: string, target: string): boolean {
+  if (ancestor === target) return true;
+  const prefix = ancestor === path.sep ? path.sep : `${ancestor}${path.sep}`;
+  return target.startsWith(prefix);
+}
+
+function normalizeAbsolutePath(rawPath: string, homeDir: string): string {
+  if (typeof rawPath !== "string" || rawPath.length === 0 || rawPath.length > MAX_PATH_LENGTH) {
+    throw new SidecarError("invalid_path", "目录路径无效。", 400);
+  }
+  if (/[\u0000-\u001f\u007f]/u.test(rawPath)) {
+    throw new SidecarError("invalid_path", "目录路径包含非法字符。", 400);
+  }
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    throw new SidecarError("invalid_path", "目录路径不能为空。", 400);
+  }
+  const expanded =
+    trimmed === "~"
+      ? homeDir
+      : trimmed.startsWith("~/")
+        ? path.join(homeDir, trimmed.slice(2))
+        : trimmed;
+  if (!path.isAbsolute(expanded)) {
+    throw new SidecarError("invalid_path", "目录路径必须为绝对路径。", 400);
+  }
+  return path.resolve(expanded);
+}
+
+function isProtectedOrSensitiveDir(resolvedDir: string, realHomeDir: string): boolean {
+  if (PROTECTED_SYSTEM_DIRS.has(resolvedDir)) {
+    return true;
+  }
+  if (!isSameOrWithin(realHomeDir, resolvedDir)) {
+    return true;
+  }
+  for (const rel of SENSITIVE_HOME_SUBDIRS) {
+    const blocked = path.join(realHomeDir, rel);
+    if (isSameOrWithin(blocked, resolvedDir)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isErrno(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === code
+  );
+}
+
+function hasAgentsIncludeDirective(name: InstructionFileName, content: string): boolean {
+  if (name === "AGENTS.md") return false;
+  return /^\s*@(?:\.\/)?AGENTS\.md\s*$/mu.test(content);
+}
+
+function effectiveMtimeMs(entry: InstructionFileEntry): number | null {
+  if (entry.kind === "missing") return null;
+  if (entry.kind === "symlink") return entry.targetMtimeMs;
+  return entry.mtimeMs;
+}
+
+export function parseInstructionFileName(raw: unknown): InstructionFileName {
+  if (typeof raw === "string" && ALLOWED_NAME_SET.has(raw)) {
+    return raw as InstructionFileName;
+  }
+  throw new SidecarError(
+    "invalid_file",
+    "仅支持操作 AGENTS.md、CLAUDE.md 或 GEMINI.md。",
+    400,
+  );
+}
+
+export class InstructionFilesService {
+  readonly #homeDir: string;
+
+  constructor(options: InstructionFilesServiceOptions) {
+    this.#homeDir = path.resolve(options.homeDir);
+  }
+
+  async #realHomeDir(): Promise<string> {
+    try {
+      return await realpath(this.#homeDir);
+    } catch {
+      return this.#homeDir;
+    }
+  }
+
+  async #resolveDirectoryScope(rawDir: string | undefined): Promise<{
+    readonly dir: string;
+    readonly resolvedDir: string;
+  }> {
+    if (!rawDir) {
+      throw new SidecarError("invalid_request", "缺少目标目录参数 dir。", 400);
+    }
+    const normalized = normalizeAbsolutePath(rawDir, this.#homeDir);
+    const realHome = await this.#realHomeDir();
+
+    let realDir: string;
+    try {
+      realDir = await realpath(normalized);
+    } catch (error) {
+      if (isErrno(error, "ENOENT")) {
+        throw new SidecarError("dir_not_found", "目标目录不存在。", 404);
+      }
+      throw new SidecarError("invalid_path", "无法访问目标目录。", 400);
+    }
+
+    let dirStats;
+    try {
+      dirStats = await stat(realDir);
+    } catch {
+      throw new SidecarError("dir_not_found", "目标目录不存在。", 404);
+    }
+    if (!dirStats.isDirectory()) {
+      throw new SidecarError("invalid_path", "目标路径不是目录。", 400);
+    }
+    if (isProtectedOrSensitiveDir(realDir, realHome)) {
+      throw new SidecarError("forbidden_path", "目标目录不在允许的规则文件范围内。", 403);
+    }
+
+    return { dir: normalized, resolvedDir: realDir };
+  }
+
+  #globalFilePath(name: InstructionFileName): string {
+    switch (name) {
+      case "AGENTS.md":
+        return path.join(this.#homeDir, ".codex", "AGENTS.md");
+      case "CLAUDE.md":
+        return path.join(this.#homeDir, ".claude", "CLAUDE.md");
+      case "GEMINI.md":
+        return path.join(this.#homeDir, ".gemini", "GEMINI.md");
+    }
+  }
+
+  async #resolveTargetPaths(target: InstructionFilesTarget): Promise<{
+    readonly dir: string | null;
+    readonly resolvedDir: string | null;
+    readonly realHome: string;
+    readonly paths: Readonly<Record<InstructionFileName, string>>;
+  }> {
+    const realHome = await this.#realHomeDir();
+    if (target.scope === "global") {
+      return {
+        dir: null,
+        resolvedDir: null,
+        realHome,
+        paths: {
+          "AGENTS.md": this.#globalFilePath("AGENTS.md"),
+          "CLAUDE.md": this.#globalFilePath("CLAUDE.md"),
+          "GEMINI.md": this.#globalFilePath("GEMINI.md"),
+        },
+      };
+    }
+
+    const { dir, resolvedDir } = await this.#resolveDirectoryScope(target.dir);
+    return {
+      dir,
+      resolvedDir,
+      realHome,
+      paths: {
+        "AGENTS.md": path.join(dir, "AGENTS.md"),
+        "CLAUDE.md": path.join(dir, "CLAUDE.md"),
+        "GEMINI.md": path.join(dir, "GEMINI.md"),
+      },
+    };
+  }
+
+  #isAllowedSymlinkTarget(realTarget: string, realHome: string): boolean {
+    const base = path.basename(realTarget);
+    if (!ALLOWED_NAME_SET.has(base)) {
+      return false;
+    }
+    const parent = path.dirname(realTarget);
+    return !isProtectedOrSensitiveDir(parent, realHome);
+  }
+
+  async #inspectSingleFile(
+    name: InstructionFileName,
+    filePath: string,
+    realHome: string,
+    agentsResolvedPath: string | null,
+  ): Promise<InstructionFileEntry> {
+    let lstats;
+    try {
+      lstats = await lstat(filePath);
+    } catch (error) {
+      if (isErrno(error, "ENOENT") || isErrno(error, "ENOTDIR")) {
+        return {
+          name,
+          path: filePath,
+          exists: false,
+          kind: "missing",
+          symlinkTarget: null,
+          resolvedPath: null,
+          symlinksToAgents: false,
+          includesAgentsDirective: false,
+          content: "",
+          sizeBytes: 0,
+          mtimeMs: null,
+          targetMtimeMs: null,
+          tooLarge: false,
+          error: null,
+        };
+      }
+      throw new SidecarError("read_failed", `读取 ${name} 信息失败。`, 500);
+    }
+
+    if (lstats.isSymbolicLink()) {
+      const symlinkTarget = await readlink(filePath);
+      let realTarget: string;
+      let targetStats;
+      try {
+        realTarget = await realpath(filePath);
+        targetStats = await stat(realTarget);
+      } catch (error) {
+        if (isErrno(error, "ENOENT") || isErrno(error, "ELOOP") || isErrno(error, "ENOTDIR")) {
+          return {
+            name,
+            path: filePath,
+            exists: true,
+            kind: "broken_symlink",
+            symlinkTarget,
+            resolvedPath: null,
+            symlinksToAgents: false,
+            includesAgentsDirective: false,
+            content: "",
+            sizeBytes: 0,
+            mtimeMs: lstats.mtimeMs,
+            targetMtimeMs: null,
+            tooLarge: false,
+            error: "软链目标不存在（悬空软链）。",
+          };
+        }
+        throw new SidecarError("read_failed", `读取 ${name} 软链目标失败。`, 500);
+      }
+
+      if (!targetStats.isFile()) {
+        return {
+          name,
+          path: filePath,
+          exists: true,
+          kind: "other",
+          symlinkTarget,
+          resolvedPath: realTarget,
+          symlinksToAgents: false,
+          includesAgentsDirective: false,
+          content: "",
+          sizeBytes: 0,
+          mtimeMs: lstats.mtimeMs,
+          targetMtimeMs: targetStats.mtimeMs,
+          tooLarge: false,
+          error: "软链目标不是普通文件。",
+        };
+      }
+
+      if (!this.#isAllowedSymlinkTarget(realTarget, realHome)) {
+        return {
+          name,
+          path: filePath,
+          exists: true,
+          kind: "symlink",
+          symlinkTarget,
+          resolvedPath: realTarget,
+          symlinksToAgents: false,
+          includesAgentsDirective: false,
+          content: "",
+          sizeBytes: targetStats.size,
+          mtimeMs: lstats.mtimeMs,
+          targetMtimeMs: targetStats.mtimeMs,
+          tooLarge: false,
+          error: "软链目标不在允许的规则文件范围内，已禁止读写。",
+        };
+      }
+
+      const symlinksToAgents =
+        name !== "AGENTS.md" && agentsResolvedPath !== null && realTarget === agentsResolvedPath;
+
+      if (targetStats.size > MAX_FILE_BYTES) {
+        return {
+          name,
+          path: filePath,
+          exists: true,
+          kind: "symlink",
+          symlinkTarget,
+          resolvedPath: realTarget,
+          symlinksToAgents,
+          includesAgentsDirective: false,
+          content: "",
+          sizeBytes: targetStats.size,
+          mtimeMs: lstats.mtimeMs,
+          targetMtimeMs: targetStats.mtimeMs,
+          tooLarge: true,
+          error: "文件超过 512 KB，暂不支持在此编辑。",
+        };
+      }
+
+      const content = await readFile(realTarget, "utf8");
+      return {
+        name,
+        path: filePath,
+        exists: true,
+        kind: "symlink",
+        symlinkTarget,
+        resolvedPath: realTarget,
+        symlinksToAgents,
+        includesAgentsDirective: hasAgentsIncludeDirective(name, content),
+        content,
+        sizeBytes: targetStats.size,
+        mtimeMs: lstats.mtimeMs,
+        targetMtimeMs: targetStats.mtimeMs,
+        tooLarge: false,
+        error: null,
+      };
+    }
+
+    if (!lstats.isFile()) {
+      return {
+        name,
+        path: filePath,
+        exists: true,
+        kind: "other",
+        symlinkTarget: null,
+        resolvedPath: null,
+        symlinksToAgents: false,
+        includesAgentsDirective: false,
+        content: "",
+        sizeBytes: 0,
+        mtimeMs: lstats.mtimeMs,
+        targetMtimeMs: null,
+        tooLarge: false,
+        error: "目标路径不是普通文件。",
+      };
+    }
+
+    let canonicalFilePath = filePath;
+    try {
+      canonicalFilePath = await realpath(filePath);
+    } catch {
+      // Keep original path if realpath fails unexpectedly.
+    }
+
+    if (lstats.size > MAX_FILE_BYTES) {
+      return {
+        name,
+        path: filePath,
+        exists: true,
+        kind: "file",
+        symlinkTarget: null,
+        resolvedPath: canonicalFilePath,
+        symlinksToAgents: false,
+        includesAgentsDirective: false,
+        content: "",
+        sizeBytes: lstats.size,
+        mtimeMs: lstats.mtimeMs,
+        targetMtimeMs: lstats.mtimeMs,
+        tooLarge: true,
+        error: "文件超过 512 KB，暂不支持在此编辑。",
+      };
+    }
+
+    const content = await readFile(filePath, "utf8");
+    return {
+      name,
+      path: filePath,
+      exists: true,
+      kind: "file",
+      symlinkTarget: null,
+      resolvedPath: canonicalFilePath,
+      symlinksToAgents: false,
+      includesAgentsDirective: hasAgentsIncludeDirective(name, content),
+      content,
+      sizeBytes: lstats.size,
+      mtimeMs: lstats.mtimeMs,
+      targetMtimeMs: lstats.mtimeMs,
+      tooLarge: false,
+      error: null,
+    };
+  }
+
+  async inspect(target: InstructionFilesTarget): Promise<InstructionFilesInspectResponse> {
+    const resolved = await this.#resolveTargetPaths(target);
+    // Inspect AGENTS.md first so CLAUDE.md and GEMINI.md can accurately detect symlinks to it.
+    const agentsEntry = await this.#inspectSingleFile(
+      "AGENTS.md",
+      resolved.paths["AGENTS.md"],
+      resolved.realHome,
+      null,
+    );
+    const agentsCanonicalPath =
+      agentsEntry.kind === "file" || (agentsEntry.kind === "symlink" && agentsEntry.error === null)
+        ? agentsEntry.resolvedPath
+        : null;
+
+    const [claudeEntry, geminiEntry] = await Promise.all([
+      this.#inspectSingleFile(
+        "CLAUDE.md",
+        resolved.paths["CLAUDE.md"],
+        resolved.realHome,
+        agentsCanonicalPath,
+      ),
+      this.#inspectSingleFile(
+        "GEMINI.md",
+        resolved.paths["GEMINI.md"],
+        resolved.realHome,
+        agentsCanonicalPath,
+      ),
+    ]);
+
+    return {
+      scope: target.scope,
+      dir: resolved.dir,
+      resolvedDir: resolved.resolvedDir,
+      files: [agentsEntry, claudeEntry, geminiEntry],
+    };
+  }
+
+  async write(input: InstructionFilesWriteInput): Promise<InstructionFilesInspectResponse> {
+    const fileName = parseInstructionFileName(input.file);
+    if (typeof input.content !== "string") {
+      throw new SidecarError("invalid_request", '"content" must be a string.', 400);
+    }
+    const byteLength = Buffer.byteLength(input.content, "utf8");
+    if (byteLength > MAX_FILE_BYTES) {
+      throw new SidecarError("content_too_large", "内容超过 512 KB 上限，无法保存。", 413);
+    }
+
+    const snapshot = await this.inspect({
+      scope: input.scope,
+      ...(input.dir !== undefined ? { dir: input.dir } : {}),
+    });
+    const entry = snapshot.files.find((item) => item.name === fileName);
+    if (!entry) {
+      throw new SidecarError("invalid_file", "无法定位目标规则文件。", 400);
+    }
+
+    if (entry.kind === "other") {
+      throw new SidecarError("not_a_file", `${fileName} 不是普通文件，无法写入。`, 409);
+    }
+    if (entry.kind === "broken_symlink") {
+      throw new SidecarError(
+        "broken_symlink",
+        `${fileName} 是悬空软链，请先解除软链或重新软链到 AGENTS.md。`,
+        409,
+      );
+    }
+    if (entry.kind === "symlink" && (entry.error !== null || entry.resolvedPath === null)) {
+      throw new SidecarError(
+        "disallowed_symlink_target",
+        entry.error ?? "软链目标不允许写入。",
+        403,
+      );
+    }
+
+    if (input.force !== true && input.expectedMtimeMs !== undefined) {
+      const currentMtime = effectiveMtimeMs(entry);
+      const conflict =
+        input.expectedMtimeMs === null
+          ? currentMtime !== null
+          : currentMtime === null ||
+            Math.abs(currentMtime - input.expectedMtimeMs) > MTIME_TOLERANCE_MS;
+      if (conflict) {
+        throw new SidecarError(
+          "file_conflict",
+          `${fileName} 已被外部修改，请重新加载后再保存，或确认覆盖。`,
+          409,
+          { conflict: true },
+        );
+      }
+    }
+
+    if (entry.kind === "symlink" && entry.resolvedPath !== null) {
+      await writeFile(entry.resolvedPath, input.content, "utf8");
+    } else {
+      const parentDir = path.dirname(entry.path);
+      if (input.scope === "global") {
+        await mkdir(parentDir, { recursive: true });
+      }
+      const tempPath = path.join(
+        parentDir,
+        `.${fileName}.workbench-tmp-${randomBytes(6).toString("hex")}`,
+      );
+      try {
+        await writeFile(tempPath, input.content, "utf8");
+        await rename(tempPath, entry.path);
+      } catch (error) {
+        await unlink(tempPath).catch(() => {});
+        throw error;
+      }
+    }
+
+    return await this.inspect({
+      scope: input.scope,
+      ...(input.dir !== undefined ? { dir: input.dir } : {}),
+    });
+  }
+
+  async symlinkToAgents(
+    input: InstructionFilesSymlinkInput,
+  ): Promise<InstructionFilesInspectResponse> {
+    const fileName = parseInstructionFileName(input.file);
+    if (fileName === "AGENTS.md") {
+      throw new SidecarError("invalid_request", "不能将 AGENTS.md 软链到自身。", 400);
+    }
+
+    const snapshot = await this.inspect({
+      scope: input.scope,
+      ...(input.dir !== undefined ? { dir: input.dir } : {}),
+    });
+    const agentsEntry = snapshot.files.find((item) => item.name === "AGENTS.md");
+    const targetEntry = snapshot.files.find((item) => item.name === fileName);
+    if (!agentsEntry || !targetEntry) {
+      throw new SidecarError("invalid_file", "无法定位规则文件。", 400);
+    }
+
+    if (
+      agentsEntry.kind !== "file" &&
+      !(agentsEntry.kind === "symlink" && agentsEntry.error === null)
+    ) {
+      throw new SidecarError("agents_missing", "请先创建 AGENTS.md，再建立软链。", 409);
+    }
+
+    if (targetEntry.symlinksToAgents) {
+      return snapshot;
+    }
+
+    if (targetEntry.kind === "other") {
+      throw new SidecarError("not_a_file", `${fileName} 不是文件，无法替换为软链。`, 409);
+    }
+
+    const hasExistingContentOrLink =
+      (targetEntry.kind === "file" && targetEntry.sizeBytes > 0) ||
+      targetEntry.kind === "symlink";
+
+    if (hasExistingContentOrLink && input.overwrite !== true) {
+      throw new SidecarError(
+        "overwrite_required",
+        `${fileName} 已存在内容，确认覆盖后将替换为指向 AGENTS.md 的软链。`,
+        409,
+        { conflict: true, canOverwrite: true },
+      );
+    }
+
+    if (
+      input.overwrite !== true &&
+      input.expectedMtimeMs !== undefined &&
+      targetEntry.kind === "file"
+    ) {
+      const currentMtime = effectiveMtimeMs(targetEntry);
+      if (
+        input.expectedMtimeMs === null
+          ? currentMtime !== null
+          : currentMtime === null ||
+            Math.abs(currentMtime - input.expectedMtimeMs) > MTIME_TOLERANCE_MS
+      ) {
+        throw new SidecarError(
+          "file_conflict",
+          `${fileName} 已被外部修改，请刷新后重试。`,
+          409,
+          { conflict: true },
+        );
+      }
+    }
+
+    if (input.scope === "global") {
+      await mkdir(path.dirname(targetEntry.path), { recursive: true });
+    }
+
+    if (targetEntry.exists) {
+      await unlink(targetEntry.path);
+    }
+
+    const linkTarget = input.scope === "directory" ? "AGENTS.md" : agentsEntry.path;
+    await symlink(linkTarget, targetEntry.path);
+
+    return await this.inspect({
+      scope: input.scope,
+      ...(input.dir !== undefined ? { dir: input.dir } : {}),
+    });
+  }
+
+  async unlinkSymlink(
+    input: InstructionFilesUnlinkInput,
+  ): Promise<InstructionFilesInspectResponse> {
+    const fileName = parseInstructionFileName(input.file);
+    const snapshot = await this.inspect({
+      scope: input.scope,
+      ...(input.dir !== undefined ? { dir: input.dir } : {}),
+    });
+    const entry = snapshot.files.find((item) => item.name === fileName);
+    if (!entry) {
+      throw new SidecarError("invalid_file", "无法定位目标规则文件。", 400);
+    }
+
+    if (entry.kind !== "symlink" && entry.kind !== "broken_symlink") {
+      throw new SidecarError("not_a_symlink", `${fileName} 当前不是软链。`, 409);
+    }
+
+    const shouldCopy = input.copyContent !== false && entry.kind === "symlink";
+    if (shouldCopy) {
+      if (entry.error !== null) {
+        throw new SidecarError(
+          "disallowed_symlink_target",
+          "软链目标不可读取，请先移除软链再新建文件。",
+          403,
+        );
+      }
+      const copiedContent = entry.content;
+      await unlink(entry.path);
+      await writeFile(entry.path, copiedContent, "utf8");
+    } else {
+      await unlink(entry.path);
+    }
+
+    return await this.inspect({
+      scope: input.scope,
+      ...(input.dir !== undefined ? { dir: input.dir } : {}),
+    });
+  }
+
+  async scanDirectory(rawDir: string): Promise<InstructionFilesScanResponse> {
+    const normalized = normalizeAbsolutePath(rawDir, this.#homeDir);
+    const realHome = await this.#realHomeDir();
+
+    let realDir: string;
+    try {
+      realDir = await realpath(normalized);
+    } catch (error) {
+      if (isErrno(error, "ENOENT")) {
+        return { dir: normalized, dirExists: false, files: [] };
+      }
+      throw new SidecarError("invalid_path", "无法访问目标目录。", 400);
+    }
+
+    let dirStats;
+    try {
+      dirStats = await stat(realDir);
+    } catch (error) {
+      if (isErrno(error, "ENOENT")) {
+        return { dir: normalized, dirExists: false, files: [] };
+      }
+      throw new SidecarError("invalid_path", "无法访问目标目录。", 400);
+    }
+    if (!dirStats.isDirectory()) {
+      throw new SidecarError("invalid_path", "目标路径不是目录。", 400);
+    }
+    if (isProtectedOrSensitiveDir(realDir, realHome)) {
+      throw new SidecarError("forbidden_path", "目标目录不在允许的规则文件范围内。", 403);
+    }
+
+    const candidates: Array<{ readonly relativeDir: string; readonly dir: string }> = [
+      { relativeDir: "", dir: normalized },
+    ];
+
+    try {
+      const entries = await readdir(normalized, { withFileTypes: true });
+      const childNames = entries
+        .filter((entry) => {
+          if (entry.name.startsWith(".") || SCAN_SKIP_DIRS.has(entry.name)) return false;
+          return entry.isDirectory() || entry.isSymbolicLink();
+        })
+        .map((entry) => entry.name)
+        .toSorted((a, b) => a.localeCompare(b));
+
+      for (const name of childNames) {
+        if (candidates.length - 1 >= MAX_SCAN_SUBDIRS) break;
+        const childPath = path.join(normalized, name);
+        try {
+          const childReal = await realpath(childPath);
+          const childStats = await stat(childReal);
+          if (!childStats.isDirectory()) continue;
+          if (isProtectedOrSensitiveDir(childReal, realHome)) continue;
+          candidates.push({ relativeDir: name, dir: childPath });
+        } catch {
+          // Skip unreadable or broken child entries.
+        }
+      }
+    } catch {
+      // If reading children fails, still return root directory matches.
+    }
+
+    const scanned: InstructionScannedFile[] = [];
+    for (const candidate of candidates) {
+      try {
+        const inspected = await this.inspect({ scope: "directory", dir: candidate.dir });
+        for (const entry of inspected.files) {
+          if (
+            (entry.kind !== "file" && entry.kind !== "symlink") ||
+            entry.error !== null ||
+            entry.tooLarge
+          ) {
+            continue;
+          }
+          scanned.push({
+            relativeDir: candidate.relativeDir,
+            dir: candidate.dir,
+            name: entry.name,
+            path: entry.path,
+            kind: entry.kind,
+            symlinkTarget: entry.symlinkTarget,
+            symlinksToAgents: entry.symlinksToAgents,
+            includesAgentsDirective: entry.includesAgentsDirective,
+            content: entry.content,
+            sizeBytes: entry.sizeBytes,
+            mtimeMs: effectiveMtimeMs(entry),
+          });
+        }
+      } catch {
+        // Ignore individual child directories that become inaccessible during scan.
+      }
+    }
+
+    return {
+      dir: normalized,
+      dirExists: true,
+      files: scanned,
+    };
+  }
+}
