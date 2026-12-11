@@ -11,9 +11,13 @@ import { createModelSelection } from "@t3tools/shared/model";
 import { Link } from "@tanstack/react-router";
 import {
   AtSignIcon,
+  BellIcon,
+  BellOffIcon,
   BotIcon,
   CheckCheckIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CopyIcon,
   DownloadIcon,
   ExternalLinkIcon,
@@ -22,6 +26,7 @@ import {
   ImageIcon,
   MessageSquareIcon,
   PaperclipIcon,
+  PinIcon,
   RefreshCwIcon,
   SearchIcon,
   SendIcon,
@@ -73,6 +78,7 @@ import {
   fetchDingTalkConversations,
   fetchDingTalkMembers,
   fetchDingTalkMessages,
+  fetchDingTalkRecents,
   fetchDingTalkStatus,
   markAllDingTalkRead,
   markDingTalkRead,
@@ -85,6 +91,7 @@ import {
   scrapeWorkbenchWebpage,
   searchDingTalk,
   sendDingTalkMessage,
+  setDingTalkConversationMuted,
   startDingTalkDwsInstall,
   startDingTalkLogin,
   trackDingTalkDispatch,
@@ -97,6 +104,11 @@ import {
   type DingTalkStatusData,
   type WebpageScrapeData,
 } from "../workbench/api";
+import {
+  filterLocalConversations,
+  selectDisplayRecents,
+  splitUnreadConversations,
+} from "./conversationGroups";
 import {
   DingTalkMessageBody,
   DingTalkMessageCopyButton,
@@ -377,7 +389,11 @@ function showDingTalkNotice(tone: "info" | "success" | "error", text: string): v
   );
 }
 
-export function DingTalkPage() {
+export function DingTalkPage({
+  initialConversationId,
+}: {
+  readonly initialConversationId?: string;
+} = {}) {
   const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const allProjects = useProjects();
   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
@@ -391,6 +407,11 @@ export function DingTalkPage() {
 
   // Conversations & messages
   const [conversations, setConversations] = useState<readonly DingTalkConversationData[]>([]);
+  const [recentConversations, setRecentConversations] = useState<
+    readonly DingTalkConversationData[]
+  >([]);
+  const [mutedGroupsExpanded, setMutedGroupsExpanded] = useState(false);
+  const [recentsExpanded, setRecentsExpanded] = useState(false);
   const [conversationsLoaded, setConversationsLoaded] = useState(false);
   const [conversationsPending, setConversationsPending] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -467,10 +488,11 @@ export function DingTalkPage() {
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
 
-  // Read-sync actions
+  // Read-sync & mute actions
   const [markingReadId, setMarkingReadId] = useState<string | null>(null);
   const [markingAllRead, setMarkingAllRead] = useState(false);
   const [confirmMarkAllRead, setConfirmMarkAllRead] = useState(false);
+  const [mutingId, setMutingId] = useState<string | null>(null);
 
   const envIdRef = useRef<string | null>(null);
   const activeConvRef = useRef<{
@@ -484,9 +506,11 @@ export function DingTalkPage() {
   const searchEpochRef = useRef(0);
   const scoreEpochRef = useRef(0);
   const convPollTimerRef = useRef<number | null>(null);
+  const recentsPollTimerRef = useRef<number | null>(null);
   const msgPollTimerRef = useRef<number | null>(null);
   const sseConvTimerRef = useRef<number | null>(null);
   const confirmMarkAllTimerRef = useRef<number | null>(null);
+  const appliedInitialConvRef = useRef<string | null>(null);
   const syncedReadRef = useRef(new Map<string, string>());
   const inflightAutoSyncRef = useRef(new Set<string>());
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
@@ -610,6 +634,34 @@ export function DingTalkPage() {
     };
     await runAttempt(0);
   });
+
+  const loadRecents = useStableCallback(
+    async (targetEnvId: string, refresh: boolean = false): Promise<void> => {
+      const runAttempt = async (attempt: number): Promise<void> => {
+        if (recentsPollTimerRef.current !== null) {
+          window.clearTimeout(recentsPollTimerRef.current);
+          recentsPollTimerRef.current = null;
+        }
+        try {
+          const res = await fetchDingTalkRecents(targetEnvId, {
+            refresh: refresh && attempt === 0,
+          });
+          if (envIdRef.current !== targetEnvId) return;
+          if (res.conversations.length > 0 || !res.pending) {
+            setRecentConversations(res.conversations);
+          }
+          if (res.pending && attempt < 15) {
+            recentsPollTimerRef.current = window.setTimeout(() => {
+              void runAttempt(attempt + 1);
+            }, PENDING_POLL_MS);
+          }
+        } catch {
+          // Recents are supplementary; keep existing list if unavailable.
+        }
+      };
+      await runAttempt(0);
+    },
+  );
 
   const loadMessages = useStableCallback(
     async (
@@ -740,14 +792,15 @@ export function DingTalkPage() {
     async (targetEnvId: string, forceAuth: boolean = false) => {
       const statusPromise = fetchDingTalkStatus(targetEnvId, forceAuth);
       const convPromise = forceAuth ? null : loadConversations(targetEnvId).catch(() => undefined);
+      const recentsPromise = forceAuth ? null : loadRecents(targetEnvId, false);
       const next = await statusPromise;
       if (envIdRef.current !== targetEnvId) return next;
       setStatus(next);
       if (next.auth.authenticated) {
         if (convPromise) {
-          await convPromise;
+          await Promise.all([convPromise, recentsPromise ?? Promise.resolve()]);
         } else {
-          await loadConversations(targetEnvId);
+          await Promise.all([loadConversations(targetEnvId), loadRecents(targetEnvId, true)]);
         }
       }
       return next;
@@ -788,6 +841,10 @@ export function DingTalkPage() {
         window.clearTimeout(convPollTimerRef.current);
         convPollTimerRef.current = null;
       }
+      if (recentsPollTimerRef.current !== null) {
+        window.clearTimeout(recentsPollTimerRef.current);
+        recentsPollTimerRef.current = null;
+      }
       if (msgPollTimerRef.current !== null) {
         window.clearTimeout(msgPollTimerRef.current);
         msgPollTimerRef.current = null;
@@ -822,7 +879,7 @@ export function DingTalkPage() {
           if (!active) return;
           setStatus(next);
           if (next.auth.authenticated) {
-            await loadConversations(envId);
+            await Promise.all([loadConversations(envId), loadRecents(envId, false)]);
           }
         } catch {
           // Keep polling on transient error.
@@ -833,7 +890,7 @@ export function DingTalkPage() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [envId, status?.dws.installing, status?.login.state, loadConversations]);
+  }, [envId, status?.dws.installing, status?.login.state, loadConversations, loadRecents]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs loaded and read conversation state to the sidebar @me badge store without extra network calls
   useEffect(() => {
@@ -851,6 +908,7 @@ export function DingTalkPage() {
         sseConvTimerRef.current = null;
         if (envIdRef.current === envId) {
           void loadConversations(envId).catch(() => undefined);
+          void loadRecents(envId, false);
         }
       }, 150);
     };
@@ -884,7 +942,7 @@ export function DingTalkPage() {
         sseConvTimerRef.current = null;
       }
     };
-  }, [envId, status?.auth.authenticated, loadConversations, loadMessages]);
+  }, [envId, status?.auth.authenticated, loadConversations, loadMessages, loadRecents]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- periodically syncs unread conversations and the active chat as a fallback if SSE misses an event
   useEffect(() => {
@@ -892,6 +950,7 @@ export function DingTalkPage() {
     const timer = window.setInterval(() => {
       if (document.visibilityState === "hidden") return;
       void loadConversations(envId).catch(() => undefined);
+      void loadRecents(envId, false);
       const activeId = activeConvRef.current?.conversationId ?? null;
       if (activeId) {
         void loadMessages(envId, activeId, {
@@ -903,7 +962,7 @@ export function DingTalkPage() {
     return () => {
       window.clearInterval(timer);
     };
-  }, [envId, status?.auth.authenticated, loadConversations, loadMessages]);
+  }, [envId, status?.auth.authenticated, loadConversations, loadMessages, loadRecents]);
 
   const handleInstallDws = async () => {
     if (!envId) return;
@@ -942,7 +1001,7 @@ export function DingTalkPage() {
     }
   };
 
-  const handleSelectConversation = (conv: DingTalkConversationData) => {
+  const handleSelectConversation = useStableCallback((conv: DingTalkConversationData) => {
     if (!envId) return;
     const previous = activeConvRef.current;
     if (previous && previous.conversationId !== conv.conversationId) {
@@ -1002,7 +1061,34 @@ export function DingTalkPage() {
         })
         .catch(() => undefined);
     }
-  };
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies deep-linked conversationId from URL search params once authenticated
+  useEffect(() => {
+    const targetId = initialConversationId?.trim();
+    if (!targetId || !envId || !status?.auth.authenticated) return;
+    if (!conversationsLoaded && recentConversations.length === 0) return;
+    if (appliedInitialConvRef.current === targetId) return;
+    appliedInitialConvRef.current = targetId;
+    const matched = conversations.find((item) => item.conversationId === targetId) ??
+      recentConversations.find((item) => item.conversationId === targetId) ?? {
+        conversationId: targetId,
+        title: "",
+        singleChat: false,
+        unreadCount: 0,
+        lastMessageAt: null,
+        muted: false,
+      };
+    handleSelectConversation(matched);
+  }, [
+    conversations,
+    conversationsLoaded,
+    envId,
+    handleSelectConversation,
+    initialConversationId,
+    recentConversations,
+    status?.auth.authenticated,
+  ]);
 
   const handleSearchSubmit = async () => {
     if (!envId) return;
@@ -1411,12 +1497,55 @@ export function DingTalkPage() {
     setDispatching(false);
   };
 
+  const trimmedSearch = searchText.trim();
+  const isLocalFiltering = !searching && searchResults === null && trimmedSearch.length > 0;
+  const localFilteredConversations = isLocalFiltering
+    ? filterLocalConversations(trimmedSearch, conversations, recentConversations)
+    : [];
+  const {
+    primary: primaryUnread,
+    mutedGroups,
+    mutedUnreadTotal,
+  } = splitUnreadConversations(conversations);
+  const displayRecents = selectDisplayRecents(recentConversations, primaryUnread);
+  const visibleRecents = recentsExpanded ? displayRecents : displayRecents.slice(0, 6);
   const visibleConversations = searchResults ?? conversations;
   const unreadConversationCount = conversations.filter(
     (conv) => conv.unreadCount > 0 || conv.atMe === true,
   ).length;
   const activeBadge = selectedConversation ? groupBadgeLabel(selectedConversation) : null;
   const orderedMessages = messages.slice().reverse();
+
+  const handleToggleConversationMuted = async (conv: DingTalkConversationData) => {
+    if (!envId || mutingId) return;
+    const nextMuted = !conv.muted;
+    setMutingId(conv.conversationId);
+    try {
+      const result = await setDingTalkConversationMuted(envId, {
+        conversationId: conv.conversationId,
+        muted: nextMuted,
+      });
+      const patchMuted = (list: readonly DingTalkConversationData[]) =>
+        list.map((item) =>
+          item.conversationId === conv.conversationId ? { ...item, muted: result.muted } : item,
+        );
+      setConversations(patchMuted);
+      setRecentConversations(patchMuted);
+      setSearchResults((prev) => (prev ? patchMuted(prev) : prev));
+      setSelectedConversation((prev) =>
+        prev && prev.conversationId === conv.conversationId
+          ? { ...prev, muted: result.muted }
+          : prev,
+      );
+      showDingTalkNotice("success", result.muted ? "已开启免打扰。" : "已取消免打扰。");
+    } catch (error) {
+      showDingTalkNotice(
+        "error",
+        error instanceof WorkbenchApiError ? error.message : "切换免打扰失败，请稍后重试。",
+      );
+    }
+    setMutingId(null);
+  };
 
   const cancelConfirmMarkAllRead = () => {
     if (confirmMarkAllTimerRef.current !== null) {
@@ -1851,6 +1980,15 @@ export function DingTalkPage() {
       : [];
     const atAll = targetIsGroup && trimmed.includes("@所有人");
 
+    const clearSending = () => {
+      setSendingByConv((prev) => {
+        if (!prev[targetConvId]) return prev;
+        const next = { ...prev };
+        delete next[targetConvId];
+        return next;
+      });
+    };
+
     try {
       const imageUploadIds: string[] = [];
       const fileUploadIds: string[] = [];
@@ -1876,6 +2014,7 @@ export function DingTalkPage() {
             "error",
             `上传图片「${img.name}」失败：${error instanceof WorkbenchApiError ? error.message : "请稍后重试。"}`,
           );
+          clearSending();
           return;
         }
         imageUploadIds.push(uploaded.uploadId);
@@ -1907,6 +2046,7 @@ export function DingTalkPage() {
             "error",
             `上传文件「${file.name}」失败：${error instanceof WorkbenchApiError ? error.message : "请稍后重试。"}`,
           );
+          clearSending();
           return;
         }
         fileUploadIds.push(uploaded.uploadId);
@@ -1984,6 +2124,9 @@ export function DingTalkPage() {
         stickToBottomRef.current = true;
         void loadMessages(targetEnvId, targetConvId, { epoch: conversationEpochRef.current });
       }
+      if (clearText || sentImageIds.length > 0 || sentFileIds.length > 0) {
+        void loadRecents(targetEnvId, false);
+      }
 
       if (!result.ok) {
         const failedNames = (result.failedItems ?? [])
@@ -2023,14 +2166,8 @@ export function DingTalkPage() {
         "error",
         error instanceof WorkbenchApiError ? error.message : "发送钉钉消息失败。",
       );
-    } finally {
-      setSendingByConv((prev) => {
-        if (!prev[targetConvId]) return prev;
-        const next = { ...prev };
-        delete next[targetConvId];
-        return next;
-      });
     }
+    clearSending();
   };
 
   const handleReplyKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -2091,6 +2228,132 @@ export function DingTalkPage() {
         epoch: conversationEpochRef.current,
       });
     }
+  };
+
+  const renderConversationRow = (
+    conv: DingTalkConversationData,
+    options: {
+      readonly showUnread?: boolean;
+      readonly showPin?: boolean;
+      readonly showMutedHint?: boolean;
+      readonly timestamp?: number | null;
+    } = {},
+  ) => {
+    const active = selectedId === conv.conversationId;
+    const title = conv.title || (conv.singleChat ? "私聊" : "未命名群聊");
+    const badge = groupBadgeLabel(conv);
+    const showUnread = options.showUnread !== false;
+    const hasUnread = showUnread && (conv.unreadCount > 0 || conv.atMe === true);
+    const showMuteAction = !conv.singleChat;
+    const displayTime = options.timestamp !== undefined ? options.timestamp : conv.lastMessageAt;
+    return (
+      <div key={conv.conversationId} className="group/conv relative flex items-center">
+        <button
+          type="button"
+          className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2.5 text-left transition-colors ${
+            active ? "bg-primary/12 text-foreground" : "hover:bg-accent/60"
+          }`}
+          onMouseEnter={() => {
+            if (envId) triggerPrefetch(envId, [conv.conversationId]);
+          }}
+          onClick={() => handleSelectConversation(conv)}
+        >
+          <div className="relative shrink-0">
+            <div
+              className={`flex size-9 items-center justify-center rounded-lg text-xs font-semibold ${avatarColorClass(
+                conv.conversationId,
+              )}`}
+            >
+              {avatarLabel(title, conv.singleChat)}
+            </div>
+            {showUnread && conv.unreadCount > 0 ? (
+              <span
+                className={`absolute -top-1.5 -right-1.5 inline-flex min-w-4.5 items-center justify-center rounded-full px-1 text-3xs font-semibold leading-4 ring-2 ring-background ${
+                  conv.muted
+                    ? "bg-muted-foreground/80 text-background"
+                    : "bg-destructive text-primary-foreground"
+                }`}
+              >
+                {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
+              </span>
+            ) : null}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1">
+                <span className="truncate text-sm font-medium text-foreground">{title}</span>
+                {options.showPin && conv.pinned ? (
+                  <PinIcon aria-label="已置顶" className="size-3 shrink-0 text-primary/80" />
+                ) : null}
+                {options.showMutedHint && conv.muted ? (
+                  <BellOffIcon
+                    aria-label="已免打扰"
+                    className="size-3 shrink-0 text-muted-foreground/80"
+                  />
+                ) : null}
+                {badge ? (
+                  <span className="shrink-0 rounded border border-primary/35 bg-primary/8 px-1 py-0 text-2xs leading-4 text-primary">
+                    {badge}
+                  </span>
+                ) : null}
+              </div>
+              <span className="shrink-0 text-xs text-muted-foreground">
+                {formatConversationTime(displayTime)}
+              </span>
+            </div>
+            {showUnread && conv.atMe ? (
+              <div className="mt-1 flex items-center">
+                <span className="inline-flex rounded bg-warning/15 px-1.5 py-0 text-2xs font-medium leading-4 text-warning">
+                  @我
+                </span>
+              </div>
+            ) : null}
+          </div>
+        </button>
+        {showMuteAction || hasUnread ? (
+          <div className="absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover/conv:opacity-100">
+            {showMuteAction ? (
+              <button
+                type="button"
+                aria-label={conv.muted ? `取消「${title}」免打扰` : `将「${title}」设为免打扰`}
+                disabled={mutingId === conv.conversationId}
+                className="inline-flex size-6 items-center justify-center rounded-md border border-border/80 bg-card/95 text-muted-foreground shadow-2xs hover:border-primary/40 hover:text-primary disabled:opacity-50"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void handleToggleConversationMuted(conv);
+                }}
+              >
+                {mutingId === conv.conversationId ? (
+                  <Spinner size="xs" aria-hidden="true" />
+                ) : conv.muted ? (
+                  <BellIcon className="size-3.5" />
+                ) : (
+                  <BellOffIcon className="size-3.5" />
+                )}
+              </button>
+            ) : null}
+            {hasUnread ? (
+              <button
+                type="button"
+                aria-label={`标记「${title}」已读`}
+                disabled={markingReadId === conv.conversationId || markingAllRead}
+                className="inline-flex size-6 items-center justify-center rounded-md border border-border/80 bg-card/95 text-muted-foreground shadow-2xs hover:border-primary/40 hover:text-primary disabled:opacity-50"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void handleMarkConversationRead(conv.conversationId, conv);
+                }}
+              >
+                {markingReadId === conv.conversationId ? (
+                  <Spinner size="xs" aria-hidden="true" />
+                ) : (
+                  <CheckIcon className="size-3.5" />
+                )}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
   };
 
   return (
@@ -2238,7 +2501,9 @@ export function DingTalkPage() {
                     ? "正在搜索…"
                     : searchResults
                       ? `搜索结果（${visibleConversations.length}）`
-                      : "未读消息"}
+                      : isLocalFiltering
+                        ? `本地匹配（${localFilteredConversations.length}）`
+                        : "未读消息"}
                 </span>
                 <div className="flex items-center gap-1.5">
                   {searching ? (
@@ -2252,7 +2517,15 @@ export function DingTalkPage() {
                       同步中
                     </span>
                   ) : null}
-                  {!searching && !searchResults ? (
+                  {isLocalFiltering ? (
+                    <Button
+                      size="xs"
+                      variant="ghost-muted"
+                      onClick={() => void handleSearchSubmit()}
+                    >
+                      搜索全部
+                    </Button>
+                  ) : !searching && !searchResults ? (
                     confirmMarkAllRead ? (
                       <div className="flex items-center gap-1">
                         <Button
@@ -2298,101 +2571,121 @@ export function DingTalkPage() {
                     <Spinner size="sm" aria-hidden="true" />
                     <span>正在搜索群聊、联系人和消息…</span>
                   </div>
-                ) : visibleConversations.length === 0 ? (
-                  <div className="px-3 py-8 text-center text-xs text-muted-foreground">
-                    {conversationsPending
-                      ? "正在同步钉钉未读会话…"
-                      : searchResults
-                        ? "没有匹配的会话"
-                        : "暂无未读会话，可在上方搜索群聊或联系人"}
-                  </div>
+                ) : searchResults ? (
+                  visibleConversations.length === 0 ? (
+                    <div className="px-3 py-8 text-center text-xs text-muted-foreground">
+                      没有匹配的会话
+                    </div>
+                  ) : (
+                    visibleConversations.map((conv) =>
+                      renderConversationRow(conv, { showPin: true, showMutedHint: true }),
+                    )
+                  )
+                ) : isLocalFiltering ? (
+                  localFilteredConversations.length === 0 ? (
+                    <div className="flex flex-col items-center gap-2 px-3 py-8 text-center text-xs text-muted-foreground">
+                      <span>本地未匹配，按回车搜索钉钉</span>
+                      <Button size="xs" variant="outline" onClick={() => void handleSearchSubmit()}>
+                        搜索全部
+                      </Button>
+                    </div>
+                  ) : (
+                    <>
+                      {localFilteredConversations.map((conv) =>
+                        renderConversationRow(conv, { showPin: true, showMutedHint: true }),
+                      )}
+                      <div className="pt-1 text-center">
+                        <Button
+                          size="xs"
+                          variant="ghost-muted"
+                          onClick={() => void handleSearchSubmit()}
+                        >
+                          按回车搜索全部群聊与联系人
+                        </Button>
+                      </div>
+                    </>
+                  )
                 ) : (
-                  visibleConversations.map((conv) => {
-                    const active = selectedId === conv.conversationId;
-                    const title = conv.title || (conv.singleChat ? "私聊" : "未命名群聊");
-                    const badge = groupBadgeLabel(conv);
-                    const hasUnread = conv.unreadCount > 0 || conv.atMe === true;
-                    return (
-                      <div
-                        key={conv.conversationId}
-                        className="group/conv relative flex items-center"
-                      >
+                  <>
+                    {primaryUnread.length === 0 ? (
+                      <div className="px-3 py-6 text-center text-xs text-muted-foreground">
+                        {conversationsPending
+                          ? "正在同步钉钉未读会话…"
+                          : mutedGroups.length > 0
+                            ? "暂无提醒未读"
+                            : displayRecents.length > 0
+                              ? "暂无未读会话"
+                              : "暂无未读会话，可在上方搜索群聊或联系人"}
+                      </div>
+                    ) : (
+                      primaryUnread.map((conv) => renderConversationRow(conv))
+                    )}
+
+                    {mutedGroups.length > 0 ? (
+                      <div className="pt-1.5" data-dingtalk-muted-section="">
                         <button
                           type="button"
-                          className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2.5 text-left transition-colors ${
-                            active ? "bg-primary/12 text-foreground" : "hover:bg-accent/60"
-                          }`}
-                          onMouseEnter={() => {
-                            if (envId) triggerPrefetch(envId, [conv.conversationId]);
-                          }}
-                          onClick={() => handleSelectConversation(conv)}
+                          aria-expanded={mutedGroupsExpanded}
+                          data-dingtalk-muted-toggle=""
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+                          onClick={() => setMutedGroupsExpanded((prev) => !prev)}
                         >
-                          <div className="relative shrink-0">
-                            <div
-                              className={`flex size-9 items-center justify-center rounded-lg text-xs font-semibold ${avatarColorClass(
-                                conv.conversationId,
-                              )}`}
-                            >
-                              {avatarLabel(title, conv.singleChat)}
-                            </div>
-                            {conv.unreadCount > 0 ? (
-                              <span
-                                className={`absolute -top-1.5 -right-1.5 inline-flex min-w-4.5 items-center justify-center rounded-full px-1 text-3xs font-semibold leading-4 ring-2 ring-background ${
-                                  conv.muted
-                                    ? "bg-muted-foreground/80 text-background"
-                                    : "bg-destructive text-primary-foreground"
-                                }`}
-                              >
-                                {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
-                              </span>
-                            ) : null}
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex min-w-0 items-center gap-1">
-                                <span className="truncate text-sm font-medium text-foreground">
-                                  {title}
-                                </span>
-                                {badge ? (
-                                  <span className="shrink-0 rounded border border-primary/35 bg-primary/8 px-1 py-0 text-2xs leading-4 text-primary">
-                                    {badge}
-                                  </span>
-                                ) : null}
-                              </div>
-                              <span className="shrink-0 text-xs text-muted-foreground">
-                                {formatConversationTime(conv.lastMessageAt)}
-                              </span>
-                            </div>
-                            {conv.atMe ? (
-                              <div className="mt-1 flex items-center">
-                                <span className="inline-flex rounded bg-warning/15 px-1.5 py-0 text-2xs font-medium leading-4 text-warning">
-                                  @我
-                                </span>
-                              </div>
-                            ) : null}
-                          </div>
-                        </button>
-                        {hasUnread ? (
-                          <button
-                            type="button"
-                            aria-label={`标记「${title}」已读`}
-                            disabled={markingReadId === conv.conversationId || markingAllRead}
-                            className="absolute top-1/2 right-1.5 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-md border border-border/80 bg-card/95 text-muted-foreground opacity-0 shadow-2xs transition-opacity hover:border-primary/40 hover:text-primary focus-visible:opacity-100 group-hover/conv:opacity-100 disabled:opacity-50"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              void handleMarkConversationRead(conv.conversationId, conv);
-                            }}
-                          >
-                            {markingReadId === conv.conversationId ? (
-                              <Spinner size="xs" aria-hidden="true" />
+                          <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
+                            {mutedGroupsExpanded ? (
+                              <ChevronDownIcon className="size-3.5 shrink-0" />
                             ) : (
-                              <CheckIcon className="size-3.5" />
+                              <ChevronRightIcon className="size-3.5 shrink-0" />
                             )}
-                          </button>
+                            <BellOffIcon className="size-3.5 shrink-0" />
+                            <span className="truncate">免打扰群聊</span>
+                            <span className="rounded-full bg-muted px-1.5 py-0 text-2xs leading-4 tabular-nums">
+                              {mutedGroups.length}
+                            </span>
+                          </span>
+                          {mutedUnreadTotal > 0 ? (
+                            <span className="shrink-0 text-2xs tabular-nums">
+                              {mutedUnreadTotal > 99 ? "99+" : mutedUnreadTotal} 未读
+                            </span>
+                          ) : null}
+                        </button>
+                        {mutedGroupsExpanded ? (
+                          <div className="mt-1 space-y-1" data-dingtalk-muted-list="">
+                            {mutedGroups.map((conv) => renderConversationRow(conv))}
+                          </div>
                         ) : null}
                       </div>
-                    );
-                  })
+                    ) : null}
+
+                    {displayRecents.length > 0 ? (
+                      <div
+                        className="mt-2 border-t border-border/60 pt-2"
+                        data-dingtalk-recents-section=""
+                      >
+                        <div className="flex items-center justify-between gap-2 px-1 pb-1 text-xs text-muted-foreground">
+                          <span className="font-medium text-foreground/80">最近发过</span>
+                          {displayRecents.length > 6 ? (
+                            <button
+                              type="button"
+                              className="text-2xs text-muted-foreground hover:text-foreground"
+                              onClick={() => setRecentsExpanded((prev) => !prev)}
+                            >
+                              {recentsExpanded ? "收起" : `展开全部（${displayRecents.length}）`}
+                            </button>
+                          ) : null}
+                        </div>
+                        <div className="space-y-1">
+                          {visibleRecents.map((conv) =>
+                            renderConversationRow(conv, {
+                              showUnread: false,
+                              showPin: true,
+                              showMutedHint: true,
+                              timestamp: conv.lastSentAt ?? conv.lastMessageAt,
+                            }),
+                          )}
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
                 )}
               </div>
 
@@ -2451,6 +2744,27 @@ export function DingTalkPage() {
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant={selectedConversation?.muted ? "secondary" : "ghost"}
+                        className="shrink-0"
+                        data-dingtalk-header-mute=""
+                        disabled={!selectedConversation || mutingId === selectedId}
+                        onClick={() => {
+                          if (selectedConversation) {
+                            void handleToggleConversationMuted(selectedConversation);
+                          }
+                        }}
+                      >
+                        {mutingId === selectedId ? (
+                          <Spinner size="xs" aria-hidden="true" className="mr-1" />
+                        ) : selectedConversation?.muted ? (
+                          <BellIcon className="mr-1 size-3.5" />
+                        ) : (
+                          <BellOffIcon className="mr-1 size-3.5" />
+                        )}
+                        {selectedConversation?.muted ? "取消免打扰" : "免打扰"}
+                      </Button>
                       <Button
                         size="xs"
                         variant="ghost"

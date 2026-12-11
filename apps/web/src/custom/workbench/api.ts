@@ -751,10 +751,19 @@ export interface DingTalkConversationData {
   readonly unreadCount: number;
   readonly lastMessageAt: number | null;
   readonly muted: boolean;
+  readonly pinned?: boolean;
+  readonly lastSentAt?: number | null;
   readonly preview?: string;
   readonly groupType?: string | null;
   readonly memberCount?: number | null;
   readonly atMe?: boolean;
+}
+
+export interface DingTalkMuteResultData {
+  readonly ok: boolean;
+  readonly conversationId: string;
+  readonly muted: boolean;
+  readonly errorCode: string | null;
 }
 
 export interface DingTalkAtMeSummaryData {
@@ -927,6 +936,47 @@ export async function fetchDingTalkConversations(
   return requestJson(`/dingtalk/conversations?${params.toString()}`, {
     method: "GET",
     ...(options.signal ? { signal: options.signal } : {}),
+  });
+}
+
+export async function fetchDingTalkRecents(
+  environmentId: string,
+  options: {
+    readonly refresh?: boolean;
+    readonly signal?: AbortSignal;
+  } = {},
+): Promise<{
+  available: boolean;
+  conversations: readonly DingTalkConversationData[];
+  cachedAt: number | null;
+  refreshing: boolean;
+  pending: boolean;
+  errorCode: string | null;
+}> {
+  const params = new URLSearchParams({
+    environmentId,
+    ...(options.refresh ? { refresh: "1" } : {}),
+  });
+  return requestJson(`/dingtalk/recents?${params.toString()}`, {
+    method: "GET",
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+}
+
+export async function setDingTalkConversationMuted(
+  environmentId: string,
+  input: {
+    readonly conversationId: string;
+    readonly muted: boolean;
+  },
+): Promise<DingTalkMuteResultData> {
+  return requestJson<DingTalkMuteResultData>("/dingtalk/mute", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      conversationId: input.conversationId,
+      muted: input.muted,
+    }),
   });
 }
 

@@ -1,12 +1,16 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench sidebar launcher */
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { LayoutGridIcon, LibraryBigIcon, MessageSquareDotIcon } from "lucide-react";
-import { useState, type ComponentType } from "react";
+import { LayoutGridIcon, LibraryBigIcon, MessageSquareDotIcon, SendIcon } from "lucide-react";
+import { useEffect, useState, type ComponentType } from "react";
 
 import { Popover, PopoverPopup, PopoverTrigger } from "../../components/ui/popover";
 import { SharedTooltipTrigger } from "../../components/ui/shared-tooltip";
 import { SidebarMenuButton, SidebarMenuItem } from "../../components/ui/sidebar";
 import { cn } from "../../lib/utils";
+import {
+  DingTalkQuickSendDialog,
+  formatDingTalkQuickSendShortcut,
+} from "../dingtalk/DingTalkQuickSendDialog";
 import {
   formatDingTalkAtMeTooltip,
   formatDingTalkBadgeCount,
@@ -53,6 +57,7 @@ export function SidebarWorkbenchLauncher({
   readonly onNavigate?: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [quickSendOpen, setQuickSendOpen] = useState(false);
   const navigate = useNavigate();
   const pathname = useLocation({
     select: (location) => location.pathname,
@@ -61,6 +66,7 @@ export function SidebarWorkbenchLauncher({
   const dingtalkCount = dingtalkSummary.authenticated ? dingtalkSummary.count : 0;
   const dingtalkBadgeText = formatDingTalkBadgeCount(dingtalkCount);
   const dingtalkBadgePhrase = dingtalkCount > 0 ? formatDingTalkBadgePhrase(dingtalkSummary) : "";
+  const shortcutHint = formatDingTalkQuickSendShortcut();
   const triggerLabel =
     dingtalkCount > 0
       ? `${WORKBENCH_LAUNCHER_LABEL} · ${formatDingTalkAtMeTooltip(dingtalkSummary)}`
@@ -68,10 +74,42 @@ export function SidebarWorkbenchLauncher({
   const isOnWorkbenchApp = WORKBENCH_SIDEBAR_APPS.some((app) => isPathActive(pathname, app.path));
   const isTriggerActive = open || isOnWorkbenchApp;
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- binds global Alt+Shift+D shortcut to toggle the DingTalk quick-send dialog
+  useEffect(() => {
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.isComposing || event.repeat) return;
+      if (
+        event.altKey &&
+        event.shiftKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        event.code === "KeyD"
+      ) {
+        event.preventDefault();
+        setOpen(false);
+        setQuickSendOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
+
   const handleSelectApp = (path: WorkbenchSidebarApp["path"]) => {
     setOpen(false);
     onNavigate?.();
     void navigate({ to: path });
+  };
+
+  const handleOpenDingTalkConversation = (conversationId?: string) => {
+    setQuickSendOpen(false);
+    setOpen(false);
+    onNavigate?.();
+    void navigate({
+      to: "/dingtalk",
+      search: conversationId ? { conversationId } : {},
+    });
   };
 
   return (
@@ -130,11 +168,11 @@ export function SidebarWorkbenchLauncher({
               const isCurrent = isPathActive(pathname, app.path);
               const appBadgeCount = app.id === "dingtalk" ? dingtalkCount : 0;
               return (
-                <li key={app.id}>
+                <li key={app.id} className="flex items-center gap-1">
                   <button
                     aria-current={isCurrent ? "page" : undefined}
                     className={cn(
-                      "flex min-h-10 w-full cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left outline-hidden ring-ring transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-inset",
+                      "flex min-h-10 min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left outline-hidden ring-ring transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-inset",
                       isCurrent && "bg-accent text-accent-foreground",
                     )}
                     data-workbench-app-id={app.id}
@@ -176,12 +214,38 @@ export function SidebarWorkbenchLauncher({
                       </span>
                     ) : null}
                   </button>
+                  {app.id === "dingtalk" ? (
+                    <SharedTooltipTrigger
+                      label={`快捷发钉钉（${shortcutHint}）`}
+                      render={
+                        <button
+                          aria-label={`快捷发钉钉（${shortcutHint}）`}
+                          className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border/60 bg-background/70 px-2 text-xs font-medium text-muted-foreground outline-hidden ring-ring transition-colors hover:border-primary/40 hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset"
+                          data-dingtalk-quick-send-trigger=""
+                          onClick={() => {
+                            setOpen(false);
+                            setQuickSendOpen(true);
+                          }}
+                          type="button"
+                        >
+                          <SendIcon className="size-3.5" />
+                          <span>快发</span>
+                        </button>
+                      }
+                    />
+                  ) : null}
                 </li>
               );
             })}
           </ul>
         </PopoverPopup>
       </Popover>
+      <DingTalkQuickSendDialog
+        environmentId={environmentId}
+        onClose={() => setQuickSendOpen(false)}
+        onOpenInDingTalk={handleOpenDingTalkConversation}
+        open={quickSendOpen}
+      />
     </SidebarMenuItem>
   );
 }
