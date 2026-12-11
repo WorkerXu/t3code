@@ -710,4 +710,244 @@ describe("MarkdownHindsightPageDraftLink", () => {
       spy.mockRestore();
     }
   });
+
+  it("hydrates globalConsult, tagGroups, and responseSchema from drafts, validates JSON, and forwards advanced options to preview and submit", async () => {
+    const createdPages: Array<Record<string, unknown>> = [];
+    const updatedPages: Array<Record<string, unknown>> = [];
+    const previewPayloads: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const payload =
+        typeof init?.body === "string" && init.body.length > 0
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+
+      if (url.includes("/api/workbench/hindsight/project/page-draft?")) {
+        const draftId = new URL(url, "http://localhost").searchParams.get("draftId");
+        if (draftId === "draft-create-advanced") {
+          return jsonResponse({
+            bankId: "主工作区",
+            workspaceRoot: "/work/suite",
+            folderOptions: [],
+            currentPage: null,
+            draft: {
+              id: "draft-create-advanced",
+              mode: "create",
+              bankId: "主工作区",
+              workspaceRoot: "/work/suite",
+              pageId: null,
+              mentalModelId: null,
+              name: "高级配置规范页",
+              parentId: null,
+              newFolderName: null,
+              sourceQuery: "总结发布与回滚规范",
+              consultScenario: "涉及线上发布",
+              globalConsult: true,
+              tags: [],
+              maxTokens: 4096,
+              trigger: {
+                tagGroups: [
+                  { and: [{ tags: ["release"], match: "all_strict" }, { not: { tags: ["old"] } }] },
+                ],
+                responseSchema: {
+                  type: "object",
+                  properties: { checklist: { type: "array" } },
+                },
+                reflectSearchObservationsMaxTokens: 2048,
+                reflectSearchObservationsIncludeEntities: false,
+                keepTrace: true,
+              },
+              preview: null,
+              createdAt: "2026-12-11T15:00:00Z",
+              appliedAt: null,
+              appliedPageId: null,
+              summary: null,
+            },
+          });
+        }
+        if (draftId === "draft-edit-keep-global") {
+          return jsonResponse({
+            bankId: "主工作区",
+            workspaceRoot: "/work/suite",
+            folderOptions: [],
+            currentPage: {
+              id: "kp-existing-global",
+              mentalModelId: "mm-existing-global",
+              name: "已有全局页",
+              parentId: null,
+              folderPath: "",
+              sourceQuery: "旧查询",
+              consultScenario: "涉及旧场景",
+              globalConsult: true,
+              tags: [],
+              maxTokens: 4096,
+              trigger: null,
+              lastRefreshedAt: "2026-12-11T14:00:00Z",
+            },
+            draft: {
+              id: "draft-edit-keep-global",
+              mode: "edit",
+              bankId: "主工作区",
+              workspaceRoot: "/work/suite",
+              pageId: "kp-existing-global",
+              mentalModelId: "mm-existing-global",
+              name: "",
+              parentId: null,
+              newFolderName: null,
+              sourceQuery: "更新后的查询",
+              consultScenario: "",
+              globalConsult: null,
+              tags: [],
+              maxTokens: null,
+              trigger: null,
+              preview: null,
+              createdAt: "2026-12-11T15:00:00Z",
+              appliedAt: null,
+              appliedPageId: null,
+              summary: null,
+            },
+          });
+        }
+      }
+
+      if (url.includes("/api/workbench/hindsight/bank-options?")) {
+        return jsonResponse({ bankId: "主工作区", tags: [], mentalModels: [] });
+      }
+
+      if (url.includes("/api/workbench/hindsight/project/pages/preview") && method === "POST") {
+        previewPayloads.push(payload);
+        return jsonResponse({
+          mode: "create-preview",
+          bankId: "主工作区",
+          candidateContent: "# 预览正文",
+          basedOnCount: 5,
+          documentTokens: 120,
+          maxTokens: 4096,
+          capacityRatio: 0.03,
+          capacityLevel: "normal",
+          overlappingPages: [],
+          warnings: [],
+        });
+      }
+
+      if (url.includes("/api/workbench/hindsight/project/pages") && method === "POST") {
+        createdPages.push(payload);
+        return jsonResponse({
+          bankId: "主工作区",
+          page: { id: "kp-adv-created", name: String(payload.name ?? "") },
+        });
+      }
+
+      if (url.includes("/api/workbench/hindsight/project/pages") && method === "PATCH") {
+        updatedPages.push(payload);
+        return jsonResponse({
+          bankId: "主工作区",
+          page: { id: String(payload.pageId ?? ""), name: String(payload.name ?? "") },
+        });
+      }
+
+      if (url.includes("/api/workbench/hindsight/project/page-draft/apply") && method === "POST") {
+        return jsonResponse({
+          draft: {
+            id: String(payload.draftId ?? ""),
+            appliedAt: "2026-12-11T15:10:00Z",
+            appliedPageId: typeof payload.pageId === "string" ? payload.pageId : null,
+          },
+        });
+      }
+
+      return jsonResponse({ error: { code: "not_found", message: "Not found" } }, 404);
+    });
+
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+    try {
+      const markdown = [
+        "- [高级选项新建草稿](t3-hindsight-draft://draft-create-advanced)",
+        "- [继承全局开关草稿](t3-hindsight-draft://draft-edit-keep-global)",
+      ].join("\n");
+
+      await using _screen = await render(
+        <ChatMarkdown text={markdown} cwd="/work/suite" environmentId={LOCAL_ENV_ID} />,
+      );
+
+      // 1. Create draft hydrates globalConsult: true and advanced trigger fields
+      await userEvent.click(page.getByRole("button", { name: "高级选项新建草稿" }));
+      await expect.element(page.getByRole("dialog", { name: "新建自定义知识页" })).toBeVisible();
+      await expect
+        .element(page.getByRole("switch", { name: "同步到全局" }))
+        .toHaveAttribute("aria-checked", "true");
+
+      // Preview forwards advanced reflect options (tagGroups, responseSchema, obsMaxTokens, obsIncludeEntities)
+      await userEvent.click(page.getByRole("button", { name: "预览", exact: true }));
+      await vi.waitFor(() => expect(previewPayloads).toHaveLength(1));
+      expect(previewPayloads[0]).toMatchObject({
+        trigger: {
+          tagGroups: [
+            { and: [{ tags: ["release"], match: "all_strict" }, { not: { tags: ["old"] } }] },
+          ],
+          responseSchema: {
+            type: "object",
+            properties: { checklist: { type: "array" } },
+          },
+          reflectSearchObservationsMaxTokens: 2048,
+          reflectSearchObservationsIncludeEntities: false,
+        },
+      });
+
+      // Open options -> advanced options, verify invalid JSON blocks submit, then fix and submit
+      await userEvent.click(page.getByRole("tab", { name: "选项" }));
+      await userEvent.click(page.getByRole("button", { name: "高级选项" }));
+      const tagGroupsInput = page.getByLabelText("标签组合过滤（JSON）");
+      await expect.element(tagGroupsInput).toBeVisible();
+      await expect.element(page.getByLabelText("结构化输出 Schema（JSON）")).toBeVisible();
+
+      await userEvent.clear(tagGroupsInput);
+      await userEvent.fill(tagGroupsInput, "{not-valid-json");
+      await userEvent.click(page.getByRole("button", { name: "创建", exact: true }));
+      await expect.element(page.getByText("标签组合过滤必须是合法 JSON 数组")).toBeVisible();
+      expect(createdPages).toHaveLength(0);
+
+      await userEvent.clear(tagGroupsInput);
+      await userEvent.fill(
+        tagGroupsInput,
+        '[{"and":[{"tags":["release"],"match":"all_strict"},{"not":{"tags":["old"]}}]}]',
+      );
+      await userEvent.click(page.getByRole("button", { name: "创建", exact: true }));
+      await vi.waitFor(() => expect(createdPages).toHaveLength(1));
+      expect(createdPages[0]).toMatchObject({
+        name: "高级配置规范页",
+        globalConsult: true,
+        trigger: {
+          tagGroups: [
+            { and: [{ tags: ["release"], match: "all_strict" }, { not: { tags: ["old"] } }] },
+          ],
+          responseSchema: {
+            type: "object",
+            properties: { checklist: { type: "array" } },
+          },
+          reflectSearchObservationsMaxTokens: 2048,
+          reflectSearchObservationsIncludeEntities: false,
+          keepTrace: true,
+        },
+      });
+
+      // 2. Edit draft with globalConsult: null inherits currentPage.globalConsult: true
+      await userEvent.click(page.getByRole("button", { name: "继承全局开关草稿" }));
+      await expect.element(page.getByRole("dialog", { name: "编辑自定义知识页" })).toBeVisible();
+      await expect
+        .element(page.getByRole("switch", { name: "同步到全局" }))
+        .toHaveAttribute("aria-checked", "true");
+      await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
+      await vi.waitFor(() => expect(updatedPages).toHaveLength(1));
+      expect(updatedPages[0]).toMatchObject({
+        pageId: "kp-existing-global",
+        globalConsult: true,
+        sourceQuery: "更新后的查询",
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

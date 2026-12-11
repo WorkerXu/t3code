@@ -20,7 +20,7 @@ interface HindsightPageDraftData {
   readonly newFolderName: string | null;
   readonly sourceQuery: string;
   readonly consultScenario: string;
-  readonly globalConsult?: boolean;
+  readonly globalConsult?: boolean | null;
   readonly tags: readonly string[];
   readonly maxTokens: number | null;
   readonly trigger: HindsightPageTriggerData | null;

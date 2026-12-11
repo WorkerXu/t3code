@@ -1467,6 +1467,17 @@ export type HindsightFactType = "world" | "experience" | "observation";
 export type HindsightBudget = "low" | "mid" | "high";
 export type HindsightTagsMatch = "any" | "all" | "any_strict" | "all_strict" | "exact";
 export type HindsightPageTriggerMode = "delta" | "full";
+type HindsightTagGroupResolve = "exact" | "fuzzy";
+
+export type HindsightTagGroupData =
+  | {
+      readonly tags: readonly string[];
+      readonly match?: HindsightTagsMatch;
+      readonly resolve?: HindsightTagGroupResolve;
+    }
+  | { readonly and: readonly HindsightTagGroupData[] }
+  | { readonly or: readonly HindsightTagGroupData[] }
+  | { readonly not: HindsightTagGroupData };
 
 export interface HindsightPageTriggerData {
   readonly mode?: HindsightPageTriggerMode | null;
@@ -1478,12 +1489,14 @@ export interface HindsightPageTriggerData {
   readonly excludeMentalModels?: boolean | null;
   readonly excludeMentalModelIds?: readonly string[] | null;
   readonly tagsMatch?: HindsightTagsMatch | null;
+  readonly tagGroups?: readonly HindsightTagGroupData[] | null;
   readonly includeChunks?: boolean | null;
   readonly recallMaxTokens?: number | null;
   readonly recallChunksMaxTokens?: number | null;
   readonly reflectSearchObservationsMaxTokens?: number | null;
   readonly reflectSearchObservationsIncludeEntities?: boolean | null;
   readonly budget?: HindsightBudget | null;
+  readonly responseSchema?: Readonly<Record<string, unknown>> | null;
   readonly keepTrace?: boolean | null;
 }
 

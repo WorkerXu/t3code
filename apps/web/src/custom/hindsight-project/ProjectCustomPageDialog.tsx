@@ -33,6 +33,7 @@ import type {
   HindsightFactType,
   HindsightPageTriggerData,
   HindsightPageTriggerMode,
+  HindsightTagGroupData,
   HindsightTagsMatch,
 } from "../workbench/api";
 import {
@@ -127,6 +128,157 @@ function parseOptionalIntInput(
     return { ok: false, error: `${label} 需在 ${String(min)} 到 ${String(max)} 之间` };
   }
   return { ok: true, value: num };
+}
+
+const TAGS_MATCH_VALUES: readonly HindsightTagsMatch[] = [
+  "any",
+  "all",
+  "any_strict",
+  "all_strict",
+  "exact",
+];
+
+function validateTagGroupNode(
+  value: unknown,
+  path: string,
+  depth: number,
+):
+  | { readonly ok: true; readonly node: HindsightTagGroupData }
+  | { readonly ok: false; readonly error: string } {
+  if (depth > 16) {
+    return { ok: false, error: `${path} 嵌套层数不能超过 16 层` };
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return { ok: false, error: `${path} 必须是对象` };
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length === 0) {
+    return { ok: false, error: `${path} 不能为空对象` };
+  }
+  if ("and" in record || "or" in record) {
+    const op = "and" in record ? "and" : "or";
+    if (keys.length !== 1) {
+      return { ok: false, error: `${path} 使用 ${op} 时不能混用其他字段` };
+    }
+    const list = record[op];
+    if (!Array.isArray(list) || list.length === 0) {
+      return { ok: false, error: `${path}.${op} 必须是非空数组` };
+    }
+    const children: HindsightTagGroupData[] = [];
+    for (let idx = 0; idx < list.length; idx += 1) {
+      const checked = validateTagGroupNode(list[idx], `${path}.${op}[${String(idx)}]`, depth + 1);
+      if (!checked.ok) return checked;
+      children.push(checked.node);
+    }
+    return {
+      ok: true,
+      node: op === "and" ? { and: children } : { or: children },
+    };
+  }
+  if ("not" in record) {
+    if (keys.length !== 1) {
+      return { ok: false, error: `${path} 使用 not 时不能混用其他字段` };
+    }
+    const checked = validateTagGroupNode(record.not, `${path}.not`, depth + 1);
+    if (!checked.ok) return checked;
+    return { ok: true, node: { not: checked.node } };
+  }
+  if ("tags" in record) {
+    for (const key of keys) {
+      if (key !== "tags" && key !== "match" && key !== "resolve") {
+        return { ok: false, error: `${path} 包含不支持的字段 ${key}` };
+      }
+    }
+    if (!Array.isArray(record.tags)) {
+      return { ok: false, error: `${path}.tags 必须是字符串数组` };
+    }
+    const tags: string[] = [];
+    for (const item of record.tags) {
+      if (typeof item !== "string") {
+        return { ok: false, error: `${path}.tags 只能包含字符串` };
+      }
+      const trimmed = item.trim();
+      if (trimmed && !tags.includes(trimmed)) tags.push(trimmed);
+    }
+    if (tags.length === 0) {
+      return { ok: false, error: `${path}.tags 至少需要一个非空标签` };
+    }
+    let match: HindsightTagsMatch | undefined;
+    if (record.match !== undefined) {
+      if (
+        typeof record.match !== "string" ||
+        !(TAGS_MATCH_VALUES as readonly string[]).includes(record.match)
+      ) {
+        return { ok: false, error: `${path}.match 取值无效` };
+      }
+      match = record.match as HindsightTagsMatch;
+    }
+    let resolve: "exact" | "fuzzy" | undefined;
+    if (record.resolve !== undefined) {
+      if (record.resolve !== "exact" && record.resolve !== "fuzzy") {
+        return { ok: false, error: `${path}.resolve 必须是 exact 或 fuzzy` };
+      }
+      resolve = record.resolve;
+    }
+    return {
+      ok: true,
+      node: {
+        tags,
+        ...(match !== undefined ? { match } : {}),
+        ...(resolve !== undefined ? { resolve } : {}),
+      },
+    };
+  }
+  return {
+    ok: false,
+    error: `${path} 需为 { tags, match?, resolve? } 或 { and } / { or } / { not }`,
+  };
+}
+
+function parseOptionalTagGroupsInput(
+  raw: string,
+):
+  | { readonly ok: true; readonly value: readonly HindsightTagGroupData[] | null }
+  | { readonly ok: false; readonly error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { ok: false, error: "标签组合过滤必须是合法 JSON 数组" };
+  }
+  if (!Array.isArray(parsed)) {
+    return { ok: false, error: "标签组合过滤必须是 JSON 数组" };
+  }
+  if (parsed.length === 0) return { ok: true, value: null };
+  const groups: HindsightTagGroupData[] = [];
+  for (let idx = 0; idx < parsed.length; idx += 1) {
+    const checked = validateTagGroupNode(parsed[idx], `标签组合过滤[${String(idx)}]`, 0);
+    if (!checked.ok) return checked;
+    groups.push(checked.node);
+  }
+  return { ok: true, value: groups };
+}
+
+function parseOptionalResponseSchemaInput(
+  raw: string,
+):
+  | { readonly ok: true; readonly value: Readonly<Record<string, unknown>> | null }
+  | { readonly ok: false; readonly error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { ok: false, error: "结构化输出 Schema 必须是合法 JSON 对象" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, error: "结构化输出 Schema 必须是 JSON 对象" };
+  }
+  return { ok: true, value: parsed as Readonly<Record<string, unknown>> };
 }
 
 function UnifiedDiffView({ diff }: { readonly diff: string }) {
@@ -1011,9 +1163,7 @@ export function ProjectCustomPageFormDialog({
   );
   const [sourceQuery, setSourceQuery] = useState(initial?.sourceQuery ?? "");
   const [consultScenario, setConsultScenario] = useState(initial?.consultScenario ?? "");
-  const [globalConsult, setGlobalConsult] = useState(
-    mode === "edit" ? initial?.globalConsult === true : false,
-  );
+  const [globalConsult, setGlobalConsult] = useState(initial?.globalConsult === true);
   const [maxTokensText, setMaxTokensText] = useState(String(initial?.maxTokens ?? 4096));
 
   // Trigger / Options state
@@ -1077,6 +1227,14 @@ export function ProjectCustomPageFormDialog({
   );
   const [observationsIncludeEntities, setObservationsIncludeEntities] = useState<TriBoolChoice>(
     () => triBoolFromNullable(initialTrigger?.reflectSearchObservationsIncludeEntities),
+  );
+  const [tagGroupsText, setTagGroupsText] = useState(() =>
+    initialTrigger?.tagGroups && initialTrigger.tagGroups.length > 0
+      ? JSON.stringify(initialTrigger.tagGroups, null, 2)
+      : "",
+  );
+  const [responseSchemaText, setResponseSchemaText] = useState(() =>
+    initialTrigger?.responseSchema ? JSON.stringify(initialTrigger.responseSchema, null, 2) : "",
   );
   const [keepTrace, setKeepTrace] = useState(initialTrigger?.keepTrace === true);
 
@@ -1164,21 +1322,46 @@ export function ProjectCustomPageFormDialog({
     });
   };
 
-  const buildPreviewTrigger = (): HindsightPageTriggerData => ({
-    factTypes,
-    tagsMatch: tagsMatch || null,
-    excludeMentalModels,
-    excludeMentalModelIds: excludeMentalModels
-      ? []
-      : excludeMentalModelIds.length > 0
-        ? excludeMentalModelIds
-        : null,
-    budget: budget || null,
-  });
+  const validateAndBuildPreviewTrigger = ():
+    | { readonly ok: true; readonly trigger: HindsightPageTriggerData }
+    | { readonly ok: false; readonly error: string } => {
+    const obsMaxParsed = parseOptionalIntInput(
+      observationsMaxTokensText,
+      "观察检索最大 token 数",
+      1,
+      1_000_000,
+    );
+    if (!obsMaxParsed.ok) return obsMaxParsed;
+
+    const tagGroupsParsed = parseOptionalTagGroupsInput(tagGroupsText);
+    if (!tagGroupsParsed.ok) return tagGroupsParsed;
+
+    const responseSchemaParsed = parseOptionalResponseSchemaInput(responseSchemaText);
+    if (!responseSchemaParsed.ok) return responseSchemaParsed;
+
+    return {
+      ok: true,
+      trigger: {
+        factTypes,
+        tagsMatch: tagsMatch || null,
+        tagGroups: tagGroupsParsed.value,
+        excludeMentalModels,
+        excludeMentalModelIds: excludeMentalModels
+          ? []
+          : excludeMentalModelIds.length > 0
+            ? excludeMentalModelIds
+            : null,
+        reflectSearchObservationsMaxTokens: obsMaxParsed.value,
+        reflectSearchObservationsIncludeEntities: nullableFromTriBool(observationsIncludeEntities),
+        budget: budget || null,
+        responseSchema: responseSchemaParsed.value,
+      },
+    };
+  };
 
   const validateAndBuildSubmitTrigger = ():
     | { readonly ok: true; readonly trigger: HindsightPageTriggerData | undefined }
-    | { readonly ok: false; readonly error: string } => {
+    | { readonly ok: false; readonly error: string; readonly advanced?: boolean } => {
     if (!triggerDirty) {
       return { ok: true, trigger: undefined };
     }
@@ -1230,7 +1413,7 @@ export function ProjectCustomPageFormDialog({
       1,
       1_000_000,
     );
-    if (!recallMaxParsed.ok) return recallMaxParsed;
+    if (!recallMaxParsed.ok) return { ...recallMaxParsed, advanced: true };
 
     const recallChunksParsed = parseOptionalIntInput(
       recallChunksMaxTokensText,
@@ -1238,7 +1421,7 @@ export function ProjectCustomPageFormDialog({
       1,
       1_000_000,
     );
-    if (!recallChunksParsed.ok) return recallChunksParsed;
+    if (!recallChunksParsed.ok) return { ...recallChunksParsed, advanced: true };
 
     const obsMaxParsed = parseOptionalIntInput(
       observationsMaxTokensText,
@@ -1246,7 +1429,13 @@ export function ProjectCustomPageFormDialog({
       1,
       1_000_000,
     );
-    if (!obsMaxParsed.ok) return obsMaxParsed;
+    if (!obsMaxParsed.ok) return { ...obsMaxParsed, advanced: true };
+
+    const tagGroupsParsed = parseOptionalTagGroupsInput(tagGroupsText);
+    if (!tagGroupsParsed.ok) return { ...tagGroupsParsed, advanced: true };
+
+    const responseSchemaParsed = parseOptionalResponseSchemaInput(responseSchemaText);
+    if (!responseSchemaParsed.ok) return { ...responseSchemaParsed, advanced: true };
 
     if (factTypes.length === 0) {
       return { ok: false, error: "请至少选择一种事实类型" };
@@ -1264,6 +1453,7 @@ export function ProjectCustomPageFormDialog({
       minRefreshIntervalSeconds: minIntervalParsed.value,
       factTypes,
       tagsMatch: tagsMatch || null,
+      tagGroups: tagGroupsParsed.value,
       excludeMentalModels,
       excludeMentalModelIds:
         !excludeMentalModels && excludeMentalModelIds.length > 0 ? excludeMentalModelIds : null,
@@ -1273,6 +1463,7 @@ export function ProjectCustomPageFormDialog({
       recallChunksMaxTokens: recallChunksParsed.value,
       reflectSearchObservationsMaxTokens: obsMaxParsed.value,
       reflectSearchObservationsIncludeEntities: nullableFromTriBool(observationsIncludeEntities),
+      responseSchema: responseSchemaParsed.value,
       keepTrace,
     };
 
@@ -1290,6 +1481,15 @@ export function ProjectCustomPageFormDialog({
     if (!Number.isInteger(parsedMaxTokens) || parsedMaxTokens < 256 || parsedMaxTokens > 8192) {
       setPreviewError("最大令牌数需在 256 到 8192 之间");
       return;
+    }
+    let previewTrigger: HindsightPageTriggerData | undefined;
+    if (triggerDirty) {
+      const previewTriggerCheck = validateAndBuildPreviewTrigger();
+      if (!previewTriggerCheck.ok) {
+        setPreviewError(previewTriggerCheck.error);
+        return;
+      }
+      previewTrigger = previewTriggerCheck.trigger;
     }
 
     previewAbortRef.current?.abort();
@@ -1312,7 +1512,7 @@ export function ProjectCustomPageFormDialog({
         sourceQuery: trimmedQuery,
         tags,
         maxTokens: parsedMaxTokens,
-        ...(triggerDirty ? { trigger: buildPreviewTrigger() } : {}),
+        ...(previewTrigger ? { trigger: previewTrigger } : {}),
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
@@ -1351,6 +1551,7 @@ export function ProjectCustomPageFormDialog({
     const triggerCheck = validateAndBuildSubmitTrigger();
     if (!triggerCheck.ok) {
       setActiveTab("options");
+      if (triggerCheck.advanced) setAdvancedOpen(true);
       setError(triggerCheck.error);
       return;
     }
@@ -2172,6 +2373,46 @@ export function ProjectCustomPageFormDialog({
                           <option value="false">跳过实体名</option>
                         </select>
                       </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="custom-page-tag-groups"
+                        className="block text-sm font-medium text-foreground"
+                      >
+                        标签组合过滤（JSON）
+                      </label>
+                      <Textarea
+                        id="custom-page-tag-groups"
+                        rows={3}
+                        value={tagGroupsText}
+                        disabled={saving}
+                        placeholder='留空按上方标签匹配，如 [{"and":[{"tags":["ops"],"match":"all_strict"}]}]'
+                        onChange={(event) => {
+                          setTriggerDirty(true);
+                          setTagGroupsText(event.currentTarget.value);
+                        }}
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="custom-page-response-schema"
+                        className="block text-sm font-medium text-foreground"
+                      >
+                        结构化输出 Schema（JSON）
+                      </label>
+                      <Textarea
+                        id="custom-page-response-schema"
+                        rows={3}
+                        value={responseSchemaText}
+                        disabled={saving}
+                        placeholder='留空不启用，如 {"type":"object","properties":{"summary":{"type":"string"}}}'
+                        onChange={(event) => {
+                          setTriggerDirty(true);
+                          setResponseSchemaText(event.currentTarget.value);
+                        }}
+                      />
                     </div>
 
                     <div className="flex items-center justify-between gap-3 pt-1">
