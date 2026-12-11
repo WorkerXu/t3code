@@ -176,3 +176,67 @@ it("keeps repositories visible when expanding a visible repository body or showi
   await expect.element(page.getByTestId("repositories-block")).toBeVisible();
   await expect.element(page.getByText("Expanded colab actions")).toBeVisible();
 });
+
+it("stays at full density when multi-repo, telemetry, server, and task blocks exceed card height", async () => {
+  using fixture = setup();
+  const threadTallOptional: ScopedThreadRef = {
+    environmentId: EnvironmentId.make("environment"),
+    threadId: ThreadId.make("thread-tall-optional"),
+  };
+
+  await using _screen = await render(
+    <StrictMode>
+      <ChatCanvasContext
+        value={{
+          container,
+          lane: { padding: 48, minChatWidth: 640 },
+          layout: resolveChatCanvasLayout({ container, preview: null }),
+          previewKey: null,
+          measureDetailsCard: () => {},
+          detailsCardTopInset: 0,
+          preferredDetailsCard: placement,
+          detailsCardPlacement: placement,
+        }}
+      >
+        <ThreadDetailsCard
+          threadRef={threadTallOptional}
+          anchor={fixture.anchor}
+          handle={fixture.handle}
+          contentKey="tall-optional"
+        >
+          {(density) => (
+            <>
+              <div style={{ height: 220 }}>Core workspace rows</div>
+              <div data-thread-details-block-id="repositories" style={{ height: 220 }}>
+                Multi-repo list
+              </div>
+              <div data-thread-details-block-id="custom:pinnedPages" style={{ height: 100 }} />
+              <div data-thread-details-block-id="custom:mcpTools" style={{ height: 240 }} />
+              <div data-thread-details-block-id="servers" style={{ height: 140 }} />
+              <div data-thread-details-block-id="tasks" style={{ height: 80 }} />
+              <div data-thread-details-block-id="context" style={{ height: 48 }} />
+              <div data-thread-details-block-id="machineLoad" style={{ height: 96 }} />
+              <div data-thread-details-block-id="usage" style={{ height: 120 }} />
+              {density === "full" ? (
+                <>
+                  <div data-thread-details-block-id="relationships" style={{ height: 120 }}>
+                    Lineage agents
+                  </div>
+                  <div data-thread-details-block-id="sideChats" style={{ height: 120 }}>
+                    Side chats list
+                  </div>
+                </>
+              ) : null}
+            </>
+          )}
+        </ThreadDetailsCard>
+      </ChatCanvasContext>
+    </StrictMode>,
+  );
+
+  await expect.element(page.getByText("Lineage agents")).toBeVisible();
+  await expect.element(page.getByText("Side chats list")).toBeVisible();
+  expect(
+    document.querySelector('[data-thread-details-panel="inline"]')?.getAttribute("data-density"),
+  ).toBe("full");
+});

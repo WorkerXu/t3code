@@ -20,6 +20,33 @@ import {
 import { observeResize } from "../../lib/observeResize";
 import { requestWorkspaceFocus } from "../../lib/workspaceFocus";
 
+// Scrollable and optional blocks grow independently inside the card's ScrollArea; excluding them
+// from density prevents multi-repo or telemetry sections from hiding lineage, side chats, or workspace rows.
+const THREAD_DETAILS_SCROLLING_SELECTOR = [
+  "[data-thread-relationships-panel]",
+  "[data-thread-side-chats-panel]",
+  "[data-thread-details-pr-list]",
+  "[data-thread-details-issue-list]",
+  "[data-thread-automations-panel]",
+  "[data-thread-details-server-overflow]",
+  "[data-thread-details-repository-overflow]",
+  "[data-thread-details-repository-body]",
+  "[data-thread-details-task-list]",
+  '[data-thread-details-block-id="repositories"]',
+  '[data-thread-details-block-id="custom:pinnedPages"]',
+  '[data-thread-details-block-id="custom:mcpTools"]',
+  '[data-thread-details-block-id="servers"]',
+  '[data-thread-details-block-id="automations"]',
+  '[data-thread-details-block-id="relationships"]',
+  '[data-thread-details-block-id="sideChats"]',
+  '[data-thread-details-block-id="tasks"]',
+  '[data-thread-details-block-id="usage"]',
+  '[data-thread-details-block-id="context"]',
+  '[data-thread-details-block-id="machineLoad"]',
+  "[data-thread-details-pinned-list]",
+  "[data-thread-details-mcp-list]",
+].join(", ");
+
 export function ThreadDetailsCard({
   threadRef,
   anchor,
@@ -80,12 +107,8 @@ export function ThreadDetailsCard({
     const measure = () => {
       const frame = element.closest<HTMLElement>("[data-thread-details-card]");
       const next = element.offsetHeight + (frame ? frame.offsetHeight - frame.clientHeight : 0);
-      // PR and issue lists, servers, repositories, tasks, lineage, side chats, automations, and custom workbench panels scroll as they grow.
-      // Counting them toward density would hide the section and workspace controls when the user asks to see more.
       const lists = Array.from(
-        element.querySelectorAll<HTMLElement>(
-          '[data-thread-relationships-panel], [data-thread-side-chats-panel], [data-thread-details-pr-list], [data-thread-details-issue-list], [data-thread-automations-panel], [data-thread-details-server-overflow], [data-thread-details-repository-overflow], [data-thread-details-repository-body], [data-thread-details-task-list], [data-thread-details-block-id="custom:pinnedPages"], [data-thread-details-block-id="custom:mcpTools"], [data-thread-details-pinned-list], [data-thread-details-mcp-list]',
-        ),
+        element.querySelectorAll<HTMLElement>(THREAD_DETAILS_SCROLLING_SELECTOR),
       );
       const topLevelLists = lists.filter(
         (list) => !lists.some((other) => other !== list && other.contains(list)),

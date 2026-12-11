@@ -264,7 +264,7 @@ function ThreadDetailsPanelBody({
   readonly onMenuPositionChange: (position: { x: number; y: number } | null) => void;
 }) {
   const relationships = useThreadRelationshipsBlocks({
-    enabled: density === "full" && !props.draftId && (visible.lineage || visible.sideChats),
+    enabled: density !== "essential" && !props.draftId && (visible.lineage || visible.sideChats),
     environmentId: props.environmentId,
     threadId: props.threadId,
     showLineage: visible.lineage,
