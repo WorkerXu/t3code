@@ -155,6 +155,16 @@ function readOptionalTrigger(
     }
     out.tagsMatch = raw.tagsMatch as HindsightTagsMatch | null;
   }
+  if ("tagGroups" in raw && raw.tagGroups !== undefined) {
+    if (raw.tagGroups !== null && !Array.isArray(raw.tagGroups)) {
+      throw new SidecarError(
+        "invalid_request",
+        '"trigger.tagGroups" must be an array or null.',
+        400,
+      );
+    }
+    out.tagGroups = raw.tagGroups;
+  }
   for (const boolKey of [
     "excludeMentalModels",
     "includeChunks",
@@ -193,6 +203,16 @@ function readOptionalTrigger(
       throw new SidecarError("invalid_request", '"trigger.budget" must be a string or null.', 400);
     }
     out.budget = raw.budget as HindsightBudget | null;
+  }
+  if ("responseSchema" in raw && raw.responseSchema !== undefined) {
+    if (raw.responseSchema !== null && !isRecord(raw.responseSchema)) {
+      throw new SidecarError(
+        "invalid_request",
+        '"trigger.responseSchema" must be an object or null.',
+        400,
+      );
+    }
+    out.responseSchema = raw.responseSchema;
   }
 
   return out as ProjectCustomPageTriggerInput;

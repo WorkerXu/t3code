@@ -2011,7 +2011,7 @@ describe("ProjectMemoryService", () => {
       assert.ok(readConfig().banks?.["主工作区"]?.toolGuideExtra?.includes("运维指南"));
 
       // 3. Update root page with full custom trigger (refreshAfterConsolidation=true forces refresh_cron=null,
-      //    all 16 fields supported, and page MUST be removed from coding-agent.json customPages while keeping toolGuideExtra)
+      //    all 18 fields supported incl. tagGroups & responseSchema, and page MUST be removed from coding-agent.json customPages while keeping toolGuideExtra)
       const updated = await service.updateCustomPage({
         bankId: "主工作区",
         pageId,
@@ -2025,12 +2025,16 @@ describe("ProjectMemoryService", () => {
           excludeMentalModels: false,
           excludeMentalModelIds: ["mm-a", " mm-a ", ""],
           tagsMatch: "any_strict",
+          tagGroups: [
+            { and: [{ tags: ["ops"], match: "all_strict" }, { not: { tags: ["deprecated"] } }] },
+          ],
           includeChunks: true,
           recallMaxTokens: 2048,
           recallChunksMaxTokens: 1024,
           reflectSearchObservationsMaxTokens: 1536,
           reflectSearchObservationsIncludeEntities: false,
           budget: "high",
+          responseSchema: { type: "object", properties: { summary: { type: "string" } } },
           keepTrace: true,
         },
       });
@@ -2042,6 +2046,9 @@ describe("ProjectMemoryService", () => {
         min_refresh_interval_seconds: 600,
         fact_types: ["world", "observation"],
         tags_match: "any_strict",
+        tag_groups: [
+          { and: [{ tags: ["ops"], match: "all_strict" }, { not: { tags: ["deprecated"] } }] },
+        ],
         exclude_mental_models: false,
         exclude_mental_model_ids: ["mm-a"],
         include_chunks: true,
@@ -2050,6 +2057,7 @@ describe("ProjectMemoryService", () => {
         reflect_search_observations_max_tokens: 1536,
         reflect_search_observations_include_entities: false,
         budget: "high",
+        response_schema: { type: "object", properties: { summary: { type: "string" } } },
         keep_trace: true,
       });
       assert.equal(updated.page.trigger?.mode, "full");
@@ -2057,6 +2065,13 @@ describe("ProjectMemoryService", () => {
       assert.equal(updated.page.trigger?.refreshCron, null);
       assert.equal(updated.page.trigger?.fullRefreshCron, "0 3 * * 0");
       assert.equal(updated.page.trigger?.minRefreshIntervalSeconds, 600);
+      assert.deepEqual(updated.page.trigger?.tagGroups, [
+        { and: [{ tags: ["ops"], match: "all_strict" }, { not: { tags: ["deprecated"] } }] },
+      ]);
+      assert.deepEqual(updated.page.trigger?.responseSchema, {
+        type: "object",
+        properties: { summary: { type: "string" } },
+      });
       assert.deepEqual(updated.page.trigger?.excludeMentalModelIds, ["mm-a"]);
       assert.equal(updated.page.trigger?.keepTrace, true);
 
@@ -2095,7 +2110,7 @@ describe("ProjectMemoryService", () => {
       assert.equal(dryRunCalls.length, 1);
       assert.equal(reflectPayloads.length, 0);
 
-      // 6. Edit preview with modified trigger read params (e.g. tagsMatch changed) falls back to reflect forwarding those params
+      // 6. Edit preview with modified trigger read params falls back to reflect forwarding saved + overridden advanced params
       const previewChangedTrigger = await service.previewCustomPage({
         bankId: "主工作区",
         pageId,
@@ -2105,6 +2120,7 @@ describe("ProjectMemoryService", () => {
         maxTokens: 4096,
         trigger: {
           tagsMatch: "exact",
+          tagGroups: null,
           factTypes: ["world"],
           excludeMentalModels: false,
           excludeMentalModelIds: ["mm-x"],
@@ -2121,10 +2137,60 @@ describe("ProjectMemoryService", () => {
         tags: ["ops"],
         tags_match: "exact",
         exclude_mental_model_ids: ["mm-x"],
+        reflect_search_observations_max_tokens: 1536,
+        reflect_search_observations_include_entities: false,
+        response_schema: { type: "object", properties: { summary: { type: "string" } } },
         include: { facts: {} },
       });
 
-      // 7. Restoring default trigger brings root page back into coding-agent.json customPages
+      // 6b. Edit preview with tagGroups uses tag_groups instead of flat tags/tags_match
+      await service.previewCustomPage({
+        bankId: "主工作区",
+        pageId,
+        name: "线上运维指南",
+        sourceQuery: "总结运维约定",
+        tags: ["ops"],
+        maxTokens: 4096,
+        trigger: {
+          tagGroups: [{ or: [{ tags: ["ops"] }, { tags: ["deploy"], resolve: "fuzzy" }] }],
+          reflectSearchObservationsMaxTokens: 2000,
+          reflectSearchObservationsIncludeEntities: true,
+          responseSchema: null,
+        },
+      });
+      assert.deepEqual(reflectPayloads[1], {
+        query: "总结运维约定",
+        budget: "high",
+        fact_types: ["world", "observation"],
+        max_tokens: 4096,
+        tag_groups: [{ or: [{ tags: ["ops"] }, { tags: ["deploy"], resolve: "fuzzy" }] }],
+        exclude_mental_model_ids: ["mm-a"],
+        reflect_search_observations_max_tokens: 2000,
+        reflect_search_observations_include_entities: true,
+        include: { facts: {} },
+      });
+
+      // 6c. Invalid tagGroups / responseSchema rejected with 400
+      await assert.rejects(
+        () =>
+          service.updateCustomPage({
+            bankId: "主工作区",
+            pageId,
+            trigger: { tagGroups: [{ and: [] }] as never },
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+      await assert.rejects(
+        () =>
+          service.updateCustomPage({
+            bankId: "主工作区",
+            pageId,
+            trigger: { responseSchema: ["bad"] as never },
+          }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+
+      // 7. Restoring default trigger (including clearing tagGroups & responseSchema) brings root page back into coding-agent.json customPages
       await service.updateCustomPage({
         bankId: "主工作区",
         pageId,
@@ -2132,6 +2198,8 @@ describe("ProjectMemoryService", () => {
           refreshAfterConsolidation: false,
           refreshCron: resolveHourlyHashedCron("主工作区", "线上运维指南"),
           tagsMatch: "all",
+          tagGroups: null,
+          responseSchema: null,
           factTypes: ["world", "experience", "observation"],
         },
       });

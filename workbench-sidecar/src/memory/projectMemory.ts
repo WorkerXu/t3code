@@ -16,6 +16,7 @@ import { pathToFileURL } from "node:url";
 import { SidecarError } from "../errors.ts";
 import { isRecord } from "../util.ts";
 import type { HindsightClient } from "./hindsightClient.ts";
+import { validateResponseSchema, validateTagGroups } from "./tagGroups.ts";
 import {
   buildClearedPinnedPagesGuideBlock,
   computePinnedPagesSignature,
@@ -718,6 +719,12 @@ function buildValidatedTrigger(
     normalized.tagsMatch = "all";
   }
 
+  if (src.tagGroups !== undefined) {
+    const val = validateTagGroups(src.tagGroups, "tagGroups");
+    wire.tag_groups = val;
+    normalized.tagGroups = val;
+  }
+
   if (src.excludeMentalModels !== undefined) {
     const val = src.excludeMentalModels === true;
     wire.exclude_mental_models = val;
@@ -794,6 +801,12 @@ function buildValidatedTrigger(
     }
   }
 
+  if (src.responseSchema !== undefined) {
+    const val = validateResponseSchema(src.responseSchema, "responseSchema");
+    wire.response_schema = val;
+    normalized.responseSchema = val;
+  }
+
   if (src.keepTrace !== undefined) {
     const val = src.keepTrace === true;
     wire.keep_trace = val;
@@ -838,6 +851,8 @@ export function isPluginDefaultTrigger(
       return false;
     }
   }
+  if (trigger.tagGroups && trigger.tagGroups.length > 0) return false;
+  if (trigger.responseSchema) return false;
   return true;
 }
 
@@ -3527,6 +3542,40 @@ export class ProjectMemoryService {
           const savedBudget = savedTrigger?.budget ?? "mid";
           if (nextBudget !== savedBudget) triggerReadUnchanged = false;
         }
+        if (validatedPreviewTrigger.tagGroups !== undefined) {
+          const nextGroups = validatedPreviewTrigger.tagGroups ?? null;
+          const savedGroups =
+            savedTrigger?.tagGroups && savedTrigger.tagGroups.length > 0
+              ? savedTrigger.tagGroups
+              : null;
+          if (JSON.stringify(nextGroups) !== JSON.stringify(savedGroups)) {
+            triggerReadUnchanged = false;
+          }
+        }
+        if (validatedPreviewTrigger.reflectSearchObservationsMaxTokens !== undefined) {
+          if (
+            (validatedPreviewTrigger.reflectSearchObservationsMaxTokens ?? null) !==
+            (savedTrigger?.reflectSearchObservationsMaxTokens ?? null)
+          ) {
+            triggerReadUnchanged = false;
+          }
+        }
+        if (validatedPreviewTrigger.reflectSearchObservationsIncludeEntities !== undefined) {
+          if (
+            (validatedPreviewTrigger.reflectSearchObservationsIncludeEntities ?? null) !==
+            (savedTrigger?.reflectSearchObservationsIncludeEntities ?? null)
+          ) {
+            triggerReadUnchanged = false;
+          }
+        }
+        if (validatedPreviewTrigger.responseSchema !== undefined) {
+          if (
+            JSON.stringify(validatedPreviewTrigger.responseSchema ?? null) !==
+            JSON.stringify(savedTrigger?.responseSchema ?? null)
+          ) {
+            triggerReadUnchanged = false;
+          }
+        }
       }
 
       if (
@@ -3583,6 +3632,22 @@ export class ProjectMemoryService {
           ? (validatedPreviewTrigger.excludeMentalModelIds ?? [])
           : (savedTrigger?.excludeMentalModelIds ?? []);
       const effectiveBudget = validatedPreviewTrigger?.budget ?? savedTrigger?.budget ?? "mid";
+      const effectiveTagGroups =
+        validatedPreviewTrigger?.tagGroups !== undefined
+          ? (validatedPreviewTrigger.tagGroups ?? [])
+          : (savedTrigger?.tagGroups ?? []);
+      const effectiveObsMaxTokens =
+        validatedPreviewTrigger?.reflectSearchObservationsMaxTokens !== undefined
+          ? validatedPreviewTrigger.reflectSearchObservationsMaxTokens
+          : (savedTrigger?.reflectSearchObservationsMaxTokens ?? null);
+      const effectiveObsIncludeEntities =
+        validatedPreviewTrigger?.reflectSearchObservationsIncludeEntities !== undefined
+          ? validatedPreviewTrigger.reflectSearchObservationsIncludeEntities
+          : (savedTrigger?.reflectSearchObservationsIncludeEntities ?? null);
+      const effectiveResponseSchema =
+        validatedPreviewTrigger?.responseSchema !== undefined
+          ? validatedPreviewTrigger.responseSchema
+          : (savedTrigger?.responseSchema ?? null);
 
       const currentContent = page?.body ?? "";
       const reflected = await hindsight.reflect(
@@ -3592,11 +3657,22 @@ export class ProjectMemoryService {
           budget: effectiveBudget,
           factTypes: effectiveFactTypes,
           maxTokens,
-          ...(tags.length > 0 ? { tags, tagsMatch: effectiveTagsMatch } : {}),
+          ...(effectiveTagGroups.length > 0
+            ? { tagGroups: effectiveTagGroups }
+            : tags.length > 0
+              ? { tags, tagsMatch: effectiveTagsMatch }
+              : {}),
           excludeMentalModels: effectiveExcludeAll,
           ...(!effectiveExcludeAll && effectiveExcludeIds.length > 0
             ? { excludeMentalModelIds: effectiveExcludeIds }
             : {}),
+          ...(effectiveObsMaxTokens !== null
+            ? { reflectSearchObservationsMaxTokens: effectiveObsMaxTokens }
+            : {}),
+          ...(effectiveObsIncludeEntities !== null
+            ? { reflectSearchObservationsIncludeEntities: effectiveObsIncludeEntities }
+            : {}),
+          ...(effectiveResponseSchema !== null ? { responseSchema: effectiveResponseSchema } : {}),
           includeFacts: true,
           includeToolCalls: false,
         },
@@ -3648,6 +3724,11 @@ export class ProjectMemoryService {
         : true;
     const createExcludeIds = validatedPreviewTrigger?.excludeMentalModelIds ?? [];
     const createBudget = validatedPreviewTrigger?.budget ?? "mid";
+    const createTagGroups = validatedPreviewTrigger?.tagGroups ?? [];
+    const createObsMaxTokens = validatedPreviewTrigger?.reflectSearchObservationsMaxTokens ?? null;
+    const createObsIncludeEntities =
+      validatedPreviewTrigger?.reflectSearchObservationsIncludeEntities ?? null;
+    const createResponseSchema = validatedPreviewTrigger?.responseSchema ?? null;
 
     const [reflected, overlapBundle] = await Promise.all([
       hindsight.reflect(
@@ -3657,11 +3738,22 @@ export class ProjectMemoryService {
           budget: createBudget,
           factTypes: createFactTypes,
           maxTokens,
-          ...(tags.length > 0 ? { tags, tagsMatch: createTagsMatch } : {}),
+          ...(createTagGroups.length > 0
+            ? { tagGroups: createTagGroups }
+            : tags.length > 0
+              ? { tags, tagsMatch: createTagsMatch }
+              : {}),
           excludeMentalModels: createExcludeAll,
           ...(!createExcludeAll && createExcludeIds.length > 0
             ? { excludeMentalModelIds: createExcludeIds }
             : {}),
+          ...(createObsMaxTokens !== null
+            ? { reflectSearchObservationsMaxTokens: createObsMaxTokens }
+            : {}),
+          ...(createObsIncludeEntities !== null
+            ? { reflectSearchObservationsIncludeEntities: createObsIncludeEntities }
+            : {}),
+          ...(createResponseSchema !== null ? { responseSchema: createResponseSchema } : {}),
           includeFacts: true,
           includeToolCalls: false,
         },

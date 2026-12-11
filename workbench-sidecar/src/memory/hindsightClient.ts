@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { SidecarError } from "../errors.ts";
 import { isRecord } from "../util.ts";
+import { parseTagGroupsLenient } from "./tagGroups.ts";
 import {
   HINDSIGHT_BUDGETS,
   HINDSIGHT_FACT_TYPES,
@@ -114,6 +115,7 @@ function parsePageTrigger(raw: unknown): HindsightPageTrigger | null {
       ? readStringArray(raw.exclude_mental_model_ids)
       : null,
     tagsMatch: isTagsMatch(raw.tags_match) ? raw.tags_match : null,
+    tagGroups: parseTagGroupsLenient(raw.tag_groups),
     includeChunks: typeof raw.include_chunks === "boolean" ? raw.include_chunks : null,
     recallMaxTokens: readOptionalInt(raw.recall_max_tokens, 1),
     recallChunksMaxTokens: readOptionalInt(raw.recall_chunks_max_tokens, 1),
@@ -126,6 +128,7 @@ function parsePageTrigger(raw: unknown): HindsightPageTrigger | null {
         ? raw.reflect_search_observations_include_entities
         : null,
     budget: isBudget(raw.budget) ? raw.budget : null,
+    responseSchema: isRecord(raw.response_schema) ? raw.response_schema : null,
     keepTrace: typeof raw.keep_trace === "boolean" ? raw.keep_trace : null,
   };
 }
@@ -712,7 +715,9 @@ export class HindsightClient {
     if (typeof input.maxTokens === "number" && Number.isInteger(input.maxTokens)) {
       body.max_tokens = input.maxTokens;
     }
-    if (input.tags && input.tags.length > 0) {
+    if (input.tagGroups && input.tagGroups.length > 0) {
+      body.tag_groups = [...input.tagGroups];
+    } else if (input.tags && input.tags.length > 0) {
       body.tags = [...input.tags];
       body.tags_match = input.tagsMatch ?? "all";
     }
@@ -721,6 +726,17 @@ export class HindsightClient {
     }
     if (input.excludeMentalModelIds && input.excludeMentalModelIds.length > 0) {
       body.exclude_mental_model_ids = [...input.excludeMentalModelIds];
+    }
+    if (
+      typeof input.reflectSearchObservationsMaxTokens === "number" &&
+      Number.isInteger(input.reflectSearchObservationsMaxTokens) &&
+      input.reflectSearchObservationsMaxTokens >= 1
+    ) {
+      body.reflect_search_observations_max_tokens = input.reflectSearchObservationsMaxTokens;
+    }
+    if (typeof input.reflectSearchObservationsIncludeEntities === "boolean") {
+      body.reflect_search_observations_include_entities =
+        input.reflectSearchObservationsIncludeEntities;
     }
     if (input.responseSchema && isRecord(input.responseSchema)) {
       body.response_schema = input.responseSchema;

@@ -13,6 +13,7 @@ import path from "node:path";
 
 import { SidecarError } from "../errors.ts";
 import { isRecord } from "../util.ts";
+import { parseTagGroupsLenient } from "./tagGroups.ts";
 import type {
   ProjectCustomPageCapacityLevel,
   ProjectCustomPagePreviewOverlap,
@@ -53,6 +54,7 @@ export interface HindsightPageDraft {
   readonly newFolderName: string | null;
   readonly sourceQuery: string;
   readonly consultScenario: string;
+  readonly globalConsult: boolean | null;
   readonly tags: readonly string[];
   readonly maxTokens: number | null;
   readonly trigger: HindsightPageTrigger | null;
@@ -75,6 +77,7 @@ export interface HindsightPageDraftWriteInput {
   readonly newFolderName?: string | null;
   readonly sourceQuery?: string;
   readonly consultScenario?: string;
+  readonly globalConsult?: boolean | null;
   readonly tags?: readonly string[];
   readonly maxTokens?: number | null;
   readonly trigger?: Readonly<Record<string, unknown>> | null;
@@ -309,6 +312,31 @@ function parseDraftTrigger(raw: unknown): HindsightPageTrigger | null {
       (HINDSIGHT_BUDGETS as readonly string[]).includes(budget.value)
     ) {
       out.budget = budget.value as HindsightBudget;
+    }
+  }
+
+  const tagGroups = readTriggerField(raw, "tagGroups", "tag_groups");
+  if (tagGroups.present) {
+    if (tagGroups.value === null) {
+      out.tagGroups = null;
+    } else if (Array.isArray(tagGroups.value)) {
+      if (tagGroups.value.length === 0) {
+        out.tagGroups = null;
+      } else {
+        const parsed = parseTagGroupsLenient(tagGroups.value);
+        if (parsed !== null) {
+          out.tagGroups = parsed;
+        }
+      }
+    }
+  }
+
+  const responseSchema = readTriggerField(raw, "responseSchema", "response_schema");
+  if (responseSchema.present) {
+    if (responseSchema.value === null) {
+      out.responseSchema = null;
+    } else if (isRecord(responseSchema.value)) {
+      out.responseSchema = responseSchema.value;
     }
   }
 
@@ -581,6 +609,11 @@ function parseDraftObject(raw: unknown, fileDraftId: string): HindsightPageDraft
   const newFolderName = readOptionalTrimmedString(raw.newFolderName);
   const sourceQuery = readStringOrEmpty(raw.sourceQuery);
   const consultScenario = readStringOrEmpty(raw.consultScenario);
+  const globalConsultField = readTriggerField(raw, "globalConsult", "global_consult");
+  const globalConsult =
+    globalConsultField.present && typeof globalConsultField.value === "boolean"
+      ? globalConsultField.value
+      : null;
   const tags = readTags(raw.tags);
   const maxTokens = readOptionalMaxTokens(raw.maxTokens);
   const trigger = parseDraftTrigger(raw.trigger);
@@ -602,6 +635,7 @@ function parseDraftObject(raw: unknown, fileDraftId: string): HindsightPageDraft
     newFolderName,
     sourceQuery,
     consultScenario,
+    globalConsult,
     tags,
     maxTokens,
     trigger,

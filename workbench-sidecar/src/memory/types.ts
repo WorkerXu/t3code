@@ -10,6 +10,33 @@ export type HindsightTagsMatch = (typeof HINDSIGHT_TAGS_MATCHES)[number];
 export const HINDSIGHT_PAGE_TRIGGER_MODES = ["delta", "full"] as const;
 export type HindsightPageTriggerMode = (typeof HINDSIGHT_PAGE_TRIGGER_MODES)[number];
 
+export const HINDSIGHT_TAG_GROUP_RESOLVES = ["exact", "fuzzy"] as const;
+export type HindsightTagGroupResolve = (typeof HINDSIGHT_TAG_GROUP_RESOLVES)[number];
+
+export interface HindsightTagGroupLeaf {
+  readonly tags: readonly string[];
+  readonly match?: HindsightTagsMatch;
+  readonly resolve?: HindsightTagGroupResolve;
+}
+
+export interface HindsightTagGroupAnd {
+  readonly and: readonly HindsightTagGroup[];
+}
+
+export interface HindsightTagGroupOr {
+  readonly or: readonly HindsightTagGroup[];
+}
+
+export interface HindsightTagGroupNot {
+  readonly not: HindsightTagGroup;
+}
+
+export type HindsightTagGroup =
+  | HindsightTagGroupLeaf
+  | HindsightTagGroupAnd
+  | HindsightTagGroupOr
+  | HindsightTagGroupNot;
+
 export interface HindsightBankInfo {
   readonly bankId: string;
   readonly name: string | null;
@@ -82,8 +109,11 @@ export interface HindsightReflectRequest {
   readonly includeToolCalls?: boolean;
   readonly tags?: readonly string[];
   readonly tagsMatch?: HindsightTagsMatch;
+  readonly tagGroups?: readonly HindsightTagGroup[];
   readonly excludeMentalModels?: boolean;
   readonly excludeMentalModelIds?: readonly string[];
+  readonly reflectSearchObservationsMaxTokens?: number;
+  readonly reflectSearchObservationsIncludeEntities?: boolean;
   readonly responseSchema?: Readonly<Record<string, unknown>> | null;
   readonly turnContext?: HindsightReflectTurnContext;
 }
@@ -165,12 +195,14 @@ export interface HindsightPageTrigger {
   readonly excludeMentalModels?: boolean | null;
   readonly excludeMentalModelIds?: readonly string[] | null;
   readonly tagsMatch?: HindsightTagsMatch | null;
+  readonly tagGroups?: readonly HindsightTagGroup[] | null;
   readonly includeChunks?: boolean | null;
   readonly recallMaxTokens?: number | null;
   readonly recallChunksMaxTokens?: number | null;
   readonly reflectSearchObservationsMaxTokens?: number | null;
   readonly reflectSearchObservationsIncludeEntities?: boolean | null;
   readonly budget?: HindsightBudget | null;
+  readonly responseSchema?: Readonly<Record<string, unknown>> | null;
   readonly keepTrace?: boolean | null;
 }
 
@@ -184,12 +216,14 @@ export interface HindsightPageTriggerWirePayload {
   readonly exclude_mental_models?: boolean | null;
   readonly exclude_mental_model_ids?: readonly string[] | null;
   readonly tags_match?: HindsightTagsMatch | null;
+  readonly tag_groups?: readonly HindsightTagGroup[] | null;
   readonly include_chunks?: boolean | null;
   readonly recall_max_tokens?: number | null;
   readonly recall_chunks_max_tokens?: number | null;
   readonly reflect_search_observations_max_tokens?: number | null;
   readonly reflect_search_observations_include_entities?: boolean | null;
   readonly budget?: HindsightBudget | null;
+  readonly response_schema?: Readonly<Record<string, unknown>> | null;
   readonly keep_trace?: boolean | null;
 }
 

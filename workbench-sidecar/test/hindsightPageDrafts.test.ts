@@ -584,4 +584,61 @@ describe("Hindsight page-draft routes", () => {
       await hindsightListener.close();
     }
   });
+
+  it("parses globalConsult, tagGroups, and responseSchema in both camelCase and snake_case", async () => {
+    const dataDir = createTempDir("t3-drafts-adv-");
+    const store = new HindsightPageDraftStore({ dataDir });
+    mkdirSync(store.draftDir, { recursive: true });
+
+    writeFileSync(
+      path.join(store.draftDir, "draft-adv-snake.json"),
+      JSON.stringify({
+        bankId: "主工作区",
+        name: "高级选项草稿",
+        sourceQuery: "整理高级规则",
+        consultScenario: "涉及发布核验",
+        global_consult: true,
+        trigger: {
+          tag_groups: [{ and: [{ tags: ["release"], match: "all_strict" }] }],
+          response_schema: { type: "object", properties: { items: { type: "array" } } },
+          reflect_search_observations_max_tokens: 2048,
+          reflect_search_observations_include_entities: false,
+          keep_trace: true,
+        },
+      }),
+      "utf8",
+    );
+
+    const parsed = await store.getDraft("draft-adv-snake");
+    assert.equal(parsed.globalConsult, true);
+    assert.deepEqual(parsed.trigger, {
+      tagGroups: [{ and: [{ tags: ["release"], match: "all_strict" }] }],
+      responseSchema: { type: "object", properties: { items: { type: "array" } } },
+      reflectSearchObservationsMaxTokens: 2048,
+      reflectSearchObservationsIncludeEntities: false,
+      keepTrace: true,
+    });
+
+    writeFileSync(
+      path.join(store.draftDir, "draft-adv-clear.json"),
+      JSON.stringify({
+        bankId: "主工作区",
+        mode: "edit",
+        pageId: "kp-1",
+        globalConsult: false,
+        trigger: {
+          tagGroups: [],
+          responseSchema: null,
+        },
+      }),
+      "utf8",
+    );
+
+    const cleared = await store.getDraft("draft-adv-clear");
+    assert.equal(cleared.globalConsult, false);
+    assert.deepEqual(cleared.trigger, {
+      tagGroups: null,
+      responseSchema: null,
+    });
+  });
 });
