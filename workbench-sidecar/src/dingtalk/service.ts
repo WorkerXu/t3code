@@ -6,6 +6,7 @@ import type { DingTalkDwsClient } from "./dws/client.ts";
 import type { DingTalkDwsInstaller } from "./dws/install.ts";
 import { DingTalkLiveStore } from "./liveStore.ts";
 import { parseDingTalkMessageContent, previewOfMessage } from "./parse.ts";
+import { DingTalkRecentsStore } from "./recentsStore.ts";
 import type {
   DingTalkAtMeSummary,
   DingTalkAuthStatus,
@@ -13,6 +14,7 @@ import type {
   DingTalkDispatchMark,
   DingTalkDwsStatus,
   DingTalkMessage,
+  DingTalkMuteResult,
   DwsEventRecord,
 } from "./types.ts";
 import { DINGTALK_LIVE_MAX_BYTES } from "./types.ts";
@@ -37,6 +39,8 @@ const SEARCH_JOB_LIMIT = 8;
 const MAX_SEARCH_CONVERSATIONS = 20;
 const SYNCED_READ_LIMIT = 500;
 const CLEAR_RED_POINT_DEBOUNCE_MS = 2_000;
+const RECENTS_TTL_MS = 60_000;
+const RECENTS_LIMIT = 30;
 
 function isRealDingTalkMessageId(messageId: string | null | undefined): messageId is string {
   if (typeof messageId !== "string") return false;
@@ -176,6 +180,7 @@ export class DingTalkService {
   readonly #installer: DingTalkDwsInstaller;
   readonly #now: () => number;
   readonly #uploads: DingTalkUploadStore;
+  readonly #recents: DingTalkRecentsStore;
   readonly #live = new DingTalkLiveStore({
     maxBytes: DINGTALK_LIVE_MAX_BYTES - SEARCH_CACHE_BYTES,
   });
@@ -189,10 +194,14 @@ export class DingTalkService {
     string,
     { messageId: string | null; lastMessageAt: number; at: number }
   >();
+  readonly #mutedAtSeq = new Map<string, number>();
   readonly #prefetchQueue: string[] = [];
   readonly #prefetchQueued = new Set<string>();
   #prefetchActive = 0;
+  #muteSeq = 0;
   #listState: MessageState = { loading: false, error: null };
+  #recentsState: MessageState = { loading: false, error: null };
+  #recentsAt: number | null = null;
   #lastAuth: DingTalkAuthStatus | null = null;
   #lastReconcileAttemptAt: number | null = null;
   #lastAtMeSignature: string = atMeSummarySignature({
@@ -207,6 +216,7 @@ export class DingTalkService {
     readonly logger: Logger;
     readonly client: DingTalkDwsClient;
     readonly installer: DingTalkDwsInstaller;
+    readonly dataDir?: string | null;
     readonly now?: () => number;
     readonly uploadStore?: DingTalkUploadStore;
   }) {
@@ -215,6 +225,7 @@ export class DingTalkService {
     this.#installer = options.installer;
     this.#now = options.now ?? Date.now;
     this.#uploads = options.uploadStore ?? new DingTalkUploadStore({ now: this.#now });
+    this.#recents = new DingTalkRecentsStore(options.dataDir);
   }
 
   async stageUpload(input: {
@@ -366,6 +377,8 @@ export class DingTalkService {
     this.#lastAuth = auth;
     if (auth.installed && !auth.authenticated) {
       this.#live.clear();
+      this.#recents.clear({ removePersisted: true });
+      this.#recentsAt = null;
       this.#syncedReads.clear();
       this.#lastReconcileAttemptAt = null;
     }
@@ -386,12 +399,20 @@ export class DingTalkService {
     try {
       const current = await this.status(false);
       if (this.#disposed || !current.auth.authenticated) return;
-      await this.#reconcileConversations();
+      await Promise.all([this.#reconcileConversations(), this.#reconcileRecents()]);
       if (this.#disposed) return;
       const topIds = this.#cachedConversations()
         .slice(0, 6)
         .map((row) => row.conversationId);
       if (topIds.length > 0) this.prefetch(topIds);
+      const directRecents = this.#recents
+        .list()
+        .filter((row) => row.singleChat && !this.#recents.peerId(row.conversationId))
+        .slice(0, 3);
+      for (const row of directRecents) {
+        if (this.#disposed) break;
+        void this.resolveDirectPeerId(row.conversationId).catch(() => undefined);
+      }
     } catch {
       // Warm-up is best-effort.
     }
@@ -461,6 +482,113 @@ export class DingTalkService {
       pending: this.#listState.loading,
       errorCode: this.#listState.error,
     };
+  }
+
+  async recents(options?: { readonly refresh?: boolean }): Promise<{
+    available: boolean;
+    conversations: DingTalkConversation[];
+    cachedAt: number | null;
+    refreshing: boolean;
+    pending: boolean;
+    errorCode: string | null;
+  }> {
+    void this.#startEventsQuietly();
+    let auth = this.#lastAuth;
+    if (auth === null) {
+      auth = await this.#client.authStatus(false).catch(() => null);
+      if (auth) this.#lastAuth = auth;
+    }
+    if (auth && !auth.authenticated) {
+      this.#recents.clear({ removePersisted: true });
+      this.#recentsAt = null;
+      return {
+        available: true,
+        conversations: [],
+        cachedAt: null,
+        refreshing: false,
+        pending: false,
+        errorCode: auth.errorCode ?? "not_logged_in",
+      };
+    }
+    await this.#recents.ensureLoaded(auth?.userId ?? null);
+    const now = this.#now();
+    const isStale = this.#recentsAt === null || now - this.#recentsAt >= RECENTS_TTL_MS;
+    const forceRefresh = options?.refresh === true;
+    const hasCached = this.#recents.hasItems() || this.#recentsAt !== null;
+
+    if (hasCached && !forceRefresh) {
+      if (isStale) {
+        void this.#reconcileRecents();
+      }
+      return {
+        available: true,
+        conversations: this.#mergedRecents(),
+        cachedAt: this.#recentsAt,
+        refreshing: isStale || this.#recentsState.loading,
+        pending: false,
+        errorCode: null,
+      };
+    }
+
+    const reconcile = this.#reconcileRecents();
+    await waitBriefly(reconcile, COLD_WAIT_MS);
+    if (this.#recents.hasItems() || this.#recentsAt !== null) {
+      return {
+        available: true,
+        conversations: this.#mergedRecents(),
+        cachedAt: this.#recentsAt,
+        refreshing: this.#recentsState.loading,
+        pending: false,
+        errorCode: null,
+      };
+    }
+    return {
+      available: true,
+      conversations: [],
+      cachedAt: null,
+      refreshing: this.#recentsState.loading,
+      pending: this.#recentsState.loading,
+      errorCode: this.#recentsState.error,
+    };
+  }
+
+  async setMuted(input: {
+    readonly conversationId: string;
+    readonly muted: boolean;
+  }): Promise<DingTalkMuteResult> {
+    const conversationId = input.conversationId.trim();
+    if (!conversationId) {
+      throw new SidecarError("invalid_request", '"conversationId" is required.', 400);
+    }
+    const targetMuted = input.muted === true;
+    const dedupeKey = `write:mute:${conversationId}:${targetMuted ? "1" : "0"}`;
+    return this.#dedupe(dedupeKey, async () => {
+      const result = await this.#client.setConversationMuted(conversationId, targetMuted);
+      if (!result.ok) {
+        return {
+          ok: false,
+          conversationId,
+          muted:
+            this.#live.row(conversationId)?.muted ??
+            this.#recents.get(conversationId)?.muted ??
+            !targetMuted,
+          errorCode: result.errorCode ?? "mute_failed",
+        };
+      }
+      const now = this.#now();
+      this.#muteSeq += 1;
+      this.#mutedAtSeq.set(conversationId, this.#muteSeq);
+      this.#live.setMuted(conversationId, targetMuted, now);
+      this.#recents.setMuted(conversationId, targetMuted);
+      this.#emit({ type: "conversations", at: now });
+      this.#emitAtMeIfChanged(now);
+      return {
+        ok: true,
+        conversationId,
+        muted: targetMuted,
+        errorCode: null,
+      };
+    });
   }
 
   async messages(input: {
@@ -581,6 +709,8 @@ export class DingTalkService {
   async conversation(conversationId: string): Promise<DingTalkConversation | null> {
     const stored = this.#live.row(conversationId);
     if (stored) return stored;
+    const recent = this.#recents.get(conversationId);
+    if (recent) return recent;
     return await this.#client.conversationInfo(conversationId).catch(() => null);
   }
 
@@ -834,7 +964,15 @@ export class DingTalkService {
         return;
       }
       seen.add(row.conversationId);
-      conversations.push(row);
+      const liveRow = this.#live.row(row.conversationId);
+      const recentRow = this.#recents.get(row.conversationId);
+      const mergedMuted = liveRow ? liveRow.muted : (recentRow?.muted ?? row.muted);
+      const mergedPinned = liveRow?.pinned ?? recentRow?.pinned ?? row.pinned;
+      conversations.push({
+        ...row,
+        muted: mergedMuted,
+        ...(mergedPinned !== undefined ? { pinned: mergedPinned } : {}),
+      });
     };
     for (const row of local.filter((row) => row.singleChat)) push(row);
     for (const row of personConversations) push(row);
@@ -887,6 +1025,8 @@ export class DingTalkService {
   }
 
   async resolveDirectPeerId(conversationId: string): Promise<string | null> {
+    const cachedPeer = this.#recents.peerId(conversationId);
+    if (cachedPeer) return cachedPeer;
     const stored = this.#live.messages(conversationId, 40, this.#now());
     let peerId = stored?.messages.find((message) => !message.mine && message.senderId)?.senderId;
     if (!peerId) {
@@ -899,6 +1039,9 @@ export class DingTalkService {
           member.openDingTalkId !== selfId &&
           (!selfName || member.name !== selfName),
       )?.openDingTalkId;
+    }
+    if (peerId) {
+      this.#recents.setPeerId(conversationId, peerId);
     }
     return peerId ?? null;
   }
@@ -1172,6 +1315,22 @@ export class DingTalkService {
       }
 
       if (textSent || sentImageUploadIds.length > 0 || sentFileUploadIds.length > 0) {
+        const sentAt = lastOptimisticAt || this.#now();
+        await this.#recents.ensureLoaded(this.#lastAuth?.userId ?? null);
+        this.#recents.recordSent({
+          conversationId: input.conversationId,
+          title: conversation?.title ?? "",
+          singleChat,
+          sentAt,
+          ...(conversation ? { muted: conversation.muted } : {}),
+          ...(conversation?.pinned !== undefined ? { pinned: conversation.pinned } : {}),
+          ...(conversation?.groupType !== undefined ? { groupType: conversation.groupType } : {}),
+          ...(conversation?.memberCount !== undefined
+            ? { memberCount: conversation.memberCount }
+            : {}),
+          ...("openDingTalkId" in target ? { peerOpenDingTalkId: target.openDingTalkId } : {}),
+        });
+        this.#emit({ type: "conversations", at: sentAt });
         void this.#reconcileMessages(input.conversationId, 50);
       }
 
@@ -1242,10 +1401,12 @@ export class DingTalkService {
     this.#disposed = true;
     this.#listeners.clear();
     this.#live.clear();
+    this.#recents.clear();
+    this.#recentsAt = null;
     this.#searches.clear();
     this.#syncedReads.clear();
     this.#lastReconcileAttemptAt = null;
-    await Promise.all([this.#uploads.dispose(), this.#client.stopEvents()]);
+    await Promise.all([this.#uploads.dispose(), this.#client.stopEvents(), this.#recents.flush()]);
   }
 
   async #startEventsQuietly(): Promise<void> {
@@ -1338,6 +1499,130 @@ export class DingTalkService {
     });
   }
 
+  #mergedRecents(): DingTalkConversation[] {
+    const activeSet = this.#active;
+    return this.#recents
+      .list()
+      .slice(0, RECENTS_LIMIT)
+      .map((item): DingTalkConversation => {
+        const liveRow = this.#live.row(item.conversationId);
+        if (!liveRow) return item;
+        const active = activeSet.has(item.conversationId);
+        const unreadCount = active ? 0 : this.#live.effectiveUnreadCount(item.conversationId);
+        const viewedAt = this.#live.viewedAt(item.conversationId);
+        const lastMessageAt = Math.max(item.lastMessageAt ?? 0, liveRow.lastMessageAt ?? 0) || null;
+        return {
+          ...item,
+          title: liveRow.title.trim() || item.title,
+          singleChat: liveRow.singleChat || item.singleChat,
+          unreadCount,
+          lastMessageAt,
+          muted: liveRow.muted,
+          pinned: item.pinned === true || liveRow.pinned === true,
+          atMe: liveRow.atMe === true && !active && (lastMessageAt ?? 0) > viewedAt,
+          ...(liveRow.groupType !== undefined ? { groupType: liveRow.groupType } : {}),
+          ...(liveRow.memberCount !== undefined ? { memberCount: liveRow.memberCount } : {}),
+          ...(liveRow.preview !== undefined ? { preview: liveRow.preview } : {}),
+        };
+      });
+  }
+
+  #reconcileRecents(): Promise<void> {
+    return this.#dedupe("live:recents", async () => {
+      this.#recentsState = { loading: true, error: null };
+      const muteMark = this.#muteSeq;
+      let auth = this.#lastAuth;
+      if (auth === null) {
+        auth = await this.#client.authStatus(false).catch(() => null);
+        if (auth) this.#lastAuth = auth;
+      }
+      if (!auth?.authenticated || !auth.userId) {
+        this.#recentsState = { loading: false, error: auth?.errorCode ?? "not_logged_in" };
+        return;
+      }
+      await this.#recents.ensureLoaded(auth.userId);
+      const [sentResult, topResult] = await Promise.all([
+        typeof this.#client.recentSentConversations === "function"
+          ? this.#client
+              .recentSentConversations(auth.userId, 50)
+              .catch(() => ({ conversations: [], errorCode: "dws_failed" }))
+          : Promise.resolve({ conversations: [], errorCode: "not_supported" }),
+        typeof this.#client.topConversations === "function"
+          ? this.#client
+              .topConversations()
+              .catch(() => ({ conversations: [], errorCode: "dws_failed" }))
+          : Promise.resolve({ conversations: [], errorCode: "not_supported" }),
+      ]);
+      const sentOk = sentResult.errorCode === null;
+      const topOk = topResult.errorCode === null;
+      if (!sentOk && !topOk) {
+        this.#noteLiveError(sentResult.errorCode ?? topResult.errorCode);
+        this.#recentsState = {
+          loading: false,
+          error: sentResult.errorCode ?? topResult.errorCode ?? "dws_failed",
+        };
+        return;
+      }
+
+      const groupIdsToCheck: string[] = [];
+      const topById = new Map(
+        (topOk ? topResult.conversations : []).map((row) => [row.conversationId, row]),
+      );
+      if (sentOk) {
+        for (const row of sentResult.conversations) {
+          if (row.singleChat) continue;
+          if (topById.has(row.conversationId)) continue;
+          groupIdsToCheck.push(row.conversationId);
+        }
+      }
+      const settingsResult =
+        groupIdsToCheck.length > 0 && typeof this.#client.groupUserSettings === "function"
+          ? await this.#client.groupUserSettings(groupIdsToCheck).catch(() => ({
+              settings: new Map<string, { muted: boolean; pinned: boolean }>(),
+              errorCode: "dws_failed",
+            }))
+          : {
+              settings: new Map<string, { muted: boolean; pinned: boolean }>(),
+              errorCode: null,
+            };
+
+      const filteredSettings = new Map<string, { muted: boolean; pinned: boolean }>();
+      for (const [cid, setting] of settingsResult.settings) {
+        const localMuteSeq = this.#mutedAtSeq.get(cid) ?? 0;
+        if (localMuteSeq > muteMark) continue;
+        filteredSettings.set(cid, setting);
+      }
+      const filteredPinned = topOk
+        ? topResult.conversations.map((row) => {
+            const localMuteSeq = this.#mutedAtSeq.get(row.conversationId) ?? 0;
+            if (localMuteSeq > muteMark) {
+              const currentMuted =
+                this.#live.row(row.conversationId)?.muted ??
+                this.#recents.get(row.conversationId)?.muted ??
+                row.muted;
+              return { ...row, muted: currentMuted };
+            }
+            return row;
+          })
+        : undefined;
+
+      const changed = this.#recents.mergeRemote({
+        userId: auth.userId,
+        ...(sentOk ? { recentSent: sentResult.conversations } : {}),
+        ...(filteredPinned !== undefined ? { pinned: filteredPinned } : {}),
+        ...(filteredSettings.size > 0 ? { groupSettings: filteredSettings } : {}),
+      });
+      const now = this.#now();
+      this.#recentsAt = now;
+      this.#recentsState = { loading: false, error: null };
+      if (changed) {
+        this.#emit({ type: "conversations", at: now });
+      }
+    }).catch(() => {
+      this.#recentsState = { loading: false, error: "dws_failed" };
+    });
+  }
+
   #reconcileMessages(conversationId: string, limit: number): Promise<void> {
     return this.#dedupe(`live:messages:${conversationId}`, async () => {
       this.#messageStates.delete(conversationId);
@@ -1346,12 +1631,22 @@ export class DingTalkService {
         if (oldest !== undefined) this.#messageStates.delete(oldest);
       }
       this.#messageStates.set(conversationId, { loading: true, error: null });
+      const muteMark = this.#muteSeq;
       const existing = this.#live.row(conversationId);
-      const [page, info] = await Promise.all([
+      const recentMeta = this.#recents.get(conversationId);
+      const isKnownSingle = existing?.singleChat === true || recentMeta?.singleChat === true;
+      const needGroupSettings = !isKnownSingle && existing === null;
+      const [page, info, groupSettings] = await Promise.all([
         this.#client.messages({ conversationId, limit }).catch(() => null),
         existing && existing.memberCount !== undefined && existing.groupType !== undefined
           ? Promise.resolve(null)
           : this.#client.conversationInfo(conversationId).catch(() => null),
+        needGroupSettings && typeof this.#client.groupUserSettings === "function"
+          ? this.#client.groupUserSettings([conversationId]).catch(() => ({
+              settings: new Map<string, { muted: boolean; pinned: boolean }>(),
+              errorCode: "dws_failed",
+            }))
+          : Promise.resolve(null),
       ]);
       if (!page || page.errorCode !== null) {
         const errorCode = page?.errorCode ?? "dws_failed";
@@ -1359,8 +1654,55 @@ export class DingTalkService {
         this.#messageStates.set(conversationId, { loading: false, error: errorCode });
         return;
       }
-      if (info) this.#live.applyDetails([info]);
       this.#storeMessages(conversationId, page);
+      const groupSetting = groupSettings?.settings.get(conversationId);
+      const localMuteSeq = this.#mutedAtSeq.get(conversationId) ?? 0;
+      const resolvedMuted =
+        localMuteSeq > muteMark
+          ? undefined
+          : groupSetting !== undefined
+            ? groupSetting.muted
+            : existing === null && recentMeta !== null
+              ? recentMeta.muted
+              : undefined;
+      if (info) {
+        this.#live.applyDetails(
+          [
+            {
+              ...info,
+              ...(resolvedMuted !== undefined ? { muted: resolvedMuted } : {}),
+              ...(groupSetting !== undefined ? { pinned: groupSetting.pinned } : {}),
+            },
+          ],
+          { includeMuted: resolvedMuted !== undefined },
+        );
+      } else if (resolvedMuted !== undefined) {
+        const currentRow = this.#live.row(conversationId);
+        if (currentRow) {
+          this.#live.applyDetails(
+            [
+              {
+                ...currentRow,
+                muted: resolvedMuted,
+                ...(groupSetting !== undefined ? { pinned: groupSetting.pinned } : {}),
+              },
+            ],
+            { includeMuted: true },
+          );
+        }
+      }
+      if (groupSetting && localMuteSeq <= muteMark) {
+        this.#recents.applyGroupSettings(new Map([[conversationId, groupSetting]]));
+      }
+      const singleNow =
+        info?.singleChat === true ||
+        existing?.singleChat === true ||
+        recentMeta?.singleChat === true;
+      if (singleNow) {
+        const normalized = this.#normalizeMessages(page.messages);
+        const peerId = normalized.find((msg) => !msg.mine && msg.senderId)?.senderId;
+        if (peerId) this.#recents.setPeerId(conversationId, peerId);
+      }
       this.#messageStates.set(conversationId, { loading: false, error: null });
     }).catch(() => {
       this.#messageStates.set(conversationId, { loading: false, error: "dws_failed" });
@@ -1386,6 +1728,8 @@ export class DingTalkService {
     if (!errorCode) return;
     if (/not[_ -]?logged|unauthenticated|unauthorized|login[_ -]?required|auth/iu.test(errorCode)) {
       this.#live.clear();
+      this.#recents.clear({ removePersisted: true });
+      this.#recentsAt = null;
       this.#syncedReads.clear();
       this.#lastReconcileAttemptAt = null;
       if (this.#lastAuth?.authenticated) {

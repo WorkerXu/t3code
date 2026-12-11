@@ -13,10 +13,19 @@ export interface DingTalkConversation {
   unreadCount: number;
   lastMessageAt: number | null;
   muted: boolean;
+  pinned?: boolean;
+  lastSentAt?: number | null;
   preview?: string;
   groupType?: string | null;
   memberCount?: number | null;
   atMe?: boolean;
+}
+
+export interface DingTalkMuteResult {
+  readonly ok: boolean;
+  readonly conversationId: string;
+  readonly muted: boolean;
+  readonly errorCode: string | null;
 }
 
 export interface DingTalkAtMeConversationHint {

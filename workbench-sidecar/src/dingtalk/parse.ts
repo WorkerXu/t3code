@@ -515,6 +515,98 @@ export function parseConversationInfo(value: unknown): DingTalkConversation | nu
   };
 }
 
+export function parseRecentSentConversations(value: unknown): DingTalkConversation[] {
+  const root = record(value) ? value : null;
+  const result = root && record(root.result) ? root.result : null;
+  const groups =
+    result && Array.isArray(result.conversationMessagesList) ? result.conversationMessagesList : [];
+  const conversations: DingTalkConversation[] = [];
+  const seen = new Set<string>();
+  for (const group of groups) {
+    if (!record(group)) continue;
+    const rawMessages = Array.isArray(group.messages) ? group.messages.filter(record) : [];
+    const firstMsg = rawMessages[0] ?? null;
+    const conversationId =
+      text(group.openConversationId) ||
+      text(firstMsg?.openConversationId) ||
+      text(firstMsg?.conversationId);
+    if (!conversationId || seen.has(conversationId)) continue;
+    seen.add(conversationId);
+    let lastSentAt: number | null = null;
+    for (const msg of rawMessages) {
+      const createdAt = parseDwsTime(msg.createTime) ?? parseDwsTime(msg.time);
+      if (createdAt !== null && (lastSentAt === null || createdAt > lastSentAt)) {
+        lastSentAt = createdAt;
+      }
+    }
+    const title = text(group.title) || text(firstMsg?.conversationTitle);
+    const singleChat = group.singleChat === true || firstMsg?.singleChat === true;
+    conversations.push({
+      conversationId,
+      title,
+      singleChat,
+      unreadCount: 0,
+      lastMessageAt: lastSentAt,
+      lastSentAt,
+      muted: false,
+    });
+  }
+  return conversations.sort((left, right) => (right.lastSentAt ?? 0) - (left.lastSentAt ?? 0));
+}
+
+export function parseTopConversations(value: unknown): DingTalkConversation[] {
+  const root = record(value) ? value : null;
+  const rows = root && Array.isArray(root.conversations) ? root.conversations : [];
+  const conversations: DingTalkConversation[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!record(row)) continue;
+    const detail = record(row.detail) ? row.detail : null;
+    const conversationId = text(row.openConversationId) || text(detail?.openConversationId);
+    if (!conversationId || seen.has(conversationId)) continue;
+    seen.add(conversationId);
+    const title = text(row.conversationName) || text(detail?.title) || text(row.title);
+    const singleChat =
+      row.singleChat === true ||
+      detail?.singleChat === true ||
+      text(row.conversationType) === "direct";
+    const memberCount = count(detail?.memberCount) ?? count(row.memberCount);
+    const groupType = text(detail?.groupType) || text(row.groupType) || null;
+    conversations.push({
+      conversationId,
+      title,
+      singleChat,
+      unreadCount: Math.max(0, Math.floor(count(row.unreadPoint) ?? 0)),
+      lastMessageAt: parseDwsTime(row.lastMsgCreateAt),
+      muted: flag(row.notificationOff),
+      pinned: true,
+      ...(groupType ? { groupType } : {}),
+      ...(memberCount !== null ? { memberCount } : {}),
+    });
+  }
+  return conversations;
+}
+
+export function parseGroupUserSettings(
+  value: unknown,
+): Map<string, { muted: boolean; pinned: boolean }> {
+  const root = record(value) ? value : null;
+  const result = root && record(root.result) ? root.result : null;
+  const rows = result && Array.isArray(result.settings) ? result.settings : [];
+  const settings = new Map<string, { muted: boolean; pinned: boolean }>();
+  for (const row of rows) {
+    if (!record(row)) continue;
+    if (row.success === false) continue;
+    const conversationId = text(row.openConversationId);
+    if (!conversationId) continue;
+    settings.set(conversationId, {
+      muted: flag(row.notificationOff),
+      pinned: flag(row.top),
+    });
+  }
+  return settings;
+}
+
 export function parseDwsEventLine(line: string): DwsEventRecord | null {
   const trimmed = line.trim();
   if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;

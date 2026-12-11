@@ -286,6 +286,45 @@ export async function handleDingTalkRoute(
       );
       return;
     }
+    case "recents": {
+      if (request.method !== "GET") {
+        throw new SidecarError("method_not_allowed", "Use GET for dingtalk recents.", 405);
+      }
+      await helpers.requireSessionScope("orchestration:read");
+      await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+      const refresh = url.searchParams.get("refresh") === "1";
+      sendJson(response, 200, await deps.service.recents({ refresh }));
+      return;
+    }
+    case "mute": {
+      if (request.method !== "POST") {
+        throw new SidecarError("method_not_allowed", "Use POST for dingtalk mute.", 405);
+      }
+      await helpers.requireSessionScope("orchestration:operate");
+      helpers.requireJsonContentType(request);
+      const body = await readJsonBody(request);
+      await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+      const conversationId = requireBodyString(body, "conversationId", 512).trim();
+      if (!conversationId || /[\u0000-\u001f\u007f]/u.test(conversationId)) {
+        throw new SidecarError("invalid_request", '"conversationId" is invalid.', 400);
+      }
+      if (typeof body.muted !== "boolean") {
+        throw new SidecarError("invalid_request", '"muted" must be a boolean.', 400);
+      }
+      const result = await deps.service.setMuted({
+        conversationId,
+        muted: body.muted,
+      });
+      if (!result.ok) {
+        throw new SidecarError(
+          result.errorCode ?? "mute_failed",
+          body.muted ? "开启钉钉免打扰失败，请稍后重试。" : "关闭钉钉免打扰失败，请稍后重试。",
+          502,
+        );
+      }
+      sendJson(response, 200, result);
+      return;
+    }
     case "messages": {
       if (request.method !== "GET") {
         throw new SidecarError("method_not_allowed", "Use GET for dingtalk messages.", 405);

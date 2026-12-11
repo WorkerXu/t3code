@@ -12,9 +12,12 @@ import {
   parseDwsEventLine,
   parseGroupDirectory,
   parseGroupSearch,
+  parseGroupUserSettings,
   parseMembers,
   parseMessagesPage,
   parsePersonSearch,
+  parseRecentSentConversations,
+  parseTopConversations,
   parseUnreadConversations,
   record,
   type DingTalkPerson,
@@ -835,6 +838,78 @@ export class DingTalkDwsClient {
   async clearAllRedPoints(): Promise<{ ok: boolean; errorCode: string | null }> {
     const result = await this.runJson(["chat", "clear-all-red-point"], 10_000);
     return { ok: result.errorCode === null && result.exitCode === 0, errorCode: result.errorCode };
+  }
+
+  async setConversationMuted(
+    conversationId: string,
+    muted: boolean,
+  ): Promise<{ ok: boolean; errorCode: string | null }> {
+    const cid = conversationId.trim();
+    if (!cid) {
+      return { ok: false, errorCode: "invalid_request" };
+    }
+    const args = ["chat", "mute", "--conversation-id", cid];
+    if (!muted) args.push("--off");
+    const result = await this.runJson(args, 8_000);
+    return { ok: result.errorCode === null && result.exitCode === 0, errorCode: result.errorCode };
+  }
+
+  async recentSentConversations(
+    userId: string,
+    limit = 50,
+  ): Promise<{ conversations: DingTalkConversation[]; errorCode: string | null }> {
+    const uid = userId.trim();
+    if (!uid) {
+      return { conversations: [], errorCode: "invalid_request" };
+    }
+    const result = await this.runJson(
+      [
+        "chat",
+        "message",
+        "list-by-sender",
+        "--sender-user-id",
+        uid,
+        "--limit",
+        String(Math.max(1, Math.min(limit, 100))),
+      ],
+      8_000,
+    );
+    return {
+      conversations: result.errorCode === null ? parseRecentSentConversations(result.value) : [],
+      errorCode: result.errorCode,
+    };
+  }
+
+  async topConversations(): Promise<{
+    conversations: DingTalkConversation[];
+    errorCode: string | null;
+  }> {
+    const result = await this.runJson(["chat", "+conversation-list-top"], 8_000);
+    return {
+      conversations: result.errorCode === null ? parseTopConversations(result.value) : [],
+      errorCode: result.errorCode,
+    };
+  }
+
+  async groupUserSettings(conversationIds: readonly string[]): Promise<{
+    settings: Map<string, { muted: boolean; pinned: boolean }>;
+    errorCode: string | null;
+  }> {
+    const unique = [...new Set(conversationIds.map((id) => id.trim()).filter(Boolean))].slice(
+      0,
+      100,
+    );
+    if (unique.length === 0) {
+      return { settings: new Map(), errorCode: null };
+    }
+    const result = await this.runJson(
+      ["chat", "group", "user-settings", "query", "--groups", unique.join(",")],
+      8_000,
+    );
+    return {
+      settings: result.errorCode === null ? parseGroupUserSettings(result.value) : new Map(),
+      errorCode: result.errorCode,
+    };
   }
 
   async assertCanSend(target: { group: string } | { openDingTalkId: string }): Promise<void> {

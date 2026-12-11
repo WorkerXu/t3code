@@ -24,6 +24,7 @@ interface Entry {
   viewedAt: number;
   viewedUnreadBase: number;
   eventSeq: number;
+  muteSeq: number;
   bytes: number;
 }
 
@@ -53,6 +54,8 @@ function normalizedRow(row: DingTalkConversation): DingTalkConversation {
     unreadCount: Math.max(0, Math.floor(row.unreadCount)),
     lastMessageAt: row.lastMessageAt,
     muted: row.muted,
+    ...(row.pinned !== undefined ? { pinned: row.pinned } : {}),
+    ...(row.lastSentAt !== undefined ? { lastSentAt: row.lastSentAt } : {}),
     ...(row.preview !== undefined ? { preview: row.preview } : {}),
     ...(row.groupType !== undefined ? { groupType: row.groupType } : {}),
     ...(row.memberCount !== undefined ? { memberCount: row.memberCount } : {}),
@@ -66,6 +69,12 @@ function mergeRow(
 ): DingTalkConversation {
   const merged = normalizedRow({ ...previous, ...incoming });
   merged.lastMessageAt = Math.max(previous.lastMessageAt ?? 0, incoming.lastMessageAt ?? 0) || null;
+  if (previous.lastSentAt !== undefined || incoming.lastSentAt !== undefined) {
+    merged.lastSentAt = Math.max(previous.lastSentAt ?? 0, incoming.lastSentAt ?? 0) || null;
+  }
+  if (incoming.pinned === undefined && previous.pinned !== undefined) {
+    merged.pinned = previous.pinned;
+  }
   const incomingIsNewer = (incoming.lastMessageAt ?? 0) >= (previous.lastMessageAt ?? 0);
   const incomingPreview = incoming.preview?.trim() ? incoming.preview : undefined;
   if (incomingPreview === undefined || (previous.preview !== undefined && !incomingIsNewer)) {
@@ -249,6 +258,8 @@ export class DingTalkLiveStore {
       const entry = this.#ensure(row.conversationId);
       const protectedByEvent =
         options.eventsAfter !== undefined && entry.eventSeq > options.eventsAfter;
+      const protectedByMute =
+        options.eventsAfter !== undefined && entry.muteSeq > options.eventsAfter;
       const merged = mergeRow(entry.row, row);
       if (protectedByEvent) {
         if (entry.row.atMe === true) merged.atMe = true;
@@ -256,6 +267,9 @@ export class DingTalkLiveStore {
         if (entry.row.unreadCount > merged.unreadCount) {
           merged.unreadCount = entry.row.unreadCount;
         }
+      }
+      if (protectedByMute) {
+        merged.muted = entry.row.muted;
       }
       const nextBase = Math.min(entry.viewedUnreadBase, merged.unreadCount);
       if (
@@ -273,12 +287,29 @@ export class DingTalkLiveStore {
     return changed;
   }
 
-  applyDetails(rows: readonly DingTalkConversation[]): boolean {
+  setMuted(conversationId: string, muted: boolean, now: number): boolean {
+    const entry = this.#entries.get(conversationId);
+    if (!entry) return false;
+    entry.muteSeq = ++this.#eventSeq;
+    if (entry.row.muted === muted) return false;
+    const before = this.#snapshot(entry);
+    this.#setRow(entry, { ...entry.row, muted });
+    entry.touchedAt = now;
+    return this.#commit(entry, before);
+  }
+
+  applyDetails(
+    rows: readonly DingTalkConversation[],
+    options: { readonly includeMuted?: boolean } = {},
+  ): boolean {
     let changed = false;
     for (const row of rows) {
       const entry = this.#entries.get(row.conversationId);
       if (!entry) continue;
-      const merged = mergeRow(entry.row, row);
+      const merged = mergeRow(entry.row, {
+        ...row,
+        muted: options.includeMuted ? row.muted : entry.row.muted,
+      });
       if (JSON.stringify(merged) === JSON.stringify(entry.row)) continue;
       this.#setRow(entry, merged);
       changed = true;
@@ -564,6 +595,7 @@ export class DingTalkLiveStore {
       viewedAt: 0,
       viewedUnreadBase: 0,
       eventSeq: 0,
+      muteSeq: 0,
       bytes: 0,
     };
     entry.bytes = this.#bytesOf(entry);

@@ -240,6 +240,7 @@ const dingtalkService = new DingTalkService({
   logger,
   client: dingtalkClient,
   installer: dingtalkInstaller,
+  dataDir: config.workbenchDataDir,
 });
 const dingtalkAgentSettings = new DingTalkAgentSettingsStore(config.workbenchDataDir);
 const dingtalkAgentCatalog = new DingTalkAgentCatalog({
