@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   lstat,
   mkdir,
@@ -15,6 +15,11 @@ import {
 import path from "node:path";
 
 import { SidecarError } from "../errors.ts";
+import { extractGeminiText } from "../shared/geminiClient.ts";
+import type { Logger } from "../shared/logger.ts";
+import type { ModelService } from "../shared/modelService.ts";
+import { isPredominantlyChinese } from "../tools/skillDetails.ts";
+import { isRecord } from "../util.ts";
 import {
   INSTRUCTION_FILE_NAMES,
   type InstructionFileEntry,
@@ -25,6 +30,8 @@ import {
   type InstructionFilesTarget,
   type InstructionFilesUnlinkInput,
   type InstructionFilesWriteInput,
+  type InstructionFileTranslateInput,
+  type InstructionFileTranslateResponse,
   type InstructionMarkdownCandidate,
   type InstructionMarkdownListResponse,
   type InstructionScannedFile,
@@ -37,6 +44,11 @@ const MAX_SCAN_SUBDIRS = 64;
 const MAX_MD_DEPTH = 4;
 const MAX_MD_DIRS = 400;
 const MAX_MD_FILES = 200;
+const MAX_TRANSLATE_MARKDOWN_CHARS = 64 * 1024;
+const MAX_TRANSLATION_CACHE = 120;
+const TRANSLATION_CACHE_FILE = "instruction-file-translations.json";
+const INSTRUCTION_TRANSLATION_SYSTEM_PROMPT =
+  "你是一位专业的技术文档翻译助手。请将用户提供的 AGENTS.md / CLAUDE.md / GEMINI.md 规则文档完整翻译为自然流畅的简体中文。严格保留所有 Markdown 结构（标题、列表、表格、链接、引用）、@文件引用（如 @AGENTS.md）、代码块（围栏代码块内的代码不要翻译）、行内代码、CLI 命令、文件路径、环境变量和专有标识符。只输出翻译后的 Markdown 内容，不要添加额外说明或外层代码围栏。";
 const MARKDOWN_EXT_PATTERN = /\.(?:md|markdown)$/iu;
 const SCAN_SKIP_DIRS: ReadonlySet<string> = new Set([
   "node_modules",
@@ -91,8 +103,26 @@ const SENSITIVE_HOME_SUBDIRS: readonly string[] = [
   path.join(".t3", "bin"),
 ];
 
+interface TranslationCacheEntry {
+  readonly translated: string;
+  readonly updatedAt: string;
+}
+
+interface StoredTranslationCache {
+  readonly version: 1;
+  readonly entries: Record<string, TranslationCacheEntry>;
+}
+
 export interface InstructionFilesServiceOptions {
   readonly homeDir: string;
+  readonly workbenchDataDir?: string;
+  readonly modelService?: Pick<ModelService, "generateContent">;
+  readonly logger?: Pick<Logger, "info" | "warn">;
+  readonly now?: () => number;
+}
+
+function sha256Short(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 24);
 }
 
 function isSameOrWithin(ancestor: string, target: string): boolean {
@@ -169,9 +199,21 @@ export function parseInstructionFileName(raw: unknown): InstructionFileName {
 
 export class InstructionFilesService {
   readonly #homeDir: string;
+  readonly #workbenchDataDir: string | null;
+  readonly #modelService: Pick<ModelService, "generateContent"> | null;
+  readonly #logger: Pick<Logger, "info" | "warn"> | null;
+  readonly #now: () => number;
+  #translationCache: Record<string, TranslationCacheEntry> = {};
+  #translationCacheLoaded = false;
 
   constructor(options: InstructionFilesServiceOptions) {
     this.#homeDir = path.resolve(options.homeDir);
+    this.#workbenchDataDir = options.workbenchDataDir
+      ? path.resolve(options.workbenchDataDir)
+      : null;
+    this.#modelService = options.modelService ?? null;
+    this.#logger = options.logger ?? null;
+    this.#now = options.now ?? Date.now;
   }
 
   async #realHomeDir(): Promise<string> {
@@ -985,6 +1027,128 @@ export class InstructionFilesService {
       scope: "directory",
       dir,
       files: candidates,
+    };
+  }
+
+  #translationCachePath(): string | null {
+    if (!this.#workbenchDataDir) return null;
+    return path.join(this.#workbenchDataDir, TRANSLATION_CACHE_FILE);
+  }
+
+  async #loadTranslationCache(): Promise<void> {
+    if (this.#translationCacheLoaded) return;
+    this.#translationCacheLoaded = true;
+    const cachePath = this.#translationCachePath();
+    if (!cachePath) return;
+    try {
+      const raw = await readFile(cachePath, "utf8");
+      const parsed: unknown = JSON.parse(raw);
+      if (isRecord(parsed) && isRecord(parsed.entries)) {
+        const next: Record<string, TranslationCacheEntry> = {};
+        for (const [key, val] of Object.entries(parsed.entries)) {
+          if (!isRecord(val) || typeof val.translated !== "string") continue;
+          next[key] = {
+            translated: val.translated,
+            updatedAt: typeof val.updatedAt === "string" ? val.updatedAt : "",
+          };
+        }
+        this.#translationCache = next;
+      }
+    } catch {
+      this.#translationCache = {};
+    }
+  }
+
+  async #saveTranslationCache(): Promise<void> {
+    const entries = Object.entries(this.#translationCache);
+    if (entries.length > MAX_TRANSLATION_CACHE) {
+      entries.sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
+      const trimmed = entries.slice(entries.length - MAX_TRANSLATION_CACHE);
+      this.#translationCache = Object.fromEntries(trimmed);
+    }
+    const cachePath = this.#translationCachePath();
+    if (!cachePath) return;
+    const payload: StoredTranslationCache = {
+      version: 1,
+      entries: this.#translationCache,
+    };
+    const parentDir = path.dirname(cachePath);
+    const tempPath = `${cachePath}.tmp-${randomBytes(6).toString("hex")}`;
+    try {
+      await mkdir(parentDir, { recursive: true });
+      await writeFile(tempPath, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
+      await rename(tempPath, cachePath);
+    } catch (error) {
+      await unlink(tempPath).catch(() => {});
+      void this.#logger?.warn("Failed to persist instruction file translation cache", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  async translateMarkdown(
+    input: InstructionFileTranslateInput,
+  ): Promise<InstructionFileTranslateResponse> {
+    if (typeof input.content !== "string") {
+      throw new SidecarError("invalid_request", '"content" must be a string.', 400);
+    }
+    const normalized = input.content.replace(/\r\n/gu, "\n").trim();
+    if (!normalized) {
+      throw new SidecarError("invalid_request", "没有可翻译的内容。", 400);
+    }
+    if (normalized.length > MAX_TRANSLATE_MARKDOWN_CHARS) {
+      throw new SidecarError(
+        "invalid_request",
+        `内容超过 ${String(MAX_TRANSLATE_MARKDOWN_CHARS)} 字符上限，暂不支持整篇翻译。`,
+        400,
+      );
+    }
+    if (isPredominantlyChinese(normalized)) {
+      return {
+        translated: normalized,
+        cached: true,
+        alreadyChinese: true,
+      };
+    }
+
+    const cacheKey = sha256Short(normalized);
+    await this.#loadTranslationCache();
+    const cached = this.#translationCache[cacheKey];
+    if (cached !== undefined) {
+      return {
+        translated: cached.translated,
+        cached: true,
+        alreadyChinese: false,
+      };
+    }
+
+    if (!this.#modelService) {
+      throw new SidecarError("unavailable", "Gemini 翻译服务未配置。", 503);
+    }
+
+    const raw = await this.#modelService.generateContent({
+      systemInstruction: INSTRUCTION_TRANSLATION_SYSTEM_PROMPT,
+      prompt: normalized,
+      temperature: 0.1,
+      maxOutputTokens: 16_384,
+      timeoutMs: 60_000,
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+    const translated = extractGeminiText(raw);
+    if (!translated) {
+      throw new SidecarError("provider_failed", "Gemini 返回了空的翻译结果。", 502);
+    }
+
+    this.#translationCache[cacheKey] = {
+      translated,
+      updatedAt: new Date(this.#now()).toISOString(),
+    };
+    await this.#saveTranslationCache();
+
+    return {
+      translated,
+      cached: false,
+      alreadyChinese: false,
     };
   }
 }

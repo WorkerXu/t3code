@@ -49,6 +49,27 @@ function parseOptionalExpectedMtimeMs(raw: unknown): number | null | undefined {
   );
 }
 
+function watchDisconnect(response: ServerResponse): {
+  readonly signal: AbortSignal;
+  readonly cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!response.writableFinished) {
+      controller.abort();
+    }
+  };
+  if (response.destroyed || response.writableEnded) {
+    controller.abort();
+  } else {
+    response.once("close", onClose);
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => response.off("close", onClose),
+  };
+}
+
 export async function handleInstructionFilesRoute(
   action: string,
   request: IncomingMessage,
@@ -181,6 +202,33 @@ export async function handleInstructionFilesRoute(
       copyContent,
     });
     sendJson(response, 200, result);
+    return;
+  }
+
+  if (action === "translate") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for translate.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request, 256 * 1024);
+    const environmentId = requireEnvironmentBody(body);
+    await helpers.requireLocalEnv(environmentId);
+    if (typeof body.content !== "string") {
+      throw new SidecarError("invalid_request", '"content" must be a string.', 400);
+    }
+    const disconnect = watchDisconnect(response);
+    try {
+      const result = await service.translateMarkdown({
+        content: body.content,
+        signal: disconnect.signal,
+      });
+      if (!response.writableEnded && !response.destroyed) {
+        sendJson(response, 200, result);
+      }
+    } finally {
+      disconnect.cleanup();
+    }
     return;
   }
 

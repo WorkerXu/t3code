@@ -317,6 +317,9 @@ const fsPickerService = new FsPickerService({
 });
 const instructionFilesService = new InstructionFilesService({
   homeDir: config.homeDir,
+  workbenchDataDir: config.workbenchDataDir,
+  modelService,
+  logger,
 });
 const hostDiskService = new HostDiskService({
   t3StateDir: config.t3StateDir,

@@ -642,6 +642,9 @@ export function createServer(dependencies: ServerDependencies): http.Server {
     dependencies.instructionFiles ??
     new InstructionFilesService({
       homeDir: config.homeDir,
+      workbenchDataDir: config.workbenchDataDir,
+      ...(modelService ? { modelService } : {}),
+      now,
     });
   const firecrawl =
     dependencies.firecrawl ??

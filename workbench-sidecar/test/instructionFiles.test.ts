@@ -20,6 +20,7 @@ import type { SidecarConfig } from "../src/config.ts";
 import { SidecarError } from "../src/errors.ts";
 import { InstructionFilesService } from "../src/instruction-files/service.ts";
 import { createServer } from "../src/server.ts";
+import type { ModelService } from "../src/shared/modelService.ts";
 import type { Installer } from "../src/skills/installer.ts";
 import type { SkillsShService } from "../src/skills/skills-sh.ts";
 
@@ -380,6 +381,83 @@ describe("InstructionFilesService", () => {
       await cleanup();
     }
   });
+
+  it("translates English instruction markdown with disk cache, short-circuits Chinese text, and validates limits", async () => {
+    const { homeDir, cleanup } = await makeTempHome();
+    try {
+      const dataDir = path.join(homeDir, ".config", "t3code-workbench");
+      let llmCalls = 0;
+      const fakeModel: Pick<ModelService, "generateContent"> = {
+        generateContent: async (req) => {
+          llmCalls += 1;
+          assert.ok(req.systemInstruction?.includes("AGENTS.md"));
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: "# 仓库规范\n\n使用 `@AGENTS.md` 保持精简。" }],
+                },
+              },
+            ],
+          };
+        },
+      };
+
+      const service = new InstructionFilesService({
+        homeDir,
+        workbenchDataDir: dataDir,
+        modelService: fakeModel,
+        now: () => 1_700_000_000_000,
+      });
+
+      // Predominantly Chinese content short-circuits without calling LLM
+      const cnResult = await service.translateMarkdown({
+        content: "# 规则说明\n\n回复尽量简短，不要修改无关文件。",
+      });
+      assert.equal(cnResult.alreadyChinese, true);
+      assert.equal(cnResult.cached, true);
+      assert.equal(llmCalls, 0);
+
+      // English content translates via LLM and writes disk cache
+      const enMarkdown = "# Repo Rules\n\nReference `@AGENTS.md` and keep replies concise.";
+      const first = await service.translateMarkdown({ content: enMarkdown });
+      assert.equal(first.alreadyChinese, false);
+      assert.equal(first.cached, false);
+      assert.equal(first.translated, "# 仓库规范\n\n使用 `@AGENTS.md` 保持精简。");
+      assert.equal(llmCalls, 1);
+
+      // Fresh service instance hits persisted disk cache without invoking LLM
+      const secondService = new InstructionFilesService({
+        homeDir,
+        workbenchDataDir: dataDir,
+        modelService: fakeModel,
+      });
+      const second = await secondService.translateMarkdown({ content: `${enMarkdown}\r\n` });
+      assert.equal(second.alreadyChinese, false);
+      assert.equal(second.cached, true);
+      assert.equal(second.translated, first.translated);
+      assert.equal(llmCalls, 1);
+
+      // Empty and oversized content fail with 400
+      await assert.rejects(
+        () => service.translateMarkdown({ content: "   \n  " }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+      await assert.rejects(
+        () => service.translateMarkdown({ content: "a".repeat(64 * 1024 + 1) }),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+
+      // Service without modelService rejects English translation with 503
+      const noModelService = new InstructionFilesService({ homeDir });
+      await assert.rejects(
+        () => noModelService.translateMarkdown({ content: "Always run unit tests before push." }),
+        (err: unknown) => err instanceof SidecarError && err.status === 503,
+      );
+    } finally {
+      await cleanup();
+    }
+  });
 });
 
 describe("instruction-files HTTP routes", () => {
@@ -428,12 +506,29 @@ describe("instruction-files HTTP routes", () => {
       fetchTimeoutMs: 5000,
     };
 
+    let translateCalls = 0;
+    const mockModelService = {
+      generateContent: async () => {
+        translateCalls += 1;
+        return {
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "# 测试规范\n\n请先运行单元测试。" }],
+              },
+            },
+          ],
+        };
+      },
+    } as unknown as ModelService;
+
     const server = createServer({
       config,
       skills: {} as SkillsShService,
       installer: {} as Installer,
       auth: new SessionAuthenticator({ origin: t3Host.origin, timeoutMs: 5000 }),
       localEnvironment: new LocalEnvironmentResolver({ origin: t3Host.origin, timeoutMs: 5000 }),
+      modelService: mockModelService,
       threadLaunchRelations: {
         listForThread: async () => ({
           environmentId: "env-local",
@@ -541,6 +636,61 @@ describe("instruction-files HTTP routes", () => {
         mdData.files.map((f) => f.insertText),
         ["AGENTS.md", "CLAUDE.md"],
       );
+
+      // Translate endpoint rejects non-local environmentId
+      const remoteTranslateRes = await fetch(
+        `${host.origin}/api/workbench/instruction-files/translate`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            environmentId: "env-remote",
+            content: "# Rules\nAlways run unit tests.",
+          }),
+        },
+      );
+      assert.equal(remoteTranslateRes.status, 400);
+
+      // Translate endpoint translates English markdown and caches second call
+      const translateRes = await fetch(`${host.origin}/api/workbench/instruction-files/translate`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          environmentId: "env-local",
+          content: "# Rules\n\nAlways run unit tests.",
+        }),
+      });
+      assert.equal(translateRes.status, 200);
+      const translateData = (await translateRes.json()) as {
+        translated: string;
+        cached: boolean;
+        alreadyChinese: boolean;
+      };
+      assert.equal(translateData.translated, "# 测试规范\n\n请先运行单元测试。");
+      assert.equal(translateData.cached, false);
+      assert.equal(translateData.alreadyChinese, false);
+      assert.equal(translateCalls, 1);
+
+      const cachedTranslateRes = await fetch(
+        `${host.origin}/api/workbench/instruction-files/translate`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            content: "# Rules\n\nAlways run unit tests.",
+          }),
+        },
+      );
+      assert.equal(cachedTranslateRes.status, 200);
+      const cachedTranslateData = (await cachedTranslateRes.json()) as {
+        translated: string;
+        cached: boolean;
+        alreadyChinese: boolean;
+      };
+      assert.equal(cachedTranslateData.cached, true);
+      assert.equal(cachedTranslateData.translated, translateData.translated);
+      assert.equal(translateCalls, 1);
     } finally {
       await host.close();
       await t3Host.close();

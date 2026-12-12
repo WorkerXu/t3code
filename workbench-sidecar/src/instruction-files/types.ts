@@ -86,3 +86,14 @@ export interface InstructionMarkdownListResponse {
   readonly dir: string | null;
   readonly files: readonly InstructionMarkdownCandidate[];
 }
+
+export interface InstructionFileTranslateInput {
+  readonly content: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface InstructionFileTranslateResponse {
+  readonly translated: string;
+  readonly cached: boolean;
+  readonly alreadyChinese: boolean;
+}
