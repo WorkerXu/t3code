@@ -25,6 +25,8 @@ import {
   type InstructionFilesTarget,
   type InstructionFilesUnlinkInput,
   type InstructionFilesWriteInput,
+  type InstructionMarkdownCandidate,
+  type InstructionMarkdownListResponse,
   type InstructionScannedFile,
 } from "./types.ts";
 
@@ -32,6 +34,10 @@ const MAX_PATH_LENGTH = 4096;
 const MAX_FILE_BYTES = 512 * 1024;
 const MTIME_TOLERANCE_MS = 1;
 const MAX_SCAN_SUBDIRS = 64;
+const MAX_MD_DEPTH = 4;
+const MAX_MD_DIRS = 400;
+const MAX_MD_FILES = 200;
+const MARKDOWN_EXT_PATTERN = /\.(?:md|markdown)$/iu;
 const SCAN_SKIP_DIRS: ReadonlySet<string> = new Set([
   "node_modules",
   "dist",
@@ -40,6 +46,11 @@ const SCAN_SKIP_DIRS: ReadonlySet<string> = new Set([
   "__pycache__",
   ".venv",
   ".cache",
+  ".next",
+  ".turbo",
+  "coverage",
+  "vendor",
+  "Pods",
 ]);
 
 const ALLOWED_NAME_SET: ReadonlySet<string> = new Set(INSTRUCTION_FILE_NAMES);
@@ -153,11 +164,7 @@ export function parseInstructionFileName(raw: unknown): InstructionFileName {
   if (typeof raw === "string" && ALLOWED_NAME_SET.has(raw)) {
     return raw as InstructionFileName;
   }
-  throw new SidecarError(
-    "invalid_file",
-    "仅支持操作 AGENTS.md、CLAUDE.md 或 GEMINI.md。",
-    400,
-  );
+  throw new SidecarError("invalid_file", "仅支持操作 AGENTS.md、CLAUDE.md 或 GEMINI.md。", 400);
 }
 
 export class InstructionFilesService {
@@ -618,8 +625,7 @@ export class InstructionFilesService {
     }
 
     const hasExistingContentOrLink =
-      (targetEntry.kind === "file" && targetEntry.sizeBytes > 0) ||
-      targetEntry.kind === "symlink";
+      (targetEntry.kind === "file" && targetEntry.sizeBytes > 0) || targetEntry.kind === "symlink";
 
     if (hasExistingContentOrLink && input.overwrite !== true) {
       throw new SidecarError(
@@ -642,12 +648,9 @@ export class InstructionFilesService {
           : currentMtime === null ||
             Math.abs(currentMtime - input.expectedMtimeMs) > MTIME_TOLERANCE_MS
       ) {
-        throw new SidecarError(
-          "file_conflict",
-          `${fileName} 已被外部修改，请刷新后重试。`,
-          409,
-          { conflict: true },
-        );
+        throw new SidecarError("file_conflict", `${fileName} 已被外部修改，请刷新后重试。`, 409, {
+          conflict: true,
+        });
       }
     }
 
@@ -803,6 +806,185 @@ export class InstructionFilesService {
       dir: normalized,
       dirExists: true,
       files: scanned,
+    };
+  }
+
+  async listMarkdownFiles(
+    target: InstructionFilesTarget,
+  ): Promise<InstructionMarkdownListResponse> {
+    const realHome = await this.#realHomeDir();
+    const candidates: InstructionMarkdownCandidate[] = [];
+    const seenPaths = new Set<string>();
+
+    const formatTilde = (absPath: string): string => {
+      if (absPath === this.#homeDir) return "~";
+      const prefix = `${this.#homeDir}${path.sep}`;
+      if (absPath.startsWith(prefix)) {
+        return `~/${absPath.slice(prefix.length).split(path.sep).join("/")}`;
+      }
+      return absPath;
+    };
+
+    if (target.scope === "global") {
+      const globalDirs = [
+        path.join(this.#homeDir, ".codex"),
+        path.join(this.#homeDir, ".claude"),
+        path.join(this.#homeDir, ".gemini"),
+      ];
+      for (const dirPath of globalDirs) {
+        let entries;
+        try {
+          entries = await readdir(dirPath, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries) {
+          if (!MARKDOWN_EXT_PATTERN.test(entry.name)) continue;
+          const fullPath = path.join(dirPath, entry.name);
+          if (seenPaths.has(fullPath)) continue;
+          try {
+            const realTarget = await realpath(fullPath);
+            const st = await stat(realTarget);
+            if (!st.isFile()) continue;
+            if (isProtectedOrSensitiveDir(path.dirname(realTarget), realHome)) continue;
+          } catch {
+            continue;
+          }
+          seenPaths.add(fullPath);
+          candidates.push({
+            insertText: formatTilde(fullPath),
+            name: entry.name,
+            relativeDir: formatTilde(dirPath),
+            path: fullPath,
+            isInstructionFile: ALLOWED_NAME_SET.has(entry.name),
+          });
+        }
+      }
+
+      const instructionOrder = new Map<string, number>(
+        INSTRUCTION_FILE_NAMES.map((name, idx) => [name, idx]),
+      );
+      candidates.sort((left, right) => {
+        const leftOrder = left.isInstructionFile ? (instructionOrder.get(left.name) ?? 99) : 100;
+        const rightOrder = right.isInstructionFile ? (instructionOrder.get(right.name) ?? 99) : 100;
+        if (leftOrder !== rightOrder) return leftOrder - rightOrder;
+        return left.insertText.localeCompare(right.insertText);
+      });
+
+      return {
+        scope: "global",
+        dir: null,
+        files: candidates,
+      };
+    }
+
+    const { dir } = await this.#resolveDirectoryScope(target.dir);
+    const queue: Array<{
+      readonly absDir: string;
+      readonly relDir: string;
+      readonly depth: number;
+    }> = [{ absDir: dir, relDir: "", depth: 0 }];
+    const visitedDirs = new Set<string>();
+    let visitedCount = 0;
+
+    while (queue.length > 0 && visitedCount < MAX_MD_DIRS && candidates.length < MAX_MD_FILES) {
+      const current = queue.shift()!;
+      let currentRealDir: string;
+      try {
+        currentRealDir = await realpath(current.absDir);
+      } catch {
+        continue;
+      }
+      if (visitedDirs.has(currentRealDir)) continue;
+      if (isProtectedOrSensitiveDir(currentRealDir, realHome)) continue;
+      visitedDirs.add(currentRealDir);
+      visitedCount += 1;
+
+      let entries;
+      try {
+        entries = await readdir(current.absDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      const sortedEntries = [...entries].toSorted((a, b) => a.name.localeCompare(b.name));
+      for (const entry of sortedEntries) {
+        if (candidates.length >= MAX_MD_FILES) break;
+        const fullPath = path.join(current.absDir, entry.name);
+        const relPosix = current.relDir ? `${current.relDir}/${entry.name}` : entry.name;
+
+        if (entry.isFile() || entry.isSymbolicLink()) {
+          if (MARKDOWN_EXT_PATTERN.test(entry.name)) {
+            if (!seenPaths.has(fullPath)) {
+              try {
+                const realFile = await realpath(fullPath);
+                const st = await stat(realFile);
+                if (st.isFile() && !isProtectedOrSensitiveDir(path.dirname(realFile), realHome)) {
+                  seenPaths.add(fullPath);
+                  candidates.push({
+                    insertText: relPosix,
+                    name: entry.name,
+                    relativeDir: current.relDir,
+                    path: fullPath,
+                    isInstructionFile: ALLOWED_NAME_SET.has(entry.name),
+                  });
+                }
+              } catch {
+                // Skip broken symlinks or unreadable entries.
+              }
+            }
+            continue;
+          }
+        }
+
+        if (
+          current.depth < MAX_MD_DEPTH &&
+          !entry.name.startsWith(".") &&
+          !SCAN_SKIP_DIRS.has(entry.name) &&
+          (entry.isDirectory() || entry.isSymbolicLink())
+        ) {
+          try {
+            const childReal = await realpath(fullPath);
+            const childStat = await stat(childReal);
+            if (childStat.isDirectory() && !isProtectedOrSensitiveDir(childReal, realHome)) {
+              queue.push({
+                absDir: fullPath,
+                relDir: relPosix,
+                depth: current.depth + 1,
+              });
+            }
+          } catch {
+            // Skip unreadable child entries.
+          }
+        }
+      }
+    }
+
+    const instructionOrder = new Map<string, number>(
+      INSTRUCTION_FILE_NAMES.map((name, idx) => [name, idx]),
+    );
+    const rankOf = (item: InstructionMarkdownCandidate): number => {
+      if (item.relativeDir === "" && item.isInstructionFile) {
+        return instructionOrder.get(item.name) ?? 3;
+      }
+      if (item.relativeDir === "") return 10;
+      if (item.isInstructionFile) return 20 + (instructionOrder.get(item.name) ?? 3);
+      return 30;
+    };
+
+    candidates.sort((left, right) => {
+      const rankDiff = rankOf(left) - rankOf(right);
+      if (rankDiff !== 0) return rankDiff;
+      const leftDepth = left.relativeDir ? left.relativeDir.split("/").length : 0;
+      const rightDepth = right.relativeDir ? right.relativeDir.split("/").length : 0;
+      if (leftDepth !== rightDepth) return leftDepth - rightDepth;
+      return left.insertText.localeCompare(right.insertText);
+    });
+
+    return {
+      scope: "directory",
+      dir,
+      files: candidates,
     };
   }
 }

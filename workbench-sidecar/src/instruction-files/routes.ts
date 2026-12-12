@@ -42,7 +42,11 @@ function parseOptionalExpectedMtimeMs(raw: unknown): number | null | undefined {
   if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
     return raw;
   }
-  throw new SidecarError("invalid_request", '"expectedMtimeMs" must be a finite number or null.', 400);
+  throw new SidecarError(
+    "invalid_request",
+    '"expectedMtimeMs" must be a finite number or null.',
+    400,
+  );
 }
 
 export async function handleInstructionFilesRoute(
@@ -82,6 +86,23 @@ export async function handleInstructionFilesRoute(
       throw new SidecarError("invalid_request", '"dir" is required.', 400);
     }
     const result = await service.scanDirectory(dir);
+    sendJson(response, 200, result);
+    return;
+  }
+
+  if (action === "markdown-files") {
+    if (request.method !== "GET") {
+      throw new SidecarError("method_not_allowed", "Use GET for markdown-files.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    const environmentId = requireEnvironmentQuery(url);
+    await helpers.requireLocalEnv(environmentId);
+    const scope = parseScope(url.searchParams.get("scope"));
+    const dir = url.searchParams.get("dir") ?? undefined;
+    const result = await service.listMarkdownFiles({
+      scope,
+      ...(dir !== undefined ? { dir } : {}),
+    });
     sendJson(response, 200, result);
     return;
   }
@@ -152,7 +173,7 @@ export async function handleInstructionFilesRoute(
     const scope = parseScope(body.scope);
     const dir = readString(body, "dir") ?? undefined;
     const file = parseInstructionFileName(body.file);
-    const copyContent = body.copyContent === false ? false : true;
+    const copyContent = body.copyContent !== false;
     const result = await service.unlinkSymlink({
       scope,
       ...(dir !== undefined ? { dir } : {}),

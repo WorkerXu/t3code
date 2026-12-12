@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -103,7 +113,7 @@ describe("InstructionFilesService", () => {
 
       // Simulate an external edit changing mtime
       await writeFile(path.join(workDir, "AGENTS.md"), "# External Edit\n", "utf8");
-      const future = new Date(Date.now() + 5000);
+      const future = new Date((v1.mtimeMs ?? 0) + 5000);
       await utimes(path.join(workDir, "AGENTS.md"), future, future);
 
       // Stale write must fail with 409 file_conflict
@@ -116,7 +126,8 @@ describe("InstructionFilesService", () => {
             content: "# Version 2\n",
             expectedMtimeMs: v1.mtimeMs,
           }),
-        (err: unknown) => err instanceof SidecarError && err.code === "file_conflict" && err.status === 409,
+        (err: unknown) =>
+          err instanceof SidecarError && err.code === "file_conflict" && err.status === 409,
       );
 
       // Force write succeeds
@@ -128,7 +139,10 @@ describe("InstructionFilesService", () => {
         expectedMtimeMs: v1.mtimeMs,
         force: true,
       });
-      assert.equal(forced.files.find((f) => f.name === "AGENTS.md")?.content, "# Forced Version 2\n");
+      assert.equal(
+        forced.files.find((f) => f.name === "AGENTS.md")?.content,
+        "# Forced Version 2\n",
+      );
     } finally {
       await cleanup();
     }
@@ -164,7 +178,8 @@ describe("InstructionFilesService", () => {
             dir: repoDir,
             file: "CLAUDE.md",
           }),
-        (err: unknown) => err instanceof SidecarError && err.code === "overwrite_required" && err.status === 409,
+        (err: unknown) =>
+          err instanceof SidecarError && err.code === "overwrite_required" && err.status === 409,
       );
 
       // One-click symlink for missing GEMINI.md succeeds without overwrite
@@ -197,7 +212,10 @@ describe("InstructionFilesService", () => {
         file: "CLAUDE.md",
         content: "# Updated Through Symlink\n",
       });
-      assert.equal(updated.files.find((f) => f.name === "AGENTS.md")?.content, "# Updated Through Symlink\n");
+      assert.equal(
+        updated.files.find((f) => f.name === "AGENTS.md")?.content,
+        "# Updated Through Symlink\n",
+      );
       assert.equal(updated.files.find((f) => f.name === "CLAUDE.md")?.kind, "symlink");
       assert.equal((await lstat(path.join(repoDir, "CLAUDE.md"))).isSymbolicLink(), true);
 
@@ -324,6 +342,44 @@ describe("InstructionFilesService", () => {
       await cleanup();
     }
   });
+
+  it("lists markdown files for @ autocomplete prioritizing instruction files and respecting ignore/security boundaries", async () => {
+    const { homeDir, cleanup } = await makeTempHome();
+    try {
+      const repoDir = path.join(homeDir, "agent", "t3code");
+      const docsDir = path.join(repoDir, "docs");
+      const nodeModules = path.join(repoDir, "node_modules", "pkg");
+      await mkdir(docsDir, { recursive: true });
+      await mkdir(nodeModules, { recursive: true });
+      await writeFile(path.join(repoDir, "AGENTS.md"), "# Agents\n", "utf8");
+      await writeFile(path.join(repoDir, "README.md"), "# Readme\n", "utf8");
+      await writeFile(path.join(repoDir, "notes.txt"), "not md\n", "utf8");
+      await writeFile(path.join(docsDir, "guide.md"), "# Guide\n", "utf8");
+      await writeFile(path.join(docsDir, "CLAUDE.md"), "# Sub Claude\n", "utf8");
+      await writeFile(path.join(nodeModules, "README.md"), "# Ignored\n", "utf8");
+
+      const service = new InstructionFilesService({ homeDir });
+      const listed = await service.listMarkdownFiles({ scope: "directory", dir: repoDir });
+      assert.deepEqual(
+        listed.files.map((item) => item.insertText),
+        ["AGENTS.md", "README.md", "docs/CLAUDE.md", "docs/guide.md"],
+      );
+
+      // Global scope lists existing global markdown files with ~/ paths
+      await mkdir(path.join(homeDir, ".codex"), { recursive: true });
+      await mkdir(path.join(homeDir, ".gemini"), { recursive: true });
+      await writeFile(path.join(homeDir, ".codex", "AGENTS.md"), "# Global\n", "utf8");
+      await writeFile(path.join(homeDir, ".gemini", "GEMINI.md"), "# Gemini\n", "utf8");
+
+      const globalListed = await service.listMarkdownFiles({ scope: "global" });
+      assert.deepEqual(
+        globalListed.files.map((item) => item.insertText),
+        ["~/.codex/AGENTS.md", "~/.gemini/GEMINI.md"],
+      );
+    } finally {
+      await cleanup();
+    }
+  });
 });
 
 describe("instruction-files HTTP routes", () => {
@@ -417,7 +473,9 @@ describe("instruction-files HTTP routes", () => {
         }),
       });
       assert.equal(writeRes.status, 200);
-      const written = (await writeRes.json()) as { files: Array<{ name: string; content: string }> };
+      const written = (await writeRes.json()) as {
+        files: Array<{ name: string; content: string }>;
+      };
       assert.equal(written.files.find((f) => f.name === "AGENTS.md")?.content, "# HTTP Test\n");
 
       // Symlink CLAUDE.md -> AGENTS.md
@@ -471,6 +529,18 @@ describe("instruction-files HTTP routes", () => {
       };
       assert.equal(unlinkData.files.find((f) => f.name === "CLAUDE.md")?.kind, "file");
       assert.equal(unlinkData.files.find((f) => f.name === "CLAUDE.md")?.content, "# HTTP Test\n");
+
+      // Markdown candidates endpoint lists .md files in repoDir
+      const mdRes = await fetch(
+        `${host.origin}/api/workbench/instruction-files/markdown-files?environmentId=env-local&scope=directory&dir=${encodeURIComponent(repoDir)}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(mdRes.status, 200);
+      const mdData = (await mdRes.json()) as { files: Array<{ insertText: string }> };
+      assert.deepEqual(
+        mdData.files.map((f) => f.insertText),
+        ["AGENTS.md", "CLAUDE.md"],
+      );
     } finally {
       await host.close();
       await t3Host.close();

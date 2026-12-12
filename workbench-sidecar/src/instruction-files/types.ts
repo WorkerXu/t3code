@@ -72,3 +72,17 @@ export interface InstructionFilesScanResponse {
   readonly dirExists: boolean;
   readonly files: readonly InstructionScannedFile[];
 }
+
+export interface InstructionMarkdownCandidate {
+  readonly insertText: string;
+  readonly name: string;
+  readonly relativeDir: string;
+  readonly path: string;
+  readonly isInstructionFile: boolean;
+}
+
+export interface InstructionMarkdownListResponse {
+  readonly scope: InstructionFilesScope;
+  readonly dir: string | null;
+  readonly files: readonly InstructionMarkdownCandidate[];
+}
