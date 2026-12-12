@@ -10,6 +10,7 @@ import {
   FolderInputIcon,
   FolderRootIcon,
   GlobeIcon,
+  LanguagesIcon,
   Link2Icon,
   SaveIcon,
   ScrollTextIcon,
@@ -34,6 +35,7 @@ import {
 } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { useEnvironmentQuery } from "../../state/query";
+import { SkillMarkdownView } from "../skill-search/SkillMarkdownView";
 import { WorkbenchApiError } from "../workbench/api";
 import {
   INSTRUCTION_FILE_NAMES,
@@ -41,6 +43,7 @@ import {
   isAbortError,
   listInstructionMarkdownFiles,
   scanInstructionFiles,
+  translateInstructionFile,
   unlinkInstructionFileSymlink,
   writeInstructionFile,
   type InstructionFileEntryData,
@@ -93,6 +96,13 @@ interface ScanState {
   readonly dirExists: boolean;
   readonly files: readonly InstructionScannedFileData[];
   readonly error: string | null;
+}
+
+interface InstructionTranslateState {
+  readonly key: string;
+  readonly show: boolean;
+  readonly translating: boolean;
+  readonly translated: string | null;
 }
 
 interface MarkdownMentionTrigger {
@@ -244,6 +254,7 @@ export function InstructionFilesDialogContent({
     null,
   );
   const [selectedLinks, setSelectedLinks] = useState<readonly SelectedInstructionLink[]>([]);
+  const [translateState, setTranslateState] = useState<InstructionTranslateState | null>(null);
 
   // @ markdown autocomplete state
   const [mentionTrigger, setMentionTrigger] = useState<MarkdownMentionTrigger | null>(null);
@@ -265,6 +276,7 @@ export function InstructionFilesDialogContent({
   const inspectSeqRef = useRef(0);
   const markdownSeqRef = useRef(0);
   const scanSeqRef = useRef(0);
+  const translateAbortRef = useRef<AbortController | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const effectiveTarget: InstructionScopeTarget = targets.find(
@@ -293,6 +305,14 @@ export function InstructionFilesDialogContent({
   const isDirty = canEditActive && draftText !== serverContent;
   const canLinkActive = inspectReady && isLinkableEntry(activeEntry);
 
+  const translateKey = `${effectiveTarget.id}\0${activeFile}\0${draftText}`;
+  const currentTranslate = translateState?.key === translateKey ? translateState : null;
+  const showTranslated = currentTranslate?.show ?? false;
+  const translating = currentTranslate?.translating ?? false;
+  const translatedContent = currentTranslate?.translated ?? null;
+  const canTranslate =
+    inspectReady && !inspectError && !activeEntry?.error && draftText.trim().length > 0;
+
   const currentOwnerKey = `${effectiveTarget.id}\0${activeFile}`;
   const latestStateRef = useRef<{
     activeFile: InstructionFileName;
@@ -312,6 +332,14 @@ export function InstructionFilesDialogContent({
       draftText,
     };
   }, [activeFile, currentOwnerKey, draftText]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts any in-flight translation request when dialog unmounts
+  useEffect(() => {
+    return () => {
+      translateAbortRef.current?.abort();
+      translateAbortRef.current = null;
+    };
+  }, []);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads instruction files from local Sidecar for the active target directory with AbortController cancellation
   useEffect(() => {
@@ -542,6 +570,8 @@ export function InstructionFilesDialogContent({
   };
 
   const executeGuardAction = (action: PendingGuardAction) => {
+    translateAbortRef.current?.abort();
+    translateAbortRef.current = null;
     setPendingAction(null);
     setPendingCreateConfirm(null);
     setActionError(null);
@@ -694,6 +724,70 @@ export function InstructionFilesDialogContent({
     }
   };
 
+  const handleToggleTranslate = async () => {
+    if (!canTranslate || translating) return;
+    setActionError(null);
+    setSaveConflict(false);
+    setNotice(null);
+    setMentionTrigger(null);
+
+    if (showTranslated) {
+      setTranslateState((prev) =>
+        prev && prev.key === translateKey ? { ...prev, show: false } : prev,
+      );
+      return;
+    }
+    if (translatedContent !== null) {
+      setTranslateState((prev) =>
+        prev && prev.key === translateKey ? { ...prev, show: true } : prev,
+      );
+      return;
+    }
+
+    translateAbortRef.current?.abort();
+    const controller = new AbortController();
+    translateAbortRef.current = controller;
+    const requestTranslateKey = translateKey;
+    setTranslateState({
+      key: requestTranslateKey,
+      show: false,
+      translating: true,
+      translated: null,
+    });
+
+    try {
+      const result = await translateInstructionFile(
+        {
+          environmentId,
+          content: draftText,
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      if (result.alreadyChinese) {
+        setTranslateState(null);
+        setNotice("当前内容已为中文");
+        return;
+      }
+      setTranslateState({
+        key: requestTranslateKey,
+        show: true,
+        translating: false,
+        translated: result.translated,
+      });
+    } catch (error: unknown) {
+      if (isAbortError(error) || controller.signal.aborted) return;
+      setTranslateState(null);
+      const message =
+        error instanceof WorkbenchApiError && error.code === "missing_key"
+          ? "未配置 Gemini API Key，请先在工作台设置中填写。"
+          : error instanceof Error
+            ? error.message
+            : "翻译失败，请稍后重试。";
+      setActionError(message);
+    }
+  };
+
   const updateMentionFromCaret = (text: string, caret: number) => {
     const nextTrigger = detectMarkdownMention(text, caret);
     setMentionTrigger(nextTrigger);
@@ -782,6 +876,8 @@ export function InstructionFilesDialogContent({
       setActionError(`当前 ${activeFile} 不可编辑，无法导入。`);
       return;
     }
+    translateAbortRef.current?.abort();
+    translateAbortRef.current = null;
     const nextText =
       mode === "append" && draftText.trim().length > 0
         ? `${draftText.trimEnd()}\n\n${file.content}`
@@ -870,6 +966,9 @@ export function InstructionFilesDialogContent({
 
   const statusMeta = (() => {
     if (notice && !actionError) return notice;
+    if (showTranslated) {
+      return isDirty ? "中文译文（只读） · 未保存修改" : "中文译文（只读）";
+    }
     if (isDirty) return "未保存修改";
     if (!inspectReady || !activeEntry || activeEntry.kind === "missing") return null;
     const parts: string[] = [formatByteSize(activeEntry.sizeBytes)];
@@ -1170,8 +1269,8 @@ export function InstructionFilesDialogContent({
 
             {/* Right document workspace */}
             <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
-              {/* Unified top chrome: only the 3 clean segmented file tabs */}
-              <div className="flex shrink-0 items-center border-b border-border/60 py-2.5 pr-12 pl-5">
+              {/* Unified top chrome: 3 segmented file tabs + quiet Chinese translate toggle */}
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 py-2.5 pr-12 pl-5">
                 <div
                   role="tablist"
                   aria-label="规则文件列表"
@@ -1215,6 +1314,18 @@ export function InstructionFilesDialogContent({
                     );
                   })}
                 </div>
+                {canTranslate ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={showTranslated ? "secondary" : "ghost"}
+                    disabled={translating}
+                    onClick={() => void handleToggleTranslate()}
+                  >
+                    {translating ? <Spinner /> : <LanguagesIcon className="size-3.5" aria-hidden />}
+                    {translating ? "翻译中…" : showTranslated ? "查看原文" : "译为中文"}
+                  </Button>
+                ) : null}
               </div>
 
               {/* Shown only when current file is an existing symlink (no path strip, no missing badge) */}
@@ -1380,6 +1491,13 @@ export function InstructionFilesDialogContent({
                 <div className="flex flex-1 items-center justify-center p-6 text-xs text-destructive">
                   {activeEntry.error}
                 </div>
+              ) : showTranslated && translatedContent !== null ? (
+                <div
+                  aria-label={`${activeFile} 中文译文`}
+                  className="min-h-0 flex-1 overflow-y-auto px-5 py-4"
+                >
+                  <SkillMarkdownView markdown={translatedContent} />
+                </div>
               ) : (
                 <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                   <textarea
@@ -1388,6 +1506,8 @@ export function InstructionFilesDialogContent({
                     value={draftText}
                     disabled={!canEditActive || saving || mutatingLink}
                     onChange={(event) => {
+                      translateAbortRef.current?.abort();
+                      translateAbortRef.current = null;
                       const nextVal = event.target.value;
                       latestStateRef.current.draftText = nextVal;
                       setDraftText(nextVal);

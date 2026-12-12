@@ -728,4 +728,137 @@ describe("InstructionFilesDialog", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("translates instruction markdown to Chinese, toggles back to original editor, reuses cache, handles Chinese notice and missing_key errors", async () => {
+    await page.viewport(1024, 768);
+    let translateCalls = 0;
+    let failMissingKey = false;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl, "http://localhost");
+      if (url.pathname === "/api/workbench/instruction-files/inspect") {
+        const dir = url.searchParams.get("dir") ?? WORKTREE_ROOT;
+        return jsonResponse({
+          scope: "directory",
+          dir,
+          resolvedDir: dir,
+          files: [
+            makeFileEntry(dir, "AGENTS.md", {
+              exists: true,
+              kind: "file",
+              content: "# Repo Guidelines\n\nAlways run unit tests before commit.",
+              sizeBytes: 56,
+              mtimeMs: 1000,
+              targetMtimeMs: 1000,
+            }),
+            makeFileEntry(dir, "CLAUDE.md", {
+              exists: true,
+              kind: "file",
+              content: "# 中文规则\n\n回复尽量简短直接。",
+              sizeBytes: 38,
+              mtimeMs: 1001,
+              targetMtimeMs: 1001,
+            }),
+            makeFileEntry(dir, "GEMINI.md", {
+              exists: true,
+              kind: "file",
+              content: "# Gemini Rules\n\nNever modify unrelated files.",
+              sizeBytes: 46,
+              mtimeMs: 1002,
+              targetMtimeMs: 1002,
+            }),
+          ],
+        });
+      }
+      if (url.pathname === "/api/workbench/instruction-files/markdown-files") {
+        return jsonResponse({ scope: "directory", dir: WORKTREE_ROOT, files: [] });
+      }
+      if (url.pathname === "/api/workbench/instruction-files/translate") {
+        translateCalls += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          environmentId: string;
+          content: string;
+        };
+        if (failMissingKey) {
+          return jsonResponse(
+            { error: { code: "missing_key", message: "Gemini API key not configured" } },
+            400,
+          );
+        }
+        if (body.content.includes("中文规则")) {
+          return jsonResponse({
+            translated: body.content,
+            cached: true,
+            alreadyChinese: true,
+          });
+        }
+        return jsonResponse({
+          translated: "# 仓库规范\n\n提交前务必运行单元测试。",
+          cached: false,
+          alreadyChinese: false,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await using _screen = await render(
+        <SharedTooltipProvider>
+          <InstructionFilesDialogContent
+            environmentId={ENV_ID}
+            gitCwd={WORKTREE_ROOT}
+            targets={SAMPLE_TARGETS}
+            otherConversations={[]}
+            onInsertLinks={() => true}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>,
+      );
+
+      // 1. Click 译为中文 -> renders translated Chinese Markdown and toggles label to 查看原文
+      const editor = page.getByLabelText("AGENTS.md 内容编辑器");
+      await expect
+        .element(editor)
+        .toHaveValue("# Repo Guidelines\n\nAlways run unit tests before commit.");
+      await userEvent.click(page.getByRole("button", { name: "译为中文" }));
+
+      await expect.element(page.getByText("仓库规范")).toBeVisible();
+      await expect.element(page.getByText("提交前务必运行单元测试。")).toBeVisible();
+      await expect.element(page.getByText("中文译文（只读）")).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "查看原文" })).toBeVisible();
+      expect(translateCalls).toBe(1);
+
+      // 2. Toggle back 查看原文 -> restores untouched original draft in editor
+      await userEvent.click(page.getByRole("button", { name: "查看原文" }));
+      await expect
+        .element(editor)
+        .toHaveValue("# Repo Guidelines\n\nAlways run unit tests before commit.");
+
+      // 3. Re-click 译为中文 -> reuses in-memory translation without another request
+      await userEvent.click(page.getByRole("button", { name: "译为中文" }));
+      await expect.element(page.getByText("提交前务必运行单元测试。")).toBeVisible();
+      expect(translateCalls).toBe(1);
+
+      // 4. Switch to Chinese file CLAUDE.md -> shows notice 当前内容已为中文 without leaving editor
+      await userEvent.click(page.getByRole("tab", { name: /CLAUDE\.md/ }));
+      await expect.element(page.getByLabelText("CLAUDE.md 内容编辑器")).toBeVisible();
+      await userEvent.click(page.getByRole("button", { name: "译为中文" }));
+      await expect.element(page.getByText("当前内容已为中文")).toBeVisible();
+      await expect.element(page.getByLabelText("CLAUDE.md 内容编辑器")).toBeVisible();
+      expect(translateCalls).toBe(2);
+
+      // 5. Switch to GEMINI.md and trigger missing_key error -> surfaces friendly API Key hint
+      failMissingKey = true;
+      await userEvent.click(page.getByRole("tab", { name: /GEMINI\.md/ }));
+      await userEvent.click(page.getByRole("button", { name: "译为中文" }));
+      await expect
+        .element(page.getByText("未配置 Gemini API Key，请先在工作台设置中填写。"))
+        .toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

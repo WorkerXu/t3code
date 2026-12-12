@@ -68,6 +68,12 @@ export interface InstructionMarkdownListData {
   readonly files: readonly InstructionMarkdownCandidateData[];
 }
 
+export interface InstructionFileTranslateData {
+  readonly translated: string;
+  readonly cached: boolean;
+  readonly alreadyChinese: boolean;
+}
+
 function readNonEmptyString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
@@ -260,5 +266,22 @@ export async function unlinkInstructionFileSymlink(input: {
       file: input.file,
       copyContent: input.copyContent !== false,
     }),
+  });
+}
+
+export async function translateInstructionFile(
+  input: {
+    readonly environmentId: string;
+    readonly content: string;
+  },
+  signal?: AbortSignal,
+): Promise<InstructionFileTranslateData> {
+  return await requestInstructionFilesJson<InstructionFileTranslateData>("/translate", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      content: input.content,
+    }),
+    ...(signal ? { signal } : {}),
   });
 }
