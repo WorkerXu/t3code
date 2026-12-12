@@ -6,7 +6,7 @@ import {
   ArrowLeftIcon,
   CheckIcon,
   EyeIcon,
-  FilePlus2Icon,
+  FileTextIcon,
   FolderGit2Icon,
   FolderInputIcon,
   FolderRootIcon,
@@ -43,13 +43,14 @@ import {
   INSTRUCTION_FILE_NAMES,
   inspectInstructionFiles,
   isAbortError,
+  listInstructionMarkdownFiles,
   scanInstructionFiles,
-  symlinkInstructionFileToAgents,
   unlinkInstructionFileSymlink,
   writeInstructionFile,
   type InstructionFileEntryData,
   type InstructionFileName,
   type InstructionFilesInspectData,
+  type InstructionMarkdownCandidateData,
   type InstructionScannedFileData,
 } from "./api";
 import {
@@ -76,10 +77,20 @@ type PendingGuardAction =
   | { readonly kind: "close" }
   | { readonly kind: "insert_links"; readonly paths: readonly string[] };
 
+interface PendingCreateConfirm {
+  readonly path: string;
+  readonly afterSuccess?: PendingGuardAction;
+}
+
 interface InspectState {
   readonly requestKey: string | null;
   readonly data: InstructionFilesInspectData | null;
   readonly error: string | null;
+}
+
+interface MarkdownListState {
+  readonly requestKey: string | null;
+  readonly files: readonly InstructionMarkdownCandidateData[];
 }
 
 interface ScanState {
@@ -87,6 +98,67 @@ interface ScanState {
   readonly dirExists: boolean;
   readonly files: readonly InstructionScannedFileData[];
   readonly error: string | null;
+}
+
+interface MarkdownMentionTrigger {
+  readonly start: number;
+  readonly end: number;
+  readonly query: string;
+}
+
+const MAX_MENTION_VISIBLE = 24;
+
+function detectMarkdownMention(text: string, caret: number): MarkdownMentionTrigger | null {
+  if (caret < 1 || caret > text.length) return null;
+  const before = text.slice(0, caret);
+  const match = /(?:^|[\s(])@([^\s@]*)$/u.exec(before);
+  if (!match) return null;
+  const query = match[1] ?? "";
+  const atIndex = caret - query.length - 1;
+  if (atIndex < 0 || text[atIndex] !== "@") return null;
+  return {
+    start: atIndex,
+    end: caret,
+    query,
+  };
+}
+
+function filterMarkdownCandidates(
+  candidates: readonly InstructionMarkdownCandidateData[],
+  activePath: string | null,
+  query: string,
+): readonly InstructionMarkdownCandidateData[] {
+  const normalized = query.trim().toLowerCase();
+  const eligible = candidates.filter((item) => activePath === null || item.path !== activePath);
+  if (!normalized) {
+    return eligible.slice(0, MAX_MENTION_VISIBLE);
+  }
+  const scored: Array<{ readonly item: InstructionMarkdownCandidateData; readonly rank: number }> =
+    [];
+  for (const item of eligible) {
+    const lowerInsert = item.insertText.toLowerCase();
+    const lowerName = item.name.toLowerCase();
+    let rank = 99;
+    if (lowerName === normalized || lowerInsert === normalized) {
+      rank = 0;
+    } else if (lowerName.startsWith(normalized)) {
+      rank = 1;
+    } else if (lowerInsert.startsWith(normalized)) {
+      rank = 2;
+    } else if (lowerName.includes(normalized)) {
+      rank = 3;
+    } else if (lowerInsert.includes(normalized)) {
+      rank = 4;
+    }
+    if (rank < 99) {
+      scored.push({ item, rank });
+    }
+  }
+  scored.sort((left, right) => {
+    if (left.rank !== right.rank) return left.rank - right.rank;
+    return left.item.insertText.localeCompare(right.item.insertText);
+  });
+  return scored.slice(0, MAX_MENTION_VISIBLE).map((entry) => entry.item);
 }
 
 function getEffectiveMtimeMs(entry: InstructionFileEntryData | null): number | null {
@@ -162,6 +234,10 @@ export function InstructionFilesDialogContent({
     data: null,
     error: null,
   });
+  const [markdownListState, setMarkdownListState] = useState<MarkdownListState>({
+    requestKey: null,
+    files: [],
+  });
 
   const [draftText, setDraftText] = useState("");
   const [saving, setSaving] = useState(false);
@@ -170,8 +246,15 @@ export function InstructionFilesDialogContent({
   const [saveConflict, setSaveConflict] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<PendingGuardAction | null>(null);
-  const [pendingSymlinkOverwrite, setPendingSymlinkOverwrite] = useState(false);
+  const [pendingCreateConfirm, setPendingCreateConfirm] = useState<PendingCreateConfirm | null>(
+    null,
+  );
   const [selectedLinks, setSelectedLinks] = useState<readonly SelectedInstructionLink[]>([]);
+
+  // @ markdown autocomplete state
+  const [mentionTrigger, setMentionTrigger] = useState<MarkdownMentionTrigger | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
 
   // Import from other conversations state
   const [importOpen, setImportOpen] = useState(false);
@@ -186,7 +269,9 @@ export function InstructionFilesDialogContent({
   const [selectedScannedPath, setSelectedScannedPath] = useState<string | null>(null);
 
   const inspectSeqRef = useRef(0);
+  const markdownSeqRef = useRef(0);
   const scanSeqRef = useRef(0);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const effectiveTarget: InstructionScopeTarget = targets.find(
     (target) => target.id === selectedTargetId,
@@ -208,10 +293,6 @@ export function InstructionFilesDialogContent({
 
   const currentFiles = inspectReady && inspectState.data ? inspectState.data.files : [];
   const activeEntry = currentFiles.find((entry) => entry.name === activeFile) ?? null;
-  const agentsEntry = currentFiles.find((entry) => entry.name === "AGENTS.md") ?? null;
-  const agentsExists =
-    agentsEntry !== null &&
-    (agentsEntry.kind === "file" || (agentsEntry.kind === "symlink" && agentsEntry.error === null));
 
   const serverContent = activeEntry?.content ?? "";
   const canEditActive = inspectReady && isEditableEntry(activeEntry);
@@ -261,7 +342,9 @@ export function InstructionFilesDialogContent({
         });
         setActionError(null);
         setSaveConflict(false);
-        setPendingSymlinkOverwrite(false);
+        setPendingCreateConfirm(null);
+        setMentionTrigger(null);
+        setMentionDismissedAt(null);
         const matched = data.files.find((item) => item.name === latestStateRef.current.activeFile);
         const nextText = matched?.content ?? "";
         latestStateRef.current.draftText = nextText;
@@ -281,6 +364,92 @@ export function InstructionFilesDialogContent({
       controller.abort();
     };
   }, [environmentId, effectiveTarget.scope, effectiveTarget.dir, inspectRequestKey]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches selectable .md files in the active target scope from local Sidecar to power @ autocomplete while editing
+  useEffect(() => {
+    const seq = markdownSeqRef.current + 1;
+    markdownSeqRef.current = seq;
+    const controller = new AbortController();
+
+    void listInstructionMarkdownFiles(
+      {
+        environmentId,
+        scope: effectiveTarget.scope,
+        dir: effectiveTarget.dir,
+      },
+      controller.signal,
+    ).then(
+      (result) => {
+        if (markdownSeqRef.current !== seq) return;
+        setMarkdownListState({
+          requestKey: inspectRequestKey,
+          files: result.files,
+        });
+      },
+      (error: unknown) => {
+        if (isAbortError(error) || markdownSeqRef.current !== seq) return;
+        setMarkdownListState({
+          requestKey: inspectRequestKey,
+          files: [],
+        });
+      },
+    );
+
+    return () => {
+      controller.abort();
+    };
+  }, [environmentId, effectiveTarget.scope, effectiveTarget.dir, inspectRequestKey]);
+
+  const mergedMarkdownCandidates: readonly InstructionMarkdownCandidateData[] = (() => {
+    const fromServer =
+      markdownListState.requestKey === inspectRequestKey ? markdownListState.files : [];
+    const byPath = new Map<string, InstructionMarkdownCandidateData>();
+    for (const item of fromServer) {
+      byPath.set(item.path, item);
+    }
+    // Always include existing peer instruction files immediately even while full list is loading.
+    for (const entry of currentFiles) {
+      if ((entry.kind !== "file" && entry.kind !== "symlink") || entry.error !== null) continue;
+      if (byPath.has(entry.path)) continue;
+      const insertText =
+        effectiveTarget.scope === "global" ? formatPathForDisplay(entry.path) : entry.name;
+      byPath.set(entry.path, {
+        insertText,
+        name: entry.name,
+        relativeDir:
+          effectiveTarget.scope === "global"
+            ? formatPathForDisplay(entry.path.slice(0, entry.path.lastIndexOf("/")))
+            : "",
+        path: entry.path,
+        isInstructionFile: true,
+      });
+    }
+    return [...byPath.values()];
+  })();
+
+  const activeMentionTrigger =
+    viewMode === "edit" &&
+    !importOpen &&
+    canEditActive &&
+    mentionTrigger !== null &&
+    mentionDismissedAt !== mentionTrigger.start
+      ? mentionTrigger
+      : null;
+
+  const filteredMentionCandidates =
+    activeMentionTrigger !== null
+      ? filterMarkdownCandidates(
+          mergedMarkdownCandidates,
+          activeEntry?.path ?? null,
+          activeMentionTrigger.query,
+        )
+      : [];
+
+  const boundedMentionIndex =
+    filteredMentionCandidates.length === 0
+      ? 0
+      : ((mentionIndex % filteredMentionCandidates.length) + filteredMentionCandidates.length) %
+        filteredMentionCandidates.length;
 
   const filteredConversations = (() => {
     const keyword = importSearch.trim().toLowerCase();
@@ -381,10 +550,12 @@ export function InstructionFilesDialogContent({
 
   const executeGuardAction = (action: PendingGuardAction) => {
     setPendingAction(null);
-    setPendingSymlinkOverwrite(false);
+    setPendingCreateConfirm(null);
     setActionError(null);
     setSaveConflict(false);
     setNotice(null);
+    setMentionTrigger(null);
+    setMentionDismissedAt(null);
 
     if (action.kind === "close") {
       onClose();
@@ -421,6 +592,7 @@ export function InstructionFilesDialogContent({
   const requestGuardedAction = (action: PendingGuardAction) => {
     if (saving || mutatingLink) return;
     if (isDirty) {
+      setPendingCreateConfirm(null);
       setPendingAction(action);
       return;
     }
@@ -429,9 +601,22 @@ export function InstructionFilesDialogContent({
 
   const handleSave = async (options?: {
     readonly force?: boolean;
+    readonly confirmCreate?: boolean;
     readonly afterSuccess?: PendingGuardAction;
   }): Promise<boolean> => {
-    if (!inspectReady || !canEditActive || saving || mutatingLink) return false;
+    if (!inspectReady || !canEditActive || !activeEntry || saving || mutatingLink) return false;
+
+    // For files that do not exist yet, ask the user to confirm the target path and creation on submit.
+    if (activeEntry.kind === "missing" && options?.confirmCreate !== true) {
+      setPendingAction(null);
+      setPendingCreateConfirm({
+        path: activeEntry.path,
+        ...(options?.afterSuccess ? { afterSuccess: options.afterSuccess } : {}),
+      });
+      return false;
+    }
+
+    const wasCreating = activeEntry.kind === "missing";
     const targetId = effectiveTarget.id;
     const requestKey = inspectRequestKey;
     const ownerKey = `${targetId}\0${activeFile}`;
@@ -439,6 +624,7 @@ export function InstructionFilesDialogContent({
     const expectedMtimeMs = getEffectiveMtimeMs(activeEntry);
 
     setSaving(true);
+    setPendingCreateConfirm(null);
     setActionError(null);
     setSaveConflict(false);
     setNotice(null);
@@ -457,9 +643,11 @@ export function InstructionFilesDialogContent({
         applyInspectUpdate(fresh, requestKey, { ownerKey, submittedText });
       }
       setNotice(
-        activeEntry?.kind === "symlink" && activeEntry.symlinkTarget
-          ? `已保存并同步至 ${activeEntry.symlinkTarget}`
-          : `已保存 ${activeFile}`,
+        wasCreating
+          ? `已新建并保存 ${activeFile}`
+          : activeEntry.kind === "symlink" && activeEntry.symlinkTarget
+            ? `已保存并同步至 ${activeEntry.symlinkTarget}`
+            : `已保存 ${activeFile}`,
       );
       setSaving(false);
       if (options?.afterSuccess) {
@@ -489,52 +677,6 @@ export function InstructionFilesDialogContent({
     }
   };
 
-  const handleSymlinkToAgents = async (overwrite: boolean) => {
-    if (!inspectReady || !activeEntry || activeFile === "AGENTS.md" || saving || mutatingLink) {
-      return;
-    }
-    const needsConfirm =
-      !overwrite &&
-      (isDirty ||
-        (activeEntry.kind === "file" && activeEntry.sizeBytes > 0) ||
-        (activeEntry.kind === "symlink" && !activeEntry.symlinksToAgents));
-    if (needsConfirm) {
-      setPendingSymlinkOverwrite(true);
-      return;
-    }
-
-    const targetId = effectiveTarget.id;
-    const requestKey = inspectRequestKey;
-    setMutatingLink(true);
-    setPendingSymlinkOverwrite(false);
-    setActionError(null);
-    setSaveConflict(false);
-    setNotice(null);
-
-    try {
-      const fresh = await symlinkInstructionFileToAgents({
-        environmentId,
-        scope: effectiveTarget.scope,
-        dir: effectiveTarget.dir,
-        file: activeFile,
-        overwrite,
-        expectedMtimeMs: getEffectiveMtimeMs(activeEntry),
-      });
-      if (effectiveTarget.id === targetId) {
-        applyInspectUpdate(fresh, requestKey);
-      }
-      setNotice(`已将 ${activeFile} 软链到 AGENTS.md`);
-      setMutatingLink(false);
-    } catch (error: unknown) {
-      setMutatingLink(false);
-      if (error instanceof WorkbenchApiError && error.code === "overwrite_required") {
-        setPendingSymlinkOverwrite(true);
-      } else {
-        setActionError(error instanceof Error ? error.message : "创建软链失败。");
-      }
-    }
-  };
-
   const handleUnlinkSymlink = async (copyContent: boolean) => {
     if (!inspectReady || !activeEntry || saving || mutatingLink) return;
     const targetId = effectiveTarget.id;
@@ -561,6 +703,36 @@ export function InstructionFilesDialogContent({
       setMutatingLink(false);
       setActionError(error instanceof Error ? error.message : "解除软链失败。");
     }
+  };
+
+  const updateMentionFromCaret = (text: string, caret: number) => {
+    const nextTrigger = detectMarkdownMention(text, caret);
+    setMentionTrigger(nextTrigger);
+    setMentionIndex(0);
+    if (nextTrigger === null || nextTrigger.start !== mentionDismissedAt) {
+      setMentionDismissedAt(null);
+    }
+  };
+
+  const applyMentionCandidate = (candidate: InstructionMarkdownCandidateData) => {
+    if (!activeMentionTrigger) return;
+    const inserted = `@${candidate.insertText}`;
+    const nextText =
+      draftText.slice(0, activeMentionTrigger.start) +
+      inserted +
+      draftText.slice(activeMentionTrigger.end);
+    const nextCaret = activeMentionTrigger.start + inserted.length;
+    latestStateRef.current.draftText = nextText;
+    setDraftText(nextText);
+    setMentionTrigger(null);
+    setMentionIndex(0);
+    setMentionDismissedAt(null);
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextCaret, nextCaret);
+    });
   };
 
   const activeIsSelectedForLink =
@@ -609,7 +781,10 @@ export function InstructionFilesDialogContent({
       return;
     }
     if (isDirty) {
-      setPendingAction({ kind: "insert_links", paths: [] });
+      setPendingCreateConfirm({
+        path: activeEntry.path,
+        afterSuccess: { kind: "insert_links", paths: [] },
+      });
     }
   };
 
@@ -627,6 +802,7 @@ export function InstructionFilesDialogContent({
     setImportOpen(false);
     setViewMode("edit");
     setActionError(null);
+    setPendingCreateConfirm(null);
     const sourceTitle = selectedImportConversation?.title ?? "其他对话";
     const sourceLoc = file.relativeDir ? `${file.relativeDir}/${file.name}` : file.name;
     setNotice(
@@ -681,6 +857,10 @@ export function InstructionFilesDialogContent({
 
   const handleOpenChange = (open: boolean) => {
     if (open) return;
+    if (activeMentionTrigger !== null) {
+      setMentionDismissedAt(activeMentionTrigger.start);
+      return;
+    }
     if (importOpen) {
       setImportOpen(false);
       return;
@@ -694,15 +874,16 @@ export function InstructionFilesDialogContent({
     mutatingLink ||
     (selectedLinks.length === 0 && !canLinkActive && !(isDirty && canEditActive));
 
-  const activeDisplayPath = activeEntry
-    ? formatPathForDisplay(activeEntry.path)
-    : effectiveTarget.pathHint;
+  const showSymlinkStrip =
+    !inspectLoading &&
+    !inspectError &&
+    activeEntry !== null &&
+    (activeEntry.kind === "symlink" || activeEntry.kind === "broken_symlink");
 
   const statusMeta = (() => {
     if (notice && !actionError) return notice;
     if (isDirty) return "未保存修改";
-    if (!inspectReady || !activeEntry) return null;
-    if (activeEntry.kind === "missing") return "尚未创建";
+    if (!inspectReady || !activeEntry || activeEntry.kind === "missing") return null;
     const parts: string[] = [formatByteSize(activeEntry.sizeBytes)];
     if (mtimeLabel) parts.push(`更新 ${mtimeLabel}`);
     return parts.join(" · ");
@@ -879,8 +1060,9 @@ export function InstructionFilesDialogContent({
                           </pre>
                         </div>
                         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 px-5 py-3">
-                          <span className="min-w-0 truncate font-mono text-2xs text-muted-foreground">
-                            {formatPathForDisplay(selectedScannedFile.path)} ·{" "}
+                          <span className="text-2xs text-muted-foreground">
+                            {selectedScannedFile.relativeDir || "根目录"} /{" "}
+                            {selectedScannedFile.name} ·{" "}
                             {formatByteSize(selectedScannedFile.sizeBytes)}
                           </span>
                           <div className="flex shrink-0 items-center gap-2">
@@ -1039,7 +1221,6 @@ export function InstructionFilesDialogContent({
                   {INSTRUCTION_FILE_NAMES.map((fileName) => {
                     const entry = currentFiles.find((item) => item.name === fileName) ?? null;
                     const active = fileName === activeFile;
-                    const isMissing = inspectReady && entry?.kind === "missing";
                     const isSymlink = inspectReady && entry?.kind === "symlink";
                     const isBroken = inspectReady && entry?.kind === "broken_symlink";
                     const isChecked =
@@ -1059,9 +1240,7 @@ export function InstructionFilesDialogContent({
                           "inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs transition-all",
                           active
                             ? "bg-background font-medium text-foreground shadow-xs"
-                            : isMissing
-                              ? "text-muted-foreground/65 hover:text-foreground"
-                              : "text-muted-foreground hover:text-foreground",
+                            : "text-muted-foreground hover:text-foreground",
                         )}
                       >
                         <span>{fileName}</span>
@@ -1133,45 +1312,22 @@ export function InstructionFilesDialogContent({
                 </div>
               </div>
 
-              {/* Quiet document context strip (path + contextual symlink actions, no heavy chrome) */}
-              {!inspectLoading && !inspectError ? (
-                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 pt-3 pb-1.5 text-xs">
-                  <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <span className="max-w-md truncate font-mono text-2xs text-muted-foreground">
-                      {activeDisplayPath}
-                    </span>
-                    {activeEntry?.kind === "missing" ? (
-                      <Badge variant="outline" size="sm">
-                        未创建
-                      </Badge>
-                    ) : null}
-                    {activeEntry?.kind === "file" && activeEntry.includesAgentsDirective ? (
+              {/* Shown only when current file is an existing symlink (no path strip, no missing badge) */}
+              {showSymlinkStrip && activeEntry ? (
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 pt-2.5 pb-1 text-xs">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {activeEntry.kind === "symlink" ? (
                       <Badge variant="secondary" size="sm">
-                        引用 AGENTS.md
-                      </Badge>
-                    ) : null}
-                    {activeEntry?.kind === "symlink" ? (
-                      <Badge
-                        variant="secondary"
-                        size="sm"
-                        title={
-                          activeEntry.resolvedPath
-                            ? `真实目标：${activeEntry.resolvedPath}`
-                            : undefined
-                        }
-                      >
                         软链 → {formatPathForDisplay(activeEntry.symlinkTarget ?? "")}
                       </Badge>
-                    ) : null}
-                    {activeEntry?.kind === "broken_symlink" ? (
+                    ) : (
                       <Badge variant="destructive" size="sm">
                         悬空软链
                       </Badge>
-                    ) : null}
+                    )}
                   </div>
-
                   <div className="flex shrink-0 items-center gap-1">
-                    {activeEntry?.kind === "symlink" && activeEntry.symlinksToAgents ? (
+                    {activeEntry.kind === "symlink" && activeEntry.symlinksToAgents ? (
                       <Button
                         type="button"
                         variant="ghost"
@@ -1183,7 +1339,7 @@ export function InstructionFilesDialogContent({
                         查看 AGENTS.md
                       </Button>
                     ) : null}
-                    {activeEntry?.kind === "symlink" && activeEntry.error === null ? (
+                    {activeEntry.kind === "symlink" && activeEntry.error === null ? (
                       <Button
                         type="button"
                         variant="ghost"
@@ -1195,8 +1351,8 @@ export function InstructionFilesDialogContent({
                         解除软链
                       </Button>
                     ) : null}
-                    {activeEntry?.kind === "broken_symlink" ||
-                    (activeEntry?.kind === "symlink" && activeEntry.error !== null) ? (
+                    {activeEntry.kind === "broken_symlink" ||
+                    (activeEntry.kind === "symlink" && activeEntry.error !== null) ? (
                       <Button
                         type="button"
                         variant="ghost"
@@ -1208,22 +1364,6 @@ export function InstructionFilesDialogContent({
                         移除软链
                       </Button>
                     ) : null}
-                    {activeFile !== "AGENTS.md" &&
-                    activeEntry !== null &&
-                    !activeEntry.symlinksToAgents &&
-                    activeEntry.kind !== "other" ? (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        disabled={!agentsExists || saving || mutatingLink}
-                        title={agentsExists ? undefined : "请先创建 AGENTS.md"}
-                        onClick={() => void handleSymlinkToAgents(false)}
-                      >
-                        <Link2Icon className="size-3" />
-                        软链到 AGENTS.md
-                      </Button>
-                    ) : null}
                   </div>
                 </div>
               ) : null}
@@ -1232,7 +1372,7 @@ export function InstructionFilesDialogContent({
               {actionError ? (
                 <div
                   role="alert"
-                  className="mx-5 my-1.5 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                  className="mx-5 mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
                 >
                   <span className="min-w-0 flex-1">{actionError}</span>
                   {saveConflict ? (
@@ -1255,7 +1395,7 @@ export function InstructionFilesDialogContent({
                         variant="destructive"
                         size="xs"
                         disabled={saving}
-                        onClick={() => void handleSave({ force: true })}
+                        onClick={() => void handleSave({ force: true, confirmCreate: true })}
                       >
                         强制覆盖保存
                       </Button>
@@ -1267,7 +1407,7 @@ export function InstructionFilesDialogContent({
               {pendingAction ? (
                 <div
                   role="alert"
-                  className="mx-5 my-1.5 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/60 px-3 py-2 text-xs text-foreground"
+                  className="mx-5 mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/60 px-3 py-2 text-xs text-foreground"
                 >
                   <span>当前 {activeFile} 有未保存修改，切换或关闭前是否保存？</span>
                   <div className="flex shrink-0 items-center gap-1.5">
@@ -1313,36 +1453,7 @@ export function InstructionFilesDialogContent({
                 </div>
               ) : null}
 
-              {pendingSymlinkOverwrite ? (
-                <div
-                  role="alert"
-                  className="mx-5 my-1.5 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/60 px-3 py-2 text-xs text-foreground"
-                >
-                  <span>确认将 {activeFile} 替换为指向 AGENTS.md 的软链？原有内容将被覆盖。</span>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <Button
-                      type="button"
-                      variant="destructive"
-                      size="xs"
-                      disabled={mutatingLink}
-                      onClick={() => void handleSymlinkToAgents(true)}
-                    >
-                      确认覆盖并软链
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      disabled={mutatingLink}
-                      onClick={() => setPendingSymlinkOverwrite(false)}
-                    >
-                      取消
-                    </Button>
-                  </div>
-                </div>
-              ) : null}
-
-              {/* Document hero canvas */}
+              {/* Document hero canvas + @ markdown autocomplete popup */}
               {inspectLoading ? (
                 <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
                   <Spinner />
@@ -1375,21 +1486,173 @@ export function InstructionFilesDialogContent({
                   )}
                 </div>
               ) : (
-                <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                   <textarea
+                    ref={textareaRef}
                     aria-label={`${activeFile} 内容编辑器`}
                     value={draftText}
                     disabled={!canEditActive || saving || mutatingLink}
                     onChange={(event) => {
-                      latestStateRef.current.draftText = event.target.value;
-                      setDraftText(event.target.value);
+                      const nextVal = event.target.value;
+                      latestStateRef.current.draftText = nextVal;
+                      setDraftText(nextVal);
+                      setPendingCreateConfirm(null);
+                      updateMentionFromCaret(nextVal, event.target.selectionStart);
                     }}
-                    placeholder={`输入 ${activeFile} 规则内容…`}
+                    onClick={(event) => {
+                      updateMentionFromCaret(
+                        event.currentTarget.value,
+                        event.currentTarget.selectionStart,
+                      );
+                    }}
+                    onKeyUp={(event) => {
+                      if (
+                        event.key === "ArrowLeft" ||
+                        event.key === "ArrowRight" ||
+                        event.key === "Home" ||
+                        event.key === "End"
+                      ) {
+                        updateMentionFromCaret(
+                          event.currentTarget.value,
+                          event.currentTarget.selectionStart,
+                        );
+                      }
+                    }}
+                    onKeyDown={(event) => {
+                      if (activeMentionTrigger === null) return;
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        setMentionDismissedAt(activeMentionTrigger.start);
+                        return;
+                      }
+                      if (filteredMentionCandidates.length === 0) return;
+                      if (event.key === "ArrowDown") {
+                        event.preventDefault();
+                        setMentionIndex((prev) => (prev + 1) % filteredMentionCandidates.length);
+                        return;
+                      }
+                      if (event.key === "ArrowUp") {
+                        event.preventDefault();
+                        setMentionIndex(
+                          (prev) =>
+                            (prev - 1 + filteredMentionCandidates.length) %
+                            filteredMentionCandidates.length,
+                        );
+                        return;
+                      }
+                      if (
+                        (event.key === "Enter" || event.key === "Tab") &&
+                        !event.nativeEvent.isComposing
+                      ) {
+                        const chosen = filteredMentionCandidates[boundedMentionIndex];
+                        if (chosen) {
+                          event.preventDefault();
+                          applyMentionCandidate(chosen);
+                        }
+                      }
+                    }}
+                    placeholder={`输入 ${activeFile} 规则内容，输入 @ 可引用其他 .md 文件…`}
                     spellCheck={false}
-                    className="min-h-0 flex-1 w-full resize-none bg-transparent px-5 py-3 font-mono text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground/60 disabled:opacity-60"
+                    className="min-h-0 flex-1 w-full resize-none bg-transparent px-5 py-4 font-mono text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground/60 disabled:opacity-60"
                   />
+
+                  {activeMentionTrigger !== null ? (
+                    <div
+                      role="listbox"
+                      aria-label="选择要引用的 Markdown 文件"
+                      className="absolute inset-x-4 bottom-3 z-20 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-lg sm:inset-x-auto sm:left-5 sm:w-96"
+                    >
+                      <div className="flex items-center justify-between border-b border-border/60 px-3 py-1.5 text-2xs text-muted-foreground">
+                        <span>引用 Markdown 文件</span>
+                        <span>↑↓ 选择 · Enter 插入 · Esc 关闭</span>
+                      </div>
+                      {filteredMentionCandidates.length === 0 ? (
+                        <div className="px-3 py-3 text-center text-xs text-muted-foreground">
+                          没有匹配的 .md 文件
+                        </div>
+                      ) : (
+                        <div className="max-h-52 overflow-y-auto p-1">
+                          {filteredMentionCandidates.map((item, idx) => {
+                            const highlighted = idx === boundedMentionIndex;
+                            return (
+                              <button
+                                key={item.path}
+                                type="button"
+                                role="option"
+                                aria-selected={highlighted}
+                                onMouseDown={(event) => event.preventDefault()}
+                                onMouseEnter={() => setMentionIndex(idx)}
+                                onClick={() => applyMentionCandidate(item)}
+                                className={cn(
+                                  "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
+                                  highlighted
+                                    ? "bg-accent text-accent-foreground"
+                                    : "text-popover-foreground hover:bg-muted/60",
+                                )}
+                              >
+                                <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                <span className="min-w-0 flex-1 truncate font-mono">
+                                  {item.insertText}
+                                </span>
+                                {item.isInstructionFile ? (
+                                  <Badge variant="secondary" size="sm">
+                                    规则
+                                  </Badge>
+                                ) : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
                 </div>
               )}
+
+              {/* New-file creation confirmation card (shown ONLY on submit when file does not exist yet) */}
+              {pendingCreateConfirm ? (
+                <div
+                  role="alert"
+                  className="mx-5 mb-2.5 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/50 px-3.5 py-2.5 text-xs"
+                >
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="font-medium text-foreground">
+                      将在此位置新建 {activeFile}，请确认保存路径：
+                    </span>
+                    <span className="truncate font-mono text-2xs text-muted-foreground">
+                      {pendingCreateConfirm.path}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="default"
+                      size="xs"
+                      disabled={saving}
+                      onClick={() =>
+                        void handleSave({
+                          confirmCreate: true,
+                          ...(pendingCreateConfirm.afterSuccess
+                            ? { afterSuccess: pendingCreateConfirm.afterSuccess }
+                            : {}),
+                        })
+                      }
+                    >
+                      确认新建并保存
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      disabled={saving}
+                      onClick={() => setPendingCreateConfirm(null)}
+                    >
+                      取消
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
 
               {/* Single calm bottom action bar */}
               <div className="shrink-0 border-t border-border/60 px-5 py-3">
@@ -1462,14 +1725,8 @@ export function InstructionFilesDialogContent({
                       disabled={!canEditActive || !isDirty || saving || mutatingLink}
                       onClick={() => void handleSave()}
                     >
-                      {saving ? (
-                        <Spinner />
-                      ) : activeEntry?.kind === "missing" ? (
-                        <FilePlus2Icon className="size-3.5" />
-                      ) : (
-                        <SaveIcon className="size-3.5" />
-                      )}
-                      {activeEntry?.kind === "missing" ? "创建并保存" : "保存"}
+                      {saving ? <Spinner /> : <SaveIcon className="size-3.5" />}
+                      保存
                     </Button>
                   </div>
                 </div>

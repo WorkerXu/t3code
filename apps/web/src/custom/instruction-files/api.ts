@@ -54,6 +54,20 @@ export interface InstructionFilesScanData {
   readonly files: readonly InstructionScannedFileData[];
 }
 
+export interface InstructionMarkdownCandidateData {
+  readonly insertText: string;
+  readonly name: string;
+  readonly relativeDir: string;
+  readonly path: string;
+  readonly isInstructionFile: boolean;
+}
+
+export interface InstructionMarkdownListData {
+  readonly scope: InstructionFilesScope;
+  readonly dir: string | null;
+  readonly files: readonly InstructionMarkdownCandidateData[];
+}
+
 function readNonEmptyString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
@@ -186,6 +200,27 @@ export async function scanInstructionFiles(
   });
 }
 
+export async function listInstructionMarkdownFiles(
+  input: {
+    readonly environmentId: string;
+    readonly scope: InstructionFilesScope;
+    readonly dir?: string | null;
+  },
+  signal?: AbortSignal,
+): Promise<InstructionMarkdownListData> {
+  const params = new URLSearchParams({
+    environmentId: input.environmentId,
+    scope: input.scope,
+  });
+  if (input.scope === "directory" && input.dir) {
+    params.set("dir", input.dir);
+  }
+  return await requestInstructionFilesJson<InstructionMarkdownListData>(
+    `/markdown-files?${params.toString()}`,
+    { method: "GET", ...(signal ? { signal } : {}) },
+  );
+}
+
 export async function writeInstructionFile(input: {
   readonly environmentId: string;
   readonly scope: InstructionFilesScope;
@@ -205,27 +240,6 @@ export async function writeInstructionFile(input: {
       content: input.content,
       ...(input.expectedMtimeMs !== undefined ? { expectedMtimeMs: input.expectedMtimeMs } : {}),
       ...(input.force === true ? { force: true } : {}),
-    }),
-  });
-}
-
-export async function symlinkInstructionFileToAgents(input: {
-  readonly environmentId: string;
-  readonly scope: InstructionFilesScope;
-  readonly dir?: string | null;
-  readonly file: InstructionFileName;
-  readonly overwrite?: boolean;
-  readonly expectedMtimeMs?: number | null;
-}): Promise<InstructionFilesInspectData> {
-  return await requestInstructionFilesJson<InstructionFilesInspectData>("/symlink", {
-    method: "POST",
-    body: JSON.stringify({
-      environmentId: input.environmentId,
-      scope: input.scope,
-      ...(input.scope === "directory" && input.dir ? { dir: input.dir } : {}),
-      file: input.file,
-      ...(input.overwrite === true ? { overwrite: true } : {}),
-      ...(input.expectedMtimeMs !== undefined ? { expectedMtimeMs: input.expectedMtimeMs } : {}),
     }),
   });
 }

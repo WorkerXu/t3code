@@ -11,6 +11,7 @@ import type {
   InstructionFileName,
   InstructionFilesInspectData,
   InstructionFilesScanData,
+  InstructionMarkdownListData,
 } from "./api";
 import { ComposerInstructionFilesButton } from "./ComposerInstructionFilesButton";
 import { InstructionFilesDialogContent } from "./InstructionFilesDialog";
@@ -281,7 +282,7 @@ describe("scopeTargets helpers", () => {
 });
 
 describe("InstructionFilesDialog", () => {
-  it("switches scopes, saves edits, manages symlinks with overwrite confirmation, selects multiple files as composer links, and imports from another conversation", async () => {
+  it("hides path/missing badges and symlink-to-agents button, supports @ markdown autocomplete, confirms path on new file creation, selects multiple composer links, and imports from another conversation", async () => {
     await page.viewport(1024, 768);
     const disk = new Map<string, InstructionFilesInspectData>([
       [
@@ -301,11 +302,14 @@ describe("InstructionFilesDialog", () => {
             }),
             makeFileEntry(WORKTREE_ROOT, "CLAUDE.md", {
               exists: true,
-              kind: "file",
-              content: "# Legacy Claude\n",
-              sizeBytes: 16,
+              kind: "symlink",
+              symlinkTarget: "AGENTS.md",
+              resolvedPath: `${WORKTREE_ROOT}/AGENTS.md`,
+              symlinksToAgents: true,
+              content: "# Root Agents\n",
+              sizeBytes: 14,
               mtimeMs: 1001,
-              targetMtimeMs: 1001,
+              targetMtimeMs: 1000,
             }),
             makeFileEntry(WORKTREE_ROOT, "GEMINI.md"),
           ],
@@ -341,6 +345,39 @@ describe("InstructionFilesDialog", () => {
       ],
     ]);
 
+    const markdownByDir = new Map<string, InstructionMarkdownListData>([
+      [
+        WORKTREE_ROOT,
+        {
+          scope: "directory",
+          dir: WORKTREE_ROOT,
+          files: [
+            {
+              insertText: "AGENTS.md",
+              name: "AGENTS.md",
+              relativeDir: "",
+              path: `${WORKTREE_ROOT}/AGENTS.md`,
+              isInstructionFile: true,
+            },
+            {
+              insertText: "CLAUDE.md",
+              name: "CLAUDE.md",
+              relativeDir: "",
+              path: `${WORKTREE_ROOT}/CLAUDE.md`,
+              isInstructionFile: true,
+            },
+            {
+              insertText: "docs/guide.md",
+              name: "guide.md",
+              relativeDir: "docs",
+              path: `${WORKTREE_ROOT}/docs/guide.md`,
+              isInstructionFile: false,
+            },
+          ],
+        },
+      ],
+    ]);
+
     const scanPayload: InstructionFilesScanData = {
       dir: "/home/ubuntu/.t3/worktrees/agent/t3-other-1",
       dirExists: true,
@@ -362,7 +399,6 @@ describe("InstructionFilesDialog", () => {
     };
 
     const writeCalls: Array<Record<string, unknown>> = [];
-    const symlinkCalls: Array<Record<string, unknown>> = [];
     const unlinkCalls: Array<Record<string, unknown>> = [];
 
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
@@ -382,6 +418,16 @@ describe("InstructionFilesDialog", () => {
               makeFileEntry(dir, "CLAUDE.md"),
               makeFileEntry(dir, "GEMINI.md"),
             ],
+          },
+        );
+      }
+      if (url.pathname === "/api/workbench/instruction-files/markdown-files") {
+        const dir = url.searchParams.get("dir") ?? "";
+        return jsonResponse(
+          markdownByDir.get(dir) ?? {
+            scope: "directory",
+            dir,
+            files: [],
           },
         );
       }
@@ -408,37 +454,6 @@ describe("InstructionFilesDialog", () => {
                   sizeBytes: body.content.length,
                   mtimeMs: 9000,
                   targetMtimeMs: 9000,
-                }
-              : item,
-          ),
-        };
-        disk.set(body.dir, next);
-        return jsonResponse(next);
-      }
-      if (url.pathname === "/api/workbench/instruction-files/symlink") {
-        const body = JSON.parse(String(init?.body ?? "{}")) as {
-          dir: string;
-          file: InstructionFileName;
-          overwrite?: boolean;
-        };
-        symlinkCalls.push(body);
-        const current = disk.get(body.dir)!;
-        const agents = current.files.find((f) => f.name === "AGENTS.md")!;
-        const next: InstructionFilesInspectData = {
-          ...current,
-          files: current.files.map((item) =>
-            item.name === body.file
-              ? {
-                  ...item,
-                  exists: true,
-                  kind: "symlink",
-                  symlinkTarget: "AGENTS.md",
-                  resolvedPath: agents.path,
-                  symlinksToAgents: true,
-                  content: agents.content,
-                  sizeBytes: agents.sizeBytes,
-                  mtimeMs: 9100,
-                  targetMtimeMs: agents.targetMtimeMs,
                 }
               : item,
           ),
@@ -505,52 +520,69 @@ describe("InstructionFilesDialog", () => {
 
       await using _screen = await render(<Harness />);
 
-      // 1. Trigger button is visible and clicking it opens the dialog on 当前目录根 -> AGENTS.md
+      // 1. Trigger button opens dialog on 当前目录根 -> AGENTS.md, without path strip
       const triggerButton = page.getByRole("button", { name: "规则文件" });
       await expect.element(triggerButton).toBeVisible();
       await userEvent.click(triggerButton);
       const editor = page.getByLabelText("AGENTS.md 内容编辑器");
       await expect.element(editor).toHaveValue("# Root Agents\n");
+      await expect
+        .element(page.getByText("~/.t3/worktrees/agent/t3-demo/AGENTS.md"))
+        .not.toBeInTheDocument();
 
       // 2. Select 当前目录根/AGENTS.md for composer link insertion
       await userEvent.click(page.getByLabelText("选中 AGENTS.md 带入对话框"));
       await expect.element(page.getByRole("button", { name: "带入对话框 (1)" })).toBeVisible();
 
-      // 3. Switch to GEMINI.md (missing) and one-click symlink to AGENTS.md
+      // 3. Switch to GEMINI.md (missing on disk): NO "未创建" label and NO "软链到 AGENTS.md" button
       await userEvent.click(page.getByRole("tab", { name: /GEMINI\.md/ }));
-      await expect.element(page.getByText("未创建")).toBeVisible();
-      await userEvent.click(page.getByRole("button", { name: "软链到 AGENTS.md" }));
-      await expect.element(page.getByText("软链 → AGENTS.md")).toBeVisible();
-      expect(symlinkCalls).toHaveLength(1);
+      await expect.element(page.getByText("未创建")).not.toBeInTheDocument();
+      await expect.element(page.getByText("尚未创建")).not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("button", { name: "软链到 AGENTS.md" }))
+        .not.toBeInTheDocument();
 
-      // Unlink GEMINI.md back to standalone file
+      // 4. Typing @ opens markdown autocomplete, filtering & picking inserts @docs/guide.md
+      const geminiEditor = page.getByLabelText("GEMINI.md 内容编辑器");
+      await userEvent.click(geminiEditor);
+      await userEvent.type(geminiEditor, "@doc");
+      const listbox = page.getByRole("listbox", { name: "选择要引用的 Markdown 文件" });
+      await expect.element(listbox).toBeVisible();
+      await expect.element(page.getByRole("option", { name: /docs\/guide\.md/ })).toBeVisible();
+      await userEvent.click(page.getByRole("option", { name: /docs\/guide\.md/ }));
+      await expect.element(geminiEditor).toHaveValue("@docs/guide.md");
+
+      // 5. Clicking 保存 on missing file asks to confirm path & file creation before writing
+      await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
+      expect(writeCalls).toHaveLength(0);
+      await expect
+        .element(page.getByText(/将在此位置新建 GEMINI\.md，请确认保存路径/))
+        .toBeVisible();
+      await expect.element(page.getByText(`${WORKTREE_ROOT}/GEMINI.md`)).toBeVisible();
+
+      await userEvent.click(page.getByRole("button", { name: "确认新建并保存" }));
+      await vi.waitFor(() => expect(writeCalls).toHaveLength(1));
+      expect(writeCalls[0]).toMatchObject({
+        dir: WORKTREE_ROOT,
+        file: "GEMINI.md",
+        content: "@docs/guide.md",
+      });
+      await expect.element(page.getByText("已新建并保存 GEMINI.md")).toBeVisible();
+
+      // 6. Existing symlinked CLAUDE.md still supports 解除软链
+      await userEvent.click(page.getByRole("tab", { name: /CLAUDE\.md/ }));
+      await expect.element(page.getByText("软链 → AGENTS.md")).toBeVisible();
       await userEvent.click(page.getByRole("button", { name: "解除软链" }));
       await expect.element(page.getByText("已解除软链并保留为独立文件")).toBeVisible();
       expect(unlinkCalls).toHaveLength(1);
 
-      // 4. Switch to CLAUDE.md (non-empty) -> symlink prompts inline overwrite confirmation
-      await userEvent.click(page.getByRole("tab", { name: /CLAUDE\.md/ }));
-      await expect
-        .element(page.getByLabelText("CLAUDE.md 内容编辑器"))
-        .toHaveValue("# Legacy Claude\n");
-      await userEvent.click(page.getByRole("button", { name: "软链到 AGENTS.md" }));
-      await expect
-        .element(page.getByText(/确认将 CLAUDE\.md 替换为指向 AGENTS\.md 的软链/))
-        .toBeVisible();
-      await userEvent.click(page.getByRole("button", { name: "确认覆盖并软链" }));
-      await expect.element(page.getByText("软链 → AGENTS.md")).toBeVisible();
-      expect(symlinkCalls).toHaveLength(2);
-      expect(symlinkCalls[1]?.overwrite).toBe(true);
-
-      // 5. Switch to subrepo t3code and verify @AGENTS.md directive badge & multi-file link selection
+      // 7. Switch to subrepo t3code, import from another conversation with append, save, and insert 2 links
       await userEvent.click(page.getByRole("button", { name: "t3code" }));
-      await expect.element(page.getByText("引用 AGENTS.md")).toBeVisible();
       await userEvent.click(page.getByRole("tab", { name: /AGENTS\.md/ }));
       await expect
         .element(page.getByLabelText("AGENTS.md 内容编辑器"))
         .toHaveValue("# T3 Repo Rules\n");
 
-      // 6. Import from another conversation ("基础数据规则整理") with append mode
       await userEvent.click(page.getByRole("button", { name: /从其他对话导入/ }));
       await expect.element(page.getByText("基础数据规则整理")).toBeVisible();
       await expect.element(page.getByText(/Imported From Other Thread/)).toBeVisible();
@@ -560,13 +592,11 @@ describe("InstructionFilesDialog", () => {
         .element(page.getByLabelText("AGENTS.md 内容编辑器"))
         .toHaveValue("# T3 Repo Rules\n\n# Imported From Other Thread\n- Keep replies concise");
 
-      // Save updated t3code/AGENTS.md
       await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
-      await vi.waitFor(() => expect(writeCalls).toHaveLength(1));
-      expect(writeCalls[0]?.dir).toBe(SUBREPO_T3);
-      expect(writeCalls[0]?.file).toBe("AGENTS.md");
+      await vi.waitFor(() => expect(writeCalls).toHaveLength(2));
+      expect(writeCalls[1]?.dir).toBe(SUBREPO_T3);
+      expect(writeCalls[1]?.file).toBe("AGENTS.md");
 
-      // Check t3code/AGENTS.md too and insert both selected links into composer
       await userEvent.click(page.getByLabelText("选中 AGENTS.md 带入对话框"));
       await userEvent.click(page.getByRole("button", { name: "带入对话框 (2)" }));
 
@@ -606,6 +636,9 @@ describe("InstructionFilesDialog", () => {
             makeFileEntry(dir, "GEMINI.md"),
           ],
         });
+      }
+      if (url.pathname === "/api/workbench/instruction-files/markdown-files") {
+        return jsonResponse({ scope: "directory", dir: WORKTREE_ROOT, files: [] });
       }
       if (url.pathname === "/api/workbench/instruction-files/write") {
         const body = JSON.parse(String(init?.body ?? "{}")) as {
