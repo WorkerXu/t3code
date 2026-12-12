@@ -709,9 +709,16 @@ describe("InstructionFilesDialog", () => {
       await userEvent.click(page.getByRole("button", { name: "强制覆盖保存" }));
       await expect.element(page.getByText("已保存 AGENTS.md")).toBeVisible();
 
-      // Switch to preview mode and verify markdown renders
-      await userEvent.click(page.getByRole("button", { name: "预览", exact: true }));
-      await expect.element(page.getByText("Edited Draft")).toBeVisible();
+      // Verify redundant edit/preview/refresh controls are removed
+      await expect
+        .element(page.getByRole("button", { name: "编辑", exact: true }))
+        .not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("button", { name: "预览", exact: true }))
+        .not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("button", { name: "刷新", exact: true }))
+        .not.toBeInTheDocument();
 
       // 1-click insert current file link when 0 checkboxes selected
       await userEvent.click(page.getByRole("button", { name: "带入当前链接" }));

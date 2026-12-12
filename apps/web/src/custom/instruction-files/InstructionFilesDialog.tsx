@@ -5,15 +5,12 @@ import {
   AlertTriangleIcon,
   ArrowLeftIcon,
   CheckIcon,
-  EyeIcon,
   FileTextIcon,
   FolderGit2Icon,
   FolderInputIcon,
   FolderRootIcon,
   GlobeIcon,
   Link2Icon,
-  PencilIcon,
-  RefreshCwIcon,
   SaveIcon,
   ScrollTextIcon,
   SearchIcon,
@@ -37,7 +34,6 @@ import {
 } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { useEnvironmentQuery } from "../../state/query";
-import { SkillMarkdownView } from "../skill-search/SkillMarkdownView";
 import { WorkbenchApiError } from "../workbench/api";
 import {
   INSTRUCTION_FILE_NAMES,
@@ -73,7 +69,6 @@ interface SelectedInstructionLink {
 type PendingGuardAction =
   | { readonly kind: "switch_target"; readonly targetId: string }
   | { readonly kind: "switch_file"; readonly file: InstructionFileName }
-  | { readonly kind: "refresh" }
   | { readonly kind: "close" }
   | { readonly kind: "insert_links"; readonly paths: readonly string[] };
 
@@ -226,7 +221,6 @@ export function InstructionFilesDialogContent({
     () => targets[0]?.id ?? "global",
   );
   const [activeFile, setActiveFile] = useState<InstructionFileName>("AGENTS.md");
-  const [viewMode, setViewMode] = useState<"edit" | "preview">("edit");
   const [reloadNonce, setReloadNonce] = useState(0);
 
   const [inspectState, setInspectState] = useState<InspectState>({
@@ -428,7 +422,6 @@ export function InstructionFilesDialogContent({
   })();
 
   const activeMentionTrigger =
-    viewMode === "edit" &&
     !importOpen &&
     canEditActive &&
     mentionTrigger !== null &&
@@ -568,10 +561,6 @@ export function InstructionFilesDialogContent({
         return;
       }
       onClose();
-      return;
-    }
-    if (action.kind === "refresh") {
-      setReloadNonce((prev) => prev + 1);
       return;
     }
     if (action.kind === "switch_target") {
@@ -800,7 +789,6 @@ export function InstructionFilesDialogContent({
     latestStateRef.current.draftText = nextText;
     setDraftText(nextText);
     setImportOpen(false);
-    setViewMode("edit");
     setActionError(null);
     setPendingCreateConfirm(null);
     const sourceTitle = selectedImportConversation?.title ?? "其他对话";
@@ -855,13 +843,13 @@ export function InstructionFilesDialogContent({
     );
   };
 
-  const handleOpenChange = (open: boolean) => {
+  const handleOpenChange = (open: boolean, eventDetails?: { readonly reason?: string }) => {
     if (open) return;
     if (activeMentionTrigger !== null) {
       setMentionDismissedAt(activeMentionTrigger.start);
       return;
     }
-    if (importOpen) {
+    if (importOpen && eventDetails?.reason === "escape-key") {
       setImportOpen(false);
       return;
     }
@@ -892,7 +880,7 @@ export function InstructionFilesDialogContent({
   return (
     <Dialog open onOpenChange={handleOpenChange}>
       <DialogPopup
-        showCloseButton={false}
+        closeButtonSize="icon-xs"
         className="overflow-hidden sm:max-w-5xl"
         onKeyDown={(event) => {
           if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
@@ -908,33 +896,17 @@ export function InstructionFilesDialogContent({
         {importOpen ? (
           /* Dedicated full-width 2-column import workspace */
           <div className="flex h-144 max-h-dvh flex-col overflow-hidden bg-background sm:h-168">
-            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border/60 px-5 py-3">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setImportOpen(false)}
-                >
-                  <ArrowLeftIcon className="size-3.5" />
-                  返回
-                </Button>
-                <span className="text-sm font-semibold tracking-tight text-foreground">
-                  从其他对话导入
-                </span>
-                <span className="hidden truncate rounded-md bg-muted/60 px-2 py-0.5 text-2xs text-muted-foreground sm:inline">
-                  目标：{effectiveTarget.label} / {activeFile}
-                </span>
-              </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label="关闭"
-                onClick={() => requestGuardedAction({ kind: "close" })}
-              >
-                <XIcon className="size-4" />
+            <div className="flex shrink-0 items-center gap-2.5 border-b border-border/60 py-3 pr-12 pl-5">
+              <Button type="button" variant="ghost" size="xs" onClick={() => setImportOpen(false)}>
+                <ArrowLeftIcon className="size-3.5" />
+                返回
               </Button>
+              <span className="text-sm font-semibold tracking-tight text-foreground">
+                从其他对话导入
+              </span>
+              <span className="hidden truncate rounded-md bg-muted/60 px-2 py-0.5 text-2xs text-muted-foreground sm:inline">
+                目标：{effectiveTarget.label} / {activeFile}
+              </span>
             </div>
 
             <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-border/60 overflow-hidden sm:grid-cols-12 sm:divide-x sm:divide-y-0">
@@ -1111,47 +1083,34 @@ export function InstructionFilesDialogContent({
           /* Main calm 2-column studio sheet */
           <div className="flex h-144 max-h-dvh flex-col overflow-hidden bg-background sm:h-168 sm:flex-row">
             {/* Mobile top bar + scope picker */}
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 px-4 py-2.5 sm:hidden">
-              <div className="flex min-w-0 flex-1 items-center gap-2">
-                <ScrollTextIcon className="size-4 shrink-0 text-muted-foreground" />
-                <select
-                  aria-label="切换目录范围"
-                  value={effectiveTarget.id}
-                  onChange={(event) => {
-                    const nextId = event.target.value;
-                    if (nextId !== effectiveTarget.id) {
-                      requestGuardedAction({ kind: "switch_target", targetId: nextId });
-                    }
-                  }}
-                  className="min-w-0 flex-1 rounded-md border border-input bg-background px-2 py-1 text-xs font-medium text-foreground outline-none focus-visible:border-ring"
-                >
-                  {targets.map((target) => (
-                    <option key={target.id} value={target.id}>
-                      {target.badge ? `${target.label}（${target.badge}）` : target.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="从其他对话导入"
-                  onClick={() => setImportOpen(true)}
-                >
-                  <FolderInputIcon className="size-3.5" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="关闭"
-                  onClick={() => requestGuardedAction({ kind: "close" })}
-                >
-                  <XIcon className="size-4" />
-                </Button>
-              </div>
+            <div className="flex shrink-0 items-center gap-2 border-b border-border/60 py-2.5 pr-12 pl-4 sm:hidden">
+              <ScrollTextIcon className="size-4 shrink-0 text-muted-foreground" />
+              <select
+                aria-label="切换目录范围"
+                value={effectiveTarget.id}
+                onChange={(event) => {
+                  const nextId = event.target.value;
+                  if (nextId !== effectiveTarget.id) {
+                    requestGuardedAction({ kind: "switch_target", targetId: nextId });
+                  }
+                }}
+                className="min-w-0 flex-1 rounded-md border border-input bg-background px-2 py-1 text-xs font-medium text-foreground outline-none focus-visible:border-ring"
+              >
+                {targets.map((target) => (
+                  <option key={target.id} value={target.id}>
+                    {target.badge ? `${target.label}（${target.badge}）` : target.label}
+                  </option>
+                ))}
+              </select>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label="从其他对话导入"
+                onClick={() => setImportOpen(true)}
+              >
+                <FolderInputIcon className="size-3.5" />
+              </Button>
             </div>
 
             {/* Desktop left navigation rail */}
@@ -1211,8 +1170,8 @@ export function InstructionFilesDialogContent({
 
             {/* Right document workspace */}
             <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
-              {/* Unified top chrome: segmented file tabs + view toggle + refresh/close */}
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 px-5 py-2.5">
+              {/* Unified top chrome: only the 3 clean segmented file tabs */}
+              <div className="flex shrink-0 items-center border-b border-border/60 py-2.5 pr-12 pl-5">
                 <div
                   role="tablist"
                   aria-label="规则文件列表"
@@ -1255,60 +1214,6 @@ export function InstructionFilesDialogContent({
                       </button>
                     );
                   })}
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <div className="inline-flex items-center gap-0.5 rounded-lg bg-muted/50 p-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setViewMode("edit")}
-                      className={cn(
-                        "inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs transition-all",
-                        viewMode === "edit"
-                          ? "bg-background font-medium text-foreground shadow-xs"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      <PencilIcon className="size-3" />
-                      编辑
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setViewMode("preview")}
-                      className={cn(
-                        "inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs transition-all",
-                        viewMode === "preview"
-                          ? "bg-background font-medium text-foreground shadow-xs"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      <EyeIcon className="size-3" />
-                      预览
-                    </button>
-                  </div>
-
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="刷新"
-                    disabled={inspectLoading || saving || mutatingLink}
-                    onClick={() => requestGuardedAction({ kind: "refresh" })}
-                  >
-                    <RefreshCwIcon className={cn("size-3.5", inspectLoading && "animate-spin")} />
-                  </Button>
-
-                  <span className="hidden sm:inline-flex">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label="关闭"
-                      onClick={() => requestGuardedAction({ kind: "close" })}
-                    >
-                      <XIcon className="size-4" />
-                    </Button>
-                  </span>
                 </div>
               </div>
 
@@ -1474,16 +1379,6 @@ export function InstructionFilesDialogContent({
               ) : activeEntry?.error ? (
                 <div className="flex flex-1 items-center justify-center p-6 text-xs text-destructive">
                   {activeEntry.error}
-                </div>
-              ) : viewMode === "preview" ? (
-                <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
-                  {draftText.trim().length > 0 ? (
-                    <SkillMarkdownView markdown={draftText} />
-                  ) : (
-                    <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-                      暂无内容
-                    </div>
-                  )}
                 </div>
               ) : (
                 <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
