@@ -3,7 +3,13 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, ProjectTrackedFolder, TaskFolder, ThreadId } from "@t3tools/contracts";
+import {
+  isListedThreadLineage,
+  type EnvironmentId,
+  type ProjectTrackedFolder,
+  type TaskFolder,
+  type ThreadId,
+} from "@t3tools/contracts";
 
 import type { InstructionFilesScope } from "./api";
 
@@ -150,11 +156,12 @@ export function buildInstructionScopeTargets(input: {
   return targets;
 }
 
-function isSubagentOrDelegatedThread(thread: EnvironmentThreadShell): boolean {
+function isImportableConversationThread(thread: EnvironmentThreadShell): boolean {
+  if (thread.archivedAt !== null) return false;
   if (thread.id.startsWith("thread:subagent:") || thread.id.startsWith("thread:delegated-task:")) {
-    return true;
+    return false;
   }
-  return thread.lineage !== null && thread.lineage !== undefined;
+  return isListedThreadLineage(thread.lineage);
 }
 
 export function buildOtherConversationOptions(input: {
@@ -174,7 +181,7 @@ export function buildOtherConversationOptions(input: {
   for (const thread of input.threads) {
     if (thread.environmentId !== input.environmentId) continue;
     if (input.activeThreadId !== null && thread.id === input.activeThreadId) continue;
-    if (isSubagentOrDelegatedThread(thread)) continue;
+    if (!isImportableConversationThread(thread)) continue;
     const project = projectById.get(thread.projectId);
     const rawDir = thread.worktreePath ?? project?.workspaceRoot ?? null;
     if (!rawDir) continue;

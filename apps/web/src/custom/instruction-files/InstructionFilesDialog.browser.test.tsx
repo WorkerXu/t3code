@@ -16,6 +16,7 @@ import { ComposerInstructionFilesButton } from "./ComposerInstructionFilesButton
 import { InstructionFilesDialogContent } from "./InstructionFilesDialog";
 import {
   buildInstructionScopeTargets,
+  buildOtherConversationOptions,
   formatComposerLinkPath,
   type InstructionScopeTarget,
   type OtherConversationImportOption,
@@ -173,6 +174,109 @@ describe("scopeTargets helpers", () => {
     expect(formatComposerLinkPath("/home/ubuntu/.gemini/GEMINI.md", WORKTREE_ROOT)).toBe(
       "/home/ubuntu/.gemini/GEMINI.md",
     );
+  });
+
+  it("includes listed top-level and normal forked conversations while excluding active thread, subagents, side-chats, and archived threads", () => {
+    const project = {
+      id: "proj-1" as ProjectId,
+      environmentId: ENV_ID,
+      title: "主工作区",
+      workspaceRoot: PROJECT_ROOT,
+    } as never;
+
+    const makeThread = (overrides: Record<string, unknown>) =>
+      ({
+        environmentId: ENV_ID,
+        projectId: "proj-1" as ProjectId,
+        title: "默认标题",
+        branch: null,
+        worktreePath: null,
+        archivedAt: null,
+        updatedAt: "2026-12-11T12:00:00Z",
+        ...overrides,
+      }) as never;
+
+    const options = buildOtherConversationOptions({
+      environmentId: ENV_ID,
+      activeThreadId: "thread-current" as ThreadId,
+      projects: [project],
+      threads: [
+        makeThread({
+          id: "thread-current",
+          title: "当前对话",
+          worktreePath: WORKTREE_ROOT,
+          lineage: {
+            rootThreadId: "thread-current",
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+          updatedAt: "2026-12-11T17:00:00Z",
+        }),
+        makeThread({
+          id: "thread-normal",
+          title: "基础数据",
+          worktreePath: "/home/ubuntu/.t3/worktrees/agent/t3-other",
+          branch: "t3/other",
+          lineage: {
+            rootThreadId: "thread-normal",
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+          updatedAt: "2026-12-11T16:00:00Z",
+        }),
+        makeThread({
+          id: "thread-fork",
+          title: "分叉对话",
+          worktreePath: null,
+          lineage: {
+            rootThreadId: "thread-normal",
+            parentThreadId: "thread-normal",
+            relationshipToParent: "fork",
+          },
+          updatedAt: "2026-12-11T15:00:00Z",
+        }),
+        makeThread({
+          id: "thread-sidechat",
+          title: "侧聊",
+          worktreePath: WORKTREE_ROOT,
+          lineage: {
+            rootThreadId: "thread-normal",
+            parentThreadId: "thread-normal",
+            relationshipToParent: "fork",
+            sideChat: true,
+          },
+          updatedAt: "2026-12-11T16:30:00Z",
+        }),
+        makeThread({
+          id: "thread:subagent:abc",
+          title: "子智能体",
+          worktreePath: WORKTREE_ROOT,
+          lineage: {
+            rootThreadId: "thread-normal",
+            parentThreadId: "thread-normal",
+            relationshipToParent: "subagent",
+          },
+          updatedAt: "2026-12-11T16:40:00Z",
+        }),
+        makeThread({
+          id: "thread-archived",
+          title: "已归档对话",
+          worktreePath: WORKTREE_ROOT,
+          archivedAt: "2026-12-11T10:00:00Z",
+          lineage: {
+            rootThreadId: "thread-archived",
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+          updatedAt: "2026-12-11T16:50:00Z",
+        }),
+      ],
+    });
+
+    expect(options.map((item) => `${item.threadId}:${item.title}:${item.dir}`)).toEqual([
+      "thread-normal:基础数据:/home/ubuntu/.t3/worktrees/agent/t3-other",
+      `thread-fork:分叉对话:${PROJECT_ROOT}`,
+    ]);
   });
 });
 
@@ -447,7 +551,7 @@ describe("InstructionFilesDialog", () => {
         .toHaveValue("# T3 Repo Rules\n");
 
       // 6. Import from another conversation ("基础数据规则整理") with append mode
-      await userEvent.click(page.getByRole("button", { name: "从其他对话导入" }));
+      await userEvent.click(page.getByRole("button", { name: /从其他对话导入/ }));
       await expect.element(page.getByText("基础数据规则整理")).toBeVisible();
       await expect.element(page.getByText(/Imported From Other Thread/)).toBeVisible();
       await userEvent.click(page.getByRole("button", { name: "追加到末尾" }));
