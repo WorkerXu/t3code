@@ -375,7 +375,9 @@ describe("SidebarWorkbenchLauncher & DingTalk badge", () => {
     expect(dingtalkItem?.textContent).toContain("钉钉");
     expect(dingtalkItem?.querySelector("[data-workbench-app-badge]")?.textContent).toBe("3");
     expect(libraryItem?.textContent).toContain("本地资料库");
-    expect(agentDocsItem?.textContent).toContain("文档与技能");
+    expect(agentDocsItem?.textContent).toContain("文档库");
+    expect(agentDocsItem?.textContent).toContain("统一文档库与项目规则文件");
+    expect(agentDocsItem?.textContent).not.toContain("Magpie");
 
     // Pressing Escape closes the popover
     await userEvent.keyboard("{Escape}");

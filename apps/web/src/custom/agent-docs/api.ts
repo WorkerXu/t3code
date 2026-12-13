@@ -128,43 +128,6 @@ interface AgentDocsTranslateResponse {
   readonly alreadyChinese: boolean;
 }
 
-export interface MagpieAgentInfo {
-  readonly id: string;
-  readonly name: string;
-  readonly primary: boolean;
-}
-
-export interface MagpieSkillItem {
-  readonly name: string;
-  readonly description: string;
-  readonly group: string | null;
-  readonly source: string | null;
-  readonly sourceUrl: string | null;
-  readonly manual: boolean;
-  readonly kind: string | null;
-  readonly agents: readonly string[];
-  readonly path: string | null;
-  readonly skillMdPath: string | null;
-}
-
-export interface MagpieSkillsOverview {
-  readonly available: boolean;
-  readonly reason: string | null;
-  readonly sharedSkills: boolean;
-  readonly skillRouter: boolean;
-  readonly knownAgents: readonly string[];
-  readonly knownAgentItems: readonly MagpieAgentInfo[];
-  readonly groups: readonly string[];
-  readonly skills: readonly MagpieSkillItem[];
-}
-
-interface SetMagpieSkillAgentsResult {
-  readonly name: string;
-  readonly agents: readonly string[];
-  readonly skill: MagpieSkillItem | null;
-  readonly overview: MagpieSkillsOverview;
-}
-
 export class AgentDocsCommitCheckError extends WorkbenchApiError {
   readonly checkResult: AgentDocsCheckResult | null;
   readonly errors: readonly AgentDocsCheckIssue[];
@@ -466,31 +429,5 @@ export async function translateAgentDoc(
       content: input.content,
     }),
     ...(signal ? { signal } : {}),
-  });
-}
-
-export async function fetchMagpieSkillsOverview(
-  environmentId: string,
-  signal?: AbortSignal,
-): Promise<MagpieSkillsOverview> {
-  const params = new URLSearchParams({ environmentId });
-  return requestAgentDocsJson<MagpieSkillsOverview>(`/magpie/overview?${params.toString()}`, {
-    method: "GET",
-    ...(signal ? { signal } : {}),
-  });
-}
-
-export async function setMagpieSkillAgents(input: {
-  readonly environmentId: string;
-  readonly name: string;
-  readonly agents: readonly string[];
-}): Promise<SetMagpieSkillAgentsResult> {
-  return requestAgentDocsJson<SetMagpieSkillAgentsResult>("/magpie/skill-agents", {
-    method: "PUT",
-    body: JSON.stringify({
-      environmentId: input.environmentId,
-      name: input.name,
-      agents: input.agents,
-    }),
   });
 }

@@ -304,10 +304,10 @@ describe("Hindsight Memory Reflect UI", () => {
     await expect.element(page.getByRole("dialog", { name: "记忆反思" })).toBeVisible();
 
     // 7. Close reflect dialog -> 3 chips (反思 / 记忆 / 知识页) appear in ComposerMemoryBar;
-    // reflect button badge counts ONLY non-page items (2), while page items belong to page search badge.
+    // reflect button badge counts all selected items (3).
     await userEvent.click(page.getByRole("button", { name: "完成" }));
     await expect.element(page.getByRole("dialog", { name: "记忆反思" })).not.toBeInTheDocument();
-    expect(document.querySelector('[data-memory-selected-count="true"]')?.textContent).toBe("2");
+    expect(document.querySelector('[data-memory-selected-count="true"]')?.textContent).toBe("3");
     expect(document.querySelector('[data-memory-chip-kind="reflect"]')).not.toBeNull();
     expect(document.querySelector('[data-memory-chip-kind="memory"]')).not.toBeNull();
     expect(document.querySelector('[data-memory-chip-kind="page"]')).not.toBeNull();

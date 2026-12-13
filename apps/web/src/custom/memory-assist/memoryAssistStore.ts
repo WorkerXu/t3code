@@ -15,7 +15,6 @@ import {
   type HindsightReflectTurnContextData,
   type HindsightSelectedItemRefData,
   type HindsightTagsMatch,
-  type MemoryPageSearchItemData,
 } from "../workbench/api";
 import type { TurnReflectSnapshot } from "./turnContextExtractor";
 
@@ -354,27 +353,6 @@ export function selectItemFromReflectMentalModel(
   };
 }
 
-export function selectItemFromMemoryPage(
-  bankId: string,
-  page: MemoryPageSearchItemData,
-): SelectedMemoryItem {
-  const ref: HindsightSelectedItemRefData = {
-    kind: "page",
-    bankId,
-    id: page.pageId,
-  };
-  return {
-    key: selectionKeyForRef(ref),
-    ref,
-    badge: "知识页",
-    bankId,
-    title: page.name,
-    text: "",
-    context: page.folderPath || null,
-    needsRemoteBody: true,
-  };
-}
-
 function toBase64Url(text: string): string {
   const bytes = new TextEncoder().encode(text);
   let binary = "";
@@ -457,7 +435,6 @@ interface MemoryAssistState {
   selectAllItems: (draftKey: string, items: readonly SelectedMemoryItem[]) => void;
   setItems: (draftKey: string, items: readonly SelectedMemoryItem[]) => void;
   removeItem: (draftKey: string, itemKey: string) => void;
-  clearPagesFromDraft: (draftKey: string) => void;
   clearDraft: (draftKey: string) => void;
   getSelectedItems: (draftKey: string) => readonly SelectedMemoryItem[];
 
@@ -874,25 +851,6 @@ export const useMemoryAssistStore = create<MemoryAssistState>((set, get) => ({
       const current = state.selectedByDraft[draftKey];
       if (!current) return state;
       const next = current.filter((entry) => entry.key !== itemKey);
-      if (next.length === 0) {
-        const rest = { ...state.selectedByDraft };
-        delete rest[draftKey];
-        return { selectedByDraft: rest };
-      }
-      return {
-        selectedByDraft: {
-          ...state.selectedByDraft,
-          [draftKey]: next,
-        },
-      };
-    });
-  },
-
-  clearPagesFromDraft: (draftKey) => {
-    set((state) => {
-      const current = state.selectedByDraft[draftKey];
-      if (!current) return state;
-      const next = current.filter((entry) => entry.ref.kind !== "page");
       if (next.length === 0) {
         const rest = { ...state.selectedByDraft };
         delete rest[draftKey];

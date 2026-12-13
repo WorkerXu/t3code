@@ -52,8 +52,8 @@ const WORKBENCH_SIDEBAR_APPS: readonly WorkbenchSidebarApp[] = [
   {
     id: "agent-docs",
     path: "/agent-docs",
-    label: "文档与技能",
-    description: "统一文档库、规则文件与 Magpie 技能",
+    label: "文档库",
+    description: "统一文档库与项目规则文件",
     icon: BookCheckIcon,
   },
 ];

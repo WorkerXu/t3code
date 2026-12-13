@@ -1466,39 +1466,6 @@ export async function expandWorkbenchMentions(
 export type HindsightFactType = "world" | "experience" | "observation";
 export type HindsightBudget = "low" | "mid" | "high";
 export type HindsightTagsMatch = "any" | "all" | "any_strict" | "all_strict" | "exact";
-export type HindsightPageTriggerMode = "delta" | "full";
-type HindsightTagGroupResolve = "exact" | "fuzzy";
-
-export type HindsightTagGroupData =
-  | {
-      readonly tags: readonly string[];
-      readonly match?: HindsightTagsMatch;
-      readonly resolve?: HindsightTagGroupResolve;
-    }
-  | { readonly and: readonly HindsightTagGroupData[] }
-  | { readonly or: readonly HindsightTagGroupData[] }
-  | { readonly not: HindsightTagGroupData };
-
-export interface HindsightPageTriggerData {
-  readonly mode?: HindsightPageTriggerMode | null;
-  readonly refreshAfterConsolidation?: boolean | null;
-  readonly refreshCron?: string | null;
-  readonly fullRefreshCron?: string | null;
-  readonly minRefreshIntervalSeconds?: number | null;
-  readonly factTypes?: readonly HindsightFactType[] | null;
-  readonly excludeMentalModels?: boolean | null;
-  readonly excludeMentalModelIds?: readonly string[] | null;
-  readonly tagsMatch?: HindsightTagsMatch | null;
-  readonly tagGroups?: readonly HindsightTagGroupData[] | null;
-  readonly includeChunks?: boolean | null;
-  readonly recallMaxTokens?: number | null;
-  readonly recallChunksMaxTokens?: number | null;
-  readonly reflectSearchObservationsMaxTokens?: number | null;
-  readonly reflectSearchObservationsIncludeEntities?: boolean | null;
-  readonly budget?: HindsightBudget | null;
-  readonly responseSchema?: Readonly<Record<string, unknown>> | null;
-  readonly keepTrace?: boolean | null;
-}
 
 export interface HindsightBankInfoData {
   readonly bankId: string;
@@ -1627,24 +1594,6 @@ export interface HindsightReflectResponseData {
   readonly structuredOutput?: unknown | null;
 }
 
-export interface MemoryPageSearchItemData {
-  readonly pageId: string;
-  readonly mentalModelId: string | null;
-  readonly name: string;
-  readonly folderPath: string;
-  readonly isCustom: boolean;
-  readonly score: number | null;
-  readonly snippet: string;
-  readonly updatedAt: string | null;
-}
-
-export interface MemoryPagesResponseData {
-  readonly bankId: string | null;
-  readonly query: string;
-  readonly mode: "list" | "search";
-  readonly items: readonly MemoryPageSearchItemData[];
-}
-
 export interface MemoryPageDetailResponseData {
   readonly bankId: string;
   readonly pageId: string;
@@ -1684,29 +1633,6 @@ export async function fetchMemoryBankOptions(
 ): Promise<HindsightBankOptionsResponseData> {
   const params = new URLSearchParams({ environmentId, bankId });
   return requestJson(`/memory/bank-options?${params.toString()}`, {
-    method: "GET",
-    ...(signal ? { signal } : {}),
-  });
-}
-
-export async function searchMemoryPages(
-  environmentId: string,
-  options: {
-    readonly bankId?: string | null;
-    readonly projectCwd?: string | null;
-    readonly q?: string;
-    readonly customOnly?: boolean;
-  } = {},
-  signal?: AbortSignal,
-): Promise<MemoryPagesResponseData> {
-  const params = new URLSearchParams({ environmentId });
-  if (options.bankId?.trim()) params.set("bankId", options.bankId.trim());
-  if (options.projectCwd?.trim()) params.set("projectCwd", options.projectCwd.trim());
-  if (options.q !== undefined && options.q.trim().length > 0) params.set("q", options.q.trim());
-  if (options.customOnly !== undefined) {
-    params.set("customOnly", options.customOnly ? "true" : "false");
-  }
-  return requestJson(`/memory/pages?${params.toString()}`, {
     method: "GET",
     ...(signal ? { signal } : {}),
   });

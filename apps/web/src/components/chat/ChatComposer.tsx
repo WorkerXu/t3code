@@ -279,8 +279,6 @@ import { closeOpenPopups } from "../ui/open-popups";
 import { Spinner } from "../ui/spinner";
 import { ComposerInstructionFilesButton } from "../../custom/instruction-files/ComposerInstructionFilesButton";
 import { ComposerMemoryBar } from "../../custom/memory-assist/ComposerMemoryBar";
-import { ComposerPageSearchTriggerButton } from "../../custom/memory-assist/ComposerPageSearchTriggerButton";
-import { KnowledgePageSearchDialog } from "../../custom/memory-assist/KnowledgePageSearchDialog";
 import { MemoryPickerDialog } from "../../custom/memory-assist/MemoryPickerDialog";
 import {
   useConsumeTurnReflectOpen,
@@ -1225,7 +1223,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     readonly initialQuery?: string;
   } | null>(null);
   const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);
-  const [pageSearchOpen, setPageSearchOpen] = useState(false);
   const isLocalWorkbenchEnv = useWorkbenchLocalEnvironment(environmentId);
   useConsumeTurnReflectOpen({
     environmentId,
@@ -3427,7 +3424,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       setSkillSearch(null);
       setWorkbenchMentionPicker(null);
       setMemoryPickerOpen(false);
-      setPageSearchOpen(false);
       setWebFolderPickerDraftKey(null);
     }
   }, [environmentId, isLocalWorkbenchEnv]);
@@ -4689,15 +4685,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       threadId={activeThreadId}
                       projectId={activeProjectId}
                     />
-                    <ComposerPageSearchTriggerButton
-                      draftKey={composerDraftTargetKey}
-                      enabled={
-                        isLocalWorkbenchEnv &&
-                        !isLiteralPendingAnswer &&
-                        environmentUnavailable === null
-                      }
-                      onOpenSearch={() => setPageSearchOpen(true)}
-                    />
                   </div>
                 ) : null}
                 <div
@@ -4859,14 +4846,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           environmentId={environmentId}
           projectCwd={gitCwd ?? null}
           onClose={() => setMemoryPickerOpen(false)}
-        />
-      ) : null}
-      {isLocalWorkbenchEnv && pageSearchOpen ? (
-        <KnowledgePageSearchDialog
-          draftKey={composerDraftTargetKey}
-          environmentId={environmentId}
-          projectCwd={gitCwd ?? null}
-          onClose={() => setPageSearchOpen(false)}
         />
       ) : null}
       {isLocalWorkbenchEnv &&

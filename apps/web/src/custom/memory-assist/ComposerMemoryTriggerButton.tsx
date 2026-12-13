@@ -17,7 +17,7 @@ export function ComposerMemoryTriggerButton({
   onOpenPicker,
 }: ComposerMemoryTriggerButtonProps) {
   const selectedItems = useDraftSelectedMemories(draftKey);
-  const nonPageCount = selectedItems.filter((item) => item.ref.kind !== "page").length;
+  const selectedCount = selectedItems.length;
 
   if (!enabled) return null;
 
@@ -37,13 +37,13 @@ export function ComposerMemoryTriggerButton({
       label="记忆反思 · Alt+M"
     >
       <span className="relative inline-flex items-center justify-center">
-        <BrainIcon className={nonPageCount > 0 ? "size-3.5 text-primary" : "size-3.5"} />
-        {nonPageCount > 0 ? (
+        <BrainIcon className={selectedCount > 0 ? "size-3.5 text-primary" : "size-3.5"} />
+        {selectedCount > 0 ? (
           <span
             data-memory-selected-count="true"
             className="absolute -right-1.5 -top-1.5 flex min-w-3.5 items-center justify-center rounded-full bg-primary px-0.5 text-3xs font-semibold leading-tight text-primary-foreground"
           >
-            {nonPageCount}
+            {selectedCount}
           </span>
         ) : null}
       </span>

@@ -12,10 +12,17 @@ import { applyDefaultAgentDocsRepository } from "./defaultWorktreeRepos";
 
 const LOCAL_ENV_ID = EnvironmentId.make("env-local");
 
+interface MockProjectEntry {
+  readonly environmentId: EnvironmentId;
+  readonly workspaceRoot: string;
+  readonly title: string;
+}
+
 const mockState = vi.hoisted(() => ({
   localEnvId: "env-local" as string | null,
   pathname: "/agent-docs",
   navigateCalls: [] as unknown[],
+  projects: [] as MockProjectEntry[],
 }));
 
 vi.mock("@effect/atom-react", async (importOriginal) => {
@@ -48,7 +55,7 @@ vi.mock("../../state/entities", async (importOriginal) => {
   return {
     ...actual,
     useProject: () => null,
-    useProjects: () => [],
+    useProjects: () => mockState.projects as never,
     useQuietThreadShell: () => null,
   };
 });
@@ -60,16 +67,6 @@ vi.mock("../../state/query", async (importOriginal) => {
     useEnvironmentQuery: () => ({ data: null, isLoading: false, error: null }),
   };
 });
-
-vi.mock("../mcp-tools/useToolDescriptionTranslations", () => ({
-  useToolDescriptionTranslations: () => ({
-    hasTranslatableItems: false,
-    showTranslated: false,
-    translating: false,
-    setShowTranslated: () => undefined,
-    resolveText: (_id: string, fallback: string) => fallback,
-  }),
-}));
 
 function makeJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -92,6 +89,7 @@ function createTestCleanup(): Disposable {
       mockState.localEnvId = LOCAL_ENV_ID;
       mockState.pathname = "/agent-docs";
       mockState.navigateCalls.length = 0;
+      mockState.projects = [];
       vi.restoreAllMocks();
     },
   };
@@ -128,7 +126,6 @@ describe("applyDefaultAgentDocsRepository", () => {
       }),
     ).toEqual(["/home/ubuntu/agent/t3code", "/home/ubuntu/agent/agent-docs"]);
 
-    // Deduplicates while preserving remembered order
     expect(
       applyDefaultAgentDocsRepository({
         choices,
@@ -180,7 +177,7 @@ describe("AgentDocsPage", () => {
     using _cleanup = createTestCleanup();
     mockState.localEnvId = null;
     await using screen = await renderPage();
-    await expect.element(page.getByText("文档与技能管理仅支持在本机工作台环境使用")).toBeVisible();
+    await expect.element(page.getByText("文档库仅支持在本机工作台环境使用")).toBeVisible();
 
     mockState.localEnvId = LOCAL_ENV_ID;
     mockState.pathname = "/linked/env-remote/thread-1";
@@ -189,12 +186,30 @@ describe("AgentDocsPage", () => {
         <AgentDocsPage />
       </SidebarProvider>,
     );
-    await expect.element(page.getByText("文档与技能管理仅支持在本机工作台环境使用")).toBeVisible();
+    await expect.element(page.getByText("文档库仅支持在本机工作台环境使用")).toBeVisible();
   });
 
-  it("supports unified docs editing, non-destructive translation, create, delete, hard check, doctor fix, project rules tab, and Magpie toggle", async () => {
+  it("merges unified docs and project rules into one two-column page without top tabs or Magpie", async () => {
     using _cleanup = createTestCleanup();
     await page.viewport(1280, 800);
+    mockState.projects = [
+      {
+        environmentId: LOCAL_ENV_ID,
+        workspaceRoot: "/home/ubuntu/projects/alpha-api",
+        title: "Alpha API",
+      },
+      {
+        environmentId: LOCAL_ENV_ID,
+        workspaceRoot: "/home/ubuntu/projects/beta-web",
+        title: "Beta Web",
+      },
+      {
+        environmentId: LOCAL_ENV_ID,
+        workspaceRoot: "/home/ubuntu/projects/gamma-ops",
+        title: "Gamma Ops",
+      },
+    ];
+
     const docsContent = new Map<
       string,
       { content: string; mtimeMs: number; scope: string | null; title: string | null }
@@ -230,9 +245,81 @@ describe("AgentDocsPage", () => {
     ]);
 
     let doctorHealthy = false;
-    let magpieAgents = ["agy", "codex"];
-    const putMagpieCalls: Array<{ name: string; agents: string[] }> = [];
+    let dirtyRepo = true;
     const putFileCalls: Array<{ path: string; content: string; expectedMtimeMs?: number }> = [];
+    const gitCommitCalls: Array<{ message: string; push: boolean }> = [];
+    const ruleWriteCalls: Array<{
+      scope: string;
+      dir: string | null;
+      file: string;
+      content: string;
+    }> = [];
+    const ruleSymlinkCalls: Array<{ file: string }> = [];
+    const ruleUnlinkCalls: Array<{ file: string }> = [];
+
+    let claudeRuleKind: "file" | "symlink" = "file";
+    let claudeRuleContent = "# Claude Project Rules\n";
+
+    const buildRuleInspectResponse = (scope: string, dir: string | null) => ({
+      scope,
+      dir,
+      resolvedDir: dir,
+      files: [
+        {
+          name: "AGENTS.md",
+          path: dir ? `${dir}/AGENTS.md` : "/home/ubuntu/.codex/AGENTS.md",
+          exists: true,
+          kind: scope === "global" ? "symlink" : "file",
+          symlinkTarget: scope === "global" ? "/home/ubuntu/agent/agent-docs/AGENTS.md" : null,
+          resolvedPath: scope === "global" ? "/home/ubuntu/agent/agent-docs/AGENTS.md" : null,
+          symlinksToAgents: false,
+          includesAgentsDirective: false,
+          content: scope === "global" ? "# Global Codex Entry\n" : "# Project Agents Entry\n",
+          sizeBytes: 24,
+          mtimeMs: 1000,
+          targetMtimeMs: 1000,
+          tooLarge: false,
+          error: null,
+        },
+        {
+          name: "CLAUDE.md",
+          path: dir ? `${dir}/CLAUDE.md` : "/home/ubuntu/.claude/CLAUDE.md",
+          exists: true,
+          kind: claudeRuleKind,
+          symlinkTarget: claudeRuleKind === "symlink" ? "AGENTS.md" : null,
+          resolvedPath:
+            claudeRuleKind === "symlink"
+              ? dir
+                ? `${dir}/AGENTS.md`
+                : "/home/ubuntu/.codex/AGENTS.md"
+              : null,
+          symlinksToAgents: claudeRuleKind === "symlink",
+          includesAgentsDirective: false,
+          content: claudeRuleContent,
+          sizeBytes: claudeRuleContent.length,
+          mtimeMs: 1200,
+          targetMtimeMs: claudeRuleKind === "symlink" ? 1000 : null,
+          tooLarge: false,
+          error: null,
+        },
+        {
+          name: "GEMINI.md",
+          path: dir ? `${dir}/GEMINI.md` : "/home/ubuntu/.gemini/GEMINI.md",
+          exists: false,
+          kind: "missing",
+          symlinkTarget: null,
+          resolvedPath: null,
+          symlinksToAgents: false,
+          includesAgentsDirective: false,
+          content: "",
+          sizeBytes: 0,
+          mtimeMs: null,
+          targetMtimeMs: null,
+          tooLarge: false,
+          error: null,
+        },
+      ],
+    });
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const rawUrl =
@@ -242,6 +329,8 @@ describe("AgentDocsPage", () => {
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
 
       if (url.pathname === "/api/workbench/agent-docs/overview") {
+        const requestedRepoDir = url.searchParams.get("repoDir");
+        const isWorktreeProbe = requestedRepoDir === "/home/ubuntu/work/task-1/agent-docs";
         const files = [...docsContent.entries()].map(([docPath, entry]) => ({
           path: docPath,
           readOnly: docPath === "INDEX.md",
@@ -253,13 +342,15 @@ describe("AgentDocsPage", () => {
           scope: entry.scope,
         }));
         return makeJsonResponse({
-          repoDir: "/home/ubuntu/agent/agent-docs",
+          repoDir: isWorktreeProbe
+            ? "/home/ubuntu/work/task-1/agent-docs"
+            : "/home/ubuntu/agent/agent-docs",
           defaultRepoDir: "/home/ubuntu/agent/agent-docs",
           exists: true,
-          isWorktree: false,
-          branch: "main",
-          dirty: false,
-          dirtyCount: 0,
+          isWorktree: isWorktreeProbe,
+          branch: isWorktreeProbe ? "t3/task-1" : "main",
+          dirty: dirtyRepo,
+          dirtyCount: dirtyRepo ? 1 : 0,
           remoteUrl: null,
           files,
         });
@@ -431,154 +522,128 @@ describe("AgentDocsPage", () => {
         });
       }
 
+      if (url.pathname === "/api/workbench/agent-docs/git-status") {
+        return makeJsonResponse({
+          branch: "t3/task-1",
+          isWorktree: true,
+          dirtyFiles: dirtyRepo ? [{ status: "M", path: "AGENTS.md" }] : [],
+          diffStat: dirtyRepo ? " AGENTS.md | 2 +-\n 1 file changed" : "",
+          diffPreview: dirtyRepo ? "+Updated local draft." : "",
+          commits: [
+            {
+              sha: "1111111111111111",
+              shortSha: "1111111",
+              subject: "docs: init",
+              date: "2026-12-13T10:00:00Z",
+              author: "dev",
+            },
+          ],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/agent-docs/git-commit" && method === "POST") {
+        gitCommitCalls.push({
+          message: String(body.message ?? ""),
+          push: body.push === true,
+        });
+        dirtyRepo = false;
+        return makeJsonResponse({
+          committed: true,
+          sha: "2222222222222222",
+          shortSha: "2222222",
+          pushed: false,
+          checkResult: {
+            ok: true,
+            checkedFiles: docsContent.size,
+            indexUpdated: false,
+            errors: [],
+            warnings: [],
+          },
+        });
+      }
+
       if (url.pathname === "/api/workbench/instruction-files/inspect") {
-        return makeJsonResponse({
-          scope: "global",
-          dir: null,
-          resolvedDir: null,
-          files: [
-            {
-              name: "AGENTS.md",
-              path: "/home/ubuntu/.codex/AGENTS.md",
-              exists: true,
-              kind: "symlink",
-              symlinkTarget: "/home/ubuntu/agent/agent-docs/AGENTS.md",
-              resolvedPath: "/home/ubuntu/agent/agent-docs/AGENTS.md",
-              symlinksToAgents: false,
-              includesAgentsDirective: false,
-              content: "# Global Codex Entry\n",
-              sizeBytes: 21,
-              mtimeMs: 1000,
-              targetMtimeMs: 1000,
-              tooLarge: false,
-              error: null,
-            },
-            {
-              name: "CLAUDE.md",
-              path: "/home/ubuntu/.claude/CLAUDE.md",
-              exists: true,
-              kind: "file",
-              symlinkTarget: null,
-              resolvedPath: null,
-              symlinksToAgents: false,
-              includesAgentsDirective: false,
-              content: "# Claude Entry\n",
-              sizeBytes: 15,
-              mtimeMs: 1000,
-              targetMtimeMs: null,
-              tooLarge: false,
-              error: null,
-            },
-            {
-              name: "GEMINI.md",
-              path: "/home/ubuntu/.gemini/GEMINI.md",
-              exists: false,
-              kind: "missing",
-              symlinkTarget: null,
-              resolvedPath: null,
-              symlinksToAgents: false,
-              includesAgentsDirective: false,
-              content: "",
-              sizeBytes: 0,
-              mtimeMs: null,
-              targetMtimeMs: null,
-              tooLarge: false,
-              error: null,
-            },
-          ],
-        });
+        const scope = url.searchParams.get("scope") ?? "global";
+        const dir = url.searchParams.get("dir");
+        return makeJsonResponse(buildRuleInspectResponse(scope, dir));
       }
 
-      if (url.pathname === "/api/workbench/agent-docs/magpie/overview") {
-        return makeJsonResponse({
-          available: true,
-          reason: null,
-          sharedSkills: true,
-          skillRouter: false,
-          knownAgents: ["agy", "codex", "claude"],
-          knownAgentItems: [
-            { id: "agy", name: "Antigravity", primary: true },
-            { id: "codex", name: "Codex", primary: true },
-            { id: "claude", name: "Claude", primary: true },
-          ],
-          groups: ["Browser"],
-          skills: [
-            {
-              name: "playwright-cli",
-              description: "Automate browser checks",
-              group: "Browser",
-              source: "example/playwright",
-              sourceUrl: "https://github.com/example/playwright",
-              manual: false,
-              kind: null,
-              agents: magpieAgents,
-              path: "/home/ubuntu/magpie/skills/playwright-cli",
-              skillMdPath: "/home/ubuntu/magpie/skills/playwright-cli/SKILL.md",
-            },
-          ],
-        });
+      if (url.pathname === "/api/workbench/instruction-files/write" && method === "PUT") {
+        const scope = String(body.scope ?? "directory");
+        const dir = typeof body.dir === "string" ? body.dir : null;
+        const file = String(body.file ?? "CLAUDE.md");
+        const content = String(body.content ?? "");
+        ruleWriteCalls.push({ scope, dir, file, content });
+        if (file === "CLAUDE.md") {
+          claudeRuleContent = content;
+        }
+        return makeJsonResponse(buildRuleInspectResponse(scope, dir));
       }
 
-      if (url.pathname === "/api/workbench/agent-docs/magpie/skill-agents" && method === "PUT") {
-        const name = String(body.name);
-        const agents = Array.isArray(body.agents) ? (body.agents as string[]) : [];
-        putMagpieCalls.push({ name, agents });
-        magpieAgents = agents;
+      if (url.pathname === "/api/workbench/instruction-files/symlink" && method === "POST") {
+        const scope = String(body.scope ?? "directory");
+        const dir = typeof body.dir === "string" ? body.dir : null;
+        const file = String(body.file ?? "CLAUDE.md");
+        ruleSymlinkCalls.push({ file });
+        claudeRuleKind = "symlink";
+        return makeJsonResponse(buildRuleInspectResponse(scope, dir));
+      }
+
+      if (url.pathname === "/api/workbench/instruction-files/unlink" && method === "POST") {
+        const scope = String(body.scope ?? "directory");
+        const dir = typeof body.dir === "string" ? body.dir : null;
+        const file = String(body.file ?? "CLAUDE.md");
+        ruleUnlinkCalls.push({ file });
+        claudeRuleKind = "file";
+        return makeJsonResponse(buildRuleInspectResponse(scope, dir));
+      }
+
+      if (url.pathname === "/api/workbench/instruction-files/translate" && method === "POST") {
         return makeJsonResponse({
-          name,
-          agents,
-          skill: {
-            name,
-            description: "Automate browser checks",
-            group: "Browser",
-            source: "example/playwright",
-            sourceUrl: "https://github.com/example/playwright",
-            manual: false,
-            kind: null,
-            agents,
-            path: "/home/ubuntu/magpie/skills/playwright-cli",
-            skillMdPath: "/home/ubuntu/magpie/skills/playwright-cli/SKILL.md",
-          },
-          overview: {
-            available: true,
-            reason: null,
-            sharedSkills: true,
-            skillRouter: false,
-            knownAgents: ["agy", "codex", "claude"],
-            knownAgentItems: [
-              { id: "agy", name: "Antigravity", primary: true },
-              { id: "codex", name: "Codex", primary: true },
-              { id: "claude", name: "Claude", primary: true },
-            ],
-            groups: ["Browser"],
-            skills: [
-              {
-                name,
-                description: "Automate browser checks",
-                group: "Browser",
-                source: "example/playwright",
-                sourceUrl: "https://github.com/example/playwright",
-                manual: false,
-                kind: null,
-                agents,
-                path: "/home/ubuntu/magpie/skills/playwright-cli",
-                skillMdPath: "/home/ubuntu/magpie/skills/playwright-cli/SKILL.md",
-              },
-            ],
-          },
+          translated: "# Claude 项目规则（中文翻译）",
+          cached: false,
+          alreadyChinese: false,
         });
       }
 
       return makeJsonResponse({ error: "not found" }, 404);
     });
 
-    await using _screen = await renderPage({ returnTo: "/env-local/thread-1" });
+    await using _screen = await renderPage({
+      cwd: "/home/ubuntu/work/task-1",
+      returnTo: "/env-local/thread-1",
+    });
 
-    // Return button appears when returnTo is present
+    // 1. Single-page layout: no top segmented tabs, no Magpie / 第三方技能
     await expect.element(page.getByRole("button", { name: "返回对话" })).toBeVisible();
+    await expect.element(page.getByRole("heading", { name: "文档库" })).toBeVisible();
+    expect(document.querySelector('[role="tab"]')).toBeNull();
+    expect(document.querySelector("[data-agent-docs-tab]")).toBeNull();
+    await expect.element(page.getByText("第三方技能")).not.toBeInTheDocument();
+    await expect.element(page.getByText("Magpie")).not.toBeInTheDocument();
+
+    // Companion worktree switcher & branch badge appear in top header
+    await expect.element(page.getByText("当前工作树")).toBeVisible();
+    await expect.element(page.getByText("主文档库")).toBeVisible();
+
+    // 2. Unified left sidebar renders BOTH 统一文档库 and 项目规则文件 simultaneously
+    expect(document.querySelector('[data-agent-docs-group="unified"]')).not.toBeNull();
+    expect(document.querySelector('[data-agent-docs-group="rules"]')).not.toBeNull();
+    await expect.element(page.getByText("测试规范")).toBeVisible();
+    await expect.element(page.getByText("当前目录根")).toBeVisible();
+    await expect.element(page.getByText("全局三端")).toBeVisible();
+    // Other projects start collapsed to avoid clutter
+    await expect.element(page.getByText("Beta Web")).not.toBeInTheDocument();
+
+    // Unified search filters across both sections and auto-expands matching other projects
+    const searchInput = page.getByLabelText("搜索文档或规则目录");
+    await userEvent.fill(searchInput, "Beta Web");
+    await expect.element(page.getByText("Beta Web")).toBeVisible();
+    await expect.element(page.getByText("无匹配文档")).toBeVisible();
+    await userEvent.clear(searchInput);
     await expect.element(page.getByText("测试规范")).toBeVisible();
 
-    // Edit AGENTS.md draft -> toggle translation -> returning keeps unsaved draft!
+    // 3. Edit AGENTS.md draft -> toggle translation -> returning keeps unsaved draft -> save
     const editor = page.getByLabelText("文档 Markdown 内容");
     await expect.element(editor).toBeVisible();
     await userEvent.fill(editor, "# Global Entry\n\nUpdated local draft.\n");
@@ -589,13 +654,21 @@ describe("AgentDocsPage", () => {
     await userEvent.click(document.querySelector('[data-agent-docs-translate-btn="true"]')!);
     await expect.element(editor).toHaveValue("# Global Entry\n\nUpdated local draft.\n");
 
+    // Cross-section unsaved draft guard: clicking a project rules target shows guard banner
+    await userEvent.click(
+      document.querySelector('[data-project-rules-target="dir:/home/ubuntu/work/task-1"]')!,
+    );
+    await expect.element(page.getByText("当前内容有未保存修改，切换将丢弃草稿。")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "继续编辑" }));
+    await expect.element(editor).toHaveValue("# Global Entry\n\nUpdated local draft.\n");
+
     // Save edited AGENTS.md
     await userEvent.click(document.querySelector('[data-agent-docs-save-btn="true"]')!);
     await vi.waitFor(() => expect(putFileCalls).toHaveLength(1));
     expect(putFileCalls[0]?.path).toBe("AGENTS.md");
     expect(putFileCalls[0]?.expectedMtimeMs).toBe(1000);
 
-    // Run hard check -> error appears and clicking jumps to docs/eng/testing.md
+    // 4. Hard check -> error banner -> click error file jumps to docs/eng/testing.md
     await userEvent.click(document.querySelector('[data-agent-docs-check-btn="true"]')!);
     await expect.element(page.getByText("缺少验收命令段落")).toBeVisible();
     const errorJumpBtn = document.querySelector<HTMLButtonElement>(
@@ -609,7 +682,7 @@ describe("AgentDocsPage", () => {
         "---\ntitle: 测试规范\nscope: engineering\ntriggers:\n  - vitest\n---\n\n# Testing\n",
       );
 
-    // Create a new doc via CreateDocDialog
+    // 5. Create new doc and delete it
     await userEvent.click(document.querySelector('[data-agent-docs-new-btn="true"]')!);
     await expect.element(page.getByLabelText("相对路径")).toBeVisible();
     await userEvent.fill(page.getByLabelText("相对路径"), "docs/ops/deploy.md");
@@ -617,31 +690,65 @@ describe("AgentDocsPage", () => {
     await userEvent.click(document.querySelector('[data-agent-docs-create-submit="true"]')!);
     await expect.element(page.getByText("部署规范")).toBeVisible();
 
-    // Delete the newly created doc
     await userEvent.click(document.querySelector('[data-agent-docs-delete-btn="true"]')!);
     await userEvent.click(document.querySelector('[data-agent-docs-delete-confirm-btn="true"]')!);
     await vi.waitFor(() => expect(docsContent.has("docs/ops/deploy.md")).toBe(false));
 
-    // Open Doctor dialog and fix symlinks
+    // 6. Doctor dialog & fix symlinks
     await userEvent.click(document.querySelector('[data-agent-docs-doctor-btn="true"]')!);
     await expect.element(page.getByText("当前为普通文件")).toBeVisible();
     await userEvent.click(document.querySelector('[data-doctor-fix-symlinks="true"]')!);
     await expect.element(page.getByText("全部正常")).toBeVisible();
     await userEvent.keyboard("{Escape}");
 
-    // Switch to Tab 2: 项目规则文件
-    await userEvent.click(document.querySelector('[data-agent-docs-tab="rules"]')!);
-    await expect.element(page.getByLabelText("规则文件内容")).toHaveValue("# Global Codex Entry\n");
+    // 7. Git history dialog & commit
+    await userEvent.click(document.querySelector('[data-agent-docs-git-btn="true"]')!);
+    await expect.element(page.getByText("docs: init")).toBeVisible();
+    await userEvent.fill(page.getByLabelText("提交说明"), "docs: update global entry");
+    await userEvent.click(document.querySelector('[data-agent-docs-git-commit-btn="true"]')!);
+    await vi.waitFor(() => expect(gitCommitCalls).toHaveLength(1));
+    expect(gitCommitCalls[0]?.message).toBe("docs: update global entry");
+    await userEvent.keyboard("{Escape}");
 
-    // Switch to Tab 3: 第三方技能 (Magpie) and toggle Antigravity switch
-    await userEvent.click(document.querySelector('[data-agent-docs-tab="magpie"]')!);
-    await expect.element(page.getByText("playwright-cli")).toBeVisible();
-    const agySwitch = document.querySelector<HTMLElement>(
-      '[data-magpie-toggle="playwright-cli:agy"]',
+    // 8. Click left sidebar project rules target -> seamless right pane switch to AGENTS/CLAUDE/GEMINI
+    await userEvent.click(
+      document.querySelector('[data-project-rules-target="dir:/home/ubuntu/work/task-1"]')!,
     );
-    expect(agySwitch).not.toBeNull();
-    await userEvent.click(agySwitch!);
-    await vi.waitFor(() => expect(putMagpieCalls).toHaveLength(1));
-    expect(putMagpieCalls[0]).toEqual({ name: "playwright-cli", agents: ["codex"] });
+    const ruleEditor = page.getByLabelText("规则文件内容");
+    await expect.element(ruleEditor).toHaveValue("# Project Agents Entry\n");
+
+    // Switch to CLAUDE.md -> edit -> translate keeps draft -> save -> symlink -> unlink
+    await userEvent.click(document.querySelector('[data-project-rules-file-tab="CLAUDE.md"]')!);
+    await expect.element(ruleEditor).toHaveValue("# Claude Project Rules\n");
+    await userEvent.fill(ruleEditor, "# Claude Project Rules\n\nFollow tests.\n");
+    await userEvent.click(document.querySelector('[data-project-rules-translate-btn="true"]')!);
+    await expect.element(page.getByText("Claude 项目规则（中文翻译）")).toBeVisible();
+    await userEvent.click(document.querySelector('[data-project-rules-translate-btn="true"]')!);
+    await expect.element(ruleEditor).toHaveValue("# Claude Project Rules\n\nFollow tests.\n");
+
+    // Cross-section guard in reverse: dirty rule draft -> click unified doc -> discard & switch or cancel
+    await userEvent.click(document.querySelector('[data-agent-doc-item="AGENTS.md"]')!);
+    await expect.element(page.getByText("当前内容有未保存修改，切换将丢弃草稿。")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "继续编辑" }));
+    await expect.element(ruleEditor).toHaveValue("# Claude Project Rules\n\nFollow tests.\n");
+
+    // Save CLAUDE.md, then symlink & unlink
+    await userEvent.click(document.querySelector('[data-project-rules-save-btn="true"]')!);
+    await vi.waitFor(() => expect(ruleWriteCalls).toHaveLength(1));
+    expect(ruleWriteCalls[0]?.file).toBe("CLAUDE.md");
+
+    await userEvent.click(document.querySelector('[data-project-rules-symlink-btn="true"]')!);
+    await vi.waitFor(() => expect(ruleSymlinkCalls).toEqual([{ file: "CLAUDE.md" }]));
+    await expect.element(page.getByText("软链到 AGENTS.md")).toBeVisible();
+
+    await userEvent.click(document.querySelector('[data-project-rules-unlink-btn="true"]')!);
+    await vi.waitFor(() => expect(ruleUnlinkCalls).toEqual([{ file: "CLAUDE.md" }]));
+
+    // Edit again and test "放弃修改并切换" back to unified docs
+    await userEvent.fill(ruleEditor, "# Unsaved discardable edit\n");
+    await userEvent.click(document.querySelector('[data-agent-doc-item="INDEX.md"]')!);
+    await expect.element(page.getByText("当前内容有未保存修改，切换将丢弃草稿。")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "放弃修改并切换" }));
+    await expect.element(page.getByText("只读索引")).toBeVisible();
   });
 });

@@ -20,7 +20,6 @@ import {
   unbindProjectMemory,
   type ProjectMemoryStatusData,
 } from "./api";
-import { ProjectCustomPagesSection } from "./ProjectCustomPagesSection";
 
 export function ProjectHindsightMemorySettings({
   members,
@@ -233,15 +232,6 @@ function CheckoutHindsightMemory({ member }: { readonly member: SidebarProjectGr
                 含项目外目录，worktree 对话可能无法自动命中此记忆库
               </p>
             </div>
-          ) : null}
-
-          {status.bankId ? (
-            <ProjectCustomPagesSection
-              environmentId={environmentId}
-              bankId={status.bankId}
-              workspaceRoot={member.workspaceRoot}
-              canOperate={canOperate && isConnected}
-            />
           ) : null}
         </>
       ) : null}

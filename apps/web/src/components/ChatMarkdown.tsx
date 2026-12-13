@@ -97,8 +97,6 @@ import { parseComposerContextHref } from "@t3tools/shared/composerContextReferen
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
 import { AssistantCitationEmbed } from "./chat/AssistantCitationChip";
 import { MarkdownThreadLink } from "./chat/MarkdownThreadLink";
-import { MarkdownHindsightPageDraftLink } from "../custom/hindsight-project/MarkdownHindsightPageDraftLink";
-import { parseHindsightPageDraftLink } from "../custom/hindsight-project/pageDraftLink";
 import { artifactTemplateFromHastProperties } from "@t3tools/shared/codexArtifactTemplates";
 import {
   decodeMarkdownLinkEscapes,
@@ -458,7 +456,6 @@ function markdownUrlTransform(href: string) {
   if (parseAssistantCitationHref(href)) return href;
   if (parseComposerContextHref(href)) return href;
   if (parseThreadLinkHref(href)) return href;
-  if (parseHindsightPageDraftLink(href)) return href;
   if (isWindowsDrivePathHref(href)) return href;
   if (isLocalEditorFileHref(href)) return href;
   if (parseMarkdownSandboxFileLink(href)) return href;
@@ -1420,17 +1417,6 @@ const CHAT_MARKDOWN_COMPONENTS = {
         />
       ) : (
         <span>{label ?? gt`Thread`}</span>
-      );
-    }
-    const hindsightLink = parseHindsightPageDraftLink(href, node?.position, text);
-    if (hindsightLink) {
-      return (
-        <MarkdownHindsightPageDraftLink
-          environmentId={environmentId}
-          cwd={cwd}
-          link={hindsightLink}
-          label={hastPlainTextDeep(node) || null}
-        />
       );
     }
     const contextReference = href ? parseComposerContextHref(href) : null;
