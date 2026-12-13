@@ -28,7 +28,7 @@ export function ComposerInstructionFilesButton({
 
   const handleOpen = () => {
     void navigate({
-      to: "/agent-docs",
+      to: "/knowledge",
       search: {
         ...(cwd ? { cwd } : {}),
         ...(threadId ? { threadId } : {}),
@@ -48,10 +48,10 @@ export function ComposerInstructionFilesButton({
           data-instruction-files-trigger="true"
           onPointerDown={(event) => event.preventDefault()}
           onClick={handleOpen}
-          aria-label="文档库与规则文件"
+          aria-label="知识库与规则文件"
         />
       }
-      label="文档库与规则文件"
+      label="知识库与规则文件"
     >
       <ScrollTextIcon className="size-3.5" />
     </SharedTooltipTrigger>

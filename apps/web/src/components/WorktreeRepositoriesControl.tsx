@@ -10,7 +10,6 @@ import { T, useGT, useMessages } from "gt-react";
 import { Fragment, memo, useEffect, useEffectEvent, useState } from "react";
 
 import { type ComposerThreadTarget, useComposerDraftStore } from "../composerDraftStore";
-import { applyDefaultAgentDocsRepository } from "../custom/agent-docs/defaultWorktreeRepos";
 import { useWorktreeRepositoryChoices } from "../hooks/useWorktreeRepositoryChoices";
 import {
   rememberWorktreeRepositories,
@@ -62,9 +61,9 @@ export const WorktreeRepositoriesControl = memo(function WorktreeRepositoriesCon
   const drafted = useComposerDraftStore(
     (store) => store.getDraftThread(props.draftTarget)?.worktreeRepositories,
   );
-  // A new draft starts from the project's last choice, with agent-docs included by default.
+  // A new draft starts from the project's last choice.
   const chosen = useRememberedWorktreeRepositories(props.project) ?? undefined;
-  const effective = applyDefaultAgentDocsRepository({ choices, drafted, remembered: chosen });
+  const effective = drafted ?? chosen;
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
   const [filter, setFilter] = useState("");
   const gt = useGT();

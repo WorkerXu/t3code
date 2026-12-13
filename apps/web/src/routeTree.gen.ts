@@ -24,9 +24,9 @@ import { Route as ChatSettingsRouteImport } from './routes/_chat.settings'
 import { Route as ChatPullRequestsRouteImport } from './routes/_chat.pull-requests'
 import { Route as ChatNewRouteImport } from './routes/_chat.new'
 import { Route as ChatLibraryRouteImport } from './routes/_chat.library'
+import { Route as ChatKnowledgeRouteImport } from './routes/_chat.knowledge'
 import { Route as ChatIssuesRouteImport } from './routes/_chat.issues'
 import { Route as ChatDingtalkRouteImport } from './routes/_chat.dingtalk'
-import { Route as ChatAgentDocsRouteImport } from './routes/_chat.agent-docs'
 import { Route as ThreadsEnvironmentIdThreadIdRouteImport } from './routes/threads.$environmentId.$threadId'
 import { Route as ChatSettingsWorktreesRouteImport } from './routes/_chat.settings.worktrees'
 import { Route as ChatSettingsVoiceRouteImport } from './routes/_chat.settings.voice'
@@ -136,6 +136,11 @@ const ChatLibraryRoute = ChatLibraryRouteImport.update({
   path: '/library',
   getParentRoute: () => ChatRoute,
 } as any)
+const ChatKnowledgeRoute = ChatKnowledgeRouteImport.update({
+  id: '/knowledge',
+  path: '/knowledge',
+  getParentRoute: () => ChatRoute,
+} as any)
 const ChatIssuesRoute = ChatIssuesRouteImport.update({
   id: '/issues',
   path: '/issues',
@@ -144,11 +149,6 @@ const ChatIssuesRoute = ChatIssuesRouteImport.update({
 const ChatDingtalkRoute = ChatDingtalkRouteImport.update({
   id: '/dingtalk',
   path: '/dingtalk',
-  getParentRoute: () => ChatRoute,
-} as any)
-const ChatAgentDocsRoute = ChatAgentDocsRouteImport.update({
-  id: '/agent-docs',
-  path: '/agent-docs',
   getParentRoute: () => ChatRoute,
 } as any)
 const ThreadsEnvironmentIdThreadIdRoute =
@@ -340,9 +340,9 @@ export interface FileRoutesByFullPath {
   '/guest': typeof GuestRoute
   '/pair': typeof PairRoute
   '/welcome': typeof WelcomeRoute
-  '/agent-docs': typeof ChatAgentDocsRoute
   '/dingtalk': typeof ChatDingtalkRoute
   '/issues': typeof ChatIssuesRoute
+  '/knowledge': typeof ChatKnowledgeRoute
   '/library': typeof ChatLibraryRoute
   '/new': typeof ChatNewRoute
   '/pull-requests': typeof ChatPullRequestsRoute
@@ -392,9 +392,9 @@ export interface FileRoutesByTo {
   '/guest': typeof GuestRoute
   '/pair': typeof PairRoute
   '/welcome': typeof WelcomeRoute
-  '/agent-docs': typeof ChatAgentDocsRoute
   '/dingtalk': typeof ChatDingtalkRoute
   '/issues': typeof ChatIssuesRoute
+  '/knowledge': typeof ChatKnowledgeRoute
   '/library': typeof ChatLibraryRoute
   '/new': typeof ChatNewRoute
   '/pull-requests': typeof ChatPullRequestsRoute
@@ -447,9 +447,9 @@ export interface FileRoutesById {
   '/guest': typeof GuestRoute
   '/pair': typeof PairRoute
   '/welcome': typeof WelcomeRoute
-  '/_chat/agent-docs': typeof ChatAgentDocsRoute
   '/_chat/dingtalk': typeof ChatDingtalkRoute
   '/_chat/issues': typeof ChatIssuesRoute
+  '/_chat/knowledge': typeof ChatKnowledgeRoute
   '/_chat/library': typeof ChatLibraryRoute
   '/_chat/new': typeof ChatNewRoute
   '/_chat/pull-requests': typeof ChatPullRequestsRoute
@@ -503,9 +503,9 @@ export interface FileRouteTypes {
     | '/guest'
     | '/pair'
     | '/welcome'
-    | '/agent-docs'
     | '/dingtalk'
     | '/issues'
+    | '/knowledge'
     | '/library'
     | '/new'
     | '/pull-requests'
@@ -555,9 +555,9 @@ export interface FileRouteTypes {
     | '/guest'
     | '/pair'
     | '/welcome'
-    | '/agent-docs'
     | '/dingtalk'
     | '/issues'
+    | '/knowledge'
     | '/library'
     | '/new'
     | '/pull-requests'
@@ -609,9 +609,9 @@ export interface FileRouteTypes {
     | '/guest'
     | '/pair'
     | '/welcome'
-    | '/_chat/agent-docs'
     | '/_chat/dingtalk'
     | '/_chat/issues'
+    | '/_chat/knowledge'
     | '/_chat/library'
     | '/_chat/new'
     | '/_chat/pull-requests'
@@ -775,6 +775,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ChatLibraryRouteImport
       parentRoute: typeof ChatRoute
     }
+    '/_chat/knowledge': {
+      id: '/_chat/knowledge'
+      path: '/knowledge'
+      fullPath: '/knowledge'
+      preLoaderRoute: typeof ChatKnowledgeRouteImport
+      parentRoute: typeof ChatRoute
+    }
     '/_chat/issues': {
       id: '/_chat/issues'
       path: '/issues'
@@ -787,13 +794,6 @@ declare module '@tanstack/react-router' {
       path: '/dingtalk'
       fullPath: '/dingtalk'
       preLoaderRoute: typeof ChatDingtalkRouteImport
-      parentRoute: typeof ChatRoute
-    }
-    '/_chat/agent-docs': {
-      id: '/_chat/agent-docs'
-      path: '/agent-docs'
-      fullPath: '/agent-docs'
-      preLoaderRoute: typeof ChatAgentDocsRouteImport
       parentRoute: typeof ChatRoute
     }
     '/threads/$environmentId/$threadId': {
@@ -1108,9 +1108,9 @@ const ChatSettingsRouteWithChildren = ChatSettingsRoute._addFileChildren(
 )
 
 interface ChatRouteChildren {
-  ChatAgentDocsRoute: typeof ChatAgentDocsRoute
   ChatDingtalkRoute: typeof ChatDingtalkRoute
   ChatIssuesRoute: typeof ChatIssuesRoute
+  ChatKnowledgeRoute: typeof ChatKnowledgeRoute
   ChatLibraryRoute: typeof ChatLibraryRoute
   ChatNewRoute: typeof ChatNewRoute
   ChatPullRequestsRoute: typeof ChatPullRequestsRoute
@@ -1124,9 +1124,9 @@ interface ChatRouteChildren {
 }
 
 const ChatRouteChildren: ChatRouteChildren = {
-  ChatAgentDocsRoute: ChatAgentDocsRoute,
   ChatDingtalkRoute: ChatDingtalkRoute,
   ChatIssuesRoute: ChatIssuesRoute,
+  ChatKnowledgeRoute: ChatKnowledgeRoute,
   ChatLibraryRoute: ChatLibraryRoute,
   ChatNewRoute: ChatNewRoute,
   ChatPullRequestsRoute: ChatPullRequestsRoute,

@@ -60,7 +60,6 @@ import { RightPanelSurfaceContent } from "./chat/RightPanelSurfaceContent";
 import { usePendingThreadRequests } from "./chat/usePendingThreadRequests";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { resolveWorktreeRepositorySelection } from "@t3tools/client-runtime/state/thread-repositories";
-import { applyDefaultAgentDocsRepository } from "../custom/agent-docs/defaultWorktreeRepos";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import type { UsageLimitSourceSnapshots } from "@t3tools/contracts";
 import { feedbackBannerItem } from "./chat/ComposerFeedback";
@@ -2623,11 +2622,7 @@ export default function ChatView(props: ChatViewProps) {
   const worktreeRepositories = resolveWorktreeRepositorySelection({
     choices: worktreeRepositoryChoices.choices,
     chosen: isLocalDraftThread
-      ? applyDefaultAgentDocsRepository({
-          choices: worktreeRepositoryChoices.choices,
-          drafted: draftThread?.worktreeRepositories,
-          remembered: rememberedWorktreeRepositories,
-        })
+      ? (draftThread?.worktreeRepositories ?? rememberedWorktreeRepositories)
       : undefined,
   }).strategyRepositories;
   const localCheckoutBranchMismatch = isServerThread
