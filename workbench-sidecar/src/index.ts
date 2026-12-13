@@ -328,6 +328,7 @@ const rulebooksService = new RulebooksService({
   homeDir: config.homeDir,
   t3StateDir: config.t3StateDir,
   hindsightClient,
+  resolveMappedBankForWorkspace: (root) => projectMemoryService.resolveMappedBankForWorkspace(root),
   magpie,
   magpieWrites,
   translateMarkdown: (input) => instructionFilesService.translateMarkdown(input),

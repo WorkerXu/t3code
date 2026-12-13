@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { SidecarError } from "../errors.ts";
 import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
+import { handleInboxRoute } from "./inboxRoutes.ts";
 import type { RulebooksService } from "./service.ts";
 import type { RulebookPrepareReason } from "./types.ts";
 
@@ -153,6 +154,15 @@ export async function handleRulebooksRoute(
   service: RulebooksService,
   helpers: RulebooksRouteHelpers,
 ): Promise<void> {
+  if (
+    await handleInboxRoute(action, request, response, url, service, {
+      ...helpers,
+      requireEnvironmentQuery,
+      requireEnvironmentBody,
+      watchDisconnect,
+    })
+  )
+    return;
   if (action === "overview") {
     if (request.method !== "GET") {
       throw new SidecarError("method_not_allowed", "Use GET for rulebooks overview.", 405);

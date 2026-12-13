@@ -10,6 +10,15 @@ import { promisify } from "node:util";
 import { SidecarError } from "../errors.ts";
 import type { MagpieClient, SerialQueue } from "../magpie.ts";
 import type { HindsightClient } from "../memory/hindsightClient.ts";
+import {
+  commitRulebookFiles,
+  ensureMaintenanceConfig,
+  SLUG_RE,
+  validateRulebookSlug,
+  writeFileAtomicSync,
+} from "./files.ts";
+import { RulebookInbox } from "./inbox.ts";
+import { RulebookEvidence } from "./evidence.ts";
 import type { Logger } from "../shared/logger.ts";
 import { isRecord } from "../util.ts";
 import type {
@@ -48,9 +57,10 @@ import type {
   UpdateBindingsResult,
 } from "./types.ts";
 
+export { validateRulebookSlug } from "./files.ts";
+
 const execFileAsync = promisify(execFile);
 
-const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 const SHA_RE = /^[0-9a-f]{7,40}$/iu;
 const AGENT_ID_RE = /^[A-Za-z0-9._-]{1,64}$/u;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/u;
@@ -149,7 +159,10 @@ export interface RulebooksServiceOptions {
   readonly homeDir?: string;
   readonly t3StateDir?: string;
   readonly reposScanDir?: string;
-  readonly hindsightClient?: Pick<HindsightClient, "getPage"> | null;
+  readonly hindsightClient?:
+    | (Pick<HindsightClient, "getPage"> & Partial<Pick<HindsightClient, "reflect" | "listBanks">>)
+    | null;
+  readonly resolveMappedBankForWorkspace?: (workspace: string) => string | null;
   readonly magpie?: Pick<MagpieClient, "get" | "call"> | null;
   readonly magpieWrites?: Pick<SerialQueue, "run"> | null;
   readonly translateMarkdown?: (input: {
@@ -173,40 +186,10 @@ function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function writeFileAtomicSync(filePath: string, content: string, mode = 0o644): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const nonce = randomBytes(4).toString("hex");
-  const tempPath = `${filePath}.${String(process.pid)}.${nonce}.tmp`;
-  try {
-    fs.writeFileSync(tempPath, content, { encoding: "utf8", mode });
-    fs.renameSync(tempPath, filePath);
-  } catch (error) {
-    try {
-      fs.unlinkSync(tempPath);
-    } catch {
-      // Best-effort temp cleanup.
-    }
-    throw error;
-  }
-}
-
 function isSameOrWithin(ancestor: string, target: string): boolean {
   if (ancestor === target) return true;
   const prefix = ancestor === path.sep ? path.sep : `${ancestor}${path.sep}`;
   return target.startsWith(prefix);
-}
-
-export function validateRulebookSlug(raw: string, label = "id"): string {
-  const trimmed = raw.trim();
-  if (!SLUG_RE.test(trimmed)) {
-    throw new SidecarError(
-      "invalid_pack_id",
-      `"${label}" 必须是 1-64 位小写字母、数字或连字符（不能以连字符开头）。`,
-      400,
-    );
-  }
-  return trimmed;
 }
 
 function validateSha(raw: string): string {
@@ -1281,6 +1264,8 @@ function extractMagpieKnownAgentItems(
 }
 
 export class RulebooksService {
+  readonly inbox: RulebookInbox;
+  readonly evidence: RulebookEvidence;
   readonly #rulebooksDir: string;
   readonly #packsDir: string;
   readonly #bindingsPath: string;
@@ -1324,6 +1309,24 @@ export class RulebooksService {
     this.#translateMarkdown = options.translateMarkdown ?? null;
     this.#logger = options.logger ?? null;
     this.#now = options.now ?? Date.now;
+    this.inbox = new RulebookInbox(
+      this.#rulebooksDir,
+      (operation) =>
+        this.#withRepoLock(async () => {
+          await this.#ensureRepoInitializedUnlocked();
+          return operation();
+        }),
+      (message, paths) => commitRulebookFiles((args) => this.#runGit(args), message, paths),
+      this.#now,
+    );
+    this.evidence = new RulebookEvidence({
+      client: options.hindsightClient ?? null,
+      resolveBank: options.resolveMappedBankForWorkspace,
+      defaultWorkspace: this.#reposScanDir,
+      stateDir: this.#t3StateDir,
+      inbox: this.inbox,
+      getPack: (id) => this.getPack(id),
+    });
   }
 
   get rulebooksDir(): string {
@@ -1407,39 +1410,25 @@ export class RulebooksService {
   }
 
   async #ensureRepoInitializedUnlocked(): Promise<void> {
-    fs.mkdirSync(this.#rulebooksDir, { recursive: true });
     fs.mkdirSync(this.#packsDir, { recursive: true });
-
-    const gitDir = path.join(this.#rulebooksDir, ".git");
-    if (!fs.existsSync(gitDir)) {
-      const initRes = await this.#runGitAllowFail(["init", "-b", "main"]);
-      if (!initRes.ok) {
-        await this.#runGit(["init"]);
-      }
-      await this.#ensureGitIdentity();
-      if (!fs.existsSync(this.#gitignorePath)) {
-        writeFileAtomicSync(this.#gitignorePath, DEFAULT_GITIGNORE_CONTENT, 0o644);
-      }
-      if (!fs.existsSync(this.#bindingsPath)) {
-        writeBindingsFile(this.#bindingsPath, defaultBindingsData());
-      }
-      await this.#commitAllIfDirty("初始化规范仓");
-      return;
+    const fresh = !fs.existsSync(path.join(this.#rulebooksDir, ".git"));
+    if (fresh) {
+      const init = await this.#runGitAllowFail(["init", "-b", "main"]);
+      if (!init.ok) await this.#runGit(["init"]);
     }
-
     await this.#ensureGitIdentity();
-    let createdDefaults = false;
-    if (!fs.existsSync(this.#gitignorePath)) {
-      writeFileAtomicSync(this.#gitignorePath, DEFAULT_GITIGNORE_CONTENT, 0o644);
-      createdDefaults = true;
-    }
+    const files = ensureMaintenanceConfig(
+      this.#rulebooksDir,
+      this.#gitignorePath,
+      DEFAULT_GITIGNORE_CONTENT,
+    );
     if (!fs.existsSync(this.#bindingsPath)) {
       writeBindingsFile(this.#bindingsPath, defaultBindingsData());
-      createdDefaults = true;
+      files.push(this.#bindingsPath);
     }
-    if (createdDefaults) {
-      await this.#commitAllIfDirty("补齐规范仓基础配置");
-    }
+    if (fresh) await this.#commitAllIfDirty("初始化规范仓");
+    else if (files.length)
+      await commitRulebookFiles((args) => this.#runGit(args), "补齐规范仓基础配置", files);
   }
 
   async ensureRepoInitialized(): Promise<{ readonly repoDir: string; readonly initialized: true }> {
