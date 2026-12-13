@@ -1,6 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench sidebar launcher */
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { LayoutGridIcon, LibraryBigIcon, MessageSquareDotIcon, SendIcon } from "lucide-react";
+import {
+  BookCheckIcon,
+  LayoutGridIcon,
+  LibraryBigIcon,
+  MessageSquareDotIcon,
+  SendIcon,
+} from "lucide-react";
 import { useEffect, useState, type ComponentType } from "react";
 
 import { Popover, PopoverPopup, PopoverTrigger } from "../../components/ui/popover";
@@ -21,8 +27,8 @@ import { useDingTalkAtMeBadge } from "../dingtalk/useDingTalkAtMeBadge";
 const WORKBENCH_LAUNCHER_LABEL = "工作台";
 
 interface WorkbenchSidebarApp {
-  readonly id: "dingtalk" | "library";
-  readonly path: "/dingtalk" | "/library";
+  readonly id: "dingtalk" | "library" | "rulebooks";
+  readonly path: "/dingtalk" | "/library" | "/rulebooks";
   readonly label: string;
   readonly description: string;
   readonly icon: ComponentType<{ readonly className?: string }>;
@@ -42,6 +48,13 @@ const WORKBENCH_SIDEBAR_APPS: readonly WorkbenchSidebarApp[] = [
     label: "本地资料库",
     description: "文档检索、网页抓取与 @ 引用",
     icon: LibraryBigIcon,
+  },
+  {
+    id: "rulebooks",
+    path: "/rulebooks",
+    label: "规范与技能",
+    description: "独立规范库、跨仓挂载与 Magpie 分发",
+    icon: BookCheckIcon,
   },
 ];
 

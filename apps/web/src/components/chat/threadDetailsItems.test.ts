@@ -19,6 +19,7 @@ describe("thread details items", () => {
     expect(visibility.context).toBe(row.context);
     expect(visibility.servers).toBe(true);
     expect(visibility["custom:pinnedPages"]).toBe(true);
+    expect(visibility["custom:rulebooks"]).toBe(true);
     expect(visibility["custom:mcpTools"]).toBe(true);
   });
 
@@ -41,6 +42,7 @@ describe("thread details items", () => {
       "git",
       "repositories",
       "custom:pinnedPages",
+      "custom:rulebooks",
       "custom:mcpTools",
       "servers",
       "automations",
@@ -56,6 +58,7 @@ describe("thread details items", () => {
       "git",
       "repositories",
       "custom:pinnedPages",
+      "custom:rulebooks",
       "custom:mcpTools",
       "servers",
       "automations",

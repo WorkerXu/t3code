@@ -807,7 +807,10 @@ export function useComposerSend(input: ComposerSendInput) {
           threadId: activeThread.id,
           draftKey: sideWorkbenchDraftKey,
           promptText: sideChatCommand.prompt,
+          projectId: activeProject?.id ?? null,
           workspaceRoot: workspaceRoot ?? activeProject?.workspaceRoot ?? null,
+          worktreePath: activeThread.worktreePath,
+          worktreeRepositories,
           latestCompactionId: latestCompactionId ?? null,
           providerInstanceId: sendCtx.selectedModelSelection.instanceId,
           freshSession: true,
@@ -902,7 +905,9 @@ export function useComposerSend(input: ComposerSendInput) {
               threadId: activeThread.id,
               draftKey: sideWorkbenchDraftKey,
               pinnedPrepared: preparedSideWorkbench.pinnedPrepared,
+              rulebooksPrepared: preparedSideWorkbench.rulebooksPrepared,
               commitPinnedPages: false,
+              commitRulebooks: false,
             });
           }
         } else {
@@ -1223,7 +1228,10 @@ export function useComposerSend(input: ComposerSendInput) {
           threadId: activeThread.id,
           draftKey: workbenchDraftKey,
           promptText: followUp.text,
+          projectId: activeProject?.id ?? null,
           workspaceRoot: workspaceRoot ?? activeProject?.workspaceRoot ?? null,
+          worktreePath: activeThread.worktreePath,
+          worktreeRepositories,
           latestCompactionId: latestCompactionId ?? null,
           providerInstanceId: ctxSelectedModelSelection.instanceId,
           freshSession: false,
@@ -1371,6 +1379,7 @@ export function useComposerSend(input: ComposerSendInput) {
           threadId: activeThread.id,
           draftKey: workbenchDraftKey,
           pinnedPrepared: preparedPlanWorkbench.pinnedPrepared,
+          rulebooksPrepared: preparedPlanWorkbench.rulebooksPrepared,
           messageId: followUpMessageId,
           providerInstanceId: ctxSelectedModelSelection.instanceId,
         });
@@ -1864,7 +1873,10 @@ export function useComposerSend(input: ComposerSendInput) {
       threadId: threadIdForSend,
       draftKey: workbenchDraftKey,
       promptText: promptAtSend,
+      projectId: activeProject.id,
       workspaceRoot: workspaceRoot ?? activeProject.workspaceRoot,
+      worktreePath: activeThread.worktreePath,
+      worktreeRepositories,
       latestCompactionId: latestCompactionId ?? null,
       providerInstanceId: ctxSelectedModelSelection.instanceId,
       freshSession: freshArm !== undefined,
@@ -1897,6 +1909,7 @@ export function useComposerSend(input: ComposerSendInput) {
     }
     const expandedWorkbenchAttachments = preparedWorkbench.attachments;
     const pinnedPrepared = preparedWorkbench.pinnedPrepared;
+    const rulebooksPrepared = preparedWorkbench.rulebooksPrepared;
     const extraKnowledgeContextRecords = preparedWorkbench.contextRecords;
     const effectiveOutgoingMessageText = appendKnowledgeContextReferences(
       outgoingMessageText,
@@ -1974,7 +1987,9 @@ export function useComposerSend(input: ComposerSendInput) {
           threadId: threadIdForSend,
           draftKey: workbenchDraftKey,
           pinnedPrepared,
+          rulebooksPrepared,
           commitPinnedPages: false,
+          commitRulebooks: false,
         });
       }
       return;
@@ -2202,6 +2217,7 @@ export function useComposerSend(input: ComposerSendInput) {
           threadId: threadIdForSend,
           draftKey: workbenchDraftKey,
           pinnedPrepared,
+          rulebooksPrepared,
           messageId: messageIdForSend,
           providerInstanceId: ctxSelectedModelSelection.instanceId,
         });

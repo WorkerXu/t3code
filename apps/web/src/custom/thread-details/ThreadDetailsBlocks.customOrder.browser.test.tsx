@@ -47,6 +47,8 @@ function Harness(props: { readonly hideRepositories?: boolean; readonly hideAll?
         : null,
     "custom:pinnedPages":
       !props.hideAll && visibility["custom:pinnedPages"] ? box("常驻知识页内容") : null,
+    "custom:rulebooks":
+      !props.hideAll && visibility["custom:rulebooks"] ? box("生效规范内容") : null,
     "custom:mcpTools": !props.hideAll && visibility["custom:mcpTools"] ? box("MCP 工具内容") : null,
     servers: null,
     automations: null,
@@ -155,6 +157,7 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
       "environment",
       "repositories",
       "custom:pinnedPages",
+      "custom:rulebooks",
       "custom:mcpTools",
       "relationships",
       "sideChats",
@@ -164,6 +167,7 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
     expect(visibleBlockIds()).toEqual([
       "environment",
       "custom:pinnedPages",
+      "custom:rulebooks",
       "custom:mcpTools",
       "relationships",
       "sideChats",
@@ -174,7 +178,7 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
     using _reset = setupThreadDetailsSettings();
     await using _screen = await render(<Harness />);
 
-    // Keyboard drag: pick up 工具 with Space, move up above 常驻知识页, drop with Space.
+    // Keyboard drag: pick up 工具 with Space, move up above 生效规范, drop with Space.
     const mcpGrip = page.getByRole("button", { name: "Move 工具" });
     (mcpGrip.element() as HTMLElement).focus();
     await userEvent.keyboard(" ");
@@ -186,8 +190,9 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
       .toEqual([
         "environment",
         "repositories",
-        "custom:mcpTools",
         "custom:pinnedPages",
+        "custom:mcpTools",
+        "custom:rulebooks",
         "relationships",
         "sideChats",
       ]);
@@ -204,8 +209,9 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
       .toEqual([
         "environment",
         "repositories",
-        "custom:mcpTools",
         "custom:pinnedPages",
+        "custom:mcpTools",
+        "custom:rulebooks",
         "relationships",
         "sideChats",
       ]);
@@ -219,8 +225,9 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
       .toEqual([
         "environment",
         "repositories",
-        "custom:mcpTools",
         "custom:pinnedPages",
+        "custom:mcpTools",
+        "custom:rulebooks",
         "sideChats",
         "relationships",
       ]);
@@ -236,6 +243,7 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
         "environment",
         "repositories",
         "custom:mcpTools",
+        "custom:rulebooks",
         "sideChats",
         "relationships",
         "custom:pinnedPages",
@@ -244,6 +252,7 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
     // Reset to default via menu restores default order.
     await page.getByRole("button", { name: "Open menu" }).click();
     await expect.element(page.getByRole("menuitemcheckbox", { name: "常驻知识页" })).toBeVisible();
+    await expect.element(page.getByRole("menuitemcheckbox", { name: "生效规范" })).toBeVisible();
     await expect.element(page.getByRole("menuitemcheckbox", { name: "工具" })).toBeVisible();
     await page.getByRole("menuitem", { name: "Reset to default" }).click();
 
@@ -253,6 +262,7 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
         "environment",
         "repositories",
         "custom:pinnedPages",
+        "custom:rulebooks",
         "custom:mcpTools",
         "relationships",
         "sideChats",

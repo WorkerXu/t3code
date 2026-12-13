@@ -357,7 +357,7 @@ describe("SidebarWorkbenchLauncher & DingTalk badge", () => {
 
     // Open popover by clicking trigger
     await userEvent.click(trigger);
-    await expect.element(page.getByText("2 个应用")).toBeVisible();
+    await expect.element(page.getByText("3 个应用")).toBeVisible();
     expect(trigger.getAttribute("data-active")).toBe("true");
 
     const dingtalkItem = document.querySelector<HTMLButtonElement>(
@@ -366,11 +366,16 @@ describe("SidebarWorkbenchLauncher & DingTalk badge", () => {
     const libraryItem = document.querySelector<HTMLButtonElement>(
       'button[data-workbench-app-id="library"]',
     );
+    const rulebooksItem = document.querySelector<HTMLButtonElement>(
+      'button[data-workbench-app-id="rulebooks"]',
+    );
     expect(dingtalkItem).not.toBeNull();
     expect(libraryItem).not.toBeNull();
+    expect(rulebooksItem).not.toBeNull();
     expect(dingtalkItem?.textContent).toContain("钉钉");
     expect(dingtalkItem?.querySelector("[data-workbench-app-badge]")?.textContent).toBe("3");
     expect(libraryItem?.textContent).toContain("本地资料库");
+    expect(rulebooksItem?.textContent).toContain("规范与技能");
 
     // Pressing Escape closes the popover
     await userEvent.keyboard("{Escape}");

@@ -34,6 +34,7 @@ const THREAD_DETAILS_SCROLLING_SELECTOR = [
   "[data-thread-details-task-list]",
   '[data-thread-details-block-id="repositories"]',
   '[data-thread-details-block-id="custom:pinnedPages"]',
+  '[data-thread-details-block-id="custom:rulebooks"]',
   '[data-thread-details-block-id="custom:mcpTools"]',
   '[data-thread-details-block-id="servers"]',
   '[data-thread-details-block-id="automations"]',
@@ -44,6 +45,7 @@ const THREAD_DETAILS_SCROLLING_SELECTOR = [
   '[data-thread-details-block-id="context"]',
   '[data-thread-details-block-id="machineLoad"]',
   "[data-thread-details-pinned-list]",
+  "[data-thread-details-rulebooks-list]",
   "[data-thread-details-mcp-list]",
 ].join(", ");
 

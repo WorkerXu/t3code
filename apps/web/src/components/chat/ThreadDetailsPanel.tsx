@@ -56,6 +56,7 @@ import {
 import { Menu, MenuPopup } from "../ui/menu";
 import { ThreadPinnedPagesSection } from "../../custom/hindsight-project/ThreadPinnedPagesSection";
 import { ThreadMcpSection } from "../../custom/mcp-tools/ThreadMcpSection";
+import { ThreadRulebooksSection } from "../../custom/rulebooks/ThreadRulebooksSection";
 
 interface ThreadDetailsPanelProps extends Pick<
   ComponentProps<typeof ThreadDetailsCard>,
@@ -376,6 +377,17 @@ function ThreadDetailsPanelBody({
         environmentId={props.environmentId}
         threadId={props.threadId}
         workspaceRoot={props.workspaceRoot ?? null}
+        latestCompactionId={props.latestCompactionId ?? null}
+        providerInstanceId={props.usage.providerInstanceId ?? null}
+      />
+    ) : null,
+    "custom:rulebooks": visible["custom:rulebooks"] ? (
+      <ThreadRulebooksSection
+        environmentId={props.environmentId}
+        threadId={props.threadId}
+        projectId={props.projectId}
+        workspaceRoot={props.workspaceRoot ?? null}
+        taskFolder={taskFolder}
         latestCompactionId={props.latestCompactionId ?? null}
         providerInstanceId={props.usage.providerInstanceId ?? null}
       />

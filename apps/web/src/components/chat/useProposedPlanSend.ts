@@ -359,7 +359,9 @@ export function useImplementPlanInNewThread(input: ImplementPlanInNewThreadInput
       threadId: nextThreadId,
       draftKey: workbenchDraftKey,
       promptText: outgoingImplementationPrompt,
+      projectId: activeProject.id,
       workspaceRoot: activeProject.workspaceRoot,
+      worktreePath: activeThread.worktreePath,
       latestCompactionId: null,
       providerInstanceId: nextThreadModelSelection.instanceId,
       freshSession: true,
@@ -481,6 +483,7 @@ export function useImplementPlanInNewThread(input: ImplementPlanInNewThreadInput
         threadId: nextThreadId,
         draftKey: workbenchDraftKey,
         pinnedPrepared: preparedWorkbench.pinnedPrepared,
+        rulebooksPrepared: preparedWorkbench.rulebooksPrepared,
         messageId: startMessageId,
         providerInstanceId: nextThreadModelSelection.instanceId,
       });
