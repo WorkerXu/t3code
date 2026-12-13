@@ -282,6 +282,17 @@ describe("RulebooksPage", () => {
     await expect.element(page.getByText("~/agent-rules")).toBeVisible();
     await expect.element(page.getByText("scripts/verify-ui.sh")).toBeVisible();
 
+    // Virtual group counts align cleanly along the right edge with "全部" when not hovered.
+    const allCountRect = document
+      .querySelector('[data-rulebook-group-count="all"]')!
+      .getBoundingClientRect();
+    for (const groupId of ["engineering", "workflow", "project"]) {
+      const groupCountRect = document
+        .querySelector(`[data-rulebook-group-count="${groupId}"]`)!
+        .getBoundingClientRect();
+      expect(Math.abs(allCountRect.right - groupCountRect.right)).toBeLessThanOrEqual(1);
+    }
+
     // Virtual group filter: filter to workflow shows only release-flow
     await userEvent.click(document.querySelector('[data-rulebook-group-id="workflow"]')!);
     await vi.waitFor(() => {
@@ -649,6 +660,270 @@ describe("RulebooksPage", () => {
     await expect.element(page.getByText("Magpie 技能服务当前不可用")).toBeVisible();
     await expect.element(page.getByText("Magpie daemon 3430 未启动")).toBeVisible();
     expect(screen.container).toBeTruthy();
+  });
+
+  it("renders stacked Magpie cards for 6 agents and 900-char descriptions without overflow, supports secondary agents toggle, Chinese summary toggle, and LocalSkillDetailDialog", async () => {
+    const longBrowserDesc =
+      "Headless browser automation CLI built for AI coding agents to open pages, inspect accessibility snapshots, click controls, fill forms, and verify screenshots reliably. "
+        .repeat(6)
+        .trim();
+    const longTasteDesc =
+      "High-craft frontend visual design guidelines covering layout hierarchy, spacing rhythm, typography contrast, and interactive micro-states for modern web apps. "
+        .repeat(6)
+        .trim();
+    expect(longBrowserDesc.length).toBeGreaterThanOrEqual(900);
+    expect(longTasteDesc.length).toBeGreaterThanOrEqual(900);
+
+    const translatedBrowserDesc =
+      "面向 AI 编程代理的无头浏览器自动化工具，支持打开网页、读取可访问性快照、点击交互控件、填写表单以及执行多视口截图核验，适用于端到端页面巡检与回归测试。".repeat(
+        4,
+      );
+    const translatedTasteDesc =
+      "面向现代 Web 应用的高质感前端视觉设计准则，覆盖信息层级、留白节奏、字体对比度与交互微状态。";
+
+    let magpieOverview: MagpieSkillsOverview = {
+      available: true,
+      reason: null,
+      sharedSkills: false,
+      skillRouter: false,
+      knownAgents: ["agy", "codex", "claude", "grok", "workbuddy", "codebuddy"],
+      knownAgentItems: [
+        { id: "agy", name: "Antigravity", primary: true },
+        { id: "codex", name: "Codex", primary: true },
+        { id: "claude", name: "Claude", primary: true },
+        { id: "grok", name: "Grok Build", primary: false },
+        { id: "workbuddy", name: "WorkBuddy", primary: false },
+        { id: "codebuddy", name: "CodeBuddy", primary: false },
+      ],
+      groups: ["前端设计", "效率工具"],
+      skills: [
+        {
+          name: "agent-browser",
+          description: longBrowserDesc,
+          group: "效率工具",
+          source: "vercel-labs/agent-browser",
+          sourceUrl: null,
+          manual: true,
+          kind: "folder",
+          agents: ["agy", "codex", "claude"],
+          path: "/home/ubuntu/.config/magpie/library/skills/agent-browser",
+          skillMdPath: "/home/ubuntu/.config/magpie/library/skills/agent-browser/SKILL.md",
+        },
+        {
+          name: "design-taste-frontend",
+          description: longTasteDesc,
+          group: "前端设计",
+          source: "leonxlnx/taste-skill",
+          sourceUrl: "https://github.com/leonxlnx/taste-skill/tree/HEAD/skills/taste-skill",
+          manual: false,
+          kind: "github",
+          agents: ["agy", "codex", "grok", "workbuddy"],
+          path: "/home/ubuntu/.config/magpie/library/skills/design-taste-frontend",
+          skillMdPath: "/home/ubuntu/.config/magpie/library/skills/design-taste-frontend/SKILL.md",
+        },
+        {
+          name: "quarkclouddrive",
+          description: "夸克网盘文件上传、下载与分享转存工具",
+          group: null,
+          source: null,
+          sourceUrl: null,
+          manual: false,
+          kind: "folder",
+          agents: ["agy", "claude", "codex"],
+          path: "/home/ubuntu/.config/magpie/library/skills/quarkclouddrive",
+        },
+      ],
+    };
+
+    const agentUpdateCalls: Array<Record<string, unknown>> = [];
+    const detailCalls: Array<Record<string, unknown>> = [];
+    const translateDescCalls: Array<Record<string, unknown>> = [];
+
+    using _env = setupTestEnv(async (input, init) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl, "http://localhost");
+
+      if (url.pathname === "/api/workbench/rulebooks/overview") {
+        return jsonResponse(makeOverview([]));
+      }
+      if (url.pathname === "/api/workbench/rulebooks/magpie") {
+        return jsonResponse(magpieOverview);
+      }
+      if (url.pathname === "/api/workbench/rulebooks/magpie/agents") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          name: string;
+          agents: string[];
+        };
+        agentUpdateCalls.push(body);
+        magpieOverview = {
+          ...magpieOverview,
+          skills: magpieOverview.skills.map((skill) =>
+            skill.name === body.name ? { ...skill, agents: body.agents } : skill,
+          ),
+        };
+        return jsonResponse({
+          name: body.name,
+          agents: body.agents,
+          skill: magpieOverview.skills.find((s) => s.name === body.name) ?? null,
+          overview: magpieOverview,
+        });
+      }
+      if (url.pathname === "/api/workbench/tools/translate-descriptions") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        translateDescCalls.push(body);
+        return jsonResponse({
+          ok: true,
+          data: {
+            translations: {
+              "agent-browser": translatedBrowserDesc,
+              "design-taste-frontend": translatedTasteDesc,
+            },
+            degraded: false,
+            cachedCount: 0,
+            translatedCount: 2,
+          },
+        });
+      }
+      if (url.pathname === "/api/workbench/tools/skill-detail") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          skillPath: string;
+          fallbackName?: string;
+        };
+        detailCalls.push(body);
+        return jsonResponse({
+          ok: true,
+          data: {
+            name: body.fallbackName ?? "skill",
+            description: "Loaded from SKILL.md",
+            frontmatter: [{ key: "name", value: body.fallbackName ?? "skill" }],
+            markdown: `# ${body.fallbackName ?? "Skill"}\n\nFull SKILL.md preview body.`,
+            contentHash: "hash1234567890abcdef",
+          },
+        });
+      }
+      return jsonResponse({ error: { message: `unexpected ${url.pathname}` } }, 404);
+    });
+
+    await using _screen = await renderRulebooksPage();
+    await userEvent.click(document.querySelector('[data-rulebooks-view-tab="magpie"]')!);
+    await expect.element(page.getByText("agent-browser")).toBeVisible();
+
+    // 1. Badges, compact link source, no raw filesystem path noise on cards.
+    await expect.element(page.getByText("仅手动")).toBeVisible();
+    const tasteLink = document.querySelector<HTMLAnchorElement>(
+      '[data-magpie-source-link="design-taste-frontend"]',
+    );
+    expect(tasteLink).not.toBeNull();
+    expect(tasteLink?.textContent).toContain("leonxlnx/taste-skill");
+    expect(tasteLink?.getAttribute("href")).toBe(
+      "https://github.com/leonxlnx/taste-skill/tree/HEAD/skills/taste-skill",
+    );
+    expect(document.body.textContent).not.toContain("~/.config/magpie/library/skills");
+    expect(document.body.textContent).not.toContain("/home/ubuntu/.config/magpie/library/skills");
+
+    // 2. Default only renders 3 primary agents; secondary agents are hidden behind toggle and light synced badge.
+    expect(document.querySelector('[data-magpie-toggle="agent-browser:agy"]')).not.toBeNull();
+    expect(document.querySelector('[data-magpie-toggle="agent-browser:codex"]')).not.toBeNull();
+    expect(document.querySelector('[data-magpie-toggle="agent-browser:claude"]')).not.toBeNull();
+    expect(document.querySelector('[data-magpie-toggle="agent-browser:grok"]')).toBeNull();
+    expect(document.querySelector('[data-magpie-toggle="agent-browser:workbuddy"]')).toBeNull();
+    expect(document.querySelector('[data-magpie-toggle="agent-browser:codebuddy"]')).toBeNull();
+    await expect.element(page.getByText("其他端已同步 2")).toBeVisible();
+
+    // Toggle "显示其他端（3）" reveals formal names and dispatches agent sync update.
+    await userEvent.click(document.querySelector('[data-magpie-secondary-agents-toggle="true"]')!);
+    await expect.element(page.getByLabelText("agent-browser 同步到 Grok Build")).toBeVisible();
+    await expect.element(page.getByLabelText("agent-browser 同步到 WorkBuddy")).toBeVisible();
+    await expect.element(page.getByLabelText("agent-browser 同步到 CodeBuddy")).toBeVisible();
+
+    await userEvent.click(page.getByLabelText("agent-browser 同步到 Grok Build"));
+    await vi.waitFor(() => expect(agentUpdateCalls).toHaveLength(1));
+    expect(agentUpdateCalls[0]).toMatchObject({
+      name: "agent-browser",
+      agents: ["agy", "codex", "claude", "grok"],
+    });
+
+    // 3. Chinese description translation loads by default and toggles cleanly to original English.
+    await vi.waitFor(() => {
+      expect(translateDescCalls.length).toBeGreaterThanOrEqual(1);
+      const desc = document.querySelector('[data-magpie-skill-description="agent-browser"]');
+      expect(desc?.textContent).toContain("面向 AI 编程代理的无头浏览器自动化工具");
+    });
+
+    // 4. Long description is clamped by default and expands/collapses inline; short Chinese description omits expand button.
+    const browserDescEl = document.querySelector<HTMLElement>(
+      '[data-magpie-skill-description="agent-browser"]',
+    )!;
+    expect(browserDescEl.className).toContain("line-clamp-2");
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-magpie-expand-desc="agent-browser"]')).not.toBeNull();
+    });
+    expect(document.querySelector('[data-magpie-expand-desc="design-taste-frontend"]')).toBeNull();
+    const clampedHeight = browserDescEl.getBoundingClientRect().height;
+    await userEvent.click(document.querySelector('[data-magpie-expand-desc="agent-browser"]')!);
+    await vi.waitFor(() => {
+      expect(browserDescEl.className).not.toContain("line-clamp-2");
+    });
+    const expandedHeight = browserDescEl.getBoundingClientRect().height;
+    expect(expandedHeight).toBeGreaterThan(clampedHeight);
+    await userEvent.click(document.querySelector('[data-magpie-expand-desc="agent-browser"]')!);
+    await vi.waitFor(() => {
+      expect(browserDescEl.className).toContain("line-clamp-2");
+    });
+
+    // Toggle Chinese -> Original English (904-char design-taste-frontend now overflows and shows expand) -> Chinese.
+    await userEvent.click(document.querySelector('[data-magpie-translate-toggle="true"]')!);
+    await vi.waitFor(() => {
+      expect(browserDescEl.textContent).toContain("Headless browser automation CLI");
+      expect(
+        document.querySelector('[data-magpie-expand-desc="design-taste-frontend"]'),
+      ).not.toBeNull();
+    });
+    await userEvent.click(document.querySelector('[data-magpie-translate-toggle="true"]')!);
+    await vi.waitFor(() => {
+      expect(browserDescEl.textContent).toContain("面向 AI 编程代理的无头浏览器自动化工具");
+    });
+
+    // 5. Cards never overflow horizontally on desktop or narrow viewports even with all 6 agents shown.
+    for (const [width, height] of [
+      [1280, 800],
+      [640, 800],
+    ] as const) {
+      await page.viewport(width, height);
+      await vi.waitFor(() => {
+        const cards = document.querySelectorAll<HTMLElement>("[data-magpie-skill-name]");
+        expect(cards.length).toBe(3);
+        for (const card of cards) {
+          expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth + 1);
+        }
+      });
+    }
+    await page.viewport(1280, 800);
+
+    // 6. Clicking "详情" opens LocalSkillDetailDialog and sends SKILL.md path.
+    await userEvent.click(
+      document.querySelector('[data-magpie-skill-detail="design-taste-frontend"]')!,
+    );
+    await expect.element(page.getByText("Full SKILL.md preview body.")).toBeVisible();
+    expect(detailCalls[0]).toMatchObject({
+      environmentId: LOCAL_ENV_ID,
+      skillPath: "/home/ubuntu/.config/magpie/library/skills/design-taste-frontend/SKILL.md",
+      fallbackName: "design-taste-frontend",
+    });
+    await userEvent.click(page.getByLabelText("关闭 Skill 详情"));
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-local-skill-detail-dialog="true"]')).toBeNull();
+    });
+
+    // Clicking skill name on a skill without explicit skillMdPath appends /SKILL.md automatically.
+    await userEvent.click(document.querySelector('[data-magpie-skill-open="quarkclouddrive"]')!);
+    await vi.waitFor(() => expect(detailCalls).toHaveLength(2));
+    expect(detailCalls[1]).toMatchObject({
+      environmentId: LOCAL_ENV_ID,
+      skillPath: "/home/ubuntu/.config/magpie/library/skills/quarkclouddrive/SKILL.md",
+      fallbackName: "quarkclouddrive",
+    });
   });
 });
 

@@ -605,7 +605,12 @@ function RulebooksPageInner({
                   >
                     <FolderIcon className="size-3.5 shrink-0" aria-hidden="true" />
                     <span className="min-w-0 flex-1 truncate">全部</span>
-                    <span className="shrink-0 text-2xs tabular-nums">{packs.length}</span>
+                    <span
+                      data-rulebook-group-count="all"
+                      className="shrink-0 text-2xs tabular-nums"
+                    >
+                      {packs.length}
+                    </span>
                   </button>
 
                   {groups.map((group) => {
@@ -660,7 +665,7 @@ function RulebooksPageInner({
                       <div
                         key={group.id}
                         className={cn(
-                          "group/rb-group flex items-center gap-1 rounded-md pr-1 transition-colors",
+                          "group/rb-group relative flex items-center rounded-md transition-colors",
                           active
                             ? "bg-accent text-accent-foreground"
                             : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
@@ -671,15 +676,20 @@ function RulebooksPageInner({
                           data-rulebook-group-id={group.id}
                           onClick={() => setSelectedGroupId(group.id)}
                           className={cn(
-                            "flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-xs",
+                            "flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs group-hover/rb-group:pr-14",
                             active && "font-medium",
                           )}
                         >
                           <FolderIcon className="size-3.5 shrink-0" aria-hidden="true" />
                           <span className="min-w-0 flex-1 truncate">{group.label}</span>
-                          <span className="shrink-0 text-2xs tabular-nums">{count}</span>
+                          <span
+                            data-rulebook-group-count={group.id}
+                            className="shrink-0 text-2xs tabular-nums transition-opacity group-hover/rb-group:opacity-0"
+                          >
+                            {count}
+                          </span>
                         </button>
-                        <div className="flex shrink-0 items-center opacity-0 transition-opacity group-focus-within/rb-group:opacity-100 group-hover/rb-group:opacity-100">
+                        <div className="pointer-events-none absolute inset-y-0 right-1 flex items-center rounded-md opacity-0 transition-opacity focus-within:pointer-events-auto focus-within:bg-card focus-within:opacity-100 group-hover/rb-group:pointer-events-auto group-hover/rb-group:opacity-100">
                           <Button
                             type="button"
                             size="icon-xs"
