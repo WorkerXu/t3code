@@ -263,7 +263,7 @@ export function isRulebooksAbortError(error: unknown): boolean {
   );
 }
 
-async function requestRulebooksJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function requestRulebooksJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`${RULEBOOKS_BASE}${path}`, {

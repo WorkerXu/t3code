@@ -14,6 +14,8 @@ interface RulebooksStoreState {
   readonly revisionByThread: Readonly<Record<string, number>>;
   readonly taskFoldersByThread: Readonly<Record<string, TaskFolder | null>>;
   readonly catalogRevision: number;
+  readonly inboxRevision: number;
+  notifyInboxChanged: () => void;
   setEntry: (threadKey: string, entry: ThreadRulebooksEntry) => void;
   setThreadTaskFolder: (threadKey: string, taskFolder: TaskFolder | null) => void;
   applyInjected: (threadKey: string, lastInjectedAt: string) => void;
@@ -29,6 +31,8 @@ export const useRulebooksStore = create<RulebooksStoreState>((set) => ({
   revisionByThread: {},
   taskFoldersByThread: {},
   catalogRevision: 0,
+  inboxRevision: 0,
+  notifyInboxChanged: () => set((state) => ({ inboxRevision: state.inboxRevision + 1 })),
 
   setEntry: (threadKey, entry) => {
     set((state) => ({

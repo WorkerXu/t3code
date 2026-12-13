@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench rulebooks UI */
+import { useLocation } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
 import {
   AlertCircleIcon,
@@ -46,7 +47,10 @@ import {
 } from "./rulebooksHelpers";
 import { useRulebooksStore } from "./rulebooksStore";
 
-type RulebooksViewMode = "own" | "magpie";
+import { InboxCount, RulebookInboxView } from "./RulebookInboxView";
+import { isLinkedReadOnlyPathname } from "./rulebooksSend";
+
+type RulebooksViewMode = "own" | "magpie" | "inbox";
 
 type PendingSwitchAction =
   | { readonly kind: "select_pack"; readonly packId: string }
@@ -61,7 +65,9 @@ interface OverviewLoadState {
 }
 
 export function RulebooksPage() {
-  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
+  const local = useAtomValue(localEnvironmentIdAtom);
+  const linked = useLocation({ select: (location) => isLinkedReadOnlyPathname(location.pathname) });
+  const localEnvironmentId = linked ? null : local;
   return (
     <RulebooksPageInner
       key={localEnvironmentId ?? "no-local-env"}
@@ -382,7 +388,7 @@ function RulebooksPageInner({
       >
         {/* Top header */}
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/40 px-4 py-2.5">
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             {viewMode === "own" ? (
               <Button
                 type="button"
@@ -424,6 +430,19 @@ function RulebooksPageInner({
                 )}
               >
                 Magpie 第三方技能
+              </button>
+              <button
+                type="button"
+                data-rulebooks-view-tab="inbox"
+                onClick={() => requestSwitch({ kind: "switch_view", view: "inbox" })}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs transition-colors",
+                  viewMode === "inbox"
+                    ? "bg-background font-medium text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                沉淀与提炼 {overview && <InboxCount environmentId={localEnvironmentId} />}
               </button>
             </div>
           </div>
@@ -522,6 +541,8 @@ function RulebooksPageInner({
               重试
             </Button>
           </div>
+        ) : viewMode === "inbox" ? (
+          <RulebookInboxView environmentId={localEnvironmentId} overview={overview} />
         ) : (
           <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
             {/* Left rail: Virtual group tree + pack list */}

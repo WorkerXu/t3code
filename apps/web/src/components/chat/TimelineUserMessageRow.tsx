@@ -63,6 +63,7 @@ import {
   SnapShotAttachmentDetails,
 } from "./SnapShotAttachmentDetails";
 import { GuestMessageName, guestBubbleClassName } from "./guestMessageStyle";
+import { RulebookCaptureButton } from "../../custom/rulebooks/RulebookCaptureButton";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { promptLinkFor } from "../promptLinks/copyPromptLink";
 import { PierreEntryIcon } from "./PierreEntryIcon";
@@ -428,6 +429,12 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
                 <RevertUserMessageButton turnCount={revertTurnCount} messageId={row.message.id} />
               )}
               <MessageCopyButton text={text} variant="ghost" />
+              <RulebookCaptureButton
+                threadRef={ctx.threadRef}
+                messageId={row.message.id}
+                role="user"
+                text={text}
+              />
               {promptLink !== null && (
                 <MessageCopyButton
                   text={promptLink}
@@ -940,6 +947,14 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
       <div className={cn("flex items-center gap-0.5", floatActions && "flex-wrap justify-end")}>
         {typeof revertTurnCount === "number" && (
           <RevertUserMessageButton turnCount={revertTurnCount} messageId={row.message.id} />
+        )}
+        {copyText && (
+          <RulebookCaptureButton
+            threadRef={ctx.threadRef}
+            messageId={row.message.id}
+            role="user"
+            text={plainText}
+          />
         )}
         {copyText && (
           <MessageCopyButton

@@ -9,7 +9,7 @@ import { msg } from "gt-react";
 
 import { handleDesktopAppActivationRequest } from "../desktopAppActivation";
 import { m } from "../i18n/messages";
-import { newProjectId } from "../lib/utils";
+import { newProjectId, randomUUID } from "../lib/utils";
 import { readProjects, waitForProject } from "../state/entities";
 import { useEnvironment } from "../state/environments";
 import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
@@ -39,7 +39,10 @@ export function useOpenLocalWorkspace() {
     localEnvironment.serverConfig !== null &&
     shellHasSnapshot;
 
-  const open = (request: DesktopAppActivationRequest) =>
+  const open = (
+    request: DesktopAppActivationRequest,
+    draftOptions?: { envMode: "local"; branch: null; worktreePath: null; prompt: string },
+  ) =>
     handleDesktopAppActivationRequest(request, {
       getTarget: () => {
         if (
@@ -94,9 +97,23 @@ export function useOpenLocalWorkspace() {
             input: { projectId: projectRef.projectId, archived: false },
           }).then((result) => reportProjectFailure(m(msg("Failed to unarchive project")), result));
         }
-        return openThread(projectRef);
+        return draftOptions ? openThread(projectRef, draftOptions) : openThread(projectRef);
       },
     });
 
-  return { ready, open };
+  const openLocalDraft = async (workspaceRoot: string, prompt: string) => {
+    const os = localEnvironment?.serverConfig?.environment.platform.os;
+    if (!ready || (os !== "windows" && os !== "linux" && os !== "darwin")) return null;
+    return open(
+      {
+        version: 1,
+        type: "open-workspace",
+        requestId: randomUUID(),
+        platform: os === "windows" ? "win32" : os,
+        workspaceRoot,
+      },
+      { prompt, envMode: "local", branch: null, worktreePath: null },
+    );
+  };
+  return { ready, open, openLocalDraft };
 }

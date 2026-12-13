@@ -153,7 +153,7 @@ export function collectThreadRulebooksScope(
   };
 }
 
-function readCachedTaskFolder(
+export function readCachedTaskFolder(
   environmentId: EnvironmentId,
   threadId: string,
   worktreePath: string | null | undefined,
