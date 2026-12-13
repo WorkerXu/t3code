@@ -9,7 +9,6 @@ import { describe, it } from "node:test";
 import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
 import type { SidecarConfig } from "../src/config.ts";
 import { SidecarError } from "../src/errors.ts";
-import { ThreadPinnedPagesStore } from "../src/memory/threadPinnedPages.ts";
 import {
   cleanPrefixForPrediction,
   containsSensitiveCredential,
@@ -359,24 +358,15 @@ describe("extractConversationContext & PromptPredictService", () => {
       }
       db.close();
 
-      const pinnedStore = new ThreadPinnedPagesStore({ dataDir: tmpDir });
-      await pinnedStore.setThreadPinnedItems({
-        threadId: "thread-1",
-        bankId: "bank-1",
-        items: [{ kind: "page", id: "kp-1", lastKnownName: "T3 工作台开发与上线约定" }],
-      });
-
       // Authoritative projectId from thread overrides mismatched client projectId
       const ctx = extractConversationContext({
         databasePath: dbPath,
         threadId: "thread-1",
         projectId: "proj-wrong-client",
-        threadPinnedPages: pinnedStore,
       });
       assert.equal(ctx.projectId, "proj-main");
       assert.equal(ctx.projectTitle, "主工作区");
       assert.equal(ctx.threadTitle, "工作台优化");
-      assert.deepEqual(ctx.pinnedNames, ["T3 工作台开发与上线约定"]);
       assert.equal(ctx.turns.length, 2);
       assert.equal(ctx.turns[0]?.role, "user");
       assert.equal(ctx.turns[0]?.text, "把右侧常驻知识页超过3项的折叠起来");
@@ -389,7 +379,6 @@ describe("extractConversationContext & PromptPredictService", () => {
         threadId: "thread-1",
         projectId: "proj-main",
         freshSession: true,
-        threadPinnedPages: pinnedStore,
       });
       assert.equal(freshCtx.turns.length, 0);
       assert.ok(freshCtx.contextVersion.startsWith("fresh|"));
@@ -565,15 +554,13 @@ describe("extractConversationContext & PromptPredictService", () => {
     }
   });
 
-  it("isolates old project pinned page names after a thread moves to another bound or unbound project", async () => {
+  it("invalidates context cache when a thread moves to another project", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "wb-prompt-predict-move-"));
     try {
       const workspaceA = path.join(tmpDir, "proj-a");
       const workspaceB = path.join(tmpDir, "proj-b");
-      const workspaceC = path.join(tmpDir, "proj-c-unbound");
       await fs.mkdir(workspaceA, { recursive: true });
       await fs.mkdir(workspaceB, { recursive: true });
-      await fs.mkdir(workspaceC, { recursive: true });
 
       const dbPath = path.join(tmpDir, "statev2.sqlite");
       const db = new DatabaseSync(dbPath);
@@ -585,28 +572,9 @@ describe("extractConversationContext & PromptPredictService", () => {
         "INSERT INTO projection_projects (project_id, title, workspace_root, tracked_folders_json) VALUES (?, ?, ?, '[]')",
       ).run("proj-b", "项目 B", workspaceB);
       db.prepare(
-        "INSERT INTO projection_projects (project_id, title, workspace_root, tracked_folders_json) VALUES (?, ?, ?, '[]')",
-      ).run("proj-c", "项目 C", workspaceC);
-      db.prepare(
         "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, payload_json) VALUES (?, ?, ?, '{}')",
       ).run("thread-move", "proj-a", "迁移会话");
       db.close();
-
-      const pinnedStore = new ThreadPinnedPagesStore({ dataDir: tmpDir });
-      await pinnedStore.setThreadPinnedItems({
-        threadId: "thread-move",
-        bankId: "bank-a",
-        items: [{ kind: "page", id: "kp-a", lastKnownName: "项目A专属架构页" }],
-      });
-      await pinnedStore.setDefaultPinnedItems("bank-b", [
-        { kind: "page", id: "kp-b-def", lastKnownName: "项目B默认规范页" },
-      ]);
-
-      const resolveBankForWorkspace = (root: string): string | null => {
-        if (root === workspaceA) return "bank-a";
-        if (root === workspaceB) return "bank-b";
-        return null;
-      };
 
       const prompts: string[] = [];
       let nowMs = 1_760_000_000_000;
@@ -620,29 +588,23 @@ describe("extractConversationContext & PromptPredictService", () => {
             return geminiTextResponse("继续处理当前任务");
           },
         },
-        threadPinnedPages: pinnedStore,
-        resolveBankForWorkspace,
         now: () => nowMs,
       });
 
-      // Initially in Project A: Project A's pinned page is included
       const ctxA = extractConversationContext({
         databasePath: dbPath,
         threadId: "thread-move",
         projectId: "proj-a",
-        threadPinnedPages: pinnedStore,
-        resolveBankForWorkspace,
       });
-      assert.deepEqual(ctxA.pinnedNames, ["项目A专属架构页"]);
+      assert.equal(ctxA.projectId, "proj-a");
 
       await service.predict({
         prefix: "帮我检查一下",
         threadId: "thread-move",
         projectId: "proj-a",
       });
-      assert.ok(prompts[0]?.includes("常驻页:项目A专属架构页"));
+      assert.ok(prompts[0]?.includes("项目:项目 A"));
 
-      // Move thread from Project A -> Project B (bound to bank-b)
       const dbMoveB = new DatabaseSync(dbPath);
       dbMoveB
         .prepare(
@@ -651,54 +613,20 @@ describe("extractConversationContext & PromptPredictService", () => {
         .run("proj-b", "thread-move");
       dbMoveB.close();
 
-      // Within the 5s context cache window, cache must still invalidate on project_id change
       nowMs += 500;
       const ctxB = extractConversationContext({
         databasePath: dbPath,
         threadId: "thread-move",
         projectId: "proj-a",
-        threadPinnedPages: pinnedStore,
-        resolveBankForWorkspace,
       });
       assert.equal(ctxB.projectId, "proj-b");
-      assert.deepEqual(ctxB.pinnedNames, ["项目B默认规范页"]);
 
       await service.predict({
         prefix: "帮我检查一下",
         threadId: "thread-move",
         projectId: "proj-a",
       });
-      assert.ok(!prompts[1]?.includes("项目A专属架构页"));
-      assert.ok(prompts[1]?.includes("常驻页:项目B默认规范页"));
-
-      // Move thread from Project B -> Project C (unbound)
-      const dbMoveC = new DatabaseSync(dbPath);
-      dbMoveC
-        .prepare(
-          "UPDATE orchestration_v2_projection_threads SET project_id = ? WHERE thread_id = ?",
-        )
-        .run("proj-c", "thread-move");
-      dbMoveC.close();
-
-      nowMs += 500;
-      const ctxC = extractConversationContext({
-        databasePath: dbPath,
-        threadId: "thread-move",
-        projectId: "proj-c",
-        threadPinnedPages: pinnedStore,
-        resolveBankForWorkspace,
-      });
-      assert.equal(ctxC.projectId, "proj-c");
-      assert.deepEqual(ctxC.pinnedNames, []);
-
-      await service.predict({
-        prefix: "帮我检查一下",
-        threadId: "thread-move",
-        projectId: "proj-c",
-      });
-      assert.ok(!prompts[2]?.includes("常驻页:"));
-      assert.ok(!prompts[2]?.includes("项目A专属架构页"));
-      assert.ok(!prompts[2]?.includes("项目B默认规范页"));
+      assert.ok(prompts[1]?.includes("项目:项目 B"));
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

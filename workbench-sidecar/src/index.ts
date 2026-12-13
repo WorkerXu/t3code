@@ -1,5 +1,6 @@
 import path from "node:path";
 
+import { AgentDocsService } from "./agent-docs/service.ts";
 import { LocalEnvironmentResolver, SessionAuthenticator } from "./auth.ts";
 import { readConfig } from "./config.ts";
 import { DingTalkAgentCatalog, DingTalkAgentSettingsStore } from "./dingtalk/agents.ts";
@@ -28,13 +29,11 @@ import { HindsightClient } from "./memory/hindsightClient.ts";
 import { HindsightPageDraftStore } from "./memory/pageDrafts.ts";
 import { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { MemoryService } from "./memory/service.ts";
-import { ThreadPinnedPagesStore } from "./memory/threadPinnedPages.ts";
 import { PromptPredictService } from "./prompt-history/predict.ts";
 import { PromptHistoryService } from "./prompt-history/service.ts";
 import { GitHubRepositoryFetcher } from "./repos/github.ts";
 import { GitLabRepositoryProvider } from "./repos/gitlab.ts";
 import { RepositoryService } from "./repos/service.ts";
-import { RulebooksService } from "./rulebooks/service.ts";
 import { createServer } from "./server.ts";
 import { ensureLocalApiToken } from "./shared/localApiToken.ts";
 import { Logger } from "./shared/logger.ts";
@@ -169,15 +168,11 @@ const memoryService = new MemoryService({
   hindsight: hindsightClient,
   logger,
 });
-const threadPinnedPagesStore = new ThreadPinnedPagesStore({
-  dataDir: config.workbenchDataDir,
-});
 const projectMemoryService = new ProjectMemoryService({
   configPath: config.hindsightConfigPath,
   homeDir: config.homeDir,
   t3StateDir: config.t3StateDir,
   hindsight: hindsightClient,
-  threadPinnedPagesStore,
 });
 const pageDraftsStore = new HindsightPageDraftStore({
   dataDir: config.workbenchDataDir,
@@ -322,13 +317,9 @@ const instructionFilesService = new InstructionFilesService({
   modelService,
   logger,
 });
-const rulebooksService = new RulebooksService({
-  rulebooksDir: config.rulebooksDir ?? path.join(config.homeDir, "agent-rules"),
-  workbenchDataDir: config.workbenchDataDir,
+const agentDocsService = new AgentDocsService({
+  agentDocsDir: config.agentDocsDir ?? path.join(config.homeDir, "agent", "agent-docs"),
   homeDir: config.homeDir,
-  t3StateDir: config.t3StateDir,
-  hindsightClient,
-  resolveMappedBankForWorkspace: (root) => projectMemoryService.resolveMappedBankForWorkspace(root),
   magpie,
   magpieWrites,
   translateMarkdown: (input) => instructionFilesService.translateMarkdown(input),
@@ -345,9 +336,6 @@ const promptPredictService = new PromptPredictService({
   databasePath: config.t3DatabasePath,
   promptHistory: promptHistoryService,
   modelService,
-  threadPinnedPages: threadPinnedPagesStore,
-  resolveBankForWorkspace: (workspaceRoot) =>
-    projectMemoryService.resolveMappedBankForWorkspace(workspaceRoot),
   logger,
 });
 const mcpSchemaService = new McpSchemaService({
@@ -417,14 +405,13 @@ const server = createServer({
   memory: memoryService,
   projectMemory: projectMemoryService,
   pageDrafts: pageDraftsStore,
-  threadPinnedPages: threadPinnedPagesStore,
   repos: repositoryService,
   worktree: worktreeRemovalService,
   worktreeAddBranch: worktreeAddBranchService,
   worktreeSafety: worktreeSafetyService,
   fsPicker: fsPickerService,
   instructionFiles: instructionFilesService,
-  rulebooks: rulebooksService,
+  agentDocs: agentDocsService,
   firecrawl: firecrawlService,
   library: {
     storage: libraryStorage,

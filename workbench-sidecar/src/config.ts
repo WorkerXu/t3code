@@ -37,7 +37,7 @@ export interface SidecarConfig {
   readonly siliconflowEmbeddingModel?: string | null;
   readonly siliconflowRerankModel?: string | null;
   readonly libraryDir?: string;
-  readonly rulebooksDir?: string;
+  readonly agentDocsDir?: string;
   readonly zgBin?: string | null;
   readonly libraryEmbeddingModel?: string;
   readonly fetchTimeoutMs: number;
@@ -135,8 +135,8 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
   const libraryDir = (
     env.WORKBENCH_LIBRARY_DIR?.trim() || path.join(workbenchDataDir, "library")
   ).replace(/\/+$/u, "");
-  const rulebooksDir = (
-    env.T3_WORKBENCH_RULEBOOKS_DIR?.trim() || path.join(homeDir, "agent-rules")
+  const agentDocsDir = (
+    env.T3_WORKBENCH_AGENT_DOCS_DIR?.trim() || path.join(homeDir, "agent", "agent-docs")
   ).replace(/\/+$/u, "");
   const zgBin = env.WORKBENCH_ZG_BIN?.trim() || null;
   const libraryEmbeddingModel =
@@ -167,7 +167,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     siliconflowEmbeddingModel,
     siliconflowRerankModel,
     libraryDir,
-    rulebooksDir,
+    agentDocsDir,
     zgBin,
     libraryEmbeddingModel,
     fetchTimeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 15000,

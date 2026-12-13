@@ -3,7 +3,6 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 import { SidecarError } from "../errors.ts";
-import type { ThreadPinnedPagesStore } from "../memory/threadPinnedPages.ts";
 import { extractGeminiRawText } from "../shared/geminiClient.ts";
 import type { Logger } from "../shared/logger.ts";
 import type { ModelService } from "../shared/modelService.ts";
@@ -39,7 +38,6 @@ const MAX_LATEST_ASSISTANT_TURN_CHARS = 680;
 const MAX_VISIBLE_COMPLETION_CHARS = 84;
 const MAX_RAW_COMPLETION_CHARS = 220;
 const MAX_REPLACE_TAIL_CHARS = 24;
-const MAX_PINNED_NAMES = 4;
 const MAX_RELEVANT_HISTORY_EXAMPLES = 2;
 const MAX_HISTORY_VISIBLE_CHARS = 140;
 const MAX_HISTORY_RAW_CHARS = 300;
@@ -338,7 +336,6 @@ export interface ThreadContextSnapshot {
   readonly projectTitle: string | null;
   readonly workspaceRoot: string | null;
   readonly folderNames: readonly string[];
-  readonly pinnedNames: readonly string[];
   readonly turns: readonly ConversationTurn[];
   readonly recentUserTexts: readonly string[];
   readonly contextVersion: string;
@@ -364,9 +361,6 @@ export interface PromptPredictServiceOptions {
   readonly databasePath: string;
   readonly promptHistory: PromptHistoryServiceLike;
   readonly modelService: Pick<ModelService, "generateContent" | "status">;
-  readonly threadPinnedPages?: Pick<ThreadPinnedPagesStore, "getThreadState"> &
-    Partial<Pick<ThreadPinnedPagesStore, "getDefaultPinnedItems">>;
-  readonly resolveBankForWorkspace?: (workspaceRoot: string) => string | null;
   readonly logger?: Logger;
   readonly timeoutMs?: number;
   readonly cacheTtlMs?: number;
@@ -872,9 +866,6 @@ export function extractConversationContext(options: {
   readonly threadId: string | null;
   readonly projectId: string | null;
   readonly freshSession?: boolean;
-  readonly threadPinnedPages?: Pick<ThreadPinnedPagesStore, "getThreadState"> &
-    Partial<Pick<ThreadPinnedPagesStore, "getDefaultPinnedItems">>;
-  readonly resolveBankForWorkspace?: (workspaceRoot: string) => string | null;
 }): ThreadContextSnapshot {
   let threadTitle: string | null = null;
   let resolvedProjectId = options.projectId;
@@ -1112,48 +1103,15 @@ export function extractConversationContext(options: {
     }
   }
 
-  const pinnedNames: string[] = [];
-  if (options.threadId && options.threadPinnedPages) {
-    try {
-      const currentBankId = options.resolveBankForWorkspace
-        ? resolvedWorkspaceRoot
-          ? options.resolveBankForWorkspace(resolvedWorkspaceRoot)
-          : null
-        : undefined;
-      if (currentBankId !== null) {
-        const pinnedState = options.threadPinnedPages.getThreadState(options.threadId);
-        const matchesCurrentBank =
-          pinnedState !== null &&
-          (currentBankId === undefined || pinnedState.bankId === currentBankId);
-        const effectiveItems = matchesCurrentBank
-          ? pinnedState.items
-          : currentBankId !== undefined
-            ? (options.threadPinnedPages.getDefaultPinnedItems?.(currentBankId) ?? [])
-            : [];
-        for (const item of effectiveItems) {
-          const label = (item.lastKnownName || item.lastKnownFolderPath || "").trim();
-          if (label.length > 0 && !pinnedNames.includes(label)) {
-            pinnedNames.push(label);
-            if (pinnedNames.length >= MAX_PINNED_NAMES) break;
-          }
-        }
-      }
-    } catch {
-      // Isolate pinned page read failures from prompt prediction.
-    }
-  }
-
-  const pinnedVersion = pinnedNames.join(",");
   return {
     threadTitle,
     projectId: resolvedProjectId,
     projectTitle,
     workspaceRoot: resolvedWorkspaceRoot,
     folderNames: [],
-    pinnedNames,
     turns,
     recentUserTexts,
-    contextVersion: `${messageVersion}|${pinnedVersion}|${resolvedProjectId ?? ""}|${resolvedWorkspaceRoot ?? ""}`,
+    contextVersion: `${messageVersion}||${resolvedProjectId ?? ""}|${resolvedWorkspaceRoot ?? ""}`,
   };
 }
 
@@ -1550,9 +1508,6 @@ function buildPredictionPrompt(options: {
     metaParts.push(`项目:${options.context.projectTitle}`);
   }
   if (options.context.threadTitle) metaParts.push(`当前对话:${options.context.threadTitle}`);
-  if (options.context.pinnedNames.length > 0) {
-    metaParts.push(`常驻页:${options.context.pinnedNames.join("、")}`);
-  }
   if (options.mentionedModels.length > 0) {
     metaParts.push(`本条已选模型:${options.mentionedModels.join(",")}`);
   }
@@ -1625,11 +1580,6 @@ export class PromptPredictService implements PromptPredictServiceLike {
   readonly #databasePath: string;
   readonly #promptHistory: PromptHistoryServiceLike;
   readonly #modelService: Pick<ModelService, "generateContent" | "status">;
-  readonly #threadPinnedPages:
-    | (Pick<ThreadPinnedPagesStore, "getThreadState"> &
-        Partial<Pick<ThreadPinnedPagesStore, "getDefaultPinnedItems">>)
-    | undefined;
-  readonly #resolveBankForWorkspace: ((workspaceRoot: string) => string | null) | undefined;
   readonly #logger: Logger | undefined;
   readonly #timeoutMs: number;
   readonly #cacheTtlMs: number;
@@ -1664,8 +1614,6 @@ export class PromptPredictService implements PromptPredictServiceLike {
     this.#databasePath = options.databasePath;
     this.#promptHistory = options.promptHistory;
     this.#modelService = options.modelService;
-    this.#threadPinnedPages = options.threadPinnedPages;
-    this.#resolveBankForWorkspace = options.resolveBankForWorkspace;
     this.#logger = options.logger;
     this.#timeoutMs = Math.max(500, Math.trunc(options.timeoutMs ?? DEFAULT_TIMEOUT_MS));
     this.#cacheTtlMs = Math.max(1_000, Math.trunc(options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS));
@@ -1904,10 +1852,6 @@ export class PromptPredictService implements PromptPredictServiceLike {
       threadId: options.threadId,
       projectId: options.projectId,
       freshSession: options.freshSession,
-      ...(this.#threadPinnedPages ? { threadPinnedPages: this.#threadPinnedPages } : {}),
-      ...(this.#resolveBankForWorkspace
-        ? { resolveBankForWorkspace: this.#resolveBankForWorkspace }
-        : {}),
     });
     this.#contextCache.delete(cacheKey);
     this.#contextCache.set(cacheKey, { snapshot, cachedAt: nowMs });

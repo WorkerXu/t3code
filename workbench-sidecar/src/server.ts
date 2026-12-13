@@ -1,6 +1,8 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 
+import { handleAgentDocsRoute } from "./agent-docs/routes.ts";
+import { AgentDocsService } from "./agent-docs/service.ts";
 import type { SidecarConfig } from "./config.ts";
 import {
   LocalEnvironmentResolver,
@@ -35,7 +37,6 @@ import { HindsightPageDraftStore } from "./memory/pageDrafts.ts";
 import type { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { handleProjectMemoryRoute } from "./memory/projectMemoryRoutes.ts";
 import type { MemoryService } from "./memory/service.ts";
-import { ThreadPinnedPagesStore } from "./memory/threadPinnedPages.ts";
 import type {
   PromptPredictFeedbackEvent,
   PromptPredictServiceLike,
@@ -43,8 +44,6 @@ import type {
 import { ProjectFolderDeleteService } from "./repos/folderDelete.ts";
 import { handleReposRoute } from "./repos/routes.ts";
 import type { RepositoryService } from "./repos/service.ts";
-import { handleRulebooksRoute } from "./rulebooks/routes.ts";
-import { RulebooksService } from "./rulebooks/service.ts";
 import { extractGeminiText } from "./shared/geminiClient.ts";
 import { matchesBearerToken } from "./shared/localApiToken.ts";
 import { MentionExpandController, handleMentionRoute } from "./shared/mentionRoutes.ts";
@@ -89,7 +88,6 @@ export interface ServerDependencies {
   readonly memory?: MemoryService;
   readonly projectMemory?: ProjectMemoryService;
   readonly pageDrafts?: HindsightPageDraftStore;
-  readonly threadPinnedPages?: ThreadPinnedPagesStore;
   readonly repos?: RepositoryService;
   readonly projectFolderDelete?: ProjectFolderDeleteService;
   readonly worktree?: WorktreeRemovalService;
@@ -97,7 +95,7 @@ export interface ServerDependencies {
   readonly worktreeSafety?: WorktreeSafetyService;
   readonly fsPicker?: FsPickerService;
   readonly instructionFiles?: InstructionFilesService;
-  readonly rulebooks?: RulebooksService;
+  readonly agentDocs?: AgentDocsService;
   readonly firecrawl?: FirecrawlService;
   readonly library?: LibraryRouteDeps;
   readonly hostDisk?: HostDiskServiceLike;
@@ -155,7 +153,7 @@ const REPOS_PREFIX = "/api/workbench/repos/";
 const WORKTREE_PREFIX = "/api/workbench/worktree/";
 const FS_PICKER_PREFIX = "/api/workbench/fs-picker/";
 const INSTRUCTION_FILES_PREFIX = "/api/workbench/instruction-files/";
-const RULEBOOKS_PREFIX = "/api/workbench/rulebooks/";
+const AGENT_DOCS_PREFIX = "/api/workbench/agent-docs/";
 const LIBRARY_PREFIX = "/api/workbench/library/";
 const LIBRARY_EXT_PREFIX = "/api/workbench/library/ext/";
 const WEBPAGE_SCRAPE_PATH = "/api/workbench/webpage/scrape";
@@ -651,13 +649,11 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       ...(modelService ? { modelService } : {}),
       now,
     });
-  const rulebooks =
-    dependencies.rulebooks ??
-    new RulebooksService({
-      rulebooksDir: config.rulebooksDir ?? path.join(config.homeDir, "agent-rules"),
-      workbenchDataDir: config.workbenchDataDir,
+  const agentDocs =
+    dependencies.agentDocs ??
+    new AgentDocsService({
+      agentDocsDir: config.agentDocsDir ?? path.join(config.homeDir, "agent", "agent-docs"),
       homeDir: config.homeDir,
-      t3StateDir: config.t3StateDir,
       translateMarkdown: (input) => instructionFiles.translateMarkdown(input),
       now,
     });
@@ -691,18 +687,6 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       dataDir: config.workbenchDataDir,
       now,
     });
-  if (dependencies.projectMemory) {
-    const pinnedPagesStore =
-      dependencies.threadPinnedPages ??
-      dependencies.projectMemory.threadPinnedPagesStore ??
-      new ThreadPinnedPagesStore({
-        dataDir: config.workbenchDataDir,
-        now,
-      });
-    if (dependencies.projectMemory.threadPinnedPagesStore !== pinnedPagesStore) {
-      dependencies.projectMemory.setThreadPinnedPagesStore(pinnedPagesStore);
-    }
-  }
   const mentionController = new MentionExpandController();
   const projectFolderDelete =
     dependencies.projectFolderDelete ?? new ProjectFolderDeleteService({ homeDir: config.homeDir });
@@ -1449,13 +1433,13 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       return;
     }
 
-    if (pathname.startsWith(RULEBOOKS_PREFIX)) {
-      await handleRulebooksRoute(
-        pathname.slice(RULEBOOKS_PREFIX.length),
+    if (pathname.startsWith(AGENT_DOCS_PREFIX)) {
+      await handleAgentDocsRoute(
+        pathname.slice(AGENT_DOCS_PREFIX.length),
         request,
         response,
         url,
-        rulebooks,
+        agentDocs,
         {
           requireSessionScope,
           requireLocalEnv: async (environmentId) => {
