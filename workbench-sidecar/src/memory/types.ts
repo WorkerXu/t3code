@@ -206,6 +206,27 @@ export interface HindsightPageTrigger {
   readonly keepTrace?: boolean | null;
 }
 
+export interface HindsightPageTriggerWirePayload {
+  readonly mode?: HindsightPageTriggerMode | null;
+  readonly refresh_after_consolidation?: boolean | null;
+  readonly refresh_cron?: string | null;
+  readonly full_refresh_cron?: string | null;
+  readonly min_refresh_interval_seconds?: number | null;
+  readonly fact_types?: readonly HindsightFactType[] | null;
+  readonly exclude_mental_models?: boolean | null;
+  readonly exclude_mental_model_ids?: readonly string[] | null;
+  readonly tags_match?: HindsightTagsMatch | null;
+  readonly tag_groups?: readonly HindsightTagGroup[] | null;
+  readonly include_chunks?: boolean | null;
+  readonly recall_max_tokens?: number | null;
+  readonly recall_chunks_max_tokens?: number | null;
+  readonly reflect_search_observations_max_tokens?: number | null;
+  readonly reflect_search_observations_include_entities?: boolean | null;
+  readonly budget?: HindsightBudget | null;
+  readonly response_schema?: Readonly<Record<string, unknown>> | null;
+  readonly keep_trace?: boolean | null;
+}
+
 export interface HindsightPageNode {
   readonly id: string;
   readonly kind: "folder" | "page";
@@ -251,6 +272,50 @@ export interface HindsightMentalModelDetail {
   readonly lastFullRefreshedAt: string | null;
   readonly createdAt: string | null;
   readonly isStale: boolean;
+}
+
+export interface HindsightCreateFolderPayload {
+  readonly name: string;
+  readonly parent_id?: string | null;
+}
+
+export interface HindsightCreatePagePayload {
+  readonly name: string;
+  readonly source_query: string;
+  readonly parent_id?: string | null;
+  readonly tags?: readonly string[];
+  readonly max_tokens?: number;
+  readonly trigger?: HindsightPageTriggerWirePayload;
+}
+
+export interface HindsightCreatePageResult {
+  readonly pageId: string;
+  readonly mentalModelId: string;
+  readonly operationId: string | null;
+}
+
+export interface HindsightUpdatePageNodePayload {
+  readonly name?: string;
+  readonly parent_id?: string | null;
+  readonly source_query?: string;
+  readonly tags?: readonly string[];
+  readonly max_tokens?: number;
+  readonly trigger?: HindsightPageTriggerWirePayload;
+}
+
+export interface HindsightRefreshMentalModelResult {
+  readonly operationId: string;
+  readonly status: string;
+}
+
+export interface HindsightPageSearchHit {
+  readonly id: string;
+  readonly name: string;
+  readonly mentalModelId: string | null;
+  readonly sourceQuery: string | null;
+  readonly snippet: string;
+  readonly score: number;
+  readonly updatedAt: string | null;
 }
 
 export interface MemoryPageDetailResponse {

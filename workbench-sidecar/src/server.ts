@@ -1,8 +1,5 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import path from "node:path";
 
-import { handleAgentDocsRoute } from "./agent-docs/routes.ts";
-import { AgentDocsService } from "./agent-docs/service.ts";
 import type { SidecarConfig } from "./config.ts";
 import {
   LocalEnvironmentResolver,
@@ -93,7 +90,6 @@ export interface ServerDependencies {
   readonly worktreeSafety?: WorktreeSafetyService;
   readonly fsPicker?: FsPickerService;
   readonly instructionFiles?: InstructionFilesService;
-  readonly agentDocs?: AgentDocsService;
   readonly firecrawl?: FirecrawlService;
   readonly library?: LibraryRouteDeps;
   readonly hostDisk?: HostDiskServiceLike;
@@ -151,7 +147,6 @@ const REPOS_PREFIX = "/api/workbench/repos/";
 const WORKTREE_PREFIX = "/api/workbench/worktree/";
 const FS_PICKER_PREFIX = "/api/workbench/fs-picker/";
 const INSTRUCTION_FILES_PREFIX = "/api/workbench/instruction-files/";
-const AGENT_DOCS_PREFIX = "/api/workbench/agent-docs/";
 const LIBRARY_PREFIX = "/api/workbench/library/";
 const LIBRARY_EXT_PREFIX = "/api/workbench/library/ext/";
 const WEBPAGE_SCRAPE_PATH = "/api/workbench/webpage/scrape";
@@ -645,14 +640,6 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       homeDir: config.homeDir,
       workbenchDataDir: config.workbenchDataDir,
       ...(modelService ? { modelService } : {}),
-      now,
-    });
-  const agentDocs =
-    dependencies.agentDocs ??
-    new AgentDocsService({
-      agentDocsDir: config.agentDocsDir ?? path.join(config.homeDir, "agent", "agent-docs"),
-      homeDir: config.homeDir,
-      translateMarkdown: (input) => instructionFiles.translateMarkdown(input),
       now,
     });
   const firecrawl =
@@ -1413,24 +1400,6 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         response,
         url,
         instructionFiles,
-        {
-          requireSessionScope,
-          requireLocalEnv: async (environmentId) => {
-            requireLocalEnvironment(environmentId, await localEnvironment.get());
-          },
-          requireJsonContentType,
-        },
-      );
-      return;
-    }
-
-    if (pathname.startsWith(AGENT_DOCS_PREFIX)) {
-      await handleAgentDocsRoute(
-        pathname.slice(AGENT_DOCS_PREFIX.length),
-        request,
-        response,
-        url,
-        agentDocs,
         {
           requireSessionScope,
           requireLocalEnv: async (environmentId) => {

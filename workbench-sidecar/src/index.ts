@@ -1,6 +1,5 @@
 import path from "node:path";
 
-import { AgentDocsService } from "./agent-docs/service.ts";
 import { LocalEnvironmentResolver, SessionAuthenticator } from "./auth.ts";
 import { readConfig } from "./config.ts";
 import { DingTalkAgentCatalog, DingTalkAgentSettingsStore } from "./dingtalk/agents.ts";
@@ -26,6 +25,7 @@ import { ZvecLibraryRunner } from "./library/zvecRunner.ts";
 import { MagpieClient, SerialQueue, readMagpieWebKey } from "./magpie.ts";
 import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
 import { HindsightClient } from "./memory/hindsightClient.ts";
+import { PageScenarioStore } from "./memory/pageScenarioStore.ts";
 import { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { MemoryService } from "./memory/service.ts";
 import { PromptPredictService } from "./prompt-history/predict.ts";
@@ -167,10 +167,15 @@ const memoryService = new MemoryService({
   hindsight: hindsightClient,
   logger,
 });
+const pageScenarioStore = new PageScenarioStore({
+  dataDir: config.workbenchDataDir,
+});
 const projectMemoryService = new ProjectMemoryService({
   configPath: config.hindsightConfigPath,
   homeDir: config.homeDir,
   t3StateDir: config.t3StateDir,
+  hindsight: hindsightClient,
+  pageScenarioStore,
 });
 const githubRepoFetcher = new GitHubRepositoryFetcher({
   githubToken: config.githubToken,
@@ -312,11 +317,6 @@ const instructionFilesService = new InstructionFilesService({
   modelService,
   logger,
 });
-const agentDocsService = new AgentDocsService({
-  agentDocsDir: config.agentDocsDir ?? path.join(config.homeDir, "agent", "agent-docs"),
-  homeDir: config.homeDir,
-  translateMarkdown: (input) => instructionFilesService.translateMarkdown(input),
-});
 const hostDiskService = new HostDiskService({
   t3StateDir: config.t3StateDir,
   homeDir: config.homeDir,
@@ -402,7 +402,6 @@ const server = createServer({
   worktreeSafety: worktreeSafetyService,
   fsPicker: fsPickerService,
   instructionFiles: instructionFilesService,
-  agentDocs: agentDocsService,
   firecrawl: firecrawlService,
   library: {
     storage: libraryStorage,
