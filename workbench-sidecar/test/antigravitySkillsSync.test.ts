@@ -596,6 +596,221 @@ describe("AntigravitySkillsSyncService", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("detaches shared project-root .agent symlink in multi-repo worktree without touching project root", async () => {
+    const tmp = makeTempDir("ag-sync-wt-symlink-");
+    try {
+      const rootDir = path.join(tmp, "workspace");
+      const wtDir = path.join(tmp, "worktree-multi");
+      const wtClearDir = path.join(tmp, "worktree-clear");
+      const rootAgentDir = path.join(rootDir, ".agent");
+      fs.mkdirSync(rootAgentDir, { recursive: true });
+      fs.mkdirSync(wtDir, { recursive: true });
+      fs.mkdirSync(wtClearDir, { recursive: true });
+
+      const rootOriginal = `${JSON.stringify({ exclude: ["root-only-skill"] }, null, 2)}\n`;
+      fs.writeFileSync(path.join(rootAgentDir, "skills.json"), rootOriginal);
+      fs.symlinkSync(rootAgentDir, path.join(wtDir, ".agent"), "dir");
+      fs.symlinkSync(rootAgentDir, path.join(wtClearDir, ".agent"), "dir");
+
+      const service = new AntigravitySkillsSyncService({
+        t3StateDir: path.join(tmp, "t3"),
+        workbenchDataDir: path.join(tmp, "data"),
+        homeDir: path.join(tmp, "home"),
+        projectWorkspaces: {
+          readProjectWorkspaces: async () => ({
+            projectId: "proj-multi",
+            workspaceRoot: rootDir,
+            worktreePaths: [wtDir, wtClearDir],
+          }),
+          readThreadWorktree: async ({ threadId }) => ({
+            projectId: "proj-multi",
+            threadId,
+            workspaceRoot: rootDir,
+            worktreePath: threadId === "t-clear" ? wtClearDir : wtDir,
+            skillOverrides: null,
+          }),
+        },
+      });
+
+      const res = await service.syncThreadWorktree({
+        projectId: "proj-multi",
+        threadId: "t-multi",
+        disabledSkills: ["worktree-only-skill"],
+      });
+
+      assert.deepEqual(res.failedDirectories, []);
+      assert.deepEqual(res.syncedDirectories, [fs.realpathSync(wtDir)]);
+      assert.equal(fs.lstatSync(path.join(wtDir, ".agent")).isSymbolicLink(), false);
+      assert.equal(fs.lstatSync(path.join(wtDir, ".agent")).isDirectory(), true);
+
+      const wtManifest = JSON.parse(
+        fs.readFileSync(path.join(wtDir, ".agent", "skills.json"), "utf8"),
+      ) as { exclude: string[] };
+      assert.deepEqual(wtManifest.exclude, ["worktree-only-skill"]);
+      assert.equal(fs.readFileSync(path.join(rootAgentDir, "skills.json"), "utf8"), rootOriginal);
+
+      const clearRes = await service.syncThreadWorktree({
+        projectId: "proj-multi",
+        threadId: "t-clear",
+        disabledSkills: [],
+      });
+      assert.deepEqual(clearRes.failedDirectories, []);
+      assert.deepEqual(clearRes.syncedDirectories, [fs.realpathSync(wtClearDir)]);
+      assert.equal(fs.existsSync(path.join(wtClearDir, ".agent")), false);
+      assert.equal(fs.readFileSync(path.join(rootAgentDir, "skills.json"), "utf8"), rootOriginal);
+
+      // Git worktree with shared project-root .agent symlink also maintains .git/info/exclude cleanly.
+      const gitRoot = path.join(tmp, "git-root");
+      const gitWt = path.join(tmp, "git-wt");
+      fs.mkdirSync(gitRoot, { recursive: true });
+      git(gitRoot, ["init", "-b", "main"]);
+      fs.writeFileSync(path.join(gitRoot, "README.md"), "# repo\n");
+      git(gitRoot, ["add", "README.md"]);
+      git(gitRoot, ["commit", "-m", "init"]);
+      git(gitRoot, ["worktree", "add", "-b", "wt-symlink", gitWt]);
+      fs.mkdirSync(path.join(gitRoot, ".agent"), { recursive: true });
+      fs.writeFileSync(
+        path.join(gitRoot, ".agent", "skills.json"),
+        '{\n  "exclude": ["root-keep"]\n}\n',
+      );
+      fs.symlinkSync(path.join(gitRoot, ".agent"), path.join(gitWt, ".agent"), "dir");
+
+      const gitService = new AntigravitySkillsSyncService({
+        t3StateDir: path.join(tmp, "t3"),
+        workbenchDataDir: path.join(tmp, "data-git"),
+        homeDir: path.join(tmp, "home"),
+        projectWorkspaces: {
+          readProjectWorkspaces: async () => ({
+            projectId: "proj-git-symlink",
+            workspaceRoot: gitRoot,
+            worktreePaths: [gitWt],
+          }),
+          readThreadWorktree: async ({ threadId }) => ({
+            projectId: "proj-git-symlink",
+            threadId,
+            workspaceRoot: gitRoot,
+            worktreePath: gitWt,
+            skillOverrides: null,
+          }),
+        },
+      });
+      const gitWtRes = await gitService.syncThreadWorktree({
+        projectId: "proj-git-symlink",
+        threadId: "t-git-wt",
+        disabledSkills: ["wt-only"],
+      });
+      assert.deepEqual(gitWtRes.failedDirectories, []);
+      assert.equal(fs.lstatSync(path.join(gitWt, ".agent")).isSymbolicLink(), false);
+      assert.equal(git(gitWt, ["status", "--porcelain"]), "");
+      assert.deepEqual(
+        (
+          JSON.parse(fs.readFileSync(path.join(gitRoot, ".agent", "skills.json"), "utf8")) as {
+            exclude: string[];
+          }
+        ).exclude,
+        ["root-keep"],
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("still rejects .agent symlinks pointing outside project root .agent", async () => {
+    const tmp = makeTempDir("ag-sync-wt-evil-symlink-");
+    try {
+      const rootDir = path.join(tmp, "workspace");
+      const wtExternal = path.join(tmp, "wt-external");
+      const wtOtherSubdir = path.join(tmp, "wt-other-subdir");
+      const externalDir = path.join(tmp, "outside-secret");
+      const rootSubdir = path.join(rootDir, "other-dir");
+      fs.mkdirSync(path.join(rootDir, ".agent"), { recursive: true });
+      fs.mkdirSync(rootSubdir, { recursive: true });
+      fs.mkdirSync(wtExternal, { recursive: true });
+      fs.mkdirSync(wtOtherSubdir, { recursive: true });
+      fs.mkdirSync(externalDir, { recursive: true });
+
+      fs.symlinkSync(externalDir, path.join(wtExternal, ".agent"), "dir");
+      fs.symlinkSync(rootSubdir, path.join(wtOtherSubdir, ".agent"), "dir");
+
+      const service = new AntigravitySkillsSyncService({
+        t3StateDir: path.join(tmp, "t3"),
+        workbenchDataDir: path.join(tmp, "data"),
+        homeDir: path.join(tmp, "home"),
+        projectWorkspaces: {
+          readProjectWorkspaces: async () => ({
+            projectId: "proj-evil",
+            workspaceRoot: rootDir,
+            worktreePaths: [wtExternal, wtOtherSubdir],
+          }),
+          readThreadWorktree: async ({ threadId }) => ({
+            projectId: "proj-evil",
+            threadId,
+            workspaceRoot: rootDir,
+            worktreePath: wtExternal,
+            skillOverrides: null,
+          }),
+        },
+      });
+
+      const threadRes = await service.syncThreadWorktree({
+        projectId: "proj-evil",
+        threadId: "t-evil",
+        disabledSkills: ["impeccable"],
+      });
+      assert.equal(threadRes.syncedDirectories.length, 0);
+      assert.equal(threadRes.failedDirectories.length, 1);
+      assert.match(threadRes.failedDirectories[0]!.error, /软链接/u);
+      assert.equal(fs.lstatSync(path.join(wtExternal, ".agent")).isSymbolicLink(), true);
+      assert.equal(fs.existsSync(path.join(externalDir, "skills.json")), false);
+
+      const projRes = await service.syncProject({
+        projectId: "proj-evil",
+        disabledSkills: ["impeccable"],
+      });
+      assert.deepEqual(projRes.syncedDirectories, [fs.realpathSync(rootDir)]);
+      assert.equal(projRes.failedDirectories.length, 2);
+      assert.equal(fs.existsSync(path.join(externalDir, "skills.json")), false);
+      assert.equal(fs.existsSync(path.join(rootSubdir, "skills.json")), false);
+
+      // Even if project root .agent itself is a symlink escaping outside, chained worktree symlink must fail.
+      const chainedRoot = path.join(tmp, "chained-root");
+      const chainedWt = path.join(tmp, "chained-wt");
+      fs.mkdirSync(chainedRoot, { recursive: true });
+      fs.mkdirSync(chainedWt, { recursive: true });
+      fs.symlinkSync(externalDir, path.join(chainedRoot, ".agent"), "dir");
+      fs.symlinkSync(path.join(chainedRoot, ".agent"), path.join(chainedWt, ".agent"), "dir");
+
+      const chainedService = new AntigravitySkillsSyncService({
+        t3StateDir: path.join(tmp, "t3"),
+        workbenchDataDir: path.join(tmp, "data-chained"),
+        homeDir: path.join(tmp, "home"),
+        projectWorkspaces: {
+          readProjectWorkspaces: async () => ({
+            projectId: "proj-chained",
+            workspaceRoot: chainedRoot,
+            worktreePaths: [chainedWt],
+          }),
+          readThreadWorktree: async ({ threadId }) => ({
+            projectId: "proj-chained",
+            threadId,
+            workspaceRoot: chainedRoot,
+            worktreePath: chainedWt,
+            skillOverrides: null,
+          }),
+        },
+      });
+      const chainedRes = await chainedService.syncThreadWorktree({
+        projectId: "proj-chained",
+        threadId: "t-chained",
+        disabledSkills: ["impeccable"],
+      });
+      assert.equal(chainedRes.failedDirectories.length, 1);
+      assert.equal(fs.existsSync(path.join(externalDir, "skills.json")), false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("handleToolsRoute antigravity-skills-sync", () => {

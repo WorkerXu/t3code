@@ -1,4 +1,5 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import path from "node:path";
 
 import type { SidecarConfig } from "./config.ts";
 import {
@@ -42,6 +43,8 @@ import type {
 import { ProjectFolderDeleteService } from "./repos/folderDelete.ts";
 import { handleReposRoute } from "./repos/routes.ts";
 import type { RepositoryService } from "./repos/service.ts";
+import { handleRulebooksRoute } from "./rulebooks/routes.ts";
+import { RulebooksService } from "./rulebooks/service.ts";
 import { extractGeminiText } from "./shared/geminiClient.ts";
 import { matchesBearerToken } from "./shared/localApiToken.ts";
 import { MentionExpandController, handleMentionRoute } from "./shared/mentionRoutes.ts";
@@ -94,6 +97,7 @@ export interface ServerDependencies {
   readonly worktreeSafety?: WorktreeSafetyService;
   readonly fsPicker?: FsPickerService;
   readonly instructionFiles?: InstructionFilesService;
+  readonly rulebooks?: RulebooksService;
   readonly firecrawl?: FirecrawlService;
   readonly library?: LibraryRouteDeps;
   readonly hostDisk?: HostDiskServiceLike;
@@ -151,6 +155,7 @@ const REPOS_PREFIX = "/api/workbench/repos/";
 const WORKTREE_PREFIX = "/api/workbench/worktree/";
 const FS_PICKER_PREFIX = "/api/workbench/fs-picker/";
 const INSTRUCTION_FILES_PREFIX = "/api/workbench/instruction-files/";
+const RULEBOOKS_PREFIX = "/api/workbench/rulebooks/";
 const LIBRARY_PREFIX = "/api/workbench/library/";
 const LIBRARY_EXT_PREFIX = "/api/workbench/library/ext/";
 const WEBPAGE_SCRAPE_PATH = "/api/workbench/webpage/scrape";
@@ -644,6 +649,16 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       homeDir: config.homeDir,
       workbenchDataDir: config.workbenchDataDir,
       ...(modelService ? { modelService } : {}),
+      now,
+    });
+  const rulebooks =
+    dependencies.rulebooks ??
+    new RulebooksService({
+      rulebooksDir: config.rulebooksDir ?? path.join(config.homeDir, "agent-rules"),
+      workbenchDataDir: config.workbenchDataDir,
+      homeDir: config.homeDir,
+      t3StateDir: config.t3StateDir,
+      translateMarkdown: (input) => instructionFiles.translateMarkdown(input),
       now,
     });
   const firecrawl =
@@ -1423,6 +1438,24 @@ export function createServer(dependencies: ServerDependencies): http.Server {
         response,
         url,
         instructionFiles,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
+      );
+      return;
+    }
+
+    if (pathname.startsWith(RULEBOOKS_PREFIX)) {
+      await handleRulebooksRoute(
+        pathname.slice(RULEBOOKS_PREFIX.length),
+        request,
+        response,
+        url,
+        rulebooks,
         {
           requireSessionScope,
           requireLocalEnv: async (environmentId) => {

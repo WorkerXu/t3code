@@ -497,6 +497,7 @@ export class AntigravitySkillsSyncService {
         realDir,
         dirExcludedSkills,
         state.byDirectory[realDir] ?? [],
+        realWorkspaceRoot,
       );
       if (outcome.status === "skipped_tracked") {
         skippedTracked.push(realDir);
@@ -610,6 +611,7 @@ export class AntigravitySkillsSyncService {
       realWorktreeDir,
       excludedSkills,
       state.byDirectory[realWorktreeDir] ?? [],
+      realWorkspaceRoot,
     );
 
     const syncedDirectories: string[] = [];
@@ -663,20 +665,44 @@ export class AntigravitySkillsSyncService {
     realDir: string,
     nextManaged: readonly string[],
     prevManaged: readonly string[],
+    realWorkspaceRoot: string | null = null,
   ): Promise<
     | { readonly status: "synced" | "unchanged" | "skipped_tracked" }
     | { readonly status: "failed"; readonly error: string }
   > {
     const agentDir = path.join(realDir, ".agent");
     const manifestPath = path.join(agentDir, "skills.json");
+    const isWorktree = realWorkspaceRoot !== null && realDir !== realWorkspaceRoot;
+    let detachedSharedAgentSymlink = false;
 
     try {
       const agentLstat = lstatSyncOrNull(agentDir);
       if (agentLstat !== null) {
         if (agentLstat.isSymbolicLink()) {
-          return { status: "failed", error: ".agent 目录为软链接，已跳过以防越界写入。" };
-        }
-        if (!agentLstat.isDirectory()) {
+          // Multi-repo TaskFolders symlink <worktree>/.agent -> <workspaceRoot>/.agent;
+          // detach only when it resolves strictly to the same project root's real .agent dir.
+          let isProjectRootAgentSymlink = false;
+          if (isWorktree && realWorkspaceRoot !== null) {
+            const expectedRootAgentDir = path.join(realWorkspaceRoot, ".agent");
+            try {
+              const resolvedTarget = fs.realpathSync(agentDir);
+              isProjectRootAgentSymlink =
+                resolvedTarget === expectedRootAgentDir &&
+                fs.statSync(resolvedTarget).isDirectory();
+            } catch {
+              isProjectRootAgentSymlink = false;
+            }
+          }
+          if (!isProjectRootAgentSymlink) {
+            return { status: "failed", error: ".agent 目录为软链接，已跳过以防越界写入。" };
+          }
+          const agentGitContext = await inspectGitContext(realDir, agentDir);
+          if (agentGitContext?.tracked) {
+            return { status: "skipped_tracked" };
+          }
+          fs.unlinkSync(agentDir);
+          detachedSharedAgentSymlink = true;
+        } else if (!agentLstat.isDirectory()) {
           return { status: "failed", error: ".agent 已存在且不是目录，无法写入 skills.json。" };
         }
       }
@@ -781,7 +807,7 @@ export class AntigravitySkillsSyncService {
         return { status: "synced" };
       }
 
-      return { status: "unchanged" };
+      return { status: detachedSharedAgentSymlink ? "synced" : "unchanged" };
     } catch (error) {
       return {
         status: "failed",

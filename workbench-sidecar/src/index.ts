@@ -34,6 +34,7 @@ import { PromptHistoryService } from "./prompt-history/service.ts";
 import { GitHubRepositoryFetcher } from "./repos/github.ts";
 import { GitLabRepositoryProvider } from "./repos/gitlab.ts";
 import { RepositoryService } from "./repos/service.ts";
+import { RulebooksService } from "./rulebooks/service.ts";
 import { createServer } from "./server.ts";
 import { ensureLocalApiToken } from "./shared/localApiToken.ts";
 import { Logger } from "./shared/logger.ts";
@@ -321,6 +322,17 @@ const instructionFilesService = new InstructionFilesService({
   modelService,
   logger,
 });
+const rulebooksService = new RulebooksService({
+  rulebooksDir: config.rulebooksDir ?? path.join(config.homeDir, "agent-rules"),
+  workbenchDataDir: config.workbenchDataDir,
+  homeDir: config.homeDir,
+  t3StateDir: config.t3StateDir,
+  hindsightClient,
+  magpie,
+  magpieWrites,
+  translateMarkdown: (input) => instructionFilesService.translateMarkdown(input),
+  logger,
+});
 const hostDiskService = new HostDiskService({
   t3StateDir: config.t3StateDir,
   homeDir: config.homeDir,
@@ -411,6 +423,7 @@ const server = createServer({
   worktreeSafety: worktreeSafetyService,
   fsPicker: fsPickerService,
   instructionFiles: instructionFilesService,
+  rulebooks: rulebooksService,
   firecrawl: firecrawlService,
   library: {
     storage: libraryStorage,
