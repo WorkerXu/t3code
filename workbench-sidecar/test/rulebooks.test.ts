@@ -631,6 +631,141 @@ describe("RulebooksService Hindsight import, Magpie proxy, and translation", () 
     assert.equal(offline.available, false);
     assert.match(offline.reason ?? "", /Magpie offline/u);
     assert.deepEqual(offline.skills, []);
+    assert.deepEqual(offline.knownAgents, ["agy", "codex", "claude"]);
+    assert.deepEqual(offline.knownAgentItems, [
+      { id: "agy", name: "Antigravity", primary: true },
+      { id: "codex", name: "Codex", primary: true },
+      { id: "claude", name: "Claude", primary: true },
+    ]);
+  });
+
+  it("maps real Magpie /api/library structure (6 agents with names, skillGroups backfill, short repo/URL source, manual flag, skillMdPath, 900-char description)", async () => {
+    const tmp = makeTempDir("rulebooks-magpie-real-");
+    const longDescription = "Browser automation CLI for AI agents. ".repeat(24).trim();
+    assert.ok(longDescription.length >= 900);
+
+    const service = new RulebooksService({
+      rulebooksDir: path.join(tmp, "rules"),
+      workbenchDataDir: path.join(tmp, "data"),
+      homeDir: "/home/tester",
+      magpie: {
+        get: async (pathname) => {
+          assert.equal(pathname, "/api/library");
+          return {
+            dir: "/home/tester/.config/magpie/library",
+            sharedSkills: false,
+            skillRouter: false,
+            agents: [
+              { id: "agy", name: "Antigravity CLI" },
+              { id: "codex", name: "Codex" },
+              { id: "claude", name: "Claude Code" },
+              { id: "grok", name: "Grok Build" },
+              { id: "workbuddy", name: "WorkBuddy" },
+              { id: "codebuddy", name: "CodeBuddy" },
+            ],
+            skillGroups: [
+              { name: "前端设计", skills: ["design-taste-frontend"] },
+              { name: "记忆工具", skills: ["hindsight-coding-agent"] },
+            ],
+            skills: [
+              {
+                name: "agent-browser",
+                description: longDescription,
+                from: "vercel-labs/agent-browser",
+                manual: true,
+                kind: "folder",
+                agents: ["agy", "claude", "codex"],
+              },
+              {
+                name: "design-taste-frontend",
+                description: "Frontend design taste and UI aesthetics",
+                kind: "github",
+                repo: "leonxlnx/taste-skill",
+                path: "skills/taste-skill",
+                source: "https://github.com/leonxlnx/taste-skill/tree/HEAD/skills/taste-skill",
+                agents: ["agy", "codex", "claude"],
+              },
+              {
+                name: "hindsight-coding-agent",
+                description: "Hindsight coding agent memory helper",
+                source: "https://github.com/vectorize-io/hindsight-skill/tree/main/skills/coding",
+                agents: ["agy", "claude", "codex", "grok", "workbuddy", "codebuddy"],
+              },
+              {
+                name: "custom-web-skill",
+                description: "Hosted skill",
+                source: "https://skills.example.com/catalog/custom-web/",
+                agents: ["codex"],
+              },
+            ],
+          };
+        },
+        call: async () => ({ ok: true }),
+      },
+      magpieWrites: new SerialQueue(),
+    });
+
+    const overview = await service.listMagpieSkills();
+    assert.equal(overview.available, true);
+    assert.deepEqual(overview.knownAgents, [
+      "agy",
+      "codex",
+      "claude",
+      "grok",
+      "workbuddy",
+      "codebuddy",
+    ]);
+    assert.deepEqual(overview.knownAgentItems, [
+      { id: "agy", name: "Antigravity", primary: true },
+      { id: "codex", name: "Codex", primary: true },
+      { id: "claude", name: "Claude", primary: true },
+      { id: "grok", name: "Grok Build", primary: false },
+      { id: "workbuddy", name: "WorkBuddy", primary: false },
+      { id: "codebuddy", name: "CodeBuddy", primary: false },
+    ]);
+    assert.deepEqual(overview.groups, ["前端设计", "记忆工具"]);
+
+    const byName = new Map(overview.skills.map((skill) => [skill.name, skill]));
+
+    const agentBrowser = byName.get("agent-browser")!;
+    assert.equal(agentBrowser.description.length, longDescription.length);
+    assert.equal(agentBrowser.manual, true);
+    assert.equal(agentBrowser.kind, "folder");
+    assert.equal(agentBrowser.source, "vercel-labs/agent-browser");
+    assert.equal(agentBrowser.sourceUrl, null);
+    assert.equal(agentBrowser.path, "/home/tester/.config/magpie/library/skills/agent-browser");
+    assert.equal(
+      agentBrowser.skillMdPath,
+      "/home/tester/.config/magpie/library/skills/agent-browser/SKILL.md",
+    );
+
+    const taste = byName.get("design-taste-frontend")!;
+    assert.equal(taste.group, "前端设计");
+    assert.equal(taste.source, "leonxlnx/taste-skill");
+    assert.equal(
+      taste.sourceUrl,
+      "https://github.com/leonxlnx/taste-skill/tree/HEAD/skills/taste-skill",
+    );
+    assert.equal(taste.manual, false);
+    assert.equal(taste.kind, "github");
+    // Relative repo subpath in `entry.path` must not clobber the local filesystem path.
+    assert.equal(taste.path, "/home/tester/.config/magpie/library/skills/design-taste-frontend");
+    assert.equal(
+      taste.skillMdPath,
+      "/home/tester/.config/magpie/library/skills/design-taste-frontend/SKILL.md",
+    );
+
+    const hindsight = byName.get("hindsight-coding-agent")!;
+    assert.equal(hindsight.group, "记忆工具");
+    assert.equal(hindsight.source, "vectorize-io/hindsight-skill");
+    assert.equal(
+      hindsight.sourceUrl,
+      "https://github.com/vectorize-io/hindsight-skill/tree/main/skills/coding",
+    );
+
+    const hosted = byName.get("custom-web-skill")!;
+    assert.equal(hosted.source, "skills.example.com/catalog/custom-web");
+    assert.equal(hosted.sourceUrl, "https://skills.example.com/catalog/custom-web/");
   });
 });
 

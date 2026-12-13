@@ -293,6 +293,7 @@ function isLogicalSkillPath(resolvedRequestPath: string, roots: readonly string[
     normalized.includes("/.agents/plugins/") ||
     normalized.includes("/.gemini/skills/") ||
     normalized.includes("/.gemini/config/skills/") ||
+    normalized.includes("/.grok/skills/") ||
     normalized.includes("/.config/magpie/") ||
     normalized.includes("/providers/antigravity/") ||
     normalized.includes("/skills/")

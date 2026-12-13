@@ -230,13 +230,23 @@ export interface MarkRulebooksInjectedInput {
   readonly reason?: RulebookPrepareReason | null;
 }
 
+export interface MagpieAgentInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly primary: boolean;
+}
+
 export interface MagpieSkillItem {
   readonly name: string;
   readonly description: string;
   readonly group: string | null;
   readonly source: string | null;
+  readonly sourceUrl: string | null;
+  readonly manual: boolean;
+  readonly kind: string | null;
   readonly agents: readonly string[];
   readonly path: string | null;
+  readonly skillMdPath: string | null;
 }
 
 export interface MagpieSkillsOverview {
@@ -245,6 +255,7 @@ export interface MagpieSkillsOverview {
   readonly sharedSkills: boolean;
   readonly skillRouter: boolean;
   readonly knownAgents: readonly string[];
+  readonly knownAgentItems: readonly MagpieAgentInfo[];
   readonly groups: readonly string[];
   readonly skills: readonly MagpieSkillItem[];
 }

@@ -951,6 +951,23 @@ describe("LocalSkillDetailService (safe SKILL.md read + detail & batch descripti
       const linkedDir = path.join(claudeSkillsDir, "demo");
       symlinkSync(magpieSkillDir, linkedDir);
 
+      // Magpie skill symlinked into ~/.grok/skills/quarkclouddrive must also resolve cleanly.
+      const grokSkillDir = path.join(homeDir, ".grok", "skills", "quarkclouddrive");
+      mkdirSync(grokSkillDir, { recursive: true });
+      writeFileSync(
+        path.join(grokSkillDir, "SKILL.md"),
+        "---\nname: quarkclouddrive\ndescription: Quark Cloud Drive helper\n---\n\n# Quark\n",
+      );
+      const magpieSymlinkSkill = path.join(
+        homeDir,
+        ".config",
+        "magpie",
+        "library",
+        "skills",
+        "quarkclouddrive",
+      );
+      symlinkSync(grokSkillDir, magpieSymlinkSkill);
+
       // Secret file and outside symlink targets must be blocked.
       writeFileSync(path.join(homeDir, ".claude", "skills", "secret.txt"), "top-secret");
       writeFileSync(path.join(outside, "SKILL.md"), "---\nname: evil\n---\nOutside home!");
@@ -970,6 +987,17 @@ describe("LocalSkillDetailService (safe SKILL.md read + detail & batch descripti
       assert.equal(detail.description, "Automate browser workflows with headless Chromium");
       assert.ok(detail.markdown.includes("# Demo Skill"));
       assert.ok(detail.contentHash.length >= 16);
+
+      const magpieSymlinkDetail = service.readDetail({
+        skillPath: path.join(magpieSymlinkSkill, "SKILL.md"),
+      });
+      assert.equal(magpieSymlinkDetail.name, "quarkclouddrive");
+      assert.ok(magpieSymlinkDetail.markdown.includes("# Quark"));
+
+      const directGrokDetail = service.readDetail({
+        skillPath: path.join(grokSkillDir, "SKILL.md"),
+      });
+      assert.equal(directGrokDetail.name, "quarkclouddrive");
 
       assert.throws(
         () =>
