@@ -22,7 +22,6 @@ import { AgentDocsService, parseAgentDocFrontmatter } from "../src/agent-docs/se
 import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
 import type { SidecarConfig } from "../src/config.ts";
 import { InstructionFilesService } from "../src/instruction-files/service.ts";
-import { SerialQueue, type MagpieClient } from "../src/magpie.ts";
 import { createServer } from "../src/server.ts";
 import type { Installer } from "../src/skills/installer.ts";
 import type { SkillsShService } from "../src/skills/skills-sh.ts";
@@ -202,7 +201,6 @@ function listen(server: http.Server): Promise<{ origin: string; close: () => Pro
 async function createTestServer(options: {
   readonly homeDir: string;
   readonly repoDir: string;
-  readonly magpie?: Pick<MagpieClient, "get" | "call"> | null;
   readonly translateFn?: (input: {
     readonly content: string;
     readonly signal?: AbortSignal;
@@ -272,8 +270,6 @@ async function createTestServer(options: {
   const agentDocs = new AgentDocsService({
     agentDocsDir: options.repoDir,
     homeDir: options.homeDir,
-    magpie: options.magpie ?? null,
-    magpieWrites: new SerialQueue(),
     translateMarkdown:
       options.translateFn ?? ((input) => instructionFiles.translateMarkdown(input)),
     now: () => Date.UTC(2026, 11, 13, 12, 0, 0),
@@ -351,11 +347,6 @@ describe("AgentDocs API & Service", () => {
       );
       assert.equal(unauthOverview.status, 401);
       assert.match(unauthOverview.headers.get("content-type") ?? "", /application\/json/u);
-
-      const unauthMagpie = await fetch(
-        `${srv.origin}/api/workbench/agent-docs/magpie/overview?environmentId=env-local`,
-      );
-      assert.equal(unauthMagpie.status, 401);
 
       const nonLocal = await fetch(
         `${srv.origin}/api/workbench/agent-docs/overview?environmentId=env-remote`,
@@ -756,56 +747,13 @@ describe("AgentDocs API & Service", () => {
     }
   });
 
-  it("supports translate and Magpie overview + skill-agents PUT proxy", async () => {
+  it("supports translate and returns 404 for removed magpie endpoints", async () => {
     const { homeDir, repoDir, cleanup } = await makeTempEnv();
     await initSampleAgentDocsRepo(repoDir);
-
-    const skillAgents = new Map<string, string[]>([
-      ["playwright-cli", ["agy", "codex"]],
-      ["brainstorming", ["claude"]],
-    ]);
-    const mockMagpie: Pick<MagpieClient, "get" | "call"> = {
-      get: async (route) => {
-        if (route !== "/api/library") throw new Error("unexpected route");
-        return {
-          dir: "~/magpie-lib",
-          sharedSkills: true,
-          skillRouter: false,
-          agents: [
-            { id: "agy", name: "Antigravity" },
-            { id: "codex", name: "Codex" },
-            { id: "claude", name: "Claude" },
-            { id: "cursor", name: "Cursor" },
-          ],
-          skillGroups: [{ name: "Browser", skills: ["playwright-cli"] }],
-          skills: [
-            {
-              name: "playwright-cli",
-              description: "Automate browser tasks",
-              source: "https://github.com/example/playwright-skill",
-              agents: skillAgents.get("playwright-cli") ?? [],
-            },
-            {
-              name: "brainstorming",
-              description: "Structured ideation",
-              manual: true,
-              agents: skillAgents.get("brainstorming") ?? [],
-            },
-          ],
-        };
-      },
-      call: async (route, payload) => {
-        assert.equal(route, "/api/library/skills/agents");
-        const body = payload as { name: string; agents: string[] };
-        skillAgents.set(body.name, [...body.agents]);
-        return { ok: true };
-      },
-    };
 
     const srv = await createTestServer({
       homeDir,
       repoDir,
-      magpie: mockMagpie,
       translateFn: async ({ content }) => ({
         translated: `[ZH] ${content}`,
         cached: false,
@@ -831,28 +779,7 @@ describe("AgentDocs API & Service", () => {
         `${srv.origin}/api/workbench/agent-docs/magpie/overview?environmentId=env-local`,
         { headers: { cookie: "t3_session=valid" } },
       );
-      assert.equal(magpieRes.status, 200);
-      const magpieJson = (await magpieRes.json()) as {
-        available: boolean;
-        groups: string[];
-        knownAgentItems: Array<{ id: string; primary: boolean }>;
-        skills: Array<{
-          name: string;
-          group: string | null;
-          source: string | null;
-          skillMdPath: string | null;
-          agents: string[];
-        }>;
-      };
-      assert.equal(magpieJson.available, true);
-      assert.deepEqual(magpieJson.groups, ["Browser"]);
-      const pw = magpieJson.skills.find((s) => s.name === "playwright-cli");
-      assert.equal(pw?.group, "Browser");
-      assert.equal(pw?.source, "example/playwright-skill");
-      assert.equal(
-        pw?.skillMdPath,
-        path.join(homeDir, "magpie-lib", "skills", "playwright-cli", "SKILL.md"),
-      );
+      assert.equal(magpieRes.status, 404);
 
       const putRes = await fetch(`${srv.origin}/api/workbench/agent-docs/magpie/skill-agents`, {
         method: "PUT",
@@ -863,17 +790,7 @@ describe("AgentDocs API & Service", () => {
           agents: ["codex", "claude"],
         }),
       });
-      assert.equal(putRes.status, 200);
-      const putJson = (await putRes.json()) as {
-        name: string;
-        agents: string[];
-        overview: { skills: Array<{ name: string; agents: string[] }> };
-      };
-      assert.deepEqual(putJson.agents, ["codex", "claude"]);
-      assert.deepEqual(putJson.overview.skills.find((s) => s.name === "playwright-cli")?.agents, [
-        "codex",
-        "claude",
-      ]);
+      assert.equal(putRes.status, 404);
     } finally {
       await srv.close();
       await cleanup();

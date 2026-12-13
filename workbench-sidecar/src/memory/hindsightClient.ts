@@ -13,16 +13,11 @@ import {
   type HindsightBankConfigResponse,
   type HindsightBankInfo,
   type HindsightBudget,
-  type HindsightCreateFolderPayload,
-  type HindsightCreatePagePayload,
-  type HindsightCreatePageResult,
-  type HindsightDryRunRefreshResult,
   type HindsightFactType,
   type HindsightMentalModelDetail,
   type HindsightMentalModelSummary,
   type HindsightPageDetailRaw,
   type HindsightPageNode,
-  type HindsightPageSearchHit,
   type HindsightPageTrigger,
   type HindsightPageTriggerMode,
   type HindsightReflectDirectiveItem,
@@ -30,11 +25,9 @@ import {
   type HindsightReflectMentalModelItem,
   type HindsightReflectRequest,
   type HindsightReflectTraceSummary,
-  type HindsightRefreshMentalModelResult,
   type HindsightTagItem,
   type HindsightTagsMatch,
   type HindsightTokenUsage,
-  type HindsightUpdatePageNodePayload,
 } from "./types.ts";
 
 const DEFAULT_API_URL = "http://127.0.0.1:8888";
@@ -979,190 +972,6 @@ export class HindsightClient {
       lastFullRefreshedAt: readOptionalString(raw.last_full_refreshed_at),
       createdAt: readOptionalString(raw.created_at),
       isStale: raw.is_stale === true,
-    };
-  }
-
-  async createFolder(
-    bankId: string,
-    payload: { readonly name: string; readonly parentId?: string | null },
-    signal?: AbortSignal,
-  ): Promise<HindsightPageNode> {
-    const body: HindsightCreateFolderPayload = {
-      name: payload.name,
-      ...(payload.parentId !== undefined ? { parent_id: payload.parentId } : {}),
-    };
-    const raw = await this.#requestJson<unknown>(
-      "POST",
-      `/v1/default/banks/${encodeURIComponent(bankId)}/pages/folders`,
-      { body, signal },
-    );
-    const parsed = parsePageNode(raw);
-    if (!parsed) {
-      throw new SidecarError("hindsight_bad_response", "Hindsight 新建文件夹返回格式无效。", 502);
-    }
-    return parsed;
-  }
-
-  async createPage(
-    bankId: string,
-    payload: HindsightCreatePagePayload,
-    signal?: AbortSignal,
-  ): Promise<HindsightCreatePageResult> {
-    const raw = await this.#requestJson<unknown>(
-      "POST",
-      `/v1/default/banks/${encodeURIComponent(bankId)}/pages`,
-      { body: payload, signal },
-    );
-    if (!isRecord(raw)) {
-      throw new SidecarError("hindsight_bad_response", "Hindsight 新建页面返回格式无效。", 502);
-    }
-    const pageId = readOptionalString(raw.page_id);
-    const mentalModelId = readOptionalString(raw.mental_model_id);
-    if (!pageId || !mentalModelId) {
-      throw new SidecarError("hindsight_bad_response", "Hindsight 新建页面缺少页面 ID。", 502);
-    }
-    return {
-      pageId,
-      mentalModelId,
-      operationId: readOptionalString(raw.operation_id),
-    };
-  }
-
-  async updatePageNode(
-    bankId: string,
-    nodeId: string,
-    payload: HindsightUpdatePageNodePayload,
-    signal?: AbortSignal,
-  ): Promise<HindsightPageNode> {
-    const raw = await this.#requestJson<unknown>(
-      "PATCH",
-      `/v1/default/banks/${encodeURIComponent(bankId)}/pages/nodes/${encodeURIComponent(nodeId)}`,
-      { body: payload, signal },
-    );
-    const parsed = parsePageNode(raw);
-    if (!parsed) {
-      throw new SidecarError("hindsight_bad_response", "Hindsight 更新页面返回格式无效。", 502);
-    }
-    return parsed;
-  }
-
-  async deletePageNode(bankId: string, nodeId: string, signal?: AbortSignal): Promise<void> {
-    await this.#requestJson<unknown>(
-      "DELETE",
-      `/v1/default/banks/${encodeURIComponent(bankId)}/pages/nodes/${encodeURIComponent(nodeId)}`,
-      { signal, allowEmpty: true },
-    );
-  }
-
-  async refreshMentalModel(
-    bankId: string,
-    mentalModelId: string,
-    mode?: "full" | null,
-    signal?: AbortSignal,
-  ): Promise<HindsightRefreshMentalModelResult> {
-    const raw = await this.#requestJson<unknown>(
-      "POST",
-      `/v1/default/banks/${encodeURIComponent(bankId)}/mental-models/${encodeURIComponent(mentalModelId)}/refresh`,
-      {
-        body: mode ? { mode } : {},
-        signal,
-      },
-    );
-    if (!isRecord(raw)) {
-      throw new SidecarError("hindsight_bad_response", "Hindsight 刷新页面返回格式无效。", 502);
-    }
-    return {
-      operationId: readOptionalString(raw.operation_id) ?? "",
-      status: readOptionalString(raw.status) ?? "queued",
-    };
-  }
-
-  async searchPages(
-    bankId: string,
-    query: string,
-    limit = 10,
-    signal?: AbortSignal,
-  ): Promise<readonly HindsightPageSearchHit[]> {
-    const trimmed = query.trim();
-    if (!trimmed) return [];
-    const safeLimit = Math.max(1, Math.min(50, Math.round(limit)));
-    const params = new URLSearchParams({
-      q: trimmed,
-      limit: String(safeLimit),
-    });
-    const raw = await this.#requestJson<unknown>(
-      "GET",
-      `/v1/default/banks/${encodeURIComponent(bankId)}/pages/search?${params.toString()}`,
-      { signal, allow404: true },
-    );
-    if (!isRecord(raw) || !Array.isArray(raw.results)) return [];
-    const hits: HindsightPageSearchHit[] = [];
-    for (const entry of raw.results) {
-      if (!isRecord(entry)) continue;
-      const id = readOptionalString(entry.id);
-      const name = readOptionalString(entry.name);
-      if (!id || !name) continue;
-      hits.push({
-        id,
-        name,
-        mentalModelId: readOptionalString(entry.mental_model_id),
-        sourceQuery: typeof entry.source_query === "string" ? entry.source_query : null,
-        snippet: typeof entry.snippet === "string" ? entry.snippet : "",
-        score: readNumber(entry.score, 0),
-        updatedAt: readOptionalString(entry.updated_at),
-      });
-    }
-    return hits;
-  }
-
-  async dryRunRefreshMentalModel(
-    bankId: string,
-    mentalModelId: string,
-    signal?: AbortSignal,
-  ): Promise<HindsightDryRunRefreshResult> {
-    const raw = await this.#requestJson<unknown>(
-      "POST",
-      `/v1/default/banks/${encodeURIComponent(bankId)}/mental-models/${encodeURIComponent(mentalModelId)}/dry-run-refresh`,
-      {
-        timeoutMs: this.#reflectTimeoutMs,
-        signal,
-      },
-    );
-    if (!isRecord(raw)) {
-      throw new SidecarError("hindsight_bad_response", "Hindsight 预演刷新返回格式无效。", 502);
-    }
-    let basedOnCount: number | null = null;
-    if (isRecord(raw.based_on)) {
-      let sum = 0;
-      for (const value of Object.values(raw.based_on)) {
-        if (Array.isArray(value)) sum += value.length;
-      }
-      basedOnCount = sum;
-    } else if (isRecord(raw.facts) && isRecord(raw.facts.used)) {
-      let sum = 0;
-      for (const value of Object.values(raw.facts.used)) {
-        sum += readNumber(value, 0);
-      }
-      basedOnCount = sum;
-    }
-    const documentTokens =
-      typeof raw.document_tokens === "number" &&
-      Number.isFinite(raw.document_tokens) &&
-      raw.document_tokens >= 0
-        ? Math.round(raw.document_tokens)
-        : null;
-    return {
-      mentalModelId: readOptionalString(raw.mental_model_id) ?? mentalModelId,
-      name: readOptionalString(raw.name) ?? mentalModelId,
-      outcome: readOptionalString(raw.outcome) ?? "content_written",
-      wouldPersist: raw.would_persist === true,
-      currentContent: typeof raw.current_content === "string" ? raw.current_content : "",
-      candidateContent: typeof raw.candidate_content === "string" ? raw.candidate_content : "",
-      previewContent: typeof raw.preview_content === "string" ? raw.preview_content : "",
-      diff: typeof raw.diff === "string" ? raw.diff : "",
-      basedOnCount,
-      documentTokens,
-      warnings: readStringArray(raw.warnings),
     };
   }
 }

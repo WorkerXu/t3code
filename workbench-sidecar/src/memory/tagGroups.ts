@@ -152,14 +152,3 @@ export function parseTagGroupsLenient(raw: unknown): readonly HindsightTagGroup[
     return null;
   }
 }
-
-export function validateResponseSchema(
-  raw: unknown,
-  fieldName = "responseSchema",
-): Readonly<Record<string, unknown>> | null {
-  if (raw === null) return null;
-  if (!isRecord(raw)) {
-    throw new SidecarError("invalid_request", `${fieldName} 必须是 JSON Schema 对象或 null。`, 400);
-  }
-  return raw;
-}

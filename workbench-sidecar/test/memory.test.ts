@@ -848,7 +848,7 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
     }
   });
 
-  it("supports bank-options aggregation, extended reflect parameters + structuredOutput, and native memory/pages search & preview", async () => {
+  it("supports bank-options aggregation, extended reflect parameters + structuredOutput, and memory/page detail while removing memory/pages", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "t3-hindsight-v2-test-"));
     const reflectBodies: Array<Record<string, unknown>> = [];
     const tagRequests: string[] = [];
@@ -1242,96 +1242,12 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
       });
       assert.equal(badSchemaRes.status, 400);
 
-      // 3. GET /api/workbench/memory/pages (empty q -> custom list; non-empty q -> native hybrid search + customOnly)
-      const listRes = await fetch(
+      // 3. Removed GET /api/workbench/memory/pages returns 404
+      const removedPagesRes = await fetch(
         `${base}/api/workbench/memory/pages?environmentId=env-local&projectCwd=${encodeURIComponent("/home/ubuntu/agent")}`,
         { headers: { cookie: "t3_session=ok" } },
       );
-      assert.equal(listRes.status, 200);
-      const listJson = (await listRes.json()) as {
-        bankId: string;
-        mode: string;
-        items: Array<{
-          pageId: string;
-          name: string;
-          folderPath: string;
-          isCustom: boolean;
-          score: number | null;
-          snippet: string;
-        }>;
-      };
-      assert.equal(listJson.bankId, "主工作区");
-      assert.equal(listJson.mode, "list");
-      assert.deepEqual(listJson.items, [
-        {
-          pageId: "kp-custom-nested",
-          mentalModelId: "mm-c1",
-          name: "部署手册",
-          folderPath: "工程规范",
-          isCustom: true,
-          score: null,
-          snippet: "",
-          updatedAt: "2026-12-04T10:15:00Z",
-        },
-      ]);
-
-      const searchAllRes = await fetch(
-        `${base}/api/workbench/memory/pages?environmentId=env-local&bankId=${encodeURIComponent("主工作区")}&q=${encodeURIComponent("部署")}`,
-        { headers: { cookie: "t3_session=ok" } },
-      );
-      assert.equal(searchAllRes.status, 200);
-      const searchAllJson = (await searchAllRes.json()) as {
-        mode: string;
-        items: Array<{
-          pageId: string;
-          folderPath: string;
-          isCustom: boolean;
-          snippet: string;
-          score: number;
-        }>;
-      };
-      assert.equal(searchAllJson.mode, "search");
-      assert.deepEqual(
-        searchAllJson.items.map((item) => ({
-          pageId: item.pageId,
-          folderPath: item.folderPath,
-          isCustom: item.isCustom,
-          snippet: item.snippet,
-        })),
-        [
-          {
-            pageId: "kp-builtin-1",
-            folderPath: "",
-            isCustom: false,
-            snippet: "Built-in architecture overview",
-          },
-          {
-            pageId: "kp-custom-nested",
-            folderPath: "工程规范",
-            isCustom: true,
-            snippet: "Sidecar 运行在 3880 端口",
-          },
-          {
-            pageId: "kp-init-1",
-            folderPath: "Initiatives",
-            isCustom: false,
-            snippet: "Initiative page snippet",
-          },
-        ],
-      );
-
-      const searchCustomOnlyRes = await fetch(
-        `${base}/api/workbench/memory/pages?environmentId=env-local&bankId=${encodeURIComponent("主工作区")}&q=${encodeURIComponent("部署")}&customOnly=true`,
-        { headers: { cookie: "t3_session=ok" } },
-      );
-      assert.equal(searchCustomOnlyRes.status, 200);
-      const searchCustomOnlyJson = (await searchCustomOnlyRes.json()) as {
-        items: Array<{ pageId: string }>;
-      };
-      assert.deepEqual(
-        searchCustomOnlyJson.items.map((i) => i.pageId),
-        ["kp-custom-nested"],
-      );
+      assert.equal(removedPagesRes.status, 404);
 
       // 4. GET /api/workbench/memory/page returns full content even for built-in pages
       const pageDetailRes = await fetch(

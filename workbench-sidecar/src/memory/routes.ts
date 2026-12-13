@@ -268,7 +268,6 @@ export async function handleMemoryRoute(
     action === "banks" ||
     action === "bank-config" ||
     action === "bank-options" ||
-    action === "pages" ||
     action === "page"
   ) {
     if (request.method !== "GET") {
@@ -307,24 +306,6 @@ export async function handleMemoryRoute(
           throw new SidecarError("invalid_request", '"bankId" is required.', 400);
         }
         const result = await memoryService.getBankOptions(bankId, disconnect.signal);
-        sendJson(response, 200, result);
-        return;
-      }
-      if (action === "pages") {
-        const bankId = url.searchParams.get("bankId")?.trim() || null;
-        const projectCwd = url.searchParams.get("projectCwd")?.trim() || null;
-        const q = url.searchParams.get("q") ?? "";
-        const rawCustomOnly = url.searchParams.get("customOnly");
-        if (rawCustomOnly !== null && rawCustomOnly !== "true" && rawCustomOnly !== "false") {
-          throw new SidecarError("invalid_request", '"customOnly" must be "true" or "false".', 400);
-        }
-        const result = await memoryService.searchOrListPages({
-          bankId,
-          projectCwd,
-          q,
-          customOnly: rawCustomOnly === "true",
-          signal: disconnect.signal,
-        });
         sendJson(response, 200, result);
         return;
       }

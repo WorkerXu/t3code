@@ -12,7 +12,6 @@ import {
 import { isRecord } from "../util.ts";
 import type { HindsightClient } from "./hindsightClient.ts";
 import { buildHindsightMemoryInjection } from "./memoryPrompt.ts";
-import { isReservedCustomPageName } from "./projectMemory.ts";
 import { buildTurnContextReflectPrompt } from "./turnContextPrompt.ts";
 import {
   HINDSIGHT_BUDGETS,
@@ -30,8 +29,6 @@ import {
   type HindsightSelectedItemRef,
   type HindsightTagsMatch,
   type MemoryPageDetailResponse,
-  type MemoryPageSearchItem,
-  type MemoryPagesResponse,
 } from "./types.ts";
 
 const CACHE_TTL_MS = 4 * 60 * 60_000;
@@ -270,63 +267,8 @@ export function isValidTagsMatch(value: unknown): value is HindsightTagsMatch {
   return typeof value === "string" && (HINDSIGHT_TAGS_MATCHES as readonly string[]).includes(value);
 }
 
-const INITIATIVES_FOLDER_NAME_LOWER = "initiatives";
 const REFLECT_MIN_TOKENS = 256;
 const REFLECT_MAX_TOKENS = 32_768;
-
-interface IndexedTreePageMeta {
-  readonly pageId: string;
-  readonly mentalModelId: string | null;
-  readonly name: string;
-  readonly folderPath: string;
-  readonly isCustom: boolean;
-  readonly updatedAt: string | null;
-}
-
-function indexAllTreePages(
-  nodes: readonly HindsightPageNode[],
-  depth = 0,
-  parentFolderPath = "",
-  insideInitiatives = false,
-  outList: IndexedTreePageMeta[] = [],
-  outById = new Map<string, IndexedTreePageMeta>(),
-): {
-  readonly list: readonly IndexedTreePageMeta[];
-  readonly byId: ReadonlyMap<string, IndexedTreePageMeta>;
-} {
-  for (const node of nodes) {
-    if (node.kind === "folder") {
-      const nextFolderPath = parentFolderPath ? `${parentFolderPath}/${node.name}` : node.name;
-      const nextInitiatives =
-        insideInitiatives || node.name.trim().toLowerCase() === INITIATIVES_FOLDER_NAME_LOWER;
-      indexAllTreePages(
-        node.children,
-        depth + 1,
-        nextFolderPath,
-        nextInitiatives,
-        outList,
-        outById,
-      );
-      continue;
-    }
-    const lowerName = node.name.trim().toLowerCase();
-    const isCustom =
-      !insideInitiatives &&
-      !(depth === 0 && isReservedCustomPageName(node.name)) &&
-      lowerName !== INITIATIVES_FOLDER_NAME_LOWER;
-    const meta: IndexedTreePageMeta = {
-      pageId: node.id,
-      mentalModelId: node.mentalModelId,
-      name: node.name,
-      folderPath: parentFolderPath,
-      isCustom,
-      updatedAt: node.timestamp,
-    };
-    outList.push(meta);
-    outById.set(node.id, meta);
-  }
-  return { list: outList, byId: outById };
-}
 
 function normalizeStringList(values: readonly string[] | undefined): string[] | undefined {
   if (values === undefined) return undefined;
@@ -430,82 +372,6 @@ export class MemoryService {
       bankId: trimmed,
       tags,
       mentalModels,
-    };
-  }
-
-  async searchOrListPages(input: {
-    readonly bankId?: string | null;
-    readonly projectCwd?: string | null;
-    readonly q?: string | null;
-    readonly customOnly?: boolean;
-    readonly signal?: AbortSignal;
-  }): Promise<MemoryPagesResponse> {
-    const explicitBankId = input.bankId?.trim() || null;
-    const projectCwd = input.projectCwd?.trim() || null;
-    if (!explicitBankId && !projectCwd) {
-      throw new SidecarError("invalid_request", '"bankId" or "projectCwd" is required.', 400);
-    }
-    const bankId = explicitBankId ?? this.#hindsight.resolveBankForCwd(projectCwd);
-    const query = input.q?.trim() ?? "";
-    if (!bankId) {
-      return {
-        bankId: null,
-        query,
-        mode: query.length > 0 ? "search" : "list",
-        items: [],
-      };
-    }
-
-    if (query.length === 0) {
-      const roots = await this.#hindsight.getPageTree(bankId, input.signal);
-      const indexed = indexAllTreePages(roots);
-      const items: MemoryPageSearchItem[] = indexed.list
-        .filter((meta) => meta.isCustom)
-        .map((meta) => ({
-          pageId: meta.pageId,
-          mentalModelId: meta.mentalModelId,
-          name: meta.name,
-          folderPath: meta.folderPath,
-          isCustom: true,
-          score: null,
-          snippet: "",
-          updatedAt: meta.updatedAt,
-        }));
-      return {
-        bankId,
-        query: "",
-        mode: "list",
-        items,
-      };
-    }
-
-    const [hits, roots] = await Promise.all([
-      this.#hindsight.searchPages(bankId, query, 20, input.signal),
-      this.#hindsight.getPageTree(bankId, input.signal),
-    ]);
-    const indexed = indexAllTreePages(roots);
-    const items: MemoryPageSearchItem[] = [];
-    for (const hit of hits) {
-      const meta = indexed.byId.get(hit.id);
-      const isCustom = meta ? meta.isCustom : !isReservedCustomPageName(hit.name);
-      if (input.customOnly === true && !isCustom) continue;
-      items.push({
-        pageId: hit.id,
-        mentalModelId: meta?.mentalModelId ?? hit.mentalModelId,
-        name: meta?.name ?? hit.name,
-        folderPath: meta?.folderPath ?? "",
-        isCustom,
-        score: hit.score,
-        snippet: hit.snippet,
-        updatedAt: hit.updatedAt ?? meta?.updatedAt ?? null,
-      });
-    }
-
-    return {
-      bankId,
-      query,
-      mode: "search",
-      items,
     };
   }
 

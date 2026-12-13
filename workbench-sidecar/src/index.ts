@@ -26,7 +26,6 @@ import { ZvecLibraryRunner } from "./library/zvecRunner.ts";
 import { MagpieClient, SerialQueue, readMagpieWebKey } from "./magpie.ts";
 import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
 import { HindsightClient } from "./memory/hindsightClient.ts";
-import { HindsightPageDraftStore } from "./memory/pageDrafts.ts";
 import { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { MemoryService } from "./memory/service.ts";
 import { PromptPredictService } from "./prompt-history/predict.ts";
@@ -172,10 +171,6 @@ const projectMemoryService = new ProjectMemoryService({
   configPath: config.hindsightConfigPath,
   homeDir: config.homeDir,
   t3StateDir: config.t3StateDir,
-  hindsight: hindsightClient,
-});
-const pageDraftsStore = new HindsightPageDraftStore({
-  dataDir: config.workbenchDataDir,
 });
 const githubRepoFetcher = new GitHubRepositoryFetcher({
   githubToken: config.githubToken,
@@ -320,10 +315,7 @@ const instructionFilesService = new InstructionFilesService({
 const agentDocsService = new AgentDocsService({
   agentDocsDir: config.agentDocsDir ?? path.join(config.homeDir, "agent", "agent-docs"),
   homeDir: config.homeDir,
-  magpie,
-  magpieWrites,
   translateMarkdown: (input) => instructionFilesService.translateMarkdown(input),
-  logger,
 });
 const hostDiskService = new HostDiskService({
   t3StateDir: config.t3StateDir,
@@ -404,7 +396,6 @@ const server = createServer({
   },
   memory: memoryService,
   projectMemory: projectMemoryService,
-  pageDrafts: pageDraftsStore,
   repos: repositoryService,
   worktree: worktreeRemovalService,
   worktreeAddBranch: worktreeAddBranchService,

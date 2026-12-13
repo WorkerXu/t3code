@@ -18,8 +18,6 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import { SidecarError } from "../errors.ts";
-import type { MagpieClient, SerialQueue } from "../magpie.ts";
-import type { Logger } from "../shared/logger.ts";
 import { isRecord } from "../util.ts";
 import type {
   AgentDocFileDeleteResponse,
@@ -39,10 +37,6 @@ import type {
   AgentDocsGitStatusResponse,
   AgentDocsOverviewResponse,
   AgentDocsTranslateResponse,
-  MagpieAgentInfo,
-  MagpieSkillItem,
-  MagpieSkillsOverview,
-  SetMagpieSkillAgentsResult,
 } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
@@ -59,17 +53,8 @@ const GIT_PUSH_TIMEOUT_MS = 25_000;
 const GIT_MAX_BUFFER = 4 * 1024 * 1024;
 const MAX_DIFF_PREVIEW_CHARS = 48_000;
 const MAX_COMMIT_MESSAGE_CHARS = 500;
-const SKILL_FILENAME = "SKILL.md";
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/u;
-const AGENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u;
-
-const PRIMARY_MAGPIE_AGENTS: readonly MagpieAgentInfo[] = [
-  { id: "agy", name: "Antigravity", primary: true },
-  { id: "codex", name: "Codex", primary: true },
-  { id: "claude", name: "Claude", primary: true },
-];
-const STANDARD_MAGPIE_AGENTS = ["agy", "codex", "claude"] as const;
 
 const PROTECTED_SYSTEM_DIRS: ReadonlySet<string> = new Set([
   "/",
@@ -110,13 +95,10 @@ const SENSITIVE_HOME_SUBDIRS: readonly string[] = [
 export interface AgentDocsServiceOptions {
   readonly agentDocsDir: string;
   readonly homeDir: string;
-  readonly magpie?: Pick<MagpieClient, "get" | "call"> | null;
-  readonly magpieWrites?: Pick<SerialQueue, "run"> | null;
   readonly translateMarkdown?: (input: {
     readonly content: string;
     readonly signal?: AbortSignal;
   }) => Promise<AgentDocsTranslateResponse>;
-  readonly logger?: Pick<Logger, "info" | "warn">;
   readonly now?: () => number;
 }
 
@@ -494,259 +476,6 @@ function formatBackupTimestamp(ms: number): string {
   return `${String(d.getUTCFullYear())}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
 }
 
-function parseHttpUrl(value: unknown): URL | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return parsed;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function isPathLikeKey(value: string): boolean {
-  return value.startsWith("/") || value.startsWith("~/") || value === "~";
-}
-
-function extractMagpieSourceUrl(entry: Readonly<Record<string, unknown>>): string | null {
-  const fromSource = parseHttpUrl(entry.source);
-  if (fromSource) return fromSource.href;
-  const fromUrl = parseHttpUrl(entry.url);
-  if (fromUrl) return fromUrl.href;
-  if (isRecord(entry.source)) {
-    const nestedUrl = parseHttpUrl(entry.source.url);
-    if (nestedUrl) return nestedUrl.href;
-  }
-  return null;
-}
-
-function shortenMagpieSourceLabel(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const parsed = parseHttpUrl(trimmed);
-  if (parsed) {
-    const host = parsed.hostname.toLowerCase();
-    const segments = parsed.pathname.replace(/\/+$/u, "").split("/").filter(Boolean);
-    if (
-      (host === "github.com" ||
-        host === "www.github.com" ||
-        host === "gitlab.com" ||
-        host === "www.gitlab.com") &&
-      segments.length >= 2
-    ) {
-      return `${segments[0]}/${segments[1]!.replace(/\.git$/iu, "")}`;
-    }
-    const cleanPath = parsed.pathname.replace(/\/+$/u, "");
-    return cleanPath && cleanPath !== "/" ? `${parsed.host}${cleanPath}` : parsed.host;
-  }
-  return trimmed;
-}
-
-function normalizeMagpieSourceLabel(entry: Readonly<Record<string, unknown>>): string | null {
-  if (typeof entry.repo === "string" && entry.repo.trim()) {
-    return shortenMagpieSourceLabel(entry.repo);
-  }
-  if (isRecord(entry.source) && typeof entry.source.repo === "string" && entry.source.repo.trim()) {
-    return shortenMagpieSourceLabel(entry.source.repo);
-  }
-  if (typeof entry.from === "string" && entry.from.trim()) {
-    return shortenMagpieSourceLabel(entry.from);
-  }
-  if (typeof entry.source === "string" && entry.source.trim()) {
-    return shortenMagpieSourceLabel(entry.source);
-  }
-  if (isRecord(entry.source)) {
-    for (const key of ["url", "dir", "path"] as const) {
-      const value = entry.source[key];
-      if (typeof value === "string" && value.trim()) {
-        return shortenMagpieSourceLabel(value);
-      }
-    }
-  }
-  if (typeof entry.url === "string" && entry.url.trim()) {
-    return shortenMagpieSourceLabel(entry.url);
-  }
-  return null;
-}
-
-function expandMagpiePath(rawPath: string, homeDir: string): string {
-  const trimmed = rawPath.trim();
-  const expanded =
-    trimmed === "~"
-      ? homeDir
-      : trimmed.startsWith("~/")
-        ? path.join(homeDir, trimmed.slice(2))
-        : trimmed;
-  return expanded === path.sep ? expanded : expanded.replace(/\/+$/u, "");
-}
-
-function normalizeMagpieSkillPath(
-  entry: Readonly<Record<string, unknown>>,
-  libraryDir: string | null,
-  name: string,
-  homeDir: string,
-): string | null {
-  if (typeof entry.path === "string" && isPathLikeKey(entry.path.trim())) {
-    return expandMagpiePath(entry.path, homeDir);
-  }
-  if (libraryDir) {
-    return path.join(expandMagpiePath(libraryDir, homeDir), "skills", name);
-  }
-  if (
-    isRecord(entry.home) &&
-    typeof entry.home.dir === "string" &&
-    isPathLikeKey(entry.home.dir.trim())
-  ) {
-    return expandMagpiePath(entry.home.dir, homeDir);
-  }
-  return null;
-}
-
-function normalizeMagpieSkillMdPath(skillPath: string | null): string | null {
-  if (!skillPath) return null;
-  const trimmed = skillPath.trim().replace(/\/+$/u, "");
-  if (!trimmed) return null;
-  if (/\/skill\.md$/iu.test(trimmed)) return trimmed;
-  return path.join(trimmed, SKILL_FILENAME);
-}
-
-function extractMagpieGroupInfo(library: Readonly<Record<string, unknown>>): {
-  readonly orderedGroups: readonly string[];
-  readonly groupBySkillName: ReadonlyMap<string, string>;
-} {
-  const seen = new Set<string>();
-  const orderedGroups: string[] = [];
-  const groupBySkillName = new Map<string, string>();
-
-  const addGroup = (value: unknown): string | null => {
-    if (typeof value !== "string") return null;
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    if (!seen.has(trimmed)) {
-      seen.add(trimmed);
-      orderedGroups.push(trimmed);
-    }
-    return trimmed;
-  };
-
-  const assignSkillMembers = (rawMembers: unknown, groupName: string) => {
-    if (!Array.isArray(rawMembers)) return;
-    for (const member of rawMembers) {
-      if (typeof member !== "string") continue;
-      const skillName = member.trim();
-      if (!skillName || groupBySkillName.has(skillName)) continue;
-      groupBySkillName.set(skillName, groupName);
-    }
-  };
-
-  const readCollection = (collection: unknown) => {
-    if (Array.isArray(collection)) {
-      for (const entry of collection) {
-        if (typeof entry === "string") {
-          addGroup(entry);
-        } else if (isRecord(entry)) {
-          const groupName = addGroup(entry.name ?? entry.label ?? entry.title ?? entry.id);
-          if (groupName) {
-            assignSkillMembers(entry.skills ?? entry.members ?? entry.items, groupName);
-          }
-        }
-      }
-      return;
-    }
-    if (isRecord(collection)) {
-      for (const [key, value] of Object.entries(collection)) {
-        if (Array.isArray(value)) {
-          const groupName = addGroup(key);
-          if (groupName) assignSkillMembers(value, groupName);
-        } else if (typeof value === "string") {
-          const groupName = addGroup(value);
-          const skillName = key.trim();
-          if (groupName && skillName && !groupBySkillName.has(skillName)) {
-            groupBySkillName.set(skillName, groupName);
-          }
-        } else if (isRecord(value)) {
-          const groupName = addGroup(value.name ?? value.label ?? value.title ?? value.id ?? key);
-          if (groupName) {
-            assignSkillMembers(value.skills ?? value.members ?? value.items, groupName);
-          }
-        }
-      }
-    }
-  };
-
-  readCollection(library.skillGroups);
-  readCollection(library.groups);
-
-  return { orderedGroups, groupBySkillName };
-}
-
-function extractMagpieGroups(
-  library: Readonly<Record<string, unknown>>,
-  skills: readonly MagpieSkillItem[],
-  groupInfo = extractMagpieGroupInfo(library),
-): string[] {
-  const seen = new Set<string>(groupInfo.orderedGroups);
-  const groups = [...groupInfo.orderedGroups];
-  for (const skill of skills) {
-    if (!skill.group) continue;
-    const trimmed = skill.group.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    groups.push(trimmed);
-  }
-  return groups;
-}
-
-function extractMagpieKnownAgentItems(
-  library: Readonly<Record<string, unknown>>,
-  skills: readonly MagpieSkillItem[],
-): MagpieAgentInfo[] {
-  const seen = new Set<string>(PRIMARY_MAGPIE_AGENTS.map((agent) => agent.id));
-  const out: MagpieAgentInfo[] = PRIMARY_MAGPIE_AGENTS.map((agent) => ({ ...agent }));
-
-  const addSecondary = (rawId: unknown, rawName?: unknown) => {
-    if (typeof rawId !== "string") return;
-    const id = rawId.trim();
-    if (!id || seen.has(id)) return;
-    const name = typeof rawName === "string" && rawName.trim() ? rawName.trim() : id;
-    seen.add(id);
-    out.push({ id, name, primary: false });
-  };
-
-  if (Array.isArray(library.agents)) {
-    for (const entry of library.agents) {
-      if (typeof entry === "string") {
-        addSecondary(entry);
-      } else if (isRecord(entry)) {
-        addSecondary(entry.id ?? entry.name, entry.name);
-      }
-    }
-  } else if (isRecord(library.agents)) {
-    for (const [key, value] of Object.entries(library.agents)) {
-      if (typeof value === "string") {
-        addSecondary(key, value);
-      } else if (isRecord(value)) {
-        addSecondary(value.id ?? key, value.name ?? value.label);
-      } else {
-        addSecondary(key);
-      }
-    }
-  }
-
-  for (const skill of skills) {
-    for (const agent of skill.agents) {
-      addSecondary(agent);
-    }
-  }
-
-  return out;
-}
-
 async function writeFileAtomic(targetPath: string, content: string): Promise<void> {
   const dir = path.dirname(targetPath);
   await mkdir(dir, { recursive: true });
@@ -766,24 +495,18 @@ async function writeFileAtomic(targetPath: string, content: string): Promise<voi
 export class AgentDocsService {
   readonly #defaultRepoDir: string;
   readonly #homeDir: string;
-  readonly #magpie: Pick<MagpieClient, "get" | "call"> | null;
-  readonly #magpieWrites: Pick<SerialQueue, "run"> | null;
   readonly #translateMarkdown:
     | ((input: {
         readonly content: string;
         readonly signal?: AbortSignal;
       }) => Promise<AgentDocsTranslateResponse>)
     | null;
-  readonly #logger: Pick<Logger, "info" | "warn"> | null;
   readonly #now: () => number;
 
   constructor(options: AgentDocsServiceOptions) {
     this.#defaultRepoDir = path.resolve(options.agentDocsDir);
     this.#homeDir = path.resolve(options.homeDir);
-    this.#magpie = options.magpie ?? null;
-    this.#magpieWrites = options.magpieWrites ?? null;
     this.#translateMarkdown = options.translateMarkdown ?? null;
-    this.#logger = options.logger ?? null;
     this.#now = options.now ?? Date.now;
   }
 
@@ -1839,148 +1562,6 @@ export class AgentDocsService {
     return this.#translateMarkdown({
       content: input.content,
       ...(input.signal ? { signal: input.signal } : {}),
-    });
-  }
-
-  async listMagpieSkills(): Promise<MagpieSkillsOverview> {
-    if (!this.#magpie) {
-      return {
-        available: false,
-        reason: "Magpie 客户端未配置。",
-        sharedSkills: false,
-        skillRouter: false,
-        knownAgents: [...STANDARD_MAGPIE_AGENTS],
-        knownAgentItems: PRIMARY_MAGPIE_AGENTS.map((agent) => ({ ...agent })),
-        groups: [],
-        skills: [],
-      };
-    }
-    try {
-      const raw = await this.#magpie.get("/api/library");
-      if (!isRecord(raw)) {
-        return {
-          available: false,
-          reason: "Magpie 返回的技能库格式无效。",
-          sharedSkills: false,
-          skillRouter: false,
-          knownAgents: [...STANDARD_MAGPIE_AGENTS],
-          knownAgentItems: PRIMARY_MAGPIE_AGENTS.map((agent) => ({ ...agent })),
-          groups: [],
-          skills: [],
-        };
-      }
-      const libraryDir =
-        typeof raw.dir === "string" && raw.dir.trim() ? raw.dir.trim().replace(/\/+$/u, "") : null;
-      const groupInfo = extractMagpieGroupInfo(raw);
-      const rawSkills = Array.isArray(raw.skills) ? raw.skills : [];
-      const skills: MagpieSkillItem[] = [];
-      for (const entry of rawSkills) {
-        if (!isRecord(entry)) continue;
-        const name = typeof entry.name === "string" ? entry.name.trim() : "";
-        if (!name) continue;
-        const description = typeof entry.description === "string" ? entry.description.trim() : "";
-        const explicitGroup =
-          typeof entry.group === "string" && entry.group.trim() ? entry.group.trim() : null;
-        const group = explicitGroup ?? groupInfo.groupBySkillName.get(name) ?? null;
-        const agents = Array.isArray(entry.agents)
-          ? [
-              ...new Set(
-                entry.agents
-                  .filter((agent): agent is string => typeof agent === "string")
-                  .map((agent) => agent.trim())
-                  .filter(Boolean),
-              ),
-            ]
-          : [];
-        const skillPath = normalizeMagpieSkillPath(entry, libraryDir, name, this.#homeDir);
-        const kind = typeof entry.kind === "string" && entry.kind.trim() ? entry.kind.trim() : null;
-        skills.push({
-          name,
-          description,
-          group,
-          source: normalizeMagpieSourceLabel(entry),
-          sourceUrl: extractMagpieSourceUrl(entry),
-          manual: entry.manual === true,
-          kind,
-          agents,
-          path: skillPath,
-          skillMdPath: normalizeMagpieSkillMdPath(skillPath),
-        });
-      }
-      skills.sort((a, b) => a.name.localeCompare(b.name));
-      const knownAgentItems = extractMagpieKnownAgentItems(raw, skills);
-      return {
-        available: true,
-        reason: null,
-        sharedSkills: raw.sharedSkills === true,
-        skillRouter: raw.skillRouter === true,
-        knownAgents: knownAgentItems.map((agent) => agent.id),
-        knownAgentItems,
-        groups: extractMagpieGroups(raw, skills, groupInfo),
-        skills,
-      };
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : "Magpie 服务不可用。";
-      void this.#logger?.warn("agent_docs.magpie_list_failed", { reason });
-      return {
-        available: false,
-        reason,
-        sharedSkills: false,
-        skillRouter: false,
-        knownAgents: [...STANDARD_MAGPIE_AGENTS],
-        knownAgentItems: PRIMARY_MAGPIE_AGENTS.map((agent) => ({ ...agent })),
-        groups: [],
-        skills: [],
-      };
-    }
-  }
-
-  async setMagpieSkillAgents(input: {
-    readonly name: string;
-    readonly agents: readonly string[];
-  }): Promise<SetMagpieSkillAgentsResult> {
-    if (!this.#magpie || !this.#magpieWrites) {
-      throw new SidecarError("magpie_unavailable", "Magpie 客户端未配置。", 503);
-    }
-    const name = input.name.trim();
-    if (
-      !name ||
-      name.length > 128 ||
-      name.includes("/") ||
-      name.includes("\\") ||
-      name.includes("..") ||
-      CONTROL_CHARS_RE.test(name)
-    ) {
-      throw new SidecarError("invalid_request", '"name" 必须是合法的 Skill 名称。', 400);
-    }
-    const dedupedAgents: string[] = [];
-    const seen = new Set<string>();
-    for (const rawAgent of input.agents) {
-      if (typeof rawAgent !== "string") {
-        throw new SidecarError("invalid_request", '"agents" 必须为字符串数组。', 400);
-      }
-      const agent = rawAgent.trim();
-      if (!AGENT_ID_RE.test(agent)) {
-        throw new SidecarError("invalid_request", `无效的 Agent 标识："${agent}"。`, 400);
-      }
-      if (seen.has(agent)) continue;
-      seen.add(agent);
-      dedupedAgents.push(agent);
-    }
-
-    return this.#magpieWrites.run(async () => {
-      await this.#magpie!.call("/api/library/skills/agents", {
-        name,
-        agents: dedupedAgents,
-      });
-      const overview = await this.listMagpieSkills();
-      const skill = overview.skills.find((item) => item.name === name) ?? null;
-      return {
-        name,
-        agents: skill?.agents ?? dedupedAgents,
-        skill,
-        overview,
-      };
     });
   }
 }

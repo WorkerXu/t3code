@@ -33,7 +33,6 @@ import {
   type LibraryRouteDeps,
 } from "./library/routes.ts";
 import { handleMemoryRoute } from "./memory/routes.ts";
-import { HindsightPageDraftStore } from "./memory/pageDrafts.ts";
 import type { ProjectMemoryService } from "./memory/projectMemory.ts";
 import { handleProjectMemoryRoute } from "./memory/projectMemoryRoutes.ts";
 import type { MemoryService } from "./memory/service.ts";
@@ -87,7 +86,6 @@ export interface ServerDependencies {
   readonly dingtalk?: DingTalkRouteDeps;
   readonly memory?: MemoryService;
   readonly projectMemory?: ProjectMemoryService;
-  readonly pageDrafts?: HindsightPageDraftStore;
   readonly repos?: RepositoryService;
   readonly projectFolderDelete?: ProjectFolderDeleteService;
   readonly worktree?: WorktreeRemovalService;
@@ -681,12 +679,6 @@ export function createServer(dependencies: ServerDependencies): http.Server {
           }),
       }
     : undefined;
-  const pageDrafts =
-    dependencies.pageDrafts ??
-    new HindsightPageDraftStore({
-      dataDir: config.workbenchDataDir,
-      now,
-    });
   const mentionController = new MentionExpandController();
   const projectFolderDelete =
     dependencies.projectFolderDelete ?? new ProjectFolderDeleteService({ homeDir: config.homeDir });
@@ -1346,7 +1338,6 @@ export function createServer(dependencies: ServerDependencies): http.Server {
           },
           requireJsonContentType,
         },
-        pageDrafts,
       );
       return;
     }

@@ -63,21 +63,6 @@ function readOptionalStringArray(
   return out;
 }
 
-function readRequiredStringArray(body: Readonly<Record<string, unknown>>, key: string): string[] {
-  const raw = body[key];
-  if (!Array.isArray(raw)) {
-    throw new SidecarError("invalid_request", `"${key}" must be an array of strings.`, 400);
-  }
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== "string") {
-      throw new SidecarError("invalid_request", `"${key}" must contain only strings.`, 400);
-    }
-    out.push(item);
-  }
-  return out;
-}
-
 function watchDisconnect(response: ServerResponse): {
   readonly signal: AbortSignal;
   readonly cleanup: () => void;
@@ -338,41 +323,6 @@ export async function handleAgentDocsRoute(
     } finally {
       disconnect.cleanup();
     }
-    return;
-  }
-
-  if (action === "magpie/overview") {
-    if (request.method !== "GET") {
-      throw new SidecarError("method_not_allowed", "Use GET for agent-docs magpie/overview.", 405);
-    }
-    await helpers.requireSessionScope("orchestration:read");
-    const environmentId = requireEnvironmentQuery(url);
-    await helpers.requireLocalEnv(environmentId);
-    const result = await service.listMagpieSkills();
-    sendJson(response, 200, result);
-    return;
-  }
-
-  if (action === "magpie/skill-agents") {
-    if (request.method !== "PUT") {
-      throw new SidecarError(
-        "method_not_allowed",
-        "Use PUT for agent-docs magpie/skill-agents.",
-        405,
-      );
-    }
-    await helpers.requireSessionScope("orchestration:operate");
-    helpers.requireJsonContentType(request);
-    const body = await readJsonBody(request);
-    const environmentId = requireEnvironmentBody(body);
-    await helpers.requireLocalEnv(environmentId);
-    const name = readString(body, "name") ?? "";
-    if (!name) {
-      throw new SidecarError("invalid_request", '"name" is required.', 400);
-    }
-    const agents = readRequiredStringArray(body, "agents");
-    const result = await service.setMagpieSkillAgents({ name, agents });
-    sendJson(response, 200, result);
     return;
   }
 
