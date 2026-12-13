@@ -11,16 +11,6 @@ export type ThreadDetailsLabel = string | Msg | CustomThreadDetailsLabel;
 
 export const CUSTOM_THREAD_DETAILS_ITEMS = [
   {
-    id: "custom:pinnedPages",
-    label: { customLabel: "常驻知识页" } as const,
-    defaultVisible: true,
-  },
-  {
-    id: "custom:rulebooks",
-    label: { customLabel: "生效规范" } as const,
-    defaultVisible: true,
-  },
-  {
     id: "custom:mcpTools",
     label: { customLabel: "工具" } as const,
     defaultVisible: true,
@@ -28,16 +18,6 @@ export const CUSTOM_THREAD_DETAILS_ITEMS = [
 ] as const;
 
 export const CUSTOM_THREAD_DETAILS_BLOCKS = [
-  {
-    id: "custom:pinnedPages",
-    group: null,
-    label: { customLabel: "常驻知识页" } as const,
-  },
-  {
-    id: "custom:rulebooks",
-    group: null,
-    label: { customLabel: "生效规范" } as const,
-  },
   {
     id: "custom:mcpTools",
     group: null,

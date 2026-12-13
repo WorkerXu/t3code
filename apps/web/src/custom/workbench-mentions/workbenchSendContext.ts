@@ -9,21 +9,10 @@ import {
   mergeMessageContextWithRecords,
 } from "../hindsight-project/knowledgeContextRecords";
 import {
-  clearThreadAutoPageSearch,
-  commitThreadPinnedPagesInjection,
-  prepareThreadPinnedPagesContextForSend,
-  type PreparedThreadPinnedPagesSend,
-} from "../hindsight-project/threadPinnedPagesSend";
-import {
   useMemoryAssistStore,
   type MemoryDraftReflectState,
   type SelectedMemoryItem,
 } from "../memory-assist/memoryAssistStore";
-import {
-  commitThreadRulebooksInjection,
-  prepareThreadRulebooksContextForSend,
-  type PreparedThreadRulebooksSend,
-} from "../rulebooks/rulebooksSend";
 import { expandWorkbenchMentionsForSend } from "./expandWorkbenchMentionsForSend";
 import { useWorkbenchMentionStore, type WorkbenchMentionChip } from "./workbenchMentionStore";
 
@@ -33,13 +22,11 @@ export interface WorkbenchExtrasSnapshot {
   readonly reflectState: MemoryDraftReflectState | undefined;
 }
 
-export type PreparedWorkbenchSendContext =
+type PreparedWorkbenchSendContext =
   | {
       readonly ok: true;
       readonly attachments: readonly ComposerFileAttachment[];
       readonly contextRecords: readonly ComposerContextRecord[];
-      readonly pinnedPrepared: PreparedThreadPinnedPagesSend;
-      readonly rulebooksPrepared: PreparedThreadRulebooksSend;
     }
   | {
       readonly ok: false;
@@ -167,9 +154,6 @@ export async function prepareWorkbenchSendContext(input: {
   readonly usesAttachmentUploads: boolean;
   readonly extrasSnapshot: WorkbenchExtrasSnapshot;
 }): Promise<PreparedWorkbenchSendContext> {
-  let expandedAttachments: readonly ComposerFileAttachment[] = [];
-  let expandedContextRecords: readonly ComposerContextRecord[] = [];
-
   if (
     isLocalWorkbenchEnvironmentId(input.environmentId) &&
     (input.extrasSnapshot.mentions.length > 0 || input.extrasSnapshot.memoryItems.length > 0)
@@ -183,59 +167,17 @@ export async function prepareWorkbenchSendContext(input: {
     if (!expanded.ok) {
       return { ok: false, message: expanded.message };
     }
-    expandedAttachments = expanded.attachments;
-    expandedContextRecords = expanded.contextRecords;
+    return {
+      ok: true,
+      attachments: expanded.attachments,
+      contextRecords: expanded.contextRecords,
+    };
   }
-
-  const [pinnedPrepared, rulebooksPrepared] = await Promise.all([
-    prepareThreadPinnedPagesContextForSend({
-      environmentId: input.environmentId,
-      threadId: input.threadId,
-      draftKey: input.draftKey,
-      promptText: input.promptText,
-      workspaceRoot: input.workspaceRoot,
-      latestCompactionId: input.latestCompactionId,
-      ...(input.providerInstanceId !== undefined
-        ? { providerInstanceId: input.providerInstanceId }
-        : {}),
-      freshSession: input.freshSession,
-      ...(input.forceCompaction === true ? { forceCompaction: true } : {}),
-      ...(input.isFirstTurn === true ? { isFirstTurn: true } : {}),
-      memoryItems: input.extrasSnapshot.memoryItems,
-    }),
-    prepareThreadRulebooksContextForSend({
-      environmentId: input.environmentId,
-      threadId: input.threadId,
-      promptText: input.promptText,
-      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
-      workspaceRoot: input.workspaceRoot,
-      ...(input.worktreePath !== undefined ? { worktreePath: input.worktreePath } : {}),
-      ...(input.taskFolder !== undefined ? { taskFolder: input.taskFolder } : {}),
-      ...(input.worktreeRepositories !== undefined
-        ? { worktreeRepositories: input.worktreeRepositories }
-        : {}),
-      ...(input.repoNames !== undefined ? { repoNames: input.repoNames } : {}),
-      ...(input.repoPaths !== undefined ? { repoPaths: input.repoPaths } : {}),
-      latestCompactionId: input.latestCompactionId,
-      ...(input.providerInstanceId !== undefined
-        ? { providerInstanceId: input.providerInstanceId }
-        : {}),
-      freshSession: input.freshSession,
-      ...(input.forceCompaction === true ? { forceCompaction: true } : {}),
-      ...(input.isFirstTurn === true ? { isFirstTurn: true } : {}),
-    }),
-  ]);
 
   return {
     ok: true,
-    attachments: expandedAttachments,
-    contextRecords: [
-      ...expandedContextRecords,
-      ...pinnedPrepared.contextRecords,
-      ...rulebooksPrepared.contextRecords,
-    ],
-    pinnedPrepared,
-    rulebooksPrepared,
+    attachments: [],
+    contextRecords: [],
   };
 }
 
@@ -251,42 +193,4 @@ export function applyWorkbenchContextToMessage(input: {
     text: appendKnowledgeContextReferences(input.text, input.contextRecords),
     context: mergeMessageContextWithRecords(input.context, input.contextRecords),
   };
-}
-
-export function commitWorkbenchSendPostEffects(input: {
-  readonly environmentId: EnvironmentId;
-  readonly threadId: string;
-  readonly draftKey: string;
-  readonly pinnedPrepared: PreparedThreadPinnedPagesSend;
-  readonly rulebooksPrepared?: PreparedThreadRulebooksSend;
-  readonly messageId?: string | null;
-  readonly providerInstanceId?: string | null;
-  readonly commitPinnedPages?: boolean;
-  readonly commitRulebooks?: boolean;
-}): void {
-  if (input.pinnedPrepared.autoSearchConsumed) {
-    clearThreadAutoPageSearch(input.draftKey, input.pinnedPrepared.autoSearchRevision);
-  }
-  if (input.commitPinnedPages !== false && input.pinnedPrepared.commitState) {
-    void commitThreadPinnedPagesInjection({
-      environmentId: input.environmentId,
-      threadId: input.threadId,
-      commitState: input.pinnedPrepared.commitState,
-      ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
-      ...(input.providerInstanceId !== undefined
-        ? { providerInstanceId: input.providerInstanceId }
-        : {}),
-    });
-  }
-  if (input.commitRulebooks !== false && input.rulebooksPrepared?.commitState) {
-    void commitThreadRulebooksInjection({
-      environmentId: input.environmentId,
-      threadId: input.threadId,
-      commitState: input.rulebooksPrepared.commitState,
-      ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
-      ...(input.providerInstanceId !== undefined
-        ? { providerInstanceId: input.providerInstanceId }
-        : {}),
-    });
-  }
 }

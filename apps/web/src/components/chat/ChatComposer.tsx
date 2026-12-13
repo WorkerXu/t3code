@@ -278,7 +278,6 @@ import { Button } from "../ui/button";
 import { closeOpenPopups } from "../ui/open-popups";
 import { Spinner } from "../ui/spinner";
 import { ComposerInstructionFilesButton } from "../../custom/instruction-files/ComposerInstructionFilesButton";
-import { InstructionFilesDialog } from "../../custom/instruction-files/InstructionFilesDialog";
 import { ComposerMemoryBar } from "../../custom/memory-assist/ComposerMemoryBar";
 import { ComposerPageSearchTriggerButton } from "../../custom/memory-assist/ComposerPageSearchTriggerButton";
 import { KnowledgePageSearchDialog } from "../../custom/memory-assist/KnowledgePageSearchDialog";
@@ -289,7 +288,6 @@ import {
   useMemoryAssistStore,
 } from "../../custom/memory-assist/memoryAssistStore";
 import { MacFilePickerDialog } from "../../custom/mac-picker/MacFilePickerDialog";
-import { ComposerAutoPageSearchToggleButton } from "../../custom/hindsight-project/ComposerAutoPageSearchToggleButton";
 import { usePromptAutocomplete } from "../../custom/prompt-autocomplete/usePromptAutocomplete";
 import { SkillSearchDialog } from "../../custom/skill-search/SkillSearchDialog";
 import { WorkbenchMentionChips } from "../../custom/workbench-mentions/WorkbenchMentionChips";
@@ -1227,7 +1225,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     readonly initialQuery?: string;
   } | null>(null);
   const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);
-  const [instructionFilesOpen, setInstructionFilesOpen] = useState(false);
   const [pageSearchOpen, setPageSearchOpen] = useState(false);
   const isLocalWorkbenchEnv = useWorkbenchLocalEnvironment(environmentId);
   useConsumeTurnReflectOpen({
@@ -3422,24 +3419,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const [localEnvironmentDisabledAtMount] = useState(isLocalEnvironmentDisabled);
   const [webFolderPickerDraftKey, setWebFolderPickerDraftKey] = useState<string | null>(null);
   const prevWorkbenchModalEnvRef = useRef(environmentId);
-  const prevInstructionFilesThreadRef = useRef(activeThreadId);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- closes local-only workbench modals whenever the active environment changes or stops matching the local Sidecar host so stale dialogs never query Sidecar with a remote environmentId or resurface on return
   useEffect(() => {
     const envChanged = prevWorkbenchModalEnvRef.current !== environmentId;
-    const threadChanged = prevInstructionFilesThreadRef.current !== activeThreadId;
     prevWorkbenchModalEnvRef.current = environmentId;
-    prevInstructionFilesThreadRef.current = activeThreadId;
     if (!isLocalWorkbenchEnv || envChanged) {
       setSkillSearch(null);
       setWorkbenchMentionPicker(null);
       setMemoryPickerOpen(false);
-      setInstructionFilesOpen(false);
       setPageSearchOpen(false);
       setWebFolderPickerDraftKey(null);
-    } else if (threadChanged) {
-      setInstructionFilesOpen(false);
     }
-  }, [activeThreadId, environmentId, isLocalWorkbenchEnv]);
+  }, [environmentId, isLocalWorkbenchEnv]);
   const preparedConnection = usePreparedConnection(environmentId);
   const pickFolder = window.desktopBridge?.pickFolder;
   // The picker returns a path on this computer, so it is offered under the same rule as dropped
@@ -4694,7 +4685,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         !isLiteralPendingAnswer &&
                         environmentUnavailable === null
                       }
-                      onOpen={() => setInstructionFilesOpen(true)}
+                      cwd={gitCwd ?? null}
+                      threadId={activeThreadId}
+                      projectId={activeProjectId}
                     />
                     <ComposerPageSearchTriggerButton
                       draftKey={composerDraftTargetKey}
@@ -4704,15 +4697,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         environmentUnavailable === null
                       }
                       onOpenSearch={() => setPageSearchOpen(true)}
-                    />
-                    <ComposerAutoPageSearchToggleButton
-                      draftKey={composerDraftTargetKey}
-                      enabled={
-                        isLocalWorkbenchEnv &&
-                        !isLiteralPendingAnswer &&
-                        environmentUnavailable === null
-                      }
-                      disabled={composerEditorDisabled || prompt.trimStart().startsWith("/")}
                     />
                   </div>
                 ) : null}
@@ -4869,24 +4853,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           }}
         />
       )}
-      {isLocalWorkbenchEnv && instructionFilesOpen ? (
-        <InstructionFilesDialog
-          environmentId={environmentId}
-          activeThreadId={activeThreadId}
-          activeProjectId={activeProjectId}
-          gitCwd={gitCwd ?? null}
-          onInsertLinks={(paths) => {
-            const serialized = paths
-              .map((entryPath) => serializeComposerFileLink(entryPath))
-              .join(" ");
-            if (!serialized) return true;
-            return insertComposerTextAtEndStable(`${serialized} `, {
-              ensureLeadingBoundary: true,
-            });
-          }}
-          onClose={() => setInstructionFilesOpen(false)}
-        />
-      ) : null}
       {isLocalWorkbenchEnv && memoryPickerOpen ? (
         <MemoryPickerDialog
           draftKey={composerDraftTargetKey}

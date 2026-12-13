@@ -10,7 +10,6 @@ import {
   FolderIcon,
   FolderPlusIcon,
   PencilIcon,
-  PinIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -33,12 +32,10 @@ import {
   fetchProjectCustomPages,
   searchProjectCustomPages,
   updateProjectCustomFolder,
-  updateProjectDefaultPinnedPages,
   type ProjectCustomFolderNodeData,
   type ProjectCustomPageSearchHitData,
   type ProjectCustomPageSummaryData,
   type ProjectCustomTreeNodeData,
-  type ThreadPinnedKnowledgeItemRefData,
 } from "./api";
 import {
   ProjectCustomPageFormDialog,
@@ -47,7 +44,6 @@ import {
   formatShortTimestamp,
   type FolderOption,
 } from "./ProjectCustomPageDialog";
-import { useThreadPinnedPagesStore } from "./threadPinnedPagesStore";
 
 function collectFolderOptions(
   nodes: readonly ProjectCustomTreeNodeData[],
@@ -72,26 +68,6 @@ function countSubtreeItems(folder: ProjectCustomFolderNodeData): number {
     }
   }
   return count;
-}
-
-function collectDefaultPinnedRefs(
-  nodes: readonly ProjectCustomTreeNodeData[],
-  out: ThreadPinnedKnowledgeItemRefData[] = [],
-): ThreadPinnedKnowledgeItemRefData[] {
-  for (const node of nodes) {
-    if (node.defaultPinned) {
-      out.push({
-        kind: node.kind,
-        id: node.id,
-        lastKnownName: node.name,
-        ...(node.folderPath ? { lastKnownFolderPath: node.folderPath } : {}),
-      });
-    }
-    if (node.kind === "folder") {
-      collectDefaultPinnedRefs(node.children, out);
-    }
-  }
-  return out;
 }
 
 function collectFolderAncestorPath(
@@ -320,46 +296,8 @@ export function ProjectCustomPagesSection({
       }
       setPendingDelete(null);
       setReloadNonce((n) => n + 1);
-      useThreadPinnedPagesStore.getState().notifyBankChanged();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "删除失败。");
-    }
-    setBusyId(null);
-  };
-
-  const handleToggleDefaultPin = async (target: {
-    readonly kind: "page" | "folder";
-    readonly id: string;
-    readonly name: string;
-    readonly folderPath: string;
-    readonly defaultPinned?: boolean;
-  }) => {
-    if (!canOperate || busyId) return;
-    setBusyId(`pin:${target.kind}:${target.id}`);
-    setActionError(null);
-    const currentRefs = collectDefaultPinnedRefs(tree);
-    const nextRefs = target.defaultPinned
-      ? currentRefs.filter((item) => !(item.kind === target.kind && item.id === target.id))
-      : [
-          ...currentRefs,
-          {
-            kind: target.kind,
-            id: target.id,
-            lastKnownName: target.name,
-            ...(target.folderPath ? { lastKnownFolderPath: target.folderPath } : {}),
-          },
-        ];
-    try {
-      await updateProjectDefaultPinnedPages({
-        environmentId,
-        bankId,
-        workspaceRoot,
-        items: nextRefs,
-      });
-      setReloadNonce((n) => n + 1);
-      useThreadPinnedPagesStore.getState().notifyBankChanged();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : "更新默认常驻失败。");
     }
     setBusyId(null);
   };
@@ -403,7 +341,6 @@ export function ProjectCustomPagesSection({
       setFolderModal(null);
       expandFolderPath(createdParentId);
       setReloadNonce((n) => n + 1);
-      useThreadPinnedPagesStore.getState().notifyBankChanged();
     } catch (err) {
       setFolderModalError(err instanceof Error ? err.message : "保存文件夹失败。");
     }
@@ -461,45 +398,6 @@ export function ProjectCustomPagesSection({
                 ) : null}
               </div>
               <div className="flex shrink-0 items-center gap-0.5">
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        type="button"
-                        size="icon-xs"
-                        variant="ghost"
-                        disabled={!canOperate || busyId !== null}
-                        aria-label={
-                          node.defaultPinned ? "取消新对话默认常驻" : "设为新对话默认常驻"
-                        }
-                        aria-pressed={node.defaultPinned === true}
-                        data-default-pin-active={node.defaultPinned ? "true" : "false"}
-                        onClick={() =>
-                          void handleToggleDefaultPin({
-                            kind: "folder",
-                            id: node.id,
-                            name: node.name,
-                            folderPath: node.folderPath,
-                            ...(node.defaultPinned !== undefined
-                              ? { defaultPinned: node.defaultPinned }
-                              : {}),
-                          })
-                        }
-                      >
-                        <PinIcon
-                          className={
-                            node.defaultPinned
-                              ? "size-3.5 fill-current text-primary"
-                              : "size-3.5 text-muted-foreground"
-                          }
-                        />
-                      </Button>
-                    }
-                  />
-                  <TooltipPopup side="top">
-                    {node.defaultPinned ? "取消新对话默认常驻" : "设为新对话默认常驻"}
-                  </TooltipPopup>
-                </Tooltip>
                 <Button
                   type="button"
                   size="icon-xs"
@@ -662,43 +560,6 @@ export function ProjectCustomPagesSection({
               ) : null}
             </button>
             <div className="flex shrink-0 items-center gap-0.5">
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      type="button"
-                      size="icon-xs"
-                      variant="ghost"
-                      disabled={!canOperate || busyId !== null}
-                      aria-label={node.defaultPinned ? "取消新对话默认常驻" : "设为新对话默认常驻"}
-                      aria-pressed={node.defaultPinned === true}
-                      data-default-pin-active={node.defaultPinned ? "true" : "false"}
-                      onClick={() =>
-                        void handleToggleDefaultPin({
-                          kind: "page",
-                          id: node.id,
-                          name: node.name,
-                          folderPath: node.folderPath,
-                          ...(node.defaultPinned !== undefined
-                            ? { defaultPinned: node.defaultPinned }
-                            : {}),
-                        })
-                      }
-                    >
-                      <PinIcon
-                        className={
-                          node.defaultPinned
-                            ? "size-3.5 fill-current text-primary"
-                            : "size-3.5 text-muted-foreground"
-                        }
-                      />
-                    </Button>
-                  }
-                />
-                <TooltipPopup side="top">
-                  {node.defaultPinned ? "取消新对话默认常驻" : "设为新对话默认常驻"}
-                </TooltipPopup>
-              </Tooltip>
               <Button
                 type="button"
                 size="icon-xs"

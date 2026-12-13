@@ -366,16 +366,16 @@ describe("SidebarWorkbenchLauncher & DingTalk badge", () => {
     const libraryItem = document.querySelector<HTMLButtonElement>(
       'button[data-workbench-app-id="library"]',
     );
-    const rulebooksItem = document.querySelector<HTMLButtonElement>(
-      'button[data-workbench-app-id="rulebooks"]',
+    const agentDocsItem = document.querySelector<HTMLButtonElement>(
+      'button[data-workbench-app-id="agent-docs"]',
     );
     expect(dingtalkItem).not.toBeNull();
     expect(libraryItem).not.toBeNull();
-    expect(rulebooksItem).not.toBeNull();
+    expect(agentDocsItem).not.toBeNull();
     expect(dingtalkItem?.textContent).toContain("钉钉");
     expect(dingtalkItem?.querySelector("[data-workbench-app-badge]")?.textContent).toBe("3");
     expect(libraryItem?.textContent).toContain("本地资料库");
-    expect(rulebooksItem?.textContent).toContain("规范与技能");
+    expect(agentDocsItem?.textContent).toContain("文档与技能");
 
     // Pressing Escape closes the popover
     await userEvent.keyboard("{Escape}");

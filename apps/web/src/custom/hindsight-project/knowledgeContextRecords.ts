@@ -9,8 +9,6 @@ import {
   toKindScopedComposerContextId,
 } from "@t3tools/shared/composerContextReferences";
 
-import type { ThreadPinnedPagesPrepareReason } from "./api";
-
 const HINDSIGHT_KNOWLEDGE_CONTEXT_KIND = "hindsight-knowledge";
 const MAX_PAYLOAD_JSON_CHARS = 60_000;
 const MAX_SINGLE_CHUNK_CHARS = 48_000;
@@ -94,80 +92,6 @@ function fitPayloadToBudget(
     encodedLen = JSON.stringify(payload).length;
   }
   return payload;
-}
-
-function reasonSubtitle(reason: ThreadPinnedPagesPrepareReason | undefined): string | undefined {
-  switch (reason) {
-    case "first_turn":
-      return "首轮注入";
-    case "fresh_session":
-      return "新会话重注";
-    case "compaction":
-      return "压缩后重注";
-    case "provider_changed":
-      return "切换驱动重注";
-    case "changed":
-      return "清单变更重注";
-    case "cleared":
-      return "已清空常驻指引";
-    case "auto_search":
-      return "本轮按提问匹配";
-    default:
-      return undefined;
-  }
-}
-
-export function buildKnowledgeGuideContextRecord(input: {
-  readonly producerId: string;
-  readonly reason: ThreadPinnedPagesPrepareReason | undefined;
-  readonly pinnedCount?: number | undefined;
-  readonly autoMatchedCount?: number | undefined;
-  readonly text: string;
-}): UnknownContextRecord {
-  const pinnedCount = Math.max(0, input.pinnedCount ?? 0);
-  const autoMatchedCount = Math.max(0, input.autoMatchedCount ?? 0);
-
-  let category: HindsightKnowledgeContextCategory;
-  let title: string;
-  let subtitle: string | undefined;
-
-  if (input.reason === "cleared") {
-    category = "cleared";
-    title = "常驻知识页已清空";
-    subtitle = reasonSubtitle("cleared");
-  } else if (pinnedCount > 0 && autoMatchedCount > 0) {
-    category = "mixed";
-    title = `知识页 · ${String(pinnedCount + autoMatchedCount)}`;
-    subtitle = `常驻 ${String(pinnedCount)} · 匹配 ${String(autoMatchedCount)}`;
-  } else if (input.reason === "auto_search" || (pinnedCount === 0 && autoMatchedCount > 0)) {
-    category = "auto-search";
-    title = autoMatchedCount > 0 ? `自动匹配 · ${String(autoMatchedCount)}` : "自动匹配知识页";
-    subtitle = reasonSubtitle("auto_search");
-  } else {
-    category = "pinned";
-    title = pinnedCount > 0 ? `常驻知识页 · ${String(pinnedCount)}` : "常驻知识页";
-    subtitle = reasonSubtitle(input.reason);
-  }
-
-  const label = sanitizeComposerContextLabel(title, HINDSIGHT_KNOWLEDGE_CONTEXT_KIND);
-  const payload = fitPayloadToBudget(
-    "hindsight_knowledge",
-    {
-      v: 1,
-      category,
-      title: label,
-      ...(subtitle ? { subtitle } : {}),
-    },
-    input.text,
-  );
-
-  return {
-    version: 1,
-    kind: HINDSIGHT_KNOWLEDGE_CONTEXT_KIND,
-    contextId: toKindScopedComposerContextId(HINDSIGHT_KNOWLEDGE_CONTEXT_KIND, input.producerId),
-    label,
-    payload,
-  };
 }
 
 function splitTextIntoChunks(text: string, maxChunkChars: number): string[] {

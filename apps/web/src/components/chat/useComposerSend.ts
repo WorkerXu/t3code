@@ -4,7 +4,6 @@ import {
 } from "../../custom/hindsight-project/knowledgeContextRecords";
 import {
   applyWorkbenchContextToMessage,
-  commitWorkbenchSendPostEffects,
   consumeSentWorkbenchExtras,
   prepareWorkbenchSendContext,
   restoreWorkbenchExtrasIfEmpty,
@@ -899,17 +898,6 @@ export function useComposerSend(input: ComposerSendInput) {
           if (sideUsesAttachmentUploads) {
             releaseDraftAttachments(effectiveSideAttachments);
           }
-          if (preparedSideWorkbench && preparedSideWorkbench.ok) {
-            commitWorkbenchSendPostEffects({
-              environmentId,
-              threadId: activeThread.id,
-              draftKey: sideWorkbenchDraftKey,
-              pinnedPrepared: preparedSideWorkbench.pinnedPrepared,
-              rulebooksPrepared: preparedSideWorkbench.rulebooksPrepared,
-              commitPinnedPages: false,
-              commitRulebooks: false,
-            });
-          }
         } else {
           if (sideWorkbenchAttachments.length > 0 && sideUsesAttachmentUploads) {
             releaseDraftAttachments(sideWorkbenchAttachments);
@@ -1374,15 +1362,6 @@ export function useComposerSend(input: ComposerSendInput) {
         if (preparedPlanWorkbench.attachments.length > 0 && followUpUsesAttachmentUploads) {
           releaseDraftAttachments(preparedPlanWorkbench.attachments);
         }
-        commitWorkbenchSendPostEffects({
-          environmentId,
-          threadId: activeThread.id,
-          draftKey: workbenchDraftKey,
-          pinnedPrepared: preparedPlanWorkbench.pinnedPrepared,
-          rulebooksPrepared: preparedPlanWorkbench.rulebooksPrepared,
-          messageId: followUpMessageId,
-          providerInstanceId: ctxSelectedModelSelection.instanceId,
-        });
         if (
           submissionIntent === "background" &&
           currentRouteThreadKeyRef.current === routeThreadKey
@@ -1908,8 +1887,6 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     const expandedWorkbenchAttachments = preparedWorkbench.attachments;
-    const pinnedPrepared = preparedWorkbench.pinnedPrepared;
-    const rulebooksPrepared = preparedWorkbench.rulebooksPrepared;
     const extraKnowledgeContextRecords = preparedWorkbench.contextRecords;
     const effectiveOutgoingMessageText = appendKnowledgeContextReferences(
       outgoingMessageText,
@@ -1982,15 +1959,6 @@ export function useComposerSend(input: ComposerSendInput) {
         )
       ) {
         consumeSentWorkbenchExtras(workbenchDraftKey, workbenchExtrasBeforePreparation);
-        commitWorkbenchSendPostEffects({
-          environmentId,
-          threadId: threadIdForSend,
-          draftKey: workbenchDraftKey,
-          pinnedPrepared,
-          rulebooksPrepared,
-          commitPinnedPages: false,
-          commitRulebooks: false,
-        });
       }
       return;
     }
@@ -2212,15 +2180,6 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
-        commitWorkbenchSendPostEffects({
-          environmentId,
-          threadId: threadIdForSend,
-          draftKey: workbenchDraftKey,
-          pinnedPrepared,
-          rulebooksPrepared,
-          messageId: messageIdForSend,
-          providerInstanceId: ctxSelectedModelSelection.instanceId,
-        });
         if (isSkillReloadCommand(trimmed)) {
           void refreshProviders({
             environmentId,

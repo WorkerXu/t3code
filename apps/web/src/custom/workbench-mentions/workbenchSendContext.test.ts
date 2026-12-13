@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { ComposerFileAttachment } from "../../composerDraftStore";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
-import { useThreadPinnedPagesStore } from "../hindsight-project/threadPinnedPagesStore";
 import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
 import {
   encodeLibraryFileMentionItemId,
@@ -42,7 +41,6 @@ vi.mock(import("../../lib/attachmentUploadQueue"), async (importOriginal) => {
 });
 import {
   applyWorkbenchContextToMessage,
-  commitWorkbenchSendPostEffects,
   consumeSentWorkbenchExtras,
   prepareWorkbenchSendContext,
   restoreWorkbenchExtrasIfEmpty,
@@ -99,13 +97,6 @@ function makeReflect(id: string, title = `反思 ${id}`): SelectedMemoryItem {
 afterEach(() => {
   useWorkbenchMentionStore.setState({ byDraftKey: {} });
   useMemoryAssistStore.setState({ selectedByDraft: {}, reflectByDraft: {} });
-  useThreadPinnedPagesStore.setState({
-    entries: {},
-    revisionByThread: {},
-    bankRevision: 0,
-    autoSearchEnabledByDraft: {},
-    autoSearchRevisionByDraft: {},
-  });
   uploadMocks.started.length = 0;
   uploadMocks.released.length = 0;
   vi.restoreAllMocks();
@@ -176,7 +167,7 @@ describe("workbenchSendContext", () => {
     ).toEqual(["m-new"]);
   });
 
-  it("assembles page index inline + memory/reflect markdown attachments + pinned pages + auto-search and respects commitPinnedPages=false for side chat", async () => {
+  it("assembles page index inline + memory/reflect markdown attachments without calling removed pinned-pages or rulebooks endpoints", async () => {
     const draftKey = "draft:assemble";
     useMemoryAssistStore
       .getState()
@@ -185,17 +176,14 @@ describe("workbenchSendContext", () => {
         makeMemory("mem1"),
         makeReflect("ref-1", "如何排查登录问题"),
       ]);
-    useThreadPinnedPagesStore.getState().toggleAutoSearch(draftKey);
     const snapshot = snapshotWorkbenchExtras(draftKey);
 
     vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
       atom === localEnvironmentIdAtom ? ENV_ID : undefined,
     );
 
-    const markCalls: Array<Record<string, unknown>> = [];
-    const prepareSendBodies: Array<Record<string, unknown>> = [];
     const requestedUrls: string[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       requestedUrls.push(url);
       if (url.includes("/api/workbench/mentions/expand")) {
@@ -225,32 +213,6 @@ describe("workbenchSendContext", () => {
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/prepare-send")) {
-        prepareSendBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
-        return new Response(
-          JSON.stringify({
-            shouldInject: true,
-            reason: "first_turn",
-            pinnedCount: 1,
-            autoMatchedCount: 1,
-            block: { filename: "thread-knowledge-guide.txt", text: "常驻知识页指南内容" },
-            commitState: {
-              bankId: "bank-1",
-              signature: "sig-1",
-              compactionId: null,
-              reason: "first_turn",
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/mark-injected")) {
-        markCalls.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
-        return new Response(JSON.stringify({ ok: true, lastInjectedAt: "2026-12-07T00:00:00Z" }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
       return new Response("not found", { status: 404 });
     });
 
@@ -269,10 +231,8 @@ describe("workbenchSendContext", () => {
     });
     expect(prepared.ok).toBe(true);
     if (!prepared.ok) return;
-    // Inline context records: 1 selected page-index record (counting only page items) + 1 pinned/auto-search guide
-    expect(prepared.contextRecords).toHaveLength(2);
+    expect(prepared.contextRecords).toHaveLength(1);
     expect(prepared.contextRecords[0]?.label).toBe("知识页 · 架构约定");
-    // Reflect + memories become native text/markdown file attachments
     expect(prepared.attachments.map((item) => item.name)).toEqual([
       "hindsight-reflect.md",
       "hindsight-memories.md",
@@ -281,28 +241,16 @@ describe("workbenchSendContext", () => {
     expect(await prepared.attachments[0]?.file?.text()).toContain("# Hindsight 反思结论");
     expect(await prepared.attachments[1]?.file?.text()).toContain("# 引用记忆");
     expect(uploadMocks.started).toHaveLength(2);
-    // Pinned-pages prepare-send still excludes manually selected kind="page" IDs only
-    expect(prepareSendBodies[0]?.excludePageIds).toEqual(["kp-arch"]);
 
     const applied = applyWorkbenchContextToMessage({
       text: "帮我排查登录问题",
       context: undefined,
       contextRecords: prepared.contextRecords,
     });
-    expect(applied.context?.records).toHaveLength(2);
+    expect(applied.context?.records).toHaveLength(1);
     expect(applied.text).toContain("帮我排查登录问题");
-
-    // Side chat commits auto-search clear ONLY without overwriting parent thread's pinned injection state
-    commitWorkbenchSendPostEffects({
-      environmentId: ENV_ID,
-      threadId: "t-parent",
-      draftKey,
-      pinnedPrepared: prepared.pinnedPrepared,
-      commitPinnedPages: false,
-    });
-    expect(useThreadPinnedPagesStore.getState().autoSearchEnabledByDraft[draftKey]).toBeUndefined();
-    expect(markCalls).toHaveLength(0);
-    expect(requestedUrls.some((url) => url.includes("/pinned-skills"))).toBe(false);
+    expect(requestedUrls.some((url) => url.includes("/pinned-pages"))).toBe(false);
+    expect(requestedUrls.some((url) => url.includes("/rulebooks"))).toBe(false);
   });
 
   it("keeps pure kind='page' selections inline without attachment uploads, gates memory/reflect on usesAttachmentUploads, and counts only page items in inline labels", async () => {

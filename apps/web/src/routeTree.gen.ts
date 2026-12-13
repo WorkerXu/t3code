@@ -21,12 +21,12 @@ import { Route as ProjectsProjectKeyRouteImport } from './routes/projects.$proje
 import { Route as ChatWorkflowsRouteImport } from './routes/_chat.workflows'
 import { Route as ChatUsageRouteImport } from './routes/_chat.usage'
 import { Route as ChatSettingsRouteImport } from './routes/_chat.settings'
-import { Route as ChatRulebooksRouteImport } from './routes/_chat.rulebooks'
 import { Route as ChatPullRequestsRouteImport } from './routes/_chat.pull-requests'
 import { Route as ChatNewRouteImport } from './routes/_chat.new'
 import { Route as ChatLibraryRouteImport } from './routes/_chat.library'
 import { Route as ChatIssuesRouteImport } from './routes/_chat.issues'
 import { Route as ChatDingtalkRouteImport } from './routes/_chat.dingtalk'
+import { Route as ChatAgentDocsRouteImport } from './routes/_chat.agent-docs'
 import { Route as ThreadsEnvironmentIdThreadIdRouteImport } from './routes/threads.$environmentId.$threadId'
 import { Route as ChatSettingsWorktreesRouteImport } from './routes/_chat.settings.worktrees'
 import { Route as ChatSettingsVoiceRouteImport } from './routes/_chat.settings.voice'
@@ -121,11 +121,6 @@ const ChatSettingsRoute = ChatSettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => ChatRoute,
 } as any)
-const ChatRulebooksRoute = ChatRulebooksRouteImport.update({
-  id: '/rulebooks',
-  path: '/rulebooks',
-  getParentRoute: () => ChatRoute,
-} as any)
 const ChatPullRequestsRoute = ChatPullRequestsRouteImport.update({
   id: '/pull-requests',
   path: '/pull-requests',
@@ -149,6 +144,11 @@ const ChatIssuesRoute = ChatIssuesRouteImport.update({
 const ChatDingtalkRoute = ChatDingtalkRouteImport.update({
   id: '/dingtalk',
   path: '/dingtalk',
+  getParentRoute: () => ChatRoute,
+} as any)
+const ChatAgentDocsRoute = ChatAgentDocsRouteImport.update({
+  id: '/agent-docs',
+  path: '/agent-docs',
   getParentRoute: () => ChatRoute,
 } as any)
 const ThreadsEnvironmentIdThreadIdRoute =
@@ -340,12 +340,12 @@ export interface FileRoutesByFullPath {
   '/guest': typeof GuestRoute
   '/pair': typeof PairRoute
   '/welcome': typeof WelcomeRoute
+  '/agent-docs': typeof ChatAgentDocsRoute
   '/dingtalk': typeof ChatDingtalkRoute
   '/issues': typeof ChatIssuesRoute
   '/library': typeof ChatLibraryRoute
   '/new': typeof ChatNewRoute
   '/pull-requests': typeof ChatPullRequestsRoute
-  '/rulebooks': typeof ChatRulebooksRoute
   '/settings': typeof ChatSettingsRouteWithChildren
   '/usage': typeof ChatUsageRoute
   '/workflows': typeof ChatWorkflowsRoute
@@ -392,12 +392,12 @@ export interface FileRoutesByTo {
   '/guest': typeof GuestRoute
   '/pair': typeof PairRoute
   '/welcome': typeof WelcomeRoute
+  '/agent-docs': typeof ChatAgentDocsRoute
   '/dingtalk': typeof ChatDingtalkRoute
   '/issues': typeof ChatIssuesRoute
   '/library': typeof ChatLibraryRoute
   '/new': typeof ChatNewRoute
   '/pull-requests': typeof ChatPullRequestsRoute
-  '/rulebooks': typeof ChatRulebooksRoute
   '/settings': typeof ChatSettingsRouteWithChildren
   '/usage': typeof ChatUsageRoute
   '/workflows': typeof ChatWorkflowsRoute
@@ -447,12 +447,12 @@ export interface FileRoutesById {
   '/guest': typeof GuestRoute
   '/pair': typeof PairRoute
   '/welcome': typeof WelcomeRoute
+  '/_chat/agent-docs': typeof ChatAgentDocsRoute
   '/_chat/dingtalk': typeof ChatDingtalkRoute
   '/_chat/issues': typeof ChatIssuesRoute
   '/_chat/library': typeof ChatLibraryRoute
   '/_chat/new': typeof ChatNewRoute
   '/_chat/pull-requests': typeof ChatPullRequestsRoute
-  '/_chat/rulebooks': typeof ChatRulebooksRoute
   '/_chat/settings': typeof ChatSettingsRouteWithChildren
   '/_chat/usage': typeof ChatUsageRoute
   '/_chat/workflows': typeof ChatWorkflowsRoute
@@ -503,12 +503,12 @@ export interface FileRouteTypes {
     | '/guest'
     | '/pair'
     | '/welcome'
+    | '/agent-docs'
     | '/dingtalk'
     | '/issues'
     | '/library'
     | '/new'
     | '/pull-requests'
-    | '/rulebooks'
     | '/settings'
     | '/usage'
     | '/workflows'
@@ -555,12 +555,12 @@ export interface FileRouteTypes {
     | '/guest'
     | '/pair'
     | '/welcome'
+    | '/agent-docs'
     | '/dingtalk'
     | '/issues'
     | '/library'
     | '/new'
     | '/pull-requests'
-    | '/rulebooks'
     | '/settings'
     | '/usage'
     | '/workflows'
@@ -609,12 +609,12 @@ export interface FileRouteTypes {
     | '/guest'
     | '/pair'
     | '/welcome'
+    | '/_chat/agent-docs'
     | '/_chat/dingtalk'
     | '/_chat/issues'
     | '/_chat/library'
     | '/_chat/new'
     | '/_chat/pull-requests'
-    | '/_chat/rulebooks'
     | '/_chat/settings'
     | '/_chat/usage'
     | '/_chat/workflows'
@@ -754,13 +754,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ChatSettingsRouteImport
       parentRoute: typeof ChatRoute
     }
-    '/_chat/rulebooks': {
-      id: '/_chat/rulebooks'
-      path: '/rulebooks'
-      fullPath: '/rulebooks'
-      preLoaderRoute: typeof ChatRulebooksRouteImport
-      parentRoute: typeof ChatRoute
-    }
     '/_chat/pull-requests': {
       id: '/_chat/pull-requests'
       path: '/pull-requests'
@@ -794,6 +787,13 @@ declare module '@tanstack/react-router' {
       path: '/dingtalk'
       fullPath: '/dingtalk'
       preLoaderRoute: typeof ChatDingtalkRouteImport
+      parentRoute: typeof ChatRoute
+    }
+    '/_chat/agent-docs': {
+      id: '/_chat/agent-docs'
+      path: '/agent-docs'
+      fullPath: '/agent-docs'
+      preLoaderRoute: typeof ChatAgentDocsRouteImport
       parentRoute: typeof ChatRoute
     }
     '/threads/$environmentId/$threadId': {
@@ -1108,12 +1108,12 @@ const ChatSettingsRouteWithChildren = ChatSettingsRoute._addFileChildren(
 )
 
 interface ChatRouteChildren {
+  ChatAgentDocsRoute: typeof ChatAgentDocsRoute
   ChatDingtalkRoute: typeof ChatDingtalkRoute
   ChatIssuesRoute: typeof ChatIssuesRoute
   ChatLibraryRoute: typeof ChatLibraryRoute
   ChatNewRoute: typeof ChatNewRoute
   ChatPullRequestsRoute: typeof ChatPullRequestsRoute
-  ChatRulebooksRoute: typeof ChatRulebooksRoute
   ChatSettingsRoute: typeof ChatSettingsRouteWithChildren
   ChatUsageRoute: typeof ChatUsageRoute
   ChatWorkflowsRoute: typeof ChatWorkflowsRoute
@@ -1124,12 +1124,12 @@ interface ChatRouteChildren {
 }
 
 const ChatRouteChildren: ChatRouteChildren = {
+  ChatAgentDocsRoute: ChatAgentDocsRoute,
   ChatDingtalkRoute: ChatDingtalkRoute,
   ChatIssuesRoute: ChatIssuesRoute,
   ChatLibraryRoute: ChatLibraryRoute,
   ChatNewRoute: ChatNewRoute,
   ChatPullRequestsRoute: ChatPullRequestsRoute,
-  ChatRulebooksRoute: ChatRulebooksRoute,
   ChatSettingsRoute: ChatSettingsRouteWithChildren,
   ChatUsageRoute: ChatUsageRoute,
   ChatWorkflowsRoute: ChatWorkflowsRoute,

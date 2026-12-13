@@ -33,7 +33,6 @@ import {
 import type { ComposerHandleRef } from "../../composerHandleContext";
 import {
   applyWorkbenchContextToMessage,
-  commitWorkbenchSendPostEffects,
   consumeSentWorkbenchExtras,
   prepareWorkbenchSendContext,
   snapshotWorkbenchExtras,
@@ -478,15 +477,6 @@ export function useImplementPlanInNewThread(input: ImplementPlanInNewThreadInput
 
     if (failure === null) {
       consumeSentWorkbenchExtras(workbenchDraftKey, workbenchExtrasSnapshot);
-      commitWorkbenchSendPostEffects({
-        environmentId,
-        threadId: nextThreadId,
-        draftKey: workbenchDraftKey,
-        pinnedPrepared: preparedWorkbench.pinnedPrepared,
-        rulebooksPrepared: preparedWorkbench.rulebooksPrepared,
-        messageId: startMessageId,
-        providerInstanceId: nextThreadModelSelection.instanceId,
-      });
       if (preparedWorkbench.attachments.length > 0 && usesAttachmentUploads) {
         releaseDraftAttachments(preparedWorkbench.attachments);
       }

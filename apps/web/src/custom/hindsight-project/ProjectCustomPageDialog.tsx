@@ -49,7 +49,6 @@ import {
 } from "./api";
 import { inspectUtcCron } from "./cronUtils";
 import { exportPageAsPdf } from "./pagePrintExport";
-import { useThreadPinnedPagesStore } from "./threadPinnedPagesStore";
 
 export interface FolderOption {
   readonly id: string;
@@ -1613,7 +1612,6 @@ export function ProjectCustomPageFormDialog({
         savedPageId = updated.page.id;
         savedName = updated.page.name;
       }
-      useThreadPinnedPagesStore.getState().notifyBankChanged();
       await onSaved?.({
         ...(savedPageId ? { pageId: savedPageId } : {}),
         ...(savedName ? { name: savedName } : {}),

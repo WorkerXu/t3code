@@ -8,7 +8,7 @@ export type InstructionFileName = (typeof INSTRUCTION_FILE_NAMES)[number];
 
 export type InstructionFilesScope = "directory" | "global";
 
-export type InstructionFileKind = "missing" | "file" | "symlink" | "broken_symlink" | "other";
+type InstructionFileKind = "missing" | "file" | "symlink" | "broken_symlink" | "other";
 
 export interface InstructionFileEntryData {
   readonly name: InstructionFileName;
@@ -34,41 +34,7 @@ export interface InstructionFilesInspectData {
   readonly files: readonly InstructionFileEntryData[];
 }
 
-export interface InstructionScannedFileData {
-  readonly relativeDir: string;
-  readonly dir: string;
-  readonly name: InstructionFileName;
-  readonly path: string;
-  readonly kind: "file" | "symlink";
-  readonly symlinkTarget: string | null;
-  readonly symlinksToAgents: boolean;
-  readonly includesAgentsDirective: boolean;
-  readonly content: string;
-  readonly sizeBytes: number;
-  readonly mtimeMs: number | null;
-}
-
-export interface InstructionFilesScanData {
-  readonly dir: string;
-  readonly dirExists: boolean;
-  readonly files: readonly InstructionScannedFileData[];
-}
-
-export interface InstructionMarkdownCandidateData {
-  readonly insertText: string;
-  readonly name: string;
-  readonly relativeDir: string;
-  readonly path: string;
-  readonly isInstructionFile: boolean;
-}
-
-export interface InstructionMarkdownListData {
-  readonly scope: InstructionFilesScope;
-  readonly dir: string | null;
-  readonly files: readonly InstructionMarkdownCandidateData[];
-}
-
-export interface InstructionFileTranslateData {
+interface InstructionFileTranslateData {
   readonly translated: string;
   readonly cached: boolean;
   readonly alreadyChinese: boolean;
@@ -189,44 +155,6 @@ export async function inspectInstructionFiles(
   );
 }
 
-export async function scanInstructionFiles(
-  input: {
-    readonly environmentId: string;
-    readonly dir: string;
-  },
-  signal?: AbortSignal,
-): Promise<InstructionFilesScanData> {
-  const params = new URLSearchParams({
-    environmentId: input.environmentId,
-    dir: input.dir,
-  });
-  return await requestInstructionFilesJson<InstructionFilesScanData>(`/scan?${params.toString()}`, {
-    method: "GET",
-    ...(signal ? { signal } : {}),
-  });
-}
-
-export async function listInstructionMarkdownFiles(
-  input: {
-    readonly environmentId: string;
-    readonly scope: InstructionFilesScope;
-    readonly dir?: string | null;
-  },
-  signal?: AbortSignal,
-): Promise<InstructionMarkdownListData> {
-  const params = new URLSearchParams({
-    environmentId: input.environmentId,
-    scope: input.scope,
-  });
-  if (input.scope === "directory" && input.dir) {
-    params.set("dir", input.dir);
-  }
-  return await requestInstructionFilesJson<InstructionMarkdownListData>(
-    `/markdown-files?${params.toString()}`,
-    { method: "GET", ...(signal ? { signal } : {}) },
-  );
-}
-
 export async function writeInstructionFile(input: {
   readonly environmentId: string;
   readonly scope: InstructionFilesScope;
@@ -246,6 +174,27 @@ export async function writeInstructionFile(input: {
       content: input.content,
       ...(input.expectedMtimeMs !== undefined ? { expectedMtimeMs: input.expectedMtimeMs } : {}),
       ...(input.force === true ? { force: true } : {}),
+    }),
+  });
+}
+
+export async function symlinkInstructionFileToAgents(input: {
+  readonly environmentId: string;
+  readonly scope: InstructionFilesScope;
+  readonly dir?: string | null;
+  readonly file: InstructionFileName;
+  readonly overwrite?: boolean;
+  readonly expectedMtimeMs?: number | null;
+}): Promise<InstructionFilesInspectData> {
+  return await requestInstructionFilesJson<InstructionFilesInspectData>("/symlink", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      scope: input.scope,
+      ...(input.scope === "directory" && input.dir ? { dir: input.dir } : {}),
+      file: input.file,
+      ...(input.overwrite === true ? { overwrite: true } : {}),
+      ...(input.expectedMtimeMs !== undefined ? { expectedMtimeMs: input.expectedMtimeMs } : {}),
     }),
   });
 }

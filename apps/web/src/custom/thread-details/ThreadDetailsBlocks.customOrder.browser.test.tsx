@@ -45,10 +45,6 @@ function Harness(props: { readonly hideRepositories?: boolean; readonly hideAll?
       !props.hideAll && !props.hideRepositories && visibility.gitActions
         ? box("Repositories")
         : null,
-    "custom:pinnedPages":
-      !props.hideAll && visibility["custom:pinnedPages"] ? box("常驻知识页内容") : null,
-    "custom:rulebooks":
-      !props.hideAll && visibility["custom:rulebooks"] ? box("生效规范内容") : null,
     "custom:mcpTools": !props.hideAll && visibility["custom:mcpTools"] ? box("MCP 工具内容") : null,
     servers: null,
     automations: null,
@@ -150,14 +146,12 @@ async function pointerDrag(source: Element, target: Element) {
 }
 
 describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
-  it("renders custom:pinnedPages, custom:mcpTools, relationships, and sideChats in default order and keeps custom blocks when repositories is hidden", async () => {
+  it("renders custom:mcpTools, relationships, and sideChats in default order and keeps custom blocks when repositories is hidden", async () => {
     using _reset = setupThreadDetailsSettings();
     await using screen = await render(<Harness />);
     expect(visibleBlockIds()).toEqual([
       "environment",
       "repositories",
-      "custom:pinnedPages",
-      "custom:rulebooks",
       "custom:mcpTools",
       "relationships",
       "sideChats",
@@ -166,19 +160,17 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
     await screen.rerender(<Harness hideRepositories />);
     expect(visibleBlockIds()).toEqual([
       "environment",
-      "custom:pinnedPages",
-      "custom:rulebooks",
       "custom:mcpTools",
       "relationships",
       "sideChats",
     ]);
   });
 
-  it("reorders custom:pinnedPages, custom:mcpTools, relationships, and sideChats independently via keyboard (Space/Arrow/Escape) and pointer drag", async () => {
+  it("reorders custom:mcpTools, relationships, and sideChats independently via keyboard (Space/Arrow/Escape) and pointer drag", async () => {
     using _reset = setupThreadDetailsSettings();
     await using _screen = await render(<Harness />);
 
-    // Keyboard drag: pick up 工具 with Space, move up above 生效规范, drop with Space.
+    // Keyboard drag: pick up 工具 with Space, move up above Repositories, drop with Space.
     const mcpGrip = page.getByRole("button", { name: "Move 工具" });
     (mcpGrip.element() as HTMLElement).focus();
     await userEvent.keyboard(" ");
@@ -187,15 +179,7 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
 
     await expect
       .poll(() => visibleBlockIds())
-      .toEqual([
-        "environment",
-        "repositories",
-        "custom:pinnedPages",
-        "custom:mcpTools",
-        "custom:rulebooks",
-        "relationships",
-        "sideChats",
-      ]);
+      .toEqual(["environment", "custom:mcpTools", "repositories", "relationships", "sideChats"]);
 
     // Keyboard Escape cancels drag without changing order.
     const sideChatsGrip = page.getByRole("button", { name: "Move Side chats" });
@@ -206,15 +190,7 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
 
     await expect
       .poll(() => visibleBlockIds())
-      .toEqual([
-        "environment",
-        "repositories",
-        "custom:pinnedPages",
-        "custom:mcpTools",
-        "custom:rulebooks",
-        "relationships",
-        "sideChats",
-      ]);
+      .toEqual(["environment", "custom:mcpTools", "repositories", "relationships", "sideChats"]);
 
     // Pointer drag: drag Side chats up onto Lineage (relationships) so Side chats precedes Lineage.
     const lineageBlock = document.querySelector('[data-thread-details-block-id="relationships"]')!;
@@ -222,51 +198,16 @@ describe("ThreadDetailsBlocks custom and split draggable blocks", () => {
 
     await expect
       .poll(() => visibleBlockIds())
-      .toEqual([
-        "environment",
-        "repositories",
-        "custom:pinnedPages",
-        "custom:mcpTools",
-        "custom:rulebooks",
-        "sideChats",
-        "relationships",
-      ]);
-
-    // Pointer drag: drag 常驻知识页 below Lineage independently.
-    const pinnedGrip = page.getByRole("button", { name: "Move 常驻知识页" });
-    const lineageAfter = document.querySelector('[data-thread-details-block-id="relationships"]')!;
-    await pointerDrag(pinnedGrip.element(), lineageAfter);
-
-    await expect
-      .poll(() => visibleBlockIds())
-      .toEqual([
-        "environment",
-        "repositories",
-        "custom:mcpTools",
-        "custom:rulebooks",
-        "sideChats",
-        "relationships",
-        "custom:pinnedPages",
-      ]);
+      .toEqual(["environment", "custom:mcpTools", "repositories", "sideChats", "relationships"]);
 
     // Reset to default via menu restores default order.
     await page.getByRole("button", { name: "Open menu" }).click();
-    await expect.element(page.getByRole("menuitemcheckbox", { name: "常驻知识页" })).toBeVisible();
-    await expect.element(page.getByRole("menuitemcheckbox", { name: "生效规范" })).toBeVisible();
     await expect.element(page.getByRole("menuitemcheckbox", { name: "工具" })).toBeVisible();
     await page.getByRole("menuitem", { name: "Reset to default" }).click();
 
     await expect
       .poll(() => visibleBlockIds())
-      .toEqual([
-        "environment",
-        "repositories",
-        "custom:pinnedPages",
-        "custom:rulebooks",
-        "custom:mcpTools",
-        "relationships",
-        "sideChats",
-      ]);
+      .toEqual(["environment", "repositories", "custom:mcpTools", "relationships", "sideChats"]);
   });
 
   it("shows empty-card fallback when all items including custom blocks are hidden", async () => {

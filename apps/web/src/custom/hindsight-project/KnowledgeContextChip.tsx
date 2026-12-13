@@ -17,10 +17,6 @@ import {
   stripThreadSkillsTagForDisplay,
 } from "../mcp-tools/threadSkillContextRecords";
 import {
-  parseThreadRulebooksContextRecord,
-  stripThreadRulebooksTagForDisplay,
-} from "../rulebooks/rulebookContextRecords";
-import {
   parseWebpageContextRecord,
   stripWebpageTagForDisplay,
 } from "../workbench-mentions/webpageContextRecords";
@@ -29,6 +25,40 @@ import {
   stripHindsightTagForDisplay,
   type HindsightKnowledgeContextCategory,
 } from "./knowledgeContextRecords";
+
+const LEGACY_RULEBOOKS_KIND = "t3-thread-rulebooks";
+const LEGACY_RULEBOOKS_ESCAPED_CLOSE_RE = /<\\\/t3_thread_rulebooks\b/giu;
+
+function parseLegacyRulebooksContextRecord(record: ComposerContextRecord | undefined): {
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly content: string;
+} | null {
+  if (!record || record.kind !== LEGACY_RULEBOOKS_KIND || !("payload" in record)) return null;
+  const raw = record.payload;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.v !== 1 || typeof obj.content !== "string") return null;
+  if (obj.category !== "active" && obj.category !== "cleared") return null;
+  const title =
+    typeof obj.title === "string" && obj.title.trim().length > 0 ? obj.title.trim() : record.label;
+  const subtitle =
+    typeof obj.subtitle === "string" && obj.subtitle.trim().length > 0
+      ? obj.subtitle.trim()
+      : undefined;
+  return { title, ...(subtitle ? { subtitle } : {}), content: obj.content };
+}
+
+function stripLegacyRulebooksTagForDisplay(content: string): string {
+  const trimmed = content.trim();
+  const openTag = "<t3_thread_rulebooks>";
+  const closeTag = "</t3_thread_rulebooks>";
+  const inner =
+    trimmed.startsWith(openTag) && trimmed.endsWith(closeTag)
+      ? trimmed.slice(openTag.length, trimmed.length - closeTag.length).trim()
+      : trimmed;
+  return inner.replace(LEGACY_RULEBOOKS_ESCAPED_CLOSE_RE, "</t3_thread_rulebooks");
+}
 
 function toSafeHttpUrl(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
@@ -58,26 +88,31 @@ export function renderCustomUserMessageContextChip(input: {
   readonly record: ComposerContextRecord | undefined;
   readonly copyMarkdown: string;
 }): ReactNode | null {
-  const parsedRulebooks = parseThreadRulebooksContextRecord(input.record);
-  if (parsedRulebooks) {
-    const { payload } = parsedRulebooks;
-    const displayBody = stripThreadRulebooksTagForDisplay(payload.content);
-    const chipLabel = input.reference.label || payload.title;
+  const legacyRulebooks = parseLegacyRulebooksContextRecord(input.record);
+  if (legacyRulebooks) {
+    const displayBody = stripLegacyRulebooksTagForDisplay(legacyRulebooks.content);
+    const chipLabel = input.reference.label || legacyRulebooks.title;
     return (
       <ContextChipPopover
         kind="citation"
         icon={<BookCheckIcon aria-hidden="true" />}
         label={chipLabel}
-        accessibleLabel={payload.subtitle ? `${payload.title}，${payload.subtitle}` : payload.title}
+        accessibleLabel={
+          legacyRulebooks.subtitle
+            ? `${legacyRulebooks.title}，${legacyRulebooks.subtitle}`
+            : legacyRulebooks.title
+        }
         copyMarkdown={input.copyMarkdown}
       >
         <div className="max-w-full overflow-hidden">
           <div className="flex items-center justify-between gap-2 border-b border-border/60 px-2 py-1.5">
             <div className="min-w-0 truncate text-xs font-medium text-popover-foreground">
-              {payload.title}
+              {legacyRulebooks.title}
             </div>
-            {payload.subtitle ? (
-              <span className="shrink-0 text-2xs text-muted-foreground">{payload.subtitle}</span>
+            {legacyRulebooks.subtitle ? (
+              <span className="shrink-0 text-2xs text-muted-foreground">
+                {legacyRulebooks.subtitle}
+              </span>
             ) : null}
           </div>
           <div className="max-h-64 overflow-y-auto px-2 py-2">

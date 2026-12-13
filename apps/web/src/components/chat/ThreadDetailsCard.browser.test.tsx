@@ -157,9 +157,6 @@ it("keeps repositories visible when expanding a visible repository body or showi
                     </div>
                   </div>
                 ) : null}
-                <div data-thread-details-block-id="custom:pinnedPages" style={{ height: 80 }}>
-                  <div data-thread-details-pinned-list="true" style={{ height: 40 }} />
-                </div>
                 <div data-thread-details-block-id="custom:mcpTools" style={{ height: 80 }} />
               </>
             )}
@@ -210,7 +207,6 @@ it("stays at full density when multi-repo, telemetry, server, and task blocks ex
               <div data-thread-details-block-id="repositories" style={{ height: 220 }}>
                 Multi-repo list
               </div>
-              <div data-thread-details-block-id="custom:pinnedPages" style={{ height: 100 }} />
               <div data-thread-details-block-id="custom:mcpTools" style={{ height: 240 }} />
               <div data-thread-details-block-id="servers" style={{ height: 140 }} />
               <div data-thread-details-block-id="tasks" style={{ height: 80 }} />

@@ -27,8 +27,8 @@ import { useDingTalkAtMeBadge } from "../dingtalk/useDingTalkAtMeBadge";
 const WORKBENCH_LAUNCHER_LABEL = "工作台";
 
 interface WorkbenchSidebarApp {
-  readonly id: "dingtalk" | "library" | "rulebooks";
-  readonly path: "/dingtalk" | "/library" | "/rulebooks";
+  readonly id: "dingtalk" | "library" | "agent-docs";
+  readonly path: "/dingtalk" | "/library" | "/agent-docs";
   readonly label: string;
   readonly description: string;
   readonly icon: ComponentType<{ readonly className?: string }>;
@@ -50,10 +50,10 @@ const WORKBENCH_SIDEBAR_APPS: readonly WorkbenchSidebarApp[] = [
     icon: LibraryBigIcon,
   },
   {
-    id: "rulebooks",
-    path: "/rulebooks",
-    label: "规范与技能",
-    description: "独立规范库、跨仓挂载与 Magpie 分发",
+    id: "agent-docs",
+    path: "/agent-docs",
+    label: "文档与技能",
+    description: "统一文档库、规则文件与 Magpie 技能",
     icon: BookCheckIcon,
   },
 ];

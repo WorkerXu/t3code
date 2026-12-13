@@ -1,4 +1,4 @@
-/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench rulebooks UI */
+/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench Magpie third-party skills UI */
 import {
   AlertCircleIcon,
   BlocksIcon,
@@ -32,12 +32,12 @@ import {
 import { WorkbenchApiError } from "../workbench/api";
 import {
   fetchMagpieSkillsOverview,
-  isRulebooksAbortError,
+  isAgentDocsAbortError,
   setMagpieSkillAgents,
   type MagpieSkillItem,
   type MagpieSkillsOverview,
 } from "./api";
-import { resolveMagpieAgentItems, resolveMagpieSkillMdPath } from "./rulebooksHelpers";
+import { resolveMagpieAgentItems, resolveMagpieSkillMdPath } from "./magpieHelpers";
 
 interface MagpieSkillsViewProps {
   readonly environmentId: string;
@@ -150,7 +150,7 @@ export function MagpieSkillsView({ environmentId }: MagpieSkillsViewProps) {
         setLoadState({ key: requestKey, overview, error: null });
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted || isRulebooksAbortError(error)) return;
+        if (controller.signal.aborted || isAgentDocsAbortError(error)) return;
         setLoadState({
           key: requestKey,
           overview: null,
