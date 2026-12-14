@@ -1795,4 +1795,187 @@ describe("Hindsight memory reflect service & sidecar routes", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("merges configured tag=true entity_labels into getBankOptions without overwriting counts and degrades gracefully on config errors", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "t3-hindsight-entity-labels-opts-"));
+    let configMode: "valid" | "error500" | "malformed" = "valid";
+
+    const fakeHindsight = http.createServer((req, res) => {
+      const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const pathname = parsedUrl.pathname;
+      const bankPrefix = `/v1/default/banks/${encodeURIComponent("主工作区")}`;
+
+      if (req.method === "GET" && pathname === `${bankPrefix}/tags`) {
+        const source = parsedUrl.searchParams.get("source") ?? "";
+        if (source === "memories") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              items: [
+                { tag: "ops", count: 20 },
+                { tag: "repo:t3code", count: 1 },
+              ],
+            }),
+          );
+          return;
+        }
+        if (source === "mental_models") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              items: [{ tag: "repo:t3code", count: 2 }],
+            }),
+          );
+          return;
+        }
+      }
+
+      if (req.method === "GET" && pathname === `${bankPrefix}/mental-models`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                id: "mm-1",
+                name: "部署约定",
+                is_page: true,
+                tags: ["ops"],
+                max_tokens: 4096,
+                last_refreshed_at: null,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === `${bankPrefix}/config`) {
+        if (configMode === "error500") {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ detail: "config store unavailable" }));
+          return;
+        }
+        if (configMode === "malformed") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({ bank_id: "主工作区", config: { entity_labels: "not-an-array" } }),
+          );
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            bank_id: "主工作区",
+            config: {
+              entity_labels: [
+                {
+                  key: "repo",
+                  type: "multi-values",
+                  tag: true,
+                  values: [
+                    { value: "t3code", description: "Already has counts" },
+                    { value: "product-hub", description: "Zero count repo" },
+                    { value: "  colab  ", description: "Trimmed repo" },
+                    { value: "colab", description: "Duplicate value" },
+                    { value: "   ", description: "Blank ignored" },
+                  ],
+                },
+                {
+                  key: "knowledge",
+                  type: "value",
+                  tag: true,
+                  values: [{ value: "convention" }, { value: "architecture" }],
+                },
+                {
+                  key: "scope",
+                  // type omitted -> defaults to "value"
+                  tag: true,
+                  values: [{ value: "host" }],
+                },
+                {
+                  key: "internal",
+                  type: "multi-values",
+                  tag: false,
+                  values: [{ value: "should-ignore" }],
+                },
+                {
+                  key: "untagged",
+                  type: "value",
+                  values: [{ value: "missing-tag-flag" }],
+                },
+                {
+                  key: "   ",
+                  type: "value",
+                  tag: true,
+                  values: [{ value: "blank-key" }],
+                },
+                {
+                  key: "notes",
+                  type: "text",
+                  tag: true,
+                  values: [{ value: "unsupported-type" }],
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ detail: "not found" }));
+    });
+
+    const hindsightListener = await listen(fakeHindsight);
+    const configPath = path.join(tmpDir, "coding-agent.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        apiUrl: `http://127.0.0.1:${hindsightListener.port}`,
+        apiToken: "synthetic-test-token",
+      }),
+      "utf8",
+    );
+
+    const logger = new Logger(tmpDir);
+    const hindsightClient = new HindsightClient({ configPath, homeDir: tmpDir });
+    const memoryService = new MemoryService({ hindsight: hindsightClient, logger });
+
+    try {
+      const merged = await memoryService.getBankOptions("主工作区");
+      assert.equal(merged.bankId, "主工作区");
+      assert.equal(merged.mentalModels.length, 1);
+      assert.deepEqual(merged.tags, [
+        { tag: "ops", memoryCount: 20, mentalModelCount: 0, count: 20 },
+        { tag: "repo:t3code", memoryCount: 1, mentalModelCount: 2, count: 3 },
+        { tag: "knowledge:architecture", memoryCount: 0, mentalModelCount: 0, count: 0 },
+        { tag: "knowledge:convention", memoryCount: 0, mentalModelCount: 0, count: 0 },
+        { tag: "repo:colab", memoryCount: 0, mentalModelCount: 0, count: 0 },
+        { tag: "repo:product-hub", memoryCount: 0, mentalModelCount: 0, count: 0 },
+        { tag: "scope:host", memoryCount: 0, mentalModelCount: 0, count: 0 },
+      ]);
+
+      // Degrade gracefully on 500 config error
+      configMode = "error500";
+      const degraded500 = await memoryService.getBankOptions("主工作区");
+      assert.deepEqual(degraded500.tags, [
+        { tag: "ops", memoryCount: 20, mentalModelCount: 0, count: 20 },
+        { tag: "repo:t3code", memoryCount: 1, mentalModelCount: 2, count: 3 },
+      ]);
+      assert.equal(degraded500.mentalModels.length, 1);
+
+      // Degrade gracefully on malformed entity_labels payload
+      configMode = "malformed";
+      const degradedMalformed = await memoryService.getBankOptions("主工作区");
+      assert.deepEqual(degradedMalformed.tags, [
+        { tag: "ops", memoryCount: 20, mentalModelCount: 0, count: 20 },
+        { tag: "repo:t3code", memoryCount: 1, mentalModelCount: 2, count: 3 },
+      ]);
+      assert.equal(degradedMalformed.mentalModels.length, 1);
+    } finally {
+      await hindsightListener.close();
+      await logger.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

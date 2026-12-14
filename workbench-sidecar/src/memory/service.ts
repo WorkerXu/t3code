@@ -283,6 +283,31 @@ function normalizeStringList(values: readonly string[] | undefined): string[] | 
   return out;
 }
 
+function extractConfiguredEntityLabelTags(
+  entityLabels: readonly Readonly<Record<string, unknown>>[],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const group of entityLabels) {
+    if (group.tag !== true) continue;
+    const key = typeof group.key === "string" ? group.key.trim() : "";
+    if (!key) continue;
+    const groupType = group.type === undefined ? "value" : group.type;
+    if (groupType !== "value" && groupType !== "multi-values") continue;
+    if (!Array.isArray(group.values)) continue;
+    for (const entry of group.values) {
+      const rawValue = isRecord(entry) ? entry.value : typeof entry === "string" ? entry : null;
+      const value = typeof rawValue === "string" ? rawValue.trim() : "";
+      if (!value) continue;
+      const tag = `${key}:${value}`;
+      if (seen.has(tag)) continue;
+      seen.add(tag);
+      out.push(tag);
+    }
+  }
+  return out;
+}
+
 export interface MemoryServiceOptions {
   readonly hindsight: HindsightClient;
   readonly logger: Logger;
@@ -341,10 +366,20 @@ export class MemoryService {
     if (!trimmed) {
       throw new SidecarError("invalid_request", '"bankId" is required.', 400);
     }
-    const [memoryTags, mentalModelTags, mentalModels] = await Promise.all([
+    const [memoryTags, mentalModelTags, mentalModels, entityLabels] = await Promise.all([
       this.#hindsight.listTags(trimmed, { source: "memories", limit: 500 }, signal),
       this.#hindsight.listTags(trimmed, { source: "mental_models", limit: 500 }, signal),
       this.#hindsight.listMentalModels(trimmed, signal),
+      this.#hindsight.getBankEntityLabels(trimmed, signal).catch((error: unknown) => {
+        if (signal?.aborted) {
+          throw error;
+        }
+        this.#logger.debug("memory.bank_options.entity_labels_fallback", {
+          bankId: trimmed,
+          message: error instanceof Error ? error.message : String(error),
+        });
+        return [] as const;
+      }),
     ]);
 
     const tagMap = new Map<string, { memoryCount: number; mentalModelCount: number }>();
@@ -357,6 +392,11 @@ export class MemoryService {
       const existing = tagMap.get(item.tag) ?? { memoryCount: 0, mentalModelCount: 0 };
       existing.mentalModelCount += item.count;
       tagMap.set(item.tag, existing);
+    }
+    for (const configuredTag of extractConfiguredEntityLabelTags(entityLabels)) {
+      if (!tagMap.has(configuredTag)) {
+        tagMap.set(configuredTag, { memoryCount: 0, mentalModelCount: 0 });
+      }
     }
 
     const tags: HindsightAggregatedTagItem[] = [...tagMap.entries()]
