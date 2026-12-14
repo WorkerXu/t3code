@@ -1828,34 +1828,346 @@ describe("skill filtering, overrides, and local lexical search", () => {
       provider: antigravity,
       cwd: "/repo",
       settings: makeSettings({
+        disabledSkills: ["agy-customizations"],
         projectSettingsOverrides: {
-          [projectId]: { disabledSkills: { impeccable: true } },
+          [projectId]: { disabledSkills: { impeccable: true, "agy-customizations": true } },
         },
       }),
       projectId,
-      threadToolOverrides: { skills: { impeccable: true, "workspace-only": false } },
+      threadToolOverrides: {
+        skills: { impeccable: true, "workspace-only": false, "agy-customizations": false },
+      },
       antigravityManualOnlyPaths: new Set(["/home/u/.gemini/config/skills/impeccable/SKILL.md"]),
       includeAntigravitySkills: true,
     });
     expect(
       providerIncluded.map((row) => ({
         name: row.name,
+        builtIn: row.builtIn,
+        readOnly: row.readOnly,
+        readOnlyReason: row.readOnlyReason,
+        sourceLabel: row.sourceLabel,
         userInvocationOnly: row.userInvocationOnly,
+        projectHasOverride: row.projectHasOverride,
         projectEffectiveEnabled: row.projectEffectiveEnabled,
+        threadHasOverride: row.threadHasOverride,
         threadEffectiveEnabled: row.threadEffectiveEnabled,
       })),
     ).toEqual([
       {
+        name: "agy-customizations",
+        builtIn: true,
+        readOnly: true,
+        readOnlyReason: "反重力内置 Skill 不支持单独关闭",
+        sourceLabel: "内置",
+        userInvocationOnly: false,
+        projectHasOverride: false,
+        projectEffectiveEnabled: true,
+        threadHasOverride: false,
+        threadEffectiveEnabled: true,
+      },
+      {
         name: "impeccable",
+        builtIn: false,
+        readOnly: false,
+        readOnlyReason: undefined,
+        sourceLabel: "个人",
         userInvocationOnly: true,
+        projectHasOverride: true,
         projectEffectiveEnabled: false,
+        threadHasOverride: true,
         threadEffectiveEnabled: true,
       },
       {
         name: "workspace-only",
+        builtIn: false,
+        readOnly: false,
+        readOnlyReason: undefined,
+        sourceLabel: "项目",
         userInvocationOnly: false,
+        projectHasOverride: false,
         projectEffectiveEnabled: true,
+        threadHasOverride: true,
         threadEffectiveEnabled: false,
+      },
+    ]);
+  });
+
+  it("unions Antigravity top-level built-in skills into workspace snapshots while keeping deriveProjectSkillRows isolated", () => {
+    const cwd = "/wt/agent/t3-wt1";
+    const antigravity = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: "antigravity",
+      displayName: "Antigravity",
+      enabled: true,
+      skills: [
+        {
+          name: "antigravity-guide",
+          path: "/home/u/antigravity-acp/builtin/skills/antigravity-guide/SKILL.md",
+          description: "Top-level Antigravity guide",
+          scope: "system",
+          enabled: true,
+        },
+        {
+          name: "swarm_pane",
+          path: "/home/u/custom/builtin/skills/swarm_pane/SKILL.md",
+          description: "Swarm pane guide",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "disabled-builtin",
+          path: "/home/u/antigravity-acp/builtin/skills/disabled-builtin/SKILL.md",
+          description: "Disabled built-in",
+          scope: "system",
+          enabled: false,
+        },
+        {
+          name: "top-only-user",
+          path: "/home/u/.gemini/config/skills/top-only-user/SKILL.md",
+          description: "Not in workspace snapshot",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      workspaceSnapshots: [
+        {
+          cwd,
+          checkedAt: "2026-12-10T10:00:00.000Z",
+          slashCommands: [],
+          skills: [
+            {
+              name: "workspace-only",
+              path: "/wt/agent/t3-wt1/.agents/skills/workspace-only/SKILL.md",
+              description: "Workspace skill",
+              scope: "project",
+              enabled: true,
+            },
+            {
+              name: "antigravity-guide",
+              path: "/home/u/antigravity-acp/builtin/skills/antigravity-guide/SKILL.md",
+              description: "Workspace Antigravity guide",
+              scope: "system",
+              enabled: true,
+            },
+          ],
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const effective = resolveEffectiveProviderSkillsForCwd(antigravity, cwd);
+    expect(effective.map((skill) => skill.name)).toEqual([
+      "workspace-only",
+      "antigravity-guide",
+      "swarm_pane",
+    ]);
+    expect(effective.find((skill) => skill.name === "antigravity-guide")?.description).toBe(
+      "Workspace Antigravity guide",
+    );
+
+    // Project default skill settings must never include Antigravity built-in skills.
+    const projectRows = deriveProjectSkillRows({
+      providers: [antigravity],
+      cwd,
+      settings: makeSettings(),
+      projectId,
+      includeAntigravitySkills: true,
+    });
+    expect(projectRows.map((row) => row.name)).toEqual(["workspace-only"]);
+
+    // Local worktree provider rows include both toggleable user skill and merged read-only built-ins.
+    const providerRows = deriveProviderSkillRows({
+      provider: antigravity,
+      cwd,
+      settings: makeSettings(),
+      projectId,
+      includeAntigravitySkills: true,
+    });
+    expect(
+      providerRows.map((row) => ({
+        name: row.name,
+        builtIn: row.builtIn,
+        readOnly: row.readOnly,
+        readOnlyReason: row.readOnlyReason,
+      })),
+    ).toEqual([
+      {
+        name: "antigravity-guide",
+        builtIn: true,
+        readOnly: true,
+        readOnlyReason: "反重力内置 Skill 不支持单独关闭",
+      },
+      {
+        name: "swarm_pane",
+        builtIn: true,
+        readOnly: true,
+        readOnlyReason: "反重力内置 Skill 不支持单独关闭",
+      },
+      {
+        name: "workspace-only",
+        builtIn: false,
+        readOnly: false,
+        readOnlyReason: undefined,
+      },
+    ]);
+  });
+
+  it("derives read-only effective user and built-in skills for non-worktree Antigravity threads via includeAntigravityReadOnlySkills", () => {
+    const recallPath = "/home/u/.gemini/config/skills/hindsight-recall/SKILL.md";
+    const claude = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: "claudeAgent",
+      displayName: "Claude",
+      enabled: true,
+      skills: [
+        {
+          name: "anthropic-skills:hindsight-recall",
+          path: "/u/.claude/skills/synced/org/hindsight-recall/SKILL.md",
+          description: "Synced alias",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const antigravity = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: "antigravity",
+      displayName: "Antigravity",
+      enabled: true,
+      skills: [
+        {
+          name: "hindsight-recall",
+          path: recallPath,
+          description: "Recall memories",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "impeccable",
+          path: "/home/u/.gemini/config/skills/impeccable/SKILL.md",
+          description: "Disabled at project level",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "codexhost-delegation",
+          path: "/home/u/.gemini/antigravity-cli/skills/codexhost-delegation/SKILL.md",
+          description: "CLI-only skill",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "legacy-cli",
+          path: "/home/u/.gemini/skills/legacy-cli/SKILL.md",
+          description: "Legacy CLI skill",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "magpie-skills",
+          path: "/home/u/.gemini/config/skills/magpie-skills/SKILL.md",
+          description: "Always hidden router",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "agent-only",
+          path: "/home/u/.gemini/config/skills/agent-only/SKILL.md",
+          description: "Hidden from user",
+          scope: "user",
+          enabled: true,
+          userInvocable: false,
+        },
+        {
+          name: "swarm_pane",
+          path: "/home/u/.t3/userdata/providers/antigravity/h/antigravity-acp/builtin/skills/swarm_pane/SKILL.md",
+          description: "Swarm pane built-in",
+          scope: "user",
+          enabled: true,
+        },
+        {
+          name: "antigravity-guide",
+          path: "/home/u/builtin/skills/antigravity-guide/SKILL.md",
+          description: "Antigravity guide",
+          scope: "system",
+          enabled: true,
+        },
+      ],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const rows = deriveProviderSkillRows({
+      provider: antigravity,
+      providers: [claude, antigravity],
+      cwd: "/repo",
+      settings: makeSettings({
+        projectSettingsOverrides: {
+          [projectId]: { disabledSkills: { impeccable: true } },
+        },
+      }),
+      projectId,
+      threadToolOverrides: {
+        skills: { "hindsight-recall": false, swarm_pane: false },
+      },
+      antigravityManualOnlyPaths: new Set([recallPath]),
+      includeAntigravityReadOnlySkills: true,
+    });
+
+    expect(
+      rows.map((row) => ({
+        name: row.name,
+        builtIn: row.builtIn,
+        readOnly: row.readOnly,
+        readOnlyReason: row.readOnlyReason,
+        sourceLabel: row.sourceLabel,
+        userInvocationOnly: row.userInvocationOnly,
+        syncedAliasCollision: row.syncedAliasCollision,
+        projectEffectiveEnabled: row.projectEffectiveEnabled,
+        threadHasOverride: row.threadHasOverride,
+        threadEffectiveEnabled: row.threadEffectiveEnabled,
+      })),
+    ).toEqual([
+      {
+        name: "antigravity-guide",
+        builtIn: true,
+        readOnly: true,
+        readOnlyReason: "反重力内置 Skill 不支持单独关闭",
+        sourceLabel: "内置",
+        userInvocationOnly: false,
+        syncedAliasCollision: false,
+        projectEffectiveEnabled: true,
+        threadHasOverride: false,
+        threadEffectiveEnabled: true,
+      },
+      {
+        name: "hindsight-recall",
+        builtIn: false,
+        readOnly: true,
+        readOnlyReason: "非 worktree 反重力对话下为只读展示",
+        sourceLabel: "个人",
+        userInvocationOnly: true,
+        syncedAliasCollision: false,
+        projectEffectiveEnabled: true,
+        threadHasOverride: false,
+        threadEffectiveEnabled: true,
+      },
+      {
+        name: "swarm_pane",
+        builtIn: true,
+        readOnly: true,
+        readOnlyReason: "反重力内置 Skill 不支持单独关闭",
+        sourceLabel: "内置",
+        userInvocationOnly: false,
+        syncedAliasCollision: false,
+        projectEffectiveEnabled: true,
+        threadHasOverride: false,
+        threadEffectiveEnabled: true,
       },
     ]);
   });

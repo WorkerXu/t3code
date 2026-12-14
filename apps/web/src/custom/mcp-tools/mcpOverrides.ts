@@ -768,8 +768,8 @@ export function isHiddenOrBuiltInSkill(
 }
 
 /**
- * Unions Codex machine built-in/plugin skills into workspace snapshots and synthesizes
- * Claude bundled skills from `slashCommands`.
+ * Unions Codex and Antigravity machine built-in/plugin skills into workspace snapshots and
+ * synthesizes Claude bundled skills from `slashCommands`.
  */
 export function resolveEffectiveProviderSkillsForCwd(
   provider: ServerProvider,
@@ -793,6 +793,13 @@ export function resolveEffectiveProviderSkillsForCwd(
   if (provider.driver === "codex" && baseSkills !== provider.skills) {
     for (const machineSkill of provider.skills) {
       if (!isBuiltInToggleableSkill(machineSkill, provider.driver)) continue;
+      append(machineSkill);
+    }
+  }
+
+  if (provider.driver === "antigravity" && baseSkills !== provider.skills) {
+    for (const machineSkill of provider.skills) {
+      if (!isBuiltInSkill(machineSkill, provider.driver)) continue;
       append(machineSkill);
     }
   }
@@ -865,6 +872,9 @@ function extractDistinctShortDescription(
   return shortDesc;
 }
 
+const ANTIGRAVITY_BUILTIN_READONLY_REASON = "反重力内置 Skill 不支持单独关闭";
+const ANTIGRAVITY_NON_WORKTREE_READONLY_REASON = "非 worktree 反重力对话下为只读展示";
+
 export interface EffectiveSkillRow {
   readonly name: string;
   readonly displayName: string;
@@ -876,6 +886,8 @@ export interface EffectiveSkillRow {
   readonly userInvocationOnly: boolean;
   readonly syncedAliasCollision: boolean;
   readonly pluginManaged: boolean;
+  readonly readOnly?: boolean | undefined;
+  readonly readOnlyReason?: string | undefined;
   readonly globalDisabled: boolean;
   readonly projectHasOverride: boolean;
   readonly projectEffectiveEnabled: boolean;
@@ -893,12 +905,17 @@ export function deriveProviderSkillRows(input: {
   readonly codexManualOnlyPaths?: ReadonlySet<string> | undefined;
   readonly antigravityManualOnlyPaths?: ReadonlySet<string> | undefined;
   readonly includeAntigravitySkills?: boolean | undefined;
+  readonly includeAntigravityReadOnlySkills?: boolean | undefined;
 }): ReadonlyArray<EffectiveSkillRow> {
   if (!input.provider) return [];
   const driver = input.provider.driver;
   const isNativeSkillDriver = driver === "claudeAgent" || driver === "codex";
-  const isAntigravityDriver = input.includeAntigravitySkills === true && driver === "antigravity";
-  if (!isNativeSkillDriver && !isAntigravityDriver) return [];
+  const isAntigravityEditable = input.includeAntigravitySkills === true && driver === "antigravity";
+  const isAntigravityReadOnly =
+    !isAntigravityEditable &&
+    input.includeAntigravityReadOnlySkills === true &&
+    driver === "antigravity";
+  if (!isNativeSkillDriver && !isAntigravityEditable && !isAntigravityReadOnly) return [];
   const rawSkills = resolveEffectiveProviderSkillsForCwd(input.provider, input.cwd);
   if (rawSkills.length === 0) return [];
 
@@ -929,21 +946,45 @@ export function deriveProviderSkillRows(input: {
 
   for (const skill of rawSkills) {
     if (isAlwaysHiddenSkill(skill)) continue;
-    if (driver === "antigravity" && !isAntigravityExcludableUserSkill(skill, driver)) continue;
+
+    const pluginManaged = isPluginManagedSkill(skill, driver);
+    const builtIn = !pluginManaged && isBuiltInSkill(skill, driver);
+    const isAntigravityBuiltIn = driver === "antigravity" && builtIn;
+    let readOnly = false;
+    let readOnlyReason: string | undefined;
+
+    if (driver === "antigravity") {
+      if (builtIn) {
+        readOnly = true;
+        readOnlyReason = ANTIGRAVITY_BUILTIN_READONLY_REASON;
+      } else {
+        if (!isAntigravityExcludableUserSkill(skill, driver)) continue;
+        if (isAntigravityReadOnly) {
+          readOnly = true;
+          readOnlyReason = ANTIGRAVITY_NON_WORKTREE_READONLY_REASON;
+        }
+      }
+    }
+
+    const alwaysEnabled = pluginManaged || isAntigravityBuiltIn;
+    const projectEffectiveEnabled = alwaysEnabled
+      ? true
+      : !isSkillDisabled(projectResolved.disabledSkills, skill.name);
+    if (driver === "antigravity" && isAntigravityReadOnly && !builtIn && !projectEffectiveEnabled) {
+      continue;
+    }
+
     const lowerKey = skill.name.trim().toLowerCase();
     if (seen.has(lowerKey)) continue;
     seen.add(lowerKey);
 
-    const pluginManaged = isPluginManagedSkill(skill, driver);
-    const builtIn = !pluginManaged && isBuiltInSkill(skill, driver);
     const projectOverrideKey = findCaseInsensitiveKey(rawProjectDisabled, skill.name);
     const threadOverrideKey = findCaseInsensitiveKey(rawThreadSkills, skill.name);
-    const projectEffectiveEnabled = pluginManaged
+    const threadEffectiveEnabled = alwaysEnabled
       ? true
-      : !isSkillDisabled(projectResolved.disabledSkills, skill.name);
-    const threadEffectiveEnabled = pluginManaged
-      ? true
-      : !isSkillDisabled(threadResolved.disabledSkills, skill.name);
+      : driver === "antigravity" && isAntigravityReadOnly
+        ? projectEffectiveEnabled
+        : !isSkillDisabled(threadResolved.disabledSkills, skill.name);
 
     const description = skill.description?.trim() || skill.shortDescription?.trim() || "";
     const shortDescription = extractDistinctShortDescription(description, skill.shortDescription);
@@ -963,12 +1004,17 @@ export function deriveProviderSkillRows(input: {
         (driver === "antigravity" &&
           Boolean(skill.path && input.antigravityManualOnlyPaths?.has(skill.path))),
       syncedAliasCollision:
-        !pluginManaged && !skill.name.includes(":") && syncedAliasNames.has(lowerKey),
+        !pluginManaged && !readOnly && !skill.name.includes(":") && syncedAliasNames.has(lowerKey),
       pluginManaged,
+      readOnly,
+      ...(readOnlyReason ? { readOnlyReason } : {}),
       globalDisabled: isSkillDisabled(input.settings.disabledSkills, skill.name),
-      projectHasOverride: projectOverrideKey !== undefined,
+      projectHasOverride: isAntigravityBuiltIn ? false : projectOverrideKey !== undefined,
       projectEffectiveEnabled,
-      threadHasOverride: threadOverrideKey !== undefined,
+      threadHasOverride:
+        isAntigravityBuiltIn || (driver === "antigravity" && isAntigravityReadOnly)
+          ? false
+          : threadOverrideKey !== undefined,
       threadEffectiveEnabled,
     });
   }

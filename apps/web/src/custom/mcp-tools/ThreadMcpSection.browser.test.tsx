@@ -475,7 +475,7 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
     });
   });
 
-  it("keeps Antigravity threads MCP-only in right sidebar and picker dialog without calling pinned-skills", async () => {
+  it("shows read-only user and built-in skills for non-worktree Antigravity threads without calling pinned-skills or worktree sync", async () => {
     const requestedUrls: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -483,6 +483,21 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
       if (url.includes("/api/workbench/tools/metadata")) {
         return new Response(
           JSON.stringify({ ok: true, data: { servers: {}, probingMcpNames: [] } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/skill-policies")) {
+        return new Response(JSON.stringify({ ok: true, data: { policiesByPath: {} } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/workbench/tools/translate-descriptions")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: { translations: {}, degraded: false, cachedCount: 0, translatedCount: 0 },
+          }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
@@ -505,6 +520,12 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
           name: "swarm_pane",
           path: "/home/u/.t3/userdata/providers/antigravity/h/antigravity-acp/builtin/skills/swarm_pane/SKILL.md",
           description: "Built-in",
+          scope: "user",
+        },
+        {
+          name: "codexhost-delegation",
+          path: "/home/u/.gemini/antigravity-cli/skills/codexhost-delegation/SKILL.md",
+          description: "CLI-only skill",
           scope: "user",
         },
       ],
@@ -530,6 +551,7 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
               environmentId={envId}
               threadId={threadA}
               projectId={projectId}
+              workspaceRoot="/repo"
               providerInstanceId={ProviderInstanceId.make("antigravity")}
             />
           </div>
@@ -537,49 +559,86 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
       </RegistryContext.Provider>,
     );
 
-    // No wasted skill workspace scan for Antigravity threads.
-    expect(mocks.snapshotRefreshArgs.every((call) => call.instanceId === undefined)).toBe(true);
+    // Non-worktree Antigravity threads still refresh provider workspace snapshots for read-only skill display.
+    expect(
+      mocks.snapshotRefreshArgs.some(
+        (call) => call.instanceId === ProviderInstanceId.make("antigravity"),
+      ),
+    ).toBe(true);
 
-    // Sidebar shows ONLY enabled MCP servers (no skills, no priority/pending badges).
-    expect(document.querySelector('[data-thread-tools-count="true"]')?.textContent).toBe("1");
+    // Sidebar shows enabled MCP + read-only user skill + read-only built-in skill (excluding CLI-only skills).
+    expect(document.querySelector('[data-thread-tools-count="true"]')?.textContent).toBe("3");
     expect(
       [...document.querySelectorAll<HTMLElement>("[data-thread-tool-name]")].map(
         (el) => el.dataset.threadToolName,
       ),
-    ).toEqual(["exa"]);
-    expect(document.querySelector('[data-thread-tool-kind="skill"]')).toBeNull();
+    ).toEqual(["exa", "hindsight-recall", "swarm_pane"]);
+    expect(document.querySelector('[data-thread-tool-remove="mcp:exa"]')).not.toBeNull();
+    expect(document.querySelector('[data-thread-tool-remove="skill:hindsight-recall"]')).toBeNull();
+    expect(document.querySelector('[data-thread-tool-remove="skill:swarm_pane"]')).toBeNull();
+    expect(document.querySelector('[data-thread-tool-name="swarm_pane"]')?.textContent).toContain(
+      "内置",
+    );
+    expect(document.querySelector('[data-thread-tool-name="codexhost-delegation"]')).toBeNull();
     expect(document.querySelector('[data-thread-tools-pending="true"]')).toBeNull();
     expect(document.body.textContent).not.toContain("优先");
-    expect(document.body.textContent).not.toContain("hindsight-recall");
-    expect(document.body.textContent).not.toContain("swarm_pane");
 
-    // Picker dialog shows ONLY MCP servers, hides the tab bar, and uses MCP-only search copy.
+    // Picker dialog shows MCP + read-only Skill + read-only Built-in Skill, with tabs and disabled checkboxes.
     await page.getByRole("button", { name: "添加工具" }).click();
     await expect.element(page.getByRole("dialog", { name: "添加工具" })).toBeVisible();
-    expect(document.querySelector('[role="tablist"]')).toBeNull();
-    expect(document.querySelector('[data-tools-picker-group="skill"]')).toBeNull();
-    expect(document.querySelector('[data-tools-picker-group="builtin"]')).toBeNull();
+    expect(document.querySelector('[role="tablist"]')).not.toBeNull();
+    expect(document.querySelector('[data-tools-picker-group="skill"]')).not.toBeNull();
+    expect(document.querySelector('[data-tools-picker-group="builtin"]')).not.toBeNull();
+    expect(document.querySelector("[data-tools-picker-builtin-toggle-all]")).toBeNull();
     expect(
       [...document.querySelectorAll<HTMLElement>("[data-tools-picker-item]")].map(
         (el) => el.dataset.toolsPickerItem,
       ),
-    ).toEqual(["mcp:exa", "mcp:github"]);
+    ).toEqual(["mcp:exa", "mcp:github", "skill:hindsight-recall", "skill:swarm_pane"]);
 
-    const searchInput = page.getByLabelText("搜索 MCP");
-    await expect.element(searchInput).toBeVisible();
-    await expect
-      .element(searchInput)
-      .toHaveAttribute("placeholder", "搜索 MCP 名称、功能或使用场景…");
+    const recallCheckbox = document.querySelector<HTMLButtonElement>(
+      '[data-tools-picker-checkbox="skill:hindsight-recall"]',
+    )!;
+    const builtinCheckbox = document.querySelector<HTMLButtonElement>(
+      '[data-tools-picker-checkbox="skill:swarm_pane"]',
+    )!;
+    expect(recallCheckbox.disabled).toBe(true);
+    expect(recallCheckbox.getAttribute("aria-checked")).toBe("true");
+    expect(builtinCheckbox.disabled).toBe(true);
+    expect(builtinCheckbox.getAttribute("aria-checked")).toBe("true");
+    expect(document.querySelector('[data-tools-picker-selected-count="true"]')?.textContent).toBe(
+      "已选 1 项 · 2 项只读",
+    );
 
+    // Hovering read-only badges shows the corresponding read-only reasons.
+    await userEvent.hover(
+      document.querySelector<HTMLElement>(
+        '[data-tools-picker-item="skill:hindsight-recall"] [data-tools-picker-skill-readonly="true"]',
+      )!,
+    );
+    await expect.element(page.getByText("非 worktree 反重力对话下为只读展示")).toBeVisible();
+
+    await userEvent.hover(
+      document.querySelector<HTMLElement>(
+        '[data-tools-picker-item="skill:swarm_pane"] [data-tools-picker-skill-readonly="true"]',
+      )!,
+    );
+    await expect.element(page.getByText("反重力内置 Skill 不支持单独关闭")).toBeVisible();
+
+    // Toggling MCP still works cleanly and only writes mcpServers without touching skills or worktree sync.
     await userEvent.click(page.getByRole("checkbox", { name: /github/ }));
+    expect(document.querySelector('[data-tools-picker-selected-count="true"]')?.textContent).toBe(
+      "已选 2 项 · 2 项只读",
+    );
     await userEvent.click(page.getByRole("button", { name: "保存", exact: true }));
     await vi.waitFor(() => expect(mocks.setToolOverrides).toHaveBeenCalledTimes(1));
     expect(mocks.setToolOverrides.mock.calls[0]?.[0].input.toolOverrides).toEqual({
       mcpServers: { github: true },
     });
 
-    // Zero /pinned-skills requests across initial load and save.
+    // Zero /pinned-skills or /antigravity-skills-sync requests across initial load and save.
     expect(requestedUrls.some((url) => url.includes("/pinned-skills"))).toBe(false);
+    expect(requestedUrls.some((url) => url.includes("/antigravity-skills-sync"))).toBe(false);
   });
 
   it("supports quick remove button in sidebar and marks Claude plugin skills read-only", async () => {
@@ -1311,7 +1370,7 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
 
     await using screen = await render(
       <RegistryContext.Provider value={ctx.registry}>
-        <ToastProvider timeout={0}>
+        <ToastProvider position="bottom-right" timeout={0}>
           <div className="w-[280px]">
             <ThreadMcpSection
               environmentId={envId}
@@ -1326,13 +1385,20 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
       </RegistryContext.Provider>,
     );
 
-    // Local worktree Antigravity thread shows enabled user skills (excluding project-disabled impeccable, CLI-only, and built-ins)
-    // and marks disable-model-invocation skill with 仅手动.
+    // Local worktree Antigravity thread shows enabled user skills + read-only built-in skill
+    // (excluding project-disabled impeccable and CLI-only codexhost-delegation) and marks disable-model-invocation skill with 仅手动.
+    expect(document.querySelector('[data-thread-tools-count="true"]')?.textContent).toBe("4");
     expect(document.querySelector('[data-thread-tool-name="hindsight-recall"]')).not.toBeNull();
     expect(document.querySelector('[data-thread-tool-name="grill-me"]')).not.toBeNull();
     expect(document.querySelector('[data-thread-tool-name="impeccable"]')).toBeNull();
     expect(document.querySelector('[data-thread-tool-name="codexhost-delegation"]')).toBeNull();
-    expect(document.querySelector('[data-thread-tool-name="swarm_pane"]')).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "展开其余 1 项" }));
+    const builtInSidebarRow = document.querySelector<HTMLElement>(
+      '[data-thread-tool-name="swarm_pane"]',
+    );
+    expect(builtInSidebarRow).not.toBeNull();
+    expect(builtInSidebarRow?.textContent).toContain("内置");
+    expect(document.querySelector('[data-thread-tool-remove="skill:swarm_pane"]')).toBeNull();
     await vi.waitFor(() => {
       expect(
         document.querySelector(
@@ -1341,7 +1407,7 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
       ).toBe("仅手动");
     });
 
-    // Quick-remove hindsight-recall -> saves thread override and syncs ONLY this worktree thread with merged disabled skills.
+    // Quick-remove hindsight-recall -> saves thread override and syncs ONLY this worktree thread with merged disabled skills (never built-ins).
     await userEvent.click(
       document.querySelector<HTMLButtonElement>(
         '[data-thread-tool-remove="skill:hindsight-recall"]',
@@ -1362,13 +1428,21 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
       disabledSkills: ["hindsight-recall", "impeccable"],
     });
 
-    // Re-enable project-disabled impeccable in picker -> triggers worktree sync with skippedTracked warning toast.
+    // Open picker -> verify 内置 tab shows read-only swarm_pane without batch toggle button, then re-enable impeccable.
     syncMode = "tracked";
     await userEvent.click(page.getByRole("button", { name: "添加工具" }));
     await expect.element(page.getByRole("dialog", { name: "添加工具" })).toBeVisible();
+    await userEvent.click(page.getByRole("tab", { name: "内置", exact: true }));
+    expect(document.querySelector("[data-tools-picker-builtin-toggle-all]")).toBeNull();
+    const builtInCheckbox = document.querySelector<HTMLButtonElement>(
+      '[data-tools-picker-checkbox="skill:swarm_pane"]',
+    )!;
+    expect(builtInCheckbox.disabled).toBe(true);
+    expect(builtInCheckbox.getAttribute("aria-checked")).toBe("true");
+
     await userEvent.click(page.getByRole("tab", { name: /^Skill/ }));
     await userEvent.click(
-      document.querySelector<HTMLElement>('[data-tools-picker-item="skill:impeccable"]')!,
+      document.querySelector<HTMLElement>('[data-tools-picker-checkbox="skill:impeccable"]')!,
     );
     await userEvent.click(page.getByRole("button", { name: "保存" }));
     await vi.waitFor(() => expect(syncCalls).toHaveLength(2));
@@ -1380,10 +1454,10 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
     });
     await expect.element(page.getByText("当前 worktree 未同步到 Antigravity")).toBeVisible();
 
-    // Remote Antigravity worktree thread stays MCP-only and does NOT expose Antigravity skills.
+    // Remote Antigravity worktree thread shows effective user + built-in skills as read-only and never invokes local worktree sync.
     await screen.rerender(
       <RegistryContext.Provider value={ctx.registry}>
-        <ToastProvider timeout={0}>
+        <ToastProvider position="bottom-right" timeout={0}>
           <div className="w-[280px]">
             <ThreadMcpSection
               environmentId={remoteEnvId}
@@ -1397,7 +1471,237 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
         </ToastProvider>
       </RegistryContext.Provider>,
     );
-    expect(document.querySelector('[data-thread-tool-kind="skill"]')).toBeNull();
     expect(document.querySelector('[data-thread-tool-name="exa"]')).not.toBeNull();
+    expect(document.querySelector('[data-thread-tool-name="grill-me"]')).not.toBeNull();
+    expect(document.querySelector('[data-thread-tool-name="hindsight-recall"]')).not.toBeNull();
+    expect(document.querySelector('[data-thread-tool-name="impeccable"]')).toBeNull();
+    expect(document.querySelector('[data-thread-tool-name="codexhost-delegation"]')).toBeNull();
+    expect(document.querySelectorAll('[data-thread-tool-remove^="skill:"]').length).toBe(0);
+    await userEvent.click(page.getByRole("button", { name: "展开其余 1 项" }));
+    expect(document.querySelector('[data-thread-tool-name="swarm_pane"]')?.textContent).toContain(
+      "内置",
+    );
+    expect(document.querySelector('[data-thread-tool-remove="skill:swarm_pane"]')).toBeNull();
+    expect(syncCalls).toHaveLength(2);
+  });
+
+  it("supports Antigravity built-in detail modal, search 内置 badge, stale disabledSkills filtering, and read-only-only picker state", async () => {
+    const recallPath = "/home/u/.gemini/config/skills/hindsight-recall/SKILL.md";
+    const builtinPath =
+      "/home/u/.t3/userdata/providers/antigravity/h/antigravity-acp/builtin/skills/swarm_pane/SKILL.md";
+    const syncCalls: Array<{ readonly disabledSkills?: readonly string[] }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/metadata")) {
+        return new Response(
+          JSON.stringify({ ok: true, data: { servers: {}, probingMcpNames: [] } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/skill-policies")) {
+        return new Response(JSON.stringify({ ok: true, data: { policiesByPath: {} } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/workbench/tools/translate-descriptions")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: { translations: {}, degraded: false, cachedCount: 0, translatedCount: 0 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/search")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              query: "swarm",
+              mode: "hybrid",
+              degraded: false,
+              items: [
+                {
+                  id: "skill:swarm_pane",
+                  kind: "skill",
+                  name: "swarm_pane",
+                  matchKind: "exact",
+                  similarity: null,
+                  snippet: "Swarm UI overview layout",
+                },
+              ],
+              probingMcpNames: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/skill-detail")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              name: "swarm_pane",
+              description: "Swarm UI overview layout",
+              frontmatter: [
+                { key: "name", value: "swarm_pane" },
+                { key: "description", value: "Swarm UI overview layout" },
+              ],
+              markdown: "# Swarm Pane\n\nCoordinates swarm overview cards.",
+              contentHash: "swarmhash1234",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/antigravity-skills-sync")) {
+        const payload = JSON.parse(String(init?.body ?? "{}")) as {
+          disabledSkills?: string[];
+        };
+        syncCalls.push(payload);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              projectId,
+              excludedSkills: payload.disabledSkills ?? [],
+              syncedDirectories: ["/wt/agent/t3-wt1"],
+              unchangedDirectories: [],
+              skippedTracked: [],
+              failedDirectories: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const agyProvider = makeProvider("antigravity", [
+      {
+        name: "hindsight-recall",
+        path: recallPath,
+        description: "回顾历史对话",
+        scope: "user",
+      },
+      {
+        name: "swarm_pane",
+        path: builtinPath,
+        description: "Swarm UI overview layout",
+        scope: "system",
+      },
+    ]);
+
+    using ctx = setup(
+      makeSettings([], {
+        disabledSkills: ["swarm_pane"],
+      }),
+      [agyProvider],
+    );
+    mocks.projectionByThread.set(
+      threadA,
+      makeProjection(threadA, { worktreePath: "/wt/agent/t3-wt1" }),
+    );
+    mocks.projectionByThread.set(threadB, makeProjection(threadB, { worktreePath: null }));
+
+    await using screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <div className="w-[260px]">
+            <ThreadMcpSection
+              environmentId={envId}
+              threadId={threadA}
+              projectId={projectId}
+              gitCwd="/wt/agent/t3-wt1"
+              workspaceRoot="/repo"
+              providerInstanceId={ProviderInstanceId.make("antigravity")}
+            />
+          </div>
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // Built-in skill displays 内置 badge in 260px sidebar without overflow, has no remove button, and opens detail dialog.
+    const builtInRow = document.querySelector<HTMLElement>('[data-thread-tool-name="swarm_pane"]')!;
+    expect(builtInRow.textContent).toContain("内置");
+    expect(builtInRow.scrollWidth).toBeLessThanOrEqual(builtInRow.clientWidth + 1);
+    expect(document.querySelector('[data-thread-tool-remove="skill:swarm_pane"]')).toBeNull();
+
+    await userEvent.click(
+      document.querySelector<HTMLElement>('[data-thread-tool-detail="skill:swarm_pane"]')!,
+    );
+    await expect
+      .element(page.getByRole("dialog", { name: "Skill 详情：swarm_pane" }))
+      .toBeVisible();
+    await expect.element(page.getByText("Coordinates swarm overview cards.")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "关闭 Skill 详情" }));
+
+    // Picker search shows 内置 + 只读 badges, disabled checkbox, and clickable detail button.
+    await userEvent.click(page.getByRole("button", { name: "添加工具" }));
+    await expect.element(page.getByRole("dialog", { name: "添加工具" })).toBeVisible();
+    const searchInput = page.getByLabelText("搜索 MCP 或 Skill");
+    await searchInput.fill("swarm");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() =>
+      expect(
+        document.querySelector(
+          '[data-tools-picker-search-results="true"] [data-tools-picker-skill-builtin="true"]',
+        )?.textContent,
+      ).toBe("内置"),
+    );
+    expect(
+      document.querySelector(
+        '[data-tools-picker-search-results="true"] [data-tools-picker-skill-readonly="true"]',
+      )?.textContent,
+    ).toBe("只读");
+
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-tools-picker-skill-detail="swarm_pane"]')!,
+    );
+    await expect
+      .element(page.getByRole("dialog", { name: "Skill 详情：swarm_pane" }))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "关闭 Skill 详情" }));
+    await userEvent.click(page.getByRole("button", { name: "取消" }));
+
+    // Quick-removing user skill filters out stale built-in name from antigravity-skills-sync disabledSkills.
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>(
+        '[data-thread-tool-remove="skill:hindsight-recall"]',
+      )!,
+    );
+    await vi.waitFor(() => expect(syncCalls).toHaveLength(1));
+    expect(syncCalls[0]?.disabledSkills).toEqual(["hindsight-recall"]);
+
+    // Non-worktree thread with zero MCPs shows read-only-only picker footer and disables Save.
+    await screen.rerender(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <div className="w-[260px]">
+            <ThreadMcpSection
+              environmentId={envId}
+              threadId={threadB}
+              projectId={projectId}
+              gitCwd="/repo"
+              workspaceRoot="/repo"
+              providerInstanceId={ProviderInstanceId.make("antigravity")}
+            />
+          </div>
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+    expect(document.querySelectorAll('[data-thread-tool-remove^="skill:"]').length).toBe(0);
+    await userEvent.click(page.getByRole("button", { name: "添加工具" }));
+    await expect.element(page.getByRole("dialog", { name: "添加工具" })).toBeVisible();
+    expect(document.querySelector('[data-tools-picker-selected-count="true"]')?.textContent).toBe(
+      "仅只读 · 2 项生效",
+    );
+    await expect.element(page.getByRole("button", { name: "保存", exact: true })).toBeDisabled();
+    expect(syncCalls).toHaveLength(1);
   });
 });

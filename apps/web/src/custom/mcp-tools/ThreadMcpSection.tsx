@@ -151,11 +151,12 @@ export function ThreadMcpSection({
       : null;
 
   const isLocalWorkbench = localEnvironmentId !== null && localEnvironmentId === environmentId;
+  const isAntigravityDriver = activeProvider?.driver === "antigravity";
   const threadWorktreePath =
     projection?.thread.worktreePath ?? threadShell?.source.worktreePath ?? null;
   const isLocalAntigravityWorktree =
     isLocalWorkbench &&
-    activeProvider?.driver === "antigravity" &&
+    isAntigravityDriver &&
     !draftId &&
     typeof threadWorktreePath === "string" &&
     threadWorktreePath.trim().length > 0 &&
@@ -163,12 +164,12 @@ export function ThreadMcpSection({
 
   const supportsNativeSkillControl =
     activeProvider?.driver === "claudeAgent" || activeProvider?.driver === "codex";
-  const supportsSkillControl = supportsNativeSkillControl || isLocalAntigravityWorktree;
+  const supportsSkillDisplay = supportsNativeSkillControl || isAntigravityDriver;
 
   const snapshotRefresh = useProviderWorkspaceSnapshotRefresh({
     environmentId,
     gitCwd: effectiveCwd,
-    instanceId: supportsSkillControl ? activeProvider?.instanceId : undefined,
+    instanceId: supportsSkillDisplay ? activeProvider?.instanceId : undefined,
   });
 
   const contextKey = `${environmentId}\0${threadId}\0${projectId}\0${effectiveCwd ?? ""}\0${resolvedProviderInstanceId ?? ""}`;
@@ -202,10 +203,9 @@ export function ThreadMcpSection({
       : null;
   const metadataKey = isLocalWorkbench ? `${environmentId}\0${projectId}` : null;
 
-  const localPolicyMode: "codex" | "antigravity" =
-    activeProvider?.driver === "antigravity" ? "antigravity" : "codex";
+  const localPolicyMode: "codex" | "antigravity" = isAntigravityDriver ? "antigravity" : "codex";
   const localPolicySkillPaths =
-    activeProvider && (activeProvider.driver === "codex" || isLocalAntigravityWorktree)
+    activeProvider && (activeProvider.driver === "codex" || isAntigravityDriver)
       ? resolveEffectiveProviderSkillsForCwd(activeProvider, effectiveCwd)
           .filter(
             (skill) =>
@@ -214,7 +214,7 @@ export function ThreadMcpSection({
           .map((skill) => skill.path)
       : [];
   const localPolicyRefreshKey =
-    activeProvider && (activeProvider.driver === "codex" || isLocalAntigravityWorktree)
+    activeProvider && (activeProvider.driver === "codex" || isAntigravityDriver)
       ? `${activeProvider.checkedAt ?? ""}|${
           (effectiveCwd
             ? activeProvider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === effectiveCwd)
@@ -300,6 +300,7 @@ export function ThreadMcpSection({
     antigravityManualOnlyPaths:
       localPolicyMode === "antigravity" ? localManualOnlyPaths : undefined,
     includeAntigravitySkills: isLocalAntigravityWorktree,
+    includeAntigravityReadOnlySkills: isAntigravityDriver && !isLocalAntigravityWorktree,
   });
 
   const hasAnyTools = mcpRows.length > 0 || skillRows.length > 0 || snapshotRefresh.scanning;
@@ -336,7 +337,7 @@ export function ThreadMcpSection({
       name: row.name,
       displayName: row.displayName,
       tooltip: row.description || row.name,
-      removable: editability.editable && !row.pluginManaged,
+      removable: editability.editable && !row.pluginManaged && !row.readOnly,
       badge: row.pluginManaged ? "由插件管理" : row.builtIn ? "内置" : null,
       skillRow: row,
     };
@@ -358,8 +359,13 @@ export function ThreadMcpSection({
   );
   const initialSelectedSkillNames = new Set(
     skillRows
-      .filter((row) => row.threadEffectiveEnabled && !row.pluginManaged)
+      .filter((row) => row.threadEffectiveEnabled && !row.pluginManaged && !row.readOnly)
       .map((row) => row.name),
+  );
+  const readOnlySkillLowerNames = new Set(
+    skillRows
+      .filter((row) => row.pluginManaged || row.readOnly)
+      .map((row) => row.name.trim().toLowerCase()),
   );
 
   const commitNativeDelta = async (delta: ThreadToolOverridesDelta): Promise<string | null> => {
@@ -418,13 +424,17 @@ export function ThreadMcpSection({
             registry.get(serverEnvironment.settingsValueAtom(targetRef.environmentId)) ?? settings;
           const projectEffective = resolveProjectSettings(liveSettings, projectId).settings;
           const threadEffective = applyThreadToolOverrides(projectEffective, nextOverrides);
-          const disabledSkills = [
-            ...new Set(
-              threadEffective.disabledSkills
-                .map((item) => item.trim())
-                .filter((item) => item.length > 0 && !item.includes(":")),
-            ),
-          ].sort((left, right) => left.localeCompare(right));
+          const seenDisabled = new Set<string>();
+          const disabledSkills: string[] = [];
+          for (const rawItem of threadEffective.disabledSkills) {
+            const trimmed = rawItem.trim();
+            if (!trimmed || trimmed.includes(":")) continue;
+            const lower = trimmed.toLowerCase();
+            if (readOnlySkillLowerNames.has(lower) || seenDisabled.has(lower)) continue;
+            seenDisabled.add(lower);
+            disabledSkills.push(trimmed);
+          }
+          disabledSkills.sort((left, right) => left.localeCompare(right));
           try {
             const syncRes = await syncAntigravityProjectSkills({
               environmentId: targetRef.environmentId,
@@ -508,7 +518,7 @@ export function ThreadMcpSection({
       [...payload.selectedSkillNames].map((name) => name.toLowerCase()),
     );
     for (const row of skillRows) {
-      if (row.pluginManaged) continue;
+      if (row.pluginManaged || row.readOnly) continue;
       const wasSelected = row.threadEffectiveEnabled;
       const isSelected = selectedLower.has(row.name.toLowerCase());
       if (wasSelected === isSelected) continue;
@@ -618,6 +628,11 @@ export function ThreadMcpSection({
                   key={row.key}
                   data-thread-tool-kind={row.kind}
                   data-thread-tool-name={row.name}
+                  data-thread-tool-readonly={
+                    row.kind === "skill" && (row.skillRow.readOnly || row.skillRow.pluginManaged)
+                      ? "true"
+                      : undefined
+                  }
                   data-thread-mcp-row={row.kind === "mcp" ? row.name : undefined}
                   className="group/tool flex min-h-8 items-center gap-1.5 rounded-lg px-2 py-1 transition-colors hover:bg-black/[0.035] dark:hover:bg-white/[0.08]"
                 >
@@ -691,6 +706,11 @@ export function ThreadMcpSection({
                       {row.kind === "skill" && row.skillRow.userInvocationOnly ? (
                         <span className="block text-muted-foreground">
                           仅手动调用，不自动注入模型上下文
+                        </span>
+                      ) : null}
+                      {row.kind === "skill" && row.skillRow.readOnlyReason ? (
+                        <span className="block text-muted-foreground">
+                          {row.skillRow.readOnlyReason}
                         </span>
                       ) : null}
                       <span className="block whitespace-pre-wrap text-muted-foreground">

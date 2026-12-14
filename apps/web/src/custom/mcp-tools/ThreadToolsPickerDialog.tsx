@@ -345,7 +345,7 @@ export function ThreadToolsPickerDialog({
   };
 
   const toggleSkill = (row: EffectiveSkillRow) => {
-    if (saving || row.pluginManaged) return;
+    if (saving || row.pluginManaged || row.readOnly) return;
     setSelectedSkillNames((prev) => {
       const next = new Set(prev);
       const existing = [...next].find((entry) => entry.toLowerCase() === row.name.toLowerCase());
@@ -499,7 +499,9 @@ export function ThreadToolsPickerDialog({
     }
   }
 
-  const toggleableBuiltInRows = visibleBuiltInSkillGroup.filter((row) => !row.pluginManaged);
+  const toggleableBuiltInRows = visibleBuiltInSkillGroup.filter(
+    (row) => !row.pluginManaged && !row.readOnly,
+  );
   const anyBuiltInSelected = toggleableBuiltInRows.some((row) => isSkillChecked(row.name));
   const toggleAllBuiltInSkills = () => {
     if (saving || toggleableBuiltInRows.length === 0) return;
@@ -525,6 +527,13 @@ export function ThreadToolsPickerDialog({
   };
 
   const totalCandidates = mcpRows.length + skillRows.length;
+  const toggleableSkillCount = skillRows.filter(
+    (row) => !row.pluginManaged && !row.readOnly,
+  ).length;
+  const hasToggleableTools = mcpRows.length > 0 || toggleableSkillCount > 0;
+  const readOnlyEnabledSkillCount = skillRows.filter(
+    (row) => (row.pluginManaged || row.readOnly) && row.threadEffectiveEnabled,
+  ).length;
   const totalSelected = selectedMcpNames.size + selectedSkillNames.size;
   const anyProbing = Object.values(mcpMetadata).some((meta) => meta.probing);
 
@@ -654,7 +663,8 @@ export function ThreadToolsPickerDialog({
   };
 
   const renderSkillRow = (row: EffectiveSkillRow, searchHit?: ToolSearchResultItemData) => {
-    const checked = row.pluginManaged ? true : isSkillChecked(row.name);
+    const isReadOnly = Boolean(row.pluginManaged || row.readOnly);
+    const checked = isReadOnly ? row.threadEffectiveEnabled : isSkillChecked(row.name);
     const translatedDesc = descTranslations.resolveText(`skill:${row.name}`, row.description);
     const descText =
       searchHit?.snippet && searchHit.snippet !== row.description
@@ -662,14 +672,18 @@ export function ThreadToolsPickerDialog({
         : translatedDesc;
 
     return (
-      <div key={`skill:${row.name}`} data-tools-picker-item={`skill:${row.name}`}>
+      <div
+        key={`skill:${row.name}`}
+        data-tools-picker-item={`skill:${row.name}`}
+        data-tools-picker-item-readonly={isReadOnly ? "true" : undefined}
+      >
         <div className="group/picker-row flex items-center gap-1 rounded-md pr-1.5 transition-colors hover:bg-accent/50">
           <button
             type="button"
             role="checkbox"
             aria-checked={checked}
             data-tools-picker-checkbox={`skill:${row.name}`}
-            disabled={saving || row.pluginManaged}
+            disabled={saving || isReadOnly}
             onClick={() => toggleSkill(row)}
             className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2.5 pr-1 text-left disabled:opacity-60"
           >
@@ -679,12 +693,17 @@ export function ThreadToolsPickerDialog({
               {row.displayName}
             </span>
             {row.pluginManaged ? (
-              <Badge variant="outline" size="sm">
+              <Badge variant="outline" size="sm" className="shrink-0">
                 由插件管理
               </Badge>
             ) : null}
             {searchHit && row.builtIn ? (
-              <Badge variant="outline" size="sm" data-tools-picker-skill-builtin="true">
+              <Badge
+                variant="outline"
+                size="sm"
+                data-tools-picker-skill-builtin="true"
+                className="shrink-0"
+              >
                 内置
               </Badge>
             ) : null}
@@ -692,7 +711,12 @@ export function ThreadToolsPickerDialog({
               <Tooltip>
                 <TooltipTrigger
                   render={
-                    <Badge variant="outline" size="sm" data-tools-picker-skill-manual-only="true">
+                    <Badge
+                      variant="outline"
+                      size="sm"
+                      data-tools-picker-skill-manual-only="true"
+                      className="shrink-0"
+                    >
                       仅手动
                     </Badge>
                   }
@@ -710,6 +734,7 @@ export function ThreadToolsPickerDialog({
                       variant="outline"
                       size="sm"
                       data-tools-picker-skill-alias-collision="true"
+                      className="shrink-0"
                     >
                       含同名联动
                     </Badge>
@@ -721,7 +746,7 @@ export function ThreadToolsPickerDialog({
               </Tooltip>
             ) : null}
             {searchHit ? (
-              <Badge variant="outline" size="sm">
+              <Badge variant="outline" size="sm" className="shrink-0">
                 <span className="tabular-nums">{matchKindBadge(searchHit)}</span>
               </Badge>
             ) : null}
@@ -743,6 +768,34 @@ export function ThreadToolsPickerDialog({
               </Tooltip>
             ) : null}
           </button>
+          {row.readOnly && !row.pluginManaged ? (
+            row.readOnlyReason ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Badge
+                      variant="outline"
+                      size="sm"
+                      data-tools-picker-skill-readonly="true"
+                      className="shrink-0 cursor-default"
+                    >
+                      只读
+                    </Badge>
+                  }
+                />
+                <TooltipPopup side="top">{row.readOnlyReason}</TooltipPopup>
+              </Tooltip>
+            ) : (
+              <Badge
+                variant="outline"
+                size="sm"
+                data-tools-picker-skill-readonly="true"
+                className="shrink-0"
+              >
+                只读
+              </Badge>
+            )
+          ) : null}
           <span className="inline-flex shrink-0 opacity-40 transition-opacity group-hover/picker-row:opacity-100 group-focus-within/picker-row:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100">
             <Tooltip>
               <TooltipTrigger
@@ -1070,7 +1123,13 @@ export function ThreadToolsPickerDialog({
             data-tools-picker-selected-count="true"
             className="text-xs tabular-nums text-muted-foreground"
           >
-            已选 {totalSelected} 项
+            {hasToggleableTools
+              ? readOnlyEnabledSkillCount > 0
+                ? `已选 ${String(totalSelected)} 项 · ${String(readOnlyEnabledSkillCount)} 项只读`
+                : `已选 ${String(totalSelected)} 项`
+              : readOnlyEnabledSkillCount > 0
+                ? `仅只读 · ${String(readOnlyEnabledSkillCount)} 项生效`
+                : "已选 0 项"}
           </span>
           <div className="flex items-center gap-2">
             <Button type="button" size="xs" variant="ghost" disabled={saving} onClick={onClose}>
@@ -1079,7 +1138,7 @@ export function ThreadToolsPickerDialog({
             <Button
               type="button"
               size="xs"
-              disabled={saving}
+              disabled={saving || !hasToggleableTools}
               data-tools-picker-save="true"
               onClick={() => void onSave({ selectedMcpNames, selectedSkillNames })}
             >
