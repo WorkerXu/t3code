@@ -17,6 +17,7 @@ import {
   bindProjectMemory,
   fetchProjectMemoryStatus,
   subscribeProjectMemoryChanged,
+  syncProjectRepoLabels,
   unbindProjectMemory,
   type ProjectMemoryStatusData,
 } from "./api";
@@ -49,12 +50,17 @@ function CheckoutHindsightMemory({ member }: { readonly member: SidebarProjectGr
   const isConnected = environment?.connection.phase === "connected";
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
 
-  const trackedPathsKey = (member.trackedFolders ?? []).map((folder) => folder.path).join("\n");
+  const trackedFolders = member.trackedFolders ?? [];
+  const trackedPathsKey = trackedFolders.map((folder) => folder.path).join("\n");
+  const trackedFoldersKey = trackedFolders
+    .map((folder) => `${folder.path}\0${folder.name}`)
+    .join("\n");
   const requestKey = `${environmentId}\0${member.workspaceRoot}\0${trackedPathsKey}`;
 
   const [status, setStatus] = useState<ProjectMemoryStatusData | null>(null);
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [folderSyncNonce, setFolderSyncNonce] = useState(0);
   const [isSaving, setIsSaving] = useState(false);
   const [bankIdDraft, setBankIdDraft] = useState<{
     readonly key: string;
@@ -105,15 +111,42 @@ function CheckoutHindsightMemory({ member }: { readonly member: SidebarProjectGr
     };
   }, [environmentId, member.workspaceRoot, trackedPathsKey, requestKey, reloadNonce]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to sibling repository/folder updates so binding and external folder status stay fresh
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to sibling repository/folder updates so binding, external folder status, and repo labels stay fresh
   useEffect(() => {
     const normalizedRoot = member.workspaceRoot.trim().replace(/\/+$/u, "");
-    return subscribeProjectMemoryChanged((changedRoot) => {
+    return subscribeProjectMemoryChanged((changedRoot, source) => {
       if (changedRoot === normalizedRoot) {
         setReloadNonce((n) => n + 1);
+        if (source === "folders") {
+          setFolderSyncNonce((n) => n + 1);
+        }
       }
     });
   }, [member.workspaceRoot]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- silently syncs Hindsight repo entity labels via local sidecar when multi-repo folders load or change
+  useEffect(() => {
+    if (!isConnected || !canOperate) return;
+    if (trackedFoldersKey.length === 0 && folderSyncNonce === 0) return;
+    const controller = new AbortController();
+    void syncProjectRepoLabels({
+      environmentId,
+      workspaceRoot: member.workspaceRoot,
+      signal: controller.signal,
+    }).catch(() => {
+      // Best-effort silent sync: sidecar polling reconciles and folder edits never block on this.
+    });
+    return () => {
+      controller.abort();
+    };
+  }, [
+    environmentId,
+    member.workspaceRoot,
+    isConnected,
+    canOperate,
+    trackedFoldersKey,
+    folderSyncNonce,
+  ]);
 
   const handleToggleBound = async (checked: boolean) => {
     if (!canOperate || !isConnected || isSaving) return;

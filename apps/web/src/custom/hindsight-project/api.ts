@@ -27,13 +27,33 @@ interface ProjectMemoryUnbindResultData {
   readonly status: ProjectMemoryStatusData;
 }
 
-type ProjectMemoryChangeListener = (workspaceRoot: string) => void;
+interface ProjectRepoLabelsSyncErrorData {
+  readonly bankId: string;
+  readonly code: string;
+  readonly message: string;
+}
+
+interface ProjectRepoLabelsSyncResultData {
+  readonly ok: boolean;
+  readonly syncedBanks: readonly string[];
+  readonly skippedBanks: readonly string[];
+  readonly errors: readonly ProjectRepoLabelsSyncErrorData[];
+}
+
+type ProjectMemoryChangeSource = "folders" | "binding";
+type ProjectMemoryChangeListener = (
+  workspaceRoot: string,
+  source: ProjectMemoryChangeSource,
+) => void;
 const changeListeners = new Set<ProjectMemoryChangeListener>();
 
-export function notifyProjectMemoryChanged(workspaceRoot: string): void {
+export function notifyProjectMemoryChanged(
+  workspaceRoot: string,
+  source: ProjectMemoryChangeSource = "folders",
+): void {
   const normalized = workspaceRoot.trim().replace(/\/+$/u, "");
   for (const listener of changeListeners) {
-    listener(normalized);
+    listener(normalized, source);
   }
 }
 
@@ -133,7 +153,7 @@ export async function bindProjectMemory(input: {
       ...(input.repoPaths !== undefined ? { repoPaths: input.repoPaths } : {}),
     }),
   });
-  notifyProjectMemoryChanged(input.workspaceRoot);
+  notifyProjectMemoryChanged(input.workspaceRoot, "binding");
   return result;
 }
 
@@ -150,6 +170,23 @@ export async function unbindProjectMemory(input: {
       ...(input.repoPaths !== undefined ? { repoPaths: input.repoPaths } : {}),
     }),
   });
-  notifyProjectMemoryChanged(input.workspaceRoot);
+  notifyProjectMemoryChanged(input.workspaceRoot, "binding");
   return result;
+}
+
+export async function syncProjectRepoLabels(input: {
+  readonly environmentId: string;
+  readonly workspaceRoot?: string;
+  readonly bankId?: string;
+  readonly signal?: AbortSignal;
+}): Promise<ProjectRepoLabelsSyncResultData> {
+  return requestHindsightJson<ProjectRepoLabelsSyncResultData>("/project/sync-repo-labels", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      ...(input.workspaceRoot !== undefined ? { workspaceRoot: input.workspaceRoot } : {}),
+      ...(input.bankId !== undefined ? { bankId: input.bankId } : {}),
+    }),
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
 }
