@@ -277,6 +277,24 @@ export async function handleToolsRoute(
     return;
   }
 
+  if (action === "antigravity-builtin-skills") {
+    if (request.method !== "GET") {
+      throw new SidecarError("method_not_allowed", "Use GET for Antigravity built-in skills.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    if (!deps.skillDetails) {
+      throw new SidecarError("unavailable", "Skill detail service is not configured.", 503);
+    }
+    const environmentId = url.searchParams.get("environmentId")?.trim() ?? "";
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+    const data = deps.skillDetails.listAntigravityBuiltInSkills();
+    sendJson(response, 200, { ok: true, data });
+    return;
+  }
+
   if (action === "skill-translate") {
     if (request.method !== "POST") {
       throw new SidecarError("method_not_allowed", "Use POST for skill translate.", 405);

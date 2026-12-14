@@ -6,10 +6,16 @@ import { SidecarError } from "../errors.ts";
 import { extractGeminiText } from "../shared/geminiClient.ts";
 import type { Logger } from "../shared/logger.ts";
 import type { ModelService } from "../shared/modelService.ts";
-import { readSkillManualPolicy } from "../skills/manualConfig.ts";
+import {
+  parseSkillMdDisableModelInvocation,
+  parseYamlBoolean,
+  readSkillManualPolicy,
+} from "../skills/manualConfig.ts";
 import { parseSkillMarkdown, type SkillFrontmatterEntry } from "../skills/skills-sh.ts";
 import { isRecord } from "../util.ts";
 import type {
+  AntigravityBuiltInSkillEntry,
+  AntigravityBuiltInSkillsResponse,
   LocalSkillDetailResponse,
   LocalSkillManualPolicy,
   LocalSkillPoliciesResponse,
@@ -471,6 +477,138 @@ export class LocalSkillDetailService {
     }
 
     return { policiesByPath };
+  }
+
+  /**
+   * Discovers Antigravity built-in skills under
+   * `<t3StateDir>/providers/antigravity/<profile>/antigravity-acp/builtin/skills/<skill>/SKILL.md`.
+   * Upstream T3 server does not scan the `antigravity-acp/builtin/skills` directory, so Sidecar
+   * surfaces them read-only for the thread tools panel.
+   */
+  listAntigravityBuiltInSkills(): AntigravityBuiltInSkillsResponse {
+    const agyRoot = path.join(this.#t3StateDir, "providers", "antigravity");
+    let profileEntries: string[];
+    try {
+      profileEntries = fs.readdirSync(agyRoot).sort((left, right) => left.localeCompare(right));
+    } catch {
+      return { skills: [] };
+    }
+
+    const byLowerName = new Map<
+      string,
+      { readonly entry: AntigravityBuiltInSkillEntry; readonly mtimeMs: number }
+    >();
+
+    for (const profile of profileEntries) {
+      if (!profile || profile.startsWith(".")) continue;
+      const profileDir = path.join(agyRoot, profile);
+      let profileStat: fs.Stats;
+      try {
+        profileStat = fs.lstatSync(profileDir);
+      } catch {
+        continue;
+      }
+      if (!profileStat.isDirectory() || profileStat.isSymbolicLink()) continue;
+
+      const builtinSkillsDir = path.join(profileDir, "antigravity-acp", "builtin", "skills");
+      let builtinStat: fs.Stats;
+      try {
+        builtinStat = fs.lstatSync(builtinSkillsDir);
+      } catch {
+        continue;
+      }
+      if (!builtinStat.isDirectory() || builtinStat.isSymbolicLink()) continue;
+
+      let realBuiltinDir: string;
+      let skillDirs: string[];
+      try {
+        realBuiltinDir = fs.realpathSync(builtinSkillsDir);
+        skillDirs = fs
+          .readdirSync(builtinSkillsDir)
+          .sort((left, right) => left.localeCompare(right));
+      } catch {
+        continue;
+      }
+
+      for (const skillDirName of skillDirs) {
+        if (!skillDirName || skillDirName.startsWith(".")) continue;
+        const skillDir = path.join(builtinSkillsDir, skillDirName);
+        let dirStat: fs.Stats;
+        try {
+          dirStat = fs.lstatSync(skillDir);
+        } catch {
+          continue;
+        }
+        if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) continue;
+
+        const skillMdPath = path.join(skillDir, "SKILL.md");
+        let fileStat: fs.Stats;
+        try {
+          fileStat = fs.lstatSync(skillMdPath);
+        } catch {
+          continue;
+        }
+        if (
+          !fileStat.isFile() ||
+          fileStat.isSymbolicLink() ||
+          fileStat.size <= 0 ||
+          fileStat.size > MAX_LOCAL_SKILL_BYTES
+        ) {
+          continue;
+        }
+
+        let realFilePath: string;
+        let rawText: string;
+        try {
+          realFilePath = fs.realpathSync(skillMdPath);
+          if (!isInsideRoot(realFilePath, realBuiltinDir)) continue;
+          rawText = fs.readFileSync(realFilePath, "utf8");
+        } catch {
+          continue;
+        }
+
+        const parsed = parseSkillMarkdown(rawText);
+        let userInvocable = true;
+        let frontmatterDisableModel = false;
+        for (const fm of parsed.frontmatter) {
+          const keyLower = fm.key.trim().toLowerCase();
+          if (keyLower === "user-invocable" || keyLower === "user_invocable") {
+            if (parseYamlBoolean(fm.value) === false) {
+              userInvocable = false;
+            }
+          } else if (
+            keyLower === "disable-model-invocation" ||
+            keyLower === "disable_model_invocation"
+          ) {
+            if (parseYamlBoolean(fm.value) === true) {
+              frontmatterDisableModel = true;
+            }
+          }
+        }
+        if (!userInvocable) continue;
+
+        const name = (parsed.name?.trim() || skillDirName).slice(0, 160);
+        const lowerName = name.toLowerCase();
+        if (!lowerName) continue;
+
+        const entry: AntigravityBuiltInSkillEntry = {
+          name,
+          description: (parsed.description?.trim() || "").slice(0, MAX_DESCRIPTION_CHARS),
+          path: skillMdPath,
+          userInvocationOnly:
+            frontmatterDisableModel || parseSkillMdDisableModelInvocation(rawText),
+        };
+        const existing = byLowerName.get(lowerName);
+        if (!existing || fileStat.mtimeMs > existing.mtimeMs) {
+          byLowerName.set(lowerName, { entry, mtimeMs: fileStat.mtimeMs });
+        }
+      }
+    }
+
+    const skills = [...byLowerName.values()]
+      .map((item) => item.entry)
+      .sort((left, right) => left.name.localeCompare(right.name));
+    return { skills };
   }
 
   #detailCachePath(): string {

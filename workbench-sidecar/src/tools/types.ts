@@ -92,3 +92,14 @@ export interface LocalSkillManualPolicy {
 export interface LocalSkillPoliciesResponse {
   readonly policiesByPath: Readonly<Record<string, LocalSkillManualPolicy>>;
 }
+
+export interface AntigravityBuiltInSkillEntry {
+  readonly name: string;
+  readonly description: string;
+  readonly path: string;
+  readonly userInvocationOnly: boolean;
+}
+
+export interface AntigravityBuiltInSkillsResponse {
+  readonly skills: readonly AntigravityBuiltInSkillEntry[];
+}

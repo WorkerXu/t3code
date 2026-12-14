@@ -1258,4 +1258,100 @@ describe("LocalSkillDetailService (safe SKILL.md read + detail & batch descripti
       rmSync(outside, { recursive: true, force: true });
     }
   });
+
+  it("discovers Antigravity built-in skills safely, dedupes aliases, flags manual-only, and skips hidden/symlinks", () => {
+    const root = makeTempDir("workbench-agy-builtins-");
+    const outside = makeTempDir("workbench-agy-builtins-outside-");
+    try {
+      const homeDir = path.join(root, "home");
+      const t3StateDir = path.join(homeDir, ".t3", "userdata");
+      const dataDir = path.join(root, "data");
+      mkdirSync(t3StateDir, { recursive: true });
+
+      const service = new LocalSkillDetailService({
+        homeDir,
+        t3StateDir,
+        workbenchDataDir: dataDir,
+      });
+
+      // Missing providers/antigravity directory returns empty list gracefully.
+      assert.deepEqual(service.listAntigravityBuiltInSkills(), { skills: [] });
+
+      const builtinRoot = path.join(
+        t3StateDir,
+        "providers",
+        "antigravity",
+        "profile-abc",
+        "antigravity-acp",
+        "builtin",
+        "skills",
+      );
+      mkdirSync(path.join(builtinRoot, "agy-customizations"), { recursive: true });
+      mkdirSync(path.join(builtinRoot, "native_swarm"), { recursive: true });
+      mkdirSync(path.join(builtinRoot, "native_swarm_coordination"), { recursive: true });
+      mkdirSync(path.join(builtinRoot, "swarm_pane"), { recursive: true });
+      mkdirSync(path.join(builtinRoot, "hidden_internal"), { recursive: true });
+
+      writeFileSync(
+        path.join(builtinRoot, "agy-customizations", "SKILL.md"),
+        `---\nname: agy-customizations\ndescription: >-\n  Comprehensive guide for Antigravity\n  customization roots and priority.\n---\n# Customizations\n`,
+      );
+      writeFileSync(
+        path.join(builtinRoot, "native_swarm", "SKILL.md"),
+        `---\nname: swarm\ndescription: Run a multi-agent swarm\ndisable-model-invocation: true\n---\n# Swarm\n`,
+      );
+      writeFileSync(
+        path.join(builtinRoot, "native_swarm_coordination", "SKILL.md"),
+        `---\nname: swarm\ndescription: Run a multi-agent swarm\ndisable-model-invocation: true\n---\n# Swarm Coord\n`,
+      );
+      writeFileSync(
+        path.join(builtinRoot, "swarm_pane", "SKILL.md"),
+        `---\nname: swarm_pane\ndescription: Manage swarm overview pane\ndisable-slash-command: true\n---\n# Swarm Pane\n`,
+      );
+      writeFileSync(
+        path.join(builtinRoot, "hidden_internal", "SKILL.md"),
+        `---\nname: hidden_internal\ndescription: Should be skipped\nuser-invocable: false\n---\n# Hidden\n`,
+      );
+      writeFileSync(
+        path.join(outside, "SKILL.md"),
+        `---\nname: escaped\ndescription: Must not load\n---\n# Escaped\n`,
+      );
+      symlinkSync(outside, path.join(builtinRoot, "escaped_link"));
+
+      const result = service.listAntigravityBuiltInSkills();
+      assert.deepEqual(
+        result.skills.map((skill) => ({
+          name: skill.name,
+          description: skill.description,
+          userInvocationOnly: skill.userInvocationOnly,
+        })),
+        [
+          {
+            name: "agy-customizations",
+            description: "Comprehensive guide for Antigravity customization roots and priority.",
+            userInvocationOnly: false,
+          },
+          {
+            name: "swarm",
+            description: "Run a multi-agent swarm",
+            userInvocationOnly: true,
+          },
+          {
+            name: "swarm_pane",
+            description: "Manage swarm overview pane",
+            userInvocationOnly: false,
+          },
+        ],
+      );
+
+      // Every returned built-in path can be opened safely via readDetail.
+      const swarmEntry = result.skills.find((skill) => skill.name === "swarm")!;
+      const detail = service.readDetail({ skillPath: swarmEntry.path });
+      assert.equal(detail.name, "swarm");
+      assert.ok(detail.markdown.includes("# Swarm"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
 });

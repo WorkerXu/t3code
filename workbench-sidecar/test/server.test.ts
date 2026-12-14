@@ -1286,6 +1286,73 @@ test("POST /api/workbench/tools/skill-policies validates auth, local env, input 
   });
 });
 
+test("GET /api/workbench/tools/antigravity-builtin-skills validates method, local env, and returns built-ins", async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-server-agy-builtins-"));
+  const skillDir = path.join(
+    stateDir,
+    "providers",
+    "antigravity",
+    "hash-demo",
+    "antigravity-acp",
+    "builtin",
+    "skills",
+    "run-workflow",
+  );
+  await fs.mkdir(skillDir, { recursive: true });
+  const skillMd = path.join(skillDir, "SKILL.md");
+  await fs.writeFile(
+    skillMd,
+    "---\nname: run-workflow\ndescription: Orchestrate multi-agent workflows\n---\n# Run Workflow\n",
+    "utf8",
+  );
+
+  await withServer({ stateDir, homeDir: stateDir }, async (baseUrl) => {
+    const methodRes = await fetch(
+      `${baseUrl}/api/workbench/tools/antigravity-builtin-skills?environmentId=env-local`,
+      withCookie({ method: "POST" }),
+    );
+    assert.equal(methodRes.status, 405);
+
+    const missingEnvRes = await fetch(
+      `${baseUrl}/api/workbench/tools/antigravity-builtin-skills`,
+      withCookie({ method: "GET" }),
+    );
+    assert.equal(missingEnvRes.status, 400);
+
+    const remoteRes = await fetch(
+      `${baseUrl}/api/workbench/tools/antigravity-builtin-skills?environmentId=env-remote`,
+      withCookie({ method: "GET" }),
+    );
+    assert.equal(remoteRes.status, 400);
+
+    const okRes = await fetch(
+      `${baseUrl}/api/workbench/tools/antigravity-builtin-skills?environmentId=env-local`,
+      withCookie({ method: "GET" }),
+    );
+    assert.equal(okRes.status, 200);
+    const okBody = (await okRes.json()) as {
+      ok: boolean;
+      data: {
+        skills: Array<{
+          name: string;
+          description: string;
+          path: string;
+          userInvocationOnly: boolean;
+        }>;
+      };
+    };
+    assert.equal(okBody.ok, true);
+    assert.deepEqual(okBody.data.skills, [
+      {
+        name: "run-workflow",
+        description: "Orchestrate multi-agent workflows",
+        path: skillMd,
+        userInvocationOnly: false,
+      },
+    ]);
+  });
+});
+
 test("POST /api/workbench/skills/install validates manualOnly boolean and forwards it to installer", async () => {
   const seenInputs: Array<{ readonly manualOnly?: boolean | undefined }> = [];
   await withServer(
