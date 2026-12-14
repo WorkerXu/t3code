@@ -27,6 +27,7 @@ import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
 import { HindsightClient } from "./memory/hindsightClient.ts";
 import { PageScenarioStore } from "./memory/pageScenarioStore.ts";
 import { ProjectMemoryService } from "./memory/projectMemory.ts";
+import { RepoEntityLabelsSyncer } from "./memory/repoEntityLabelsSync.ts";
 import { MemoryService } from "./memory/service.ts";
 import { PromptPredictService } from "./prompt-history/predict.ts";
 import { PromptHistoryService } from "./prompt-history/service.ts";
@@ -170,12 +171,23 @@ const memoryService = new MemoryService({
 const pageScenarioStore = new PageScenarioStore({
   dataDir: config.workbenchDataDir,
 });
+const repoLabelsSyncer = new RepoEntityLabelsSyncer({
+  configPath: config.hindsightConfigPath,
+  homeDir: config.homeDir,
+  t3StateDir: config.t3StateDir,
+  databasePath: config.t3DatabasePath,
+  hindsight: hindsightClient,
+  logger,
+});
 const projectMemoryService = new ProjectMemoryService({
   configPath: config.hindsightConfigPath,
   homeDir: config.homeDir,
   t3StateDir: config.t3StateDir,
+  t3DatabasePath: config.t3DatabasePath,
   hindsight: hindsightClient,
   pageScenarioStore,
+  logger,
+  repoLabelsSyncer,
 });
 const githubRepoFetcher = new GitHubRepositoryFetcher({
   githubToken: config.githubToken,
@@ -430,10 +442,12 @@ server.listen(config.port, config.host, () => {
   jarvisService.warmUpProjects();
   void modelService.warmUp();
   void promptHistoryService.getIndex().catch(() => undefined);
+  repoLabelsSyncer.start();
 });
 
 const shutdown = (signal: NodeJS.Signals) => {
   process.stdout.write(`workbench-sidecar stopping (${signal})\n`);
+  repoLabelsSyncer.stop();
   repositoryService.dispose();
   jarvisMentions.dispose();
   jarvisService.dispose();

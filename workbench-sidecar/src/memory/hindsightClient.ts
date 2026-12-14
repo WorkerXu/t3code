@@ -603,6 +603,52 @@ export class HindsightClient {
     };
   }
 
+  async getBankEntityLabels(
+    bankId: string,
+    signal?: AbortSignal,
+  ): Promise<readonly Readonly<Record<string, unknown>>[]> {
+    const raw = await this.#requestJson<unknown>(
+      "GET",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/config`,
+      { signal },
+    );
+    if (!isRecord(raw) || !isRecord(raw.config)) {
+      throw new SidecarError("hindsight_bad_response", "Hindsight 返回的记忆库配置格式无效。", 502);
+    }
+    const rawLabels = raw.config.entity_labels;
+    if (rawLabels === undefined || rawLabels === null) {
+      return [];
+    }
+    if (!Array.isArray(rawLabels)) {
+      throw new SidecarError(
+        "hindsight_bad_response",
+        "Hindsight 返回的 entity_labels 格式无效。",
+        502,
+      );
+    }
+    return rawLabels.filter((entry): entry is Record<string, unknown> => isRecord(entry));
+  }
+
+  async updateBankEntityLabels(
+    bankId: string,
+    entityLabels: readonly Readonly<Record<string, unknown>>[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await this.#requestJson<unknown>(
+      "PATCH",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/config`,
+      {
+        body: {
+          updates: {
+            entity_labels: [...entityLabels],
+          },
+        },
+        signal,
+        allowEmpty: true,
+      },
+    );
+  }
+
   async listTags(
     bankId: string,
     options: {

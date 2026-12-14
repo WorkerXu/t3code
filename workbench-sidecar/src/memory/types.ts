@@ -328,3 +328,30 @@ export interface MemoryPageDetailResponse {
   readonly tags: readonly string[];
   readonly updatedAt: string | null;
 }
+
+export interface HindsightRepoEntityLabelValue {
+  readonly value: string;
+  readonly description: string;
+}
+
+export interface HindsightRepoEntityLabelGroup {
+  readonly key: "repo";
+  readonly type: "multi-values";
+  readonly tag: true;
+  readonly optional: true;
+  readonly description: string;
+  readonly values: readonly HindsightRepoEntityLabelValue[];
+}
+
+export interface RepoEntityLabelsSyncError {
+  readonly bankId: string;
+  readonly code: string;
+  readonly message: string;
+}
+
+export interface RepoEntityLabelsSyncResult {
+  readonly ok: boolean;
+  readonly syncedBanks: readonly string[];
+  readonly skippedBanks: readonly string[];
+  readonly errors: readonly RepoEntityLabelsSyncError[];
+}

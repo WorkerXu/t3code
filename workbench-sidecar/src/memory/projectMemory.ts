@@ -1,20 +1,25 @@
 import { createHash } from "node:crypto";
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { SidecarError } from "../errors.ts";
+import type { Logger } from "../shared/logger.ts";
 import { isRecord } from "../util.ts";
 import type { HindsightClient } from "./hindsightClient.ts";
 import type { BankScenariosData, PageScenarioStore } from "./pageScenarioStore.ts";
+import {
+  expandHomeDir,
+  findMappedEntry,
+  isScratchWorkspace,
+  isWithinDir,
+  normalizeAbsoluteWorkspaceRoot,
+  readConfigObject,
+  readStringMap,
+  resolveWorkspaceBankId,
+  validateBankId,
+} from "./projectMemoryConfig.ts";
+import { RepoEntityLabelsSyncer } from "./repoEntityLabelsSync.ts";
 import { validateResponseSchema, validateTagGroups } from "./tagGroups.ts";
 import {
   HINDSIGHT_BUDGETS,
@@ -29,10 +34,13 @@ import {
   type HindsightPageTriggerMode,
   type HindsightPageTriggerWirePayload,
   type HindsightTagsMatch,
+  type RepoEntityLabelsSyncResult,
 } from "./types.ts";
 
+export { validateBankId };
+
 const PROJECT_RETAIN_TAG = "project:{gitProject}";
-const BANK_ID_MAX_LEN = 128;
+const BIND_REPO_LABELS_SYNC_TIMEOUT_MS = 5_000;
 const PAGE_NAME_MAX_LEN = 120;
 const PAGE_QUERY_MAX_LEN = 4000;
 const PAGE_SCENARIO_MAX_LEN = 300;
@@ -80,6 +88,7 @@ export interface ProjectMemoryBindResponse {
   readonly changed: boolean;
   readonly skippedReason: "scratch" | "already_mapped" | null;
   readonly status: ProjectMemoryStatusResponse;
+  readonly repoLabelsSync?: RepoEntityLabelsSyncResult;
 }
 
 export interface ProjectMemoryUnbindResponse {
@@ -254,42 +263,11 @@ export interface ProjectMemoryServiceOptions {
   readonly configPath?: string;
   readonly homeDir?: string;
   readonly t3StateDir?: string;
+  readonly t3DatabasePath?: string;
   readonly hindsight?: HindsightClient;
   readonly pageScenarioStore?: PageScenarioStore;
-}
-
-function expandHomeDir(inputPath: string, homeDir: string): string {
-  const expanded =
-    inputPath === "~" || inputPath.startsWith("~/")
-      ? path.join(homeDir, inputPath.slice(1))
-      : inputPath;
-  const resolved = path.resolve(expanded);
-  return resolved === path.sep ? resolved : resolved.replace(/\/+$/u, "");
-}
-
-function isWithinDir(target: string, base: string): boolean {
-  return target === base || target.startsWith(base + path.sep);
-}
-
-function normalizeAbsoluteWorkspaceRoot(raw: string, homeDir: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed || /[\u0000-\u001f\u007f]/u.test(trimmed)) {
-    throw new SidecarError("invalid_request", '"workspaceRoot" must be a valid path.', 400);
-  }
-  const expanded =
-    trimmed === "~" || trimmed.startsWith("~/") ? path.join(homeDir, trimmed.slice(1)) : trimmed;
-  if (!path.isAbsolute(expanded)) {
-    throw new SidecarError("invalid_request", '"workspaceRoot" must be an absolute path.', 400);
-  }
-  const normalized = path.resolve(expanded).replace(/\/+$/u, "") || path.sep;
-  if (normalized === path.sep || normalized === homeDir) {
-    throw new SidecarError(
-      "invalid_request",
-      '"workspaceRoot" cannot be the filesystem root or home directory.',
-      400,
-    );
-  }
-  return normalized;
+  readonly logger?: Logger;
+  readonly repoLabelsSyncer?: RepoEntityLabelsSyncer;
 }
 
 export function defaultBankIdForWorkspace(workspaceRoot: string): string {
@@ -300,22 +278,6 @@ export function defaultBankIdForWorkspace(workspaceRoot: string): string {
     .replace(/^-+|-+$/gu, "");
   const suffix = (sanitized || "project").slice(0, 96);
   return `coding-agent::${suffix}`;
-}
-
-export function validateBankId(raw: string): string {
-  const trimmed = raw.trim();
-  if (
-    trimmed.length === 0 ||
-    trimmed.length > BANK_ID_MAX_LEN ||
-    /[\u0000-\u001f\u007f\s/\\?#%]/u.test(trimmed)
-  ) {
-    throw new SidecarError(
-      "invalid_request",
-      "记忆库名称无效：不能为空、不能包含空白字符或 / \\ ? # %，长度不超过 128。",
-      400,
-    );
-  }
-  return trimmed;
 }
 
 export function isReservedCustomPageName(name: string): boolean {
@@ -1255,14 +1217,6 @@ export function updateFolderToolGuideExtraRouting(
   return nextLines.join("\n");
 }
 
-function isScratchWorkspace(workspaceRoot: string, homeDir: string, t3StateDir: string): boolean {
-  const scratchRoots = [
-    path.resolve(homeDir, ".t3", "scratch"),
-    path.resolve(t3StateDir, "scratch"),
-  ];
-  return scratchRoots.some((root) => isWithinDir(workspaceRoot, root));
-}
-
 function resolveT3WorktreesRoot(homeDir: string, t3StateDir: string): string {
   const defaultRoot = path.resolve(homeDir, ".t3", "worktrees");
   try {
@@ -1307,35 +1261,6 @@ function findExternalFolderPaths(
   return [...externalSet].toSorted();
 }
 
-function readConfigObject(configPath: string): Record<string, unknown> {
-  if (!existsSync(configPath)) return {};
-  let rawText: string;
-  try {
-    rawText = readFileSync(configPath, "utf8");
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new SidecarError("hindsight_config_error", `无法读取 Hindsight 配置：${message}`, 500);
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    throw new SidecarError(
-      "hindsight_config_error",
-      "~/.hindsight/coding-agent.json 不是合法的 JSON，请先修复该文件。",
-      500,
-    );
-  }
-  if (!isRecord(parsed)) {
-    throw new SidecarError(
-      "hindsight_config_error",
-      "~/.hindsight/coding-agent.json 顶层必须是 JSON 对象。",
-      500,
-    );
-  }
-  return { ...parsed };
-}
-
 function writeConfigObjectAtomic(configPath: string, data: Record<string, unknown>): void {
   const dir = path.dirname(configPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -1354,45 +1279,6 @@ function writeConfigObjectAtomic(configPath: string, data: Record<string, unknow
     const message = error instanceof Error ? error.message : String(error);
     throw new SidecarError("hindsight_config_error", `写入 Hindsight 配置失败：${message}`, 500);
   }
-}
-
-function findMappedEntry(
-  mapPathToBank: Record<string, string>,
-  targetPath: string,
-  homeDir: string,
-): { readonly key: string; readonly bankId: string } | null {
-  for (const [key, value] of Object.entries(mapPathToBank)) {
-    if (expandHomeDir(key, homeDir) === targetPath) {
-      return { key, bankId: value };
-    }
-  }
-  return null;
-}
-
-function findLongestPrefixMappedBank(
-  mapPathToBank: Record<string, string>,
-  targetPath: string,
-  homeDir: string,
-): string | null {
-  let best: { readonly len: number; readonly bankId: string } | null = null;
-  for (const [key, value] of Object.entries(mapPathToBank)) {
-    const base = expandHomeDir(key, homeDir);
-    if (isWithinDir(targetPath, base) && (!best || base.length > best.len)) {
-      best = { len: base.length, bankId: value };
-    }
-  }
-  return best?.bankId ?? null;
-}
-
-function readStringMap(raw: unknown): Record<string, string> {
-  const result: Record<string, string> = {};
-  if (!isRecord(raw)) return result;
-  for (const [k, v] of Object.entries(raw)) {
-    if (typeof v === "string" && v.trim().length > 0) {
-      result[k] = v.trim();
-    }
-  }
-  return result;
 }
 
 function readBankRetainTags(rawConfig: Record<string, unknown>, bankId: string): string[] {
@@ -1751,6 +1637,8 @@ export class ProjectMemoryService {
   readonly #t3StateDir: string;
   readonly #hindsight: HindsightClient | null;
   readonly #pageScenarioStore: PageScenarioStore | null;
+  readonly #logger: Logger | null;
+  readonly #repoLabelsSyncer: RepoEntityLabelsSyncer | null;
   #configLock: Promise<unknown> = Promise.resolve();
 
   constructor(options: ProjectMemoryServiceOptions = {}) {
@@ -1760,6 +1648,19 @@ export class ProjectMemoryService {
     this.#t3StateDir = options.t3StateDir ?? path.join(this.#homeDir, ".t3", "userdata");
     this.#hindsight = options.hindsight ?? null;
     this.#pageScenarioStore = options.pageScenarioStore ?? null;
+    this.#logger = options.logger ?? null;
+    this.#repoLabelsSyncer =
+      options.repoLabelsSyncer ??
+      (this.#hindsight
+        ? new RepoEntityLabelsSyncer({
+            configPath: this.#configPath,
+            homeDir: this.#homeDir,
+            t3StateDir: this.#t3StateDir,
+            ...(options.t3DatabasePath ? { databasePath: options.t3DatabasePath } : {}),
+            hindsight: this.#hindsight,
+            ...(this.#logger ? { logger: this.#logger } : {}),
+          })
+        : null);
   }
 
   #requireHindsight(): HindsightClient {
@@ -1779,11 +1680,12 @@ export class ProjectMemoryService {
     workspaceRoot: string,
     rawConfig: Record<string, unknown>,
   ): string | null {
-    const normalizedRoot = normalizeAbsoluteWorkspaceRoot(workspaceRoot, this.#homeDir);
-    const mapPathToBank = readStringMap(rawConfig.mapPathToBank);
-    const mapped = findLongestPrefixMappedBank(mapPathToBank, normalizedRoot, this.#homeDir);
-    if (mapped) return mapped;
-    return this.#hindsight?.resolveBankForCwd(normalizedRoot) ?? null;
+    return resolveWorkspaceBankId({
+      workspaceRoot,
+      rawConfig,
+      homeDir: this.#homeDir,
+      hindsight: this.#hindsight,
+    });
   }
 
   #resolveBankId(
@@ -1875,7 +1777,7 @@ export class ProjectMemoryService {
       const existingWorktree = findMappedEntry(mapPathToBank, worktreePath, this.#homeDir);
 
       if (input.ensureMode === true && existingRoot !== null) {
-        return { changed: false, skippedReason: "already_mapped" as const };
+        return { changed: false, skippedReason: "already_mapped" as const, previousBankId: null };
       }
 
       const previousBankId = existingRoot?.bankId ?? null;
@@ -1904,18 +1806,71 @@ export class ProjectMemoryService {
       }
 
       writeConfigObjectAtomic(this.#configPath, rawConfig);
-      return { changed: true, skippedReason: null };
+      return { changed: true, skippedReason: null, previousBankId };
     });
 
     const status = await this.getProjectStatus({
       workspaceRoot: normalizedRoot,
       ...(input.repoPaths ? { repoPaths: input.repoPaths } : {}),
     });
+
+    let repoLabelsSync: RepoEntityLabelsSyncResult | undefined;
+    if (writeOutcome.changed && status.bankId && this.#repoLabelsSyncer) {
+      const syncSignal = AbortSignal.timeout(BIND_REPO_LABELS_SYNC_TIMEOUT_MS);
+      try {
+        repoLabelsSync = await this.#repoLabelsSyncer.syncOnce({
+          bankId: status.bankId,
+          signal: syncSignal,
+        });
+        if (writeOutcome.previousBankId && writeOutcome.previousBankId !== status.bankId) {
+          const prevResult = await this.#repoLabelsSyncer
+            .syncOnce({ bankId: writeOutcome.previousBankId, signal: syncSignal })
+            .catch(() => null);
+          if (prevResult) {
+            repoLabelsSync = {
+              ok: repoLabelsSync.ok && prevResult.ok,
+              syncedBanks: [...repoLabelsSync.syncedBanks, ...prevResult.syncedBanks],
+              skippedBanks: [...repoLabelsSync.skippedBanks, ...prevResult.skippedBanks],
+              errors: [...repoLabelsSync.errors, ...prevResult.errors],
+            };
+          }
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const code = error instanceof SidecarError ? error.code : "hindsight_sync_failed";
+        void this.#logger?.warn("hindsight.repo_labels_sync.bind_failed", {
+          bankId: status.bankId,
+          code,
+          message,
+        });
+        repoLabelsSync = {
+          ok: false,
+          syncedBanks: [],
+          skippedBanks: [],
+          errors: [{ bankId: status.bankId, code, message }],
+        };
+      }
+    }
+
     return {
       changed: writeOutcome.changed,
       skippedReason: writeOutcome.skippedReason,
       status,
+      ...(repoLabelsSync !== undefined ? { repoLabelsSync } : {}),
     };
+  }
+
+  async syncRepoEntityLabels(
+    input: {
+      readonly workspaceRoot?: string | null;
+      readonly bankId?: string | null;
+      readonly signal?: AbortSignal;
+    } = {},
+  ): Promise<RepoEntityLabelsSyncResult> {
+    if (!this.#repoLabelsSyncer) {
+      throw new SidecarError("service_unavailable", "Hindsight 客户端未配置。", 503);
+    }
+    return this.#repoLabelsSyncer.syncOnce(input);
   }
 
   async unbindProject(input: {

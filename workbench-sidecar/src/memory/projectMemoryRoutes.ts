@@ -665,6 +665,54 @@ export async function handleProjectMemoryRoute(
     return;
   }
 
+  if (action === "project/sync-repo-labels") {
+    if (request.method !== "POST") {
+      throw new SidecarError(
+        "method_not_allowed",
+        "Use POST for hindsight project/sync-repo-labels.",
+        405,
+      );
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId");
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+    if (
+      "workspaceRoot" in body &&
+      body.workspaceRoot !== undefined &&
+      body.workspaceRoot !== null &&
+      typeof body.workspaceRoot !== "string"
+    ) {
+      throw new SidecarError("invalid_request", '"workspaceRoot" must be a string or null.', 400);
+    }
+    if (
+      "bankId" in body &&
+      body.bankId !== undefined &&
+      body.bankId !== null &&
+      typeof body.bankId !== "string"
+    ) {
+      throw new SidecarError("invalid_request", '"bankId" must be a string or null.', 400);
+    }
+    const workspaceRoot = readString(body, "workspaceRoot");
+    const bankId = readString(body, "bankId");
+    const disconnect = watchDisconnect(response);
+    try {
+      const result = await projectMemory.syncRepoEntityLabels({
+        ...(workspaceRoot !== null ? { workspaceRoot } : {}),
+        ...(bankId !== null ? { bankId } : {}),
+        signal: disconnect.signal,
+      });
+      sendJson(response, 200, result);
+    } finally {
+      disconnect.cleanup();
+    }
+    return;
+  }
+
   if (action !== "project/bind" && action !== "project/unbind") {
     throw new SidecarError("not_found", "Unknown hindsight route.", 404);
   }
