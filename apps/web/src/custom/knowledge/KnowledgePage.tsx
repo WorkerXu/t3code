@@ -4,9 +4,13 @@ import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environ
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import {
+  AlertTriangleIcon,
   ArrowLeftIcon,
   BookOpenIcon,
+  ClockIcon,
   DatabaseIcon,
+  GaugeIcon,
+  LayersIcon,
   PanelLeftIcon,
   RefreshCwIcon,
 } from "lucide-react";
@@ -15,6 +19,15 @@ import { useEffect, useState } from "react";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { SidebarInset } from "../../components/ui/sidebar";
+import { Spinner } from "../../components/ui/spinner";
+import { stackedThreadToast, toastManager } from "../../components/ui/toast";
+import {
+  Tooltip,
+  TooltipPopup,
+  TooltipProvider,
+  TooltipTrigger,
+} from "../../components/ui/tooltip";
+import { cn } from "../../lib/utils";
 import { useProject, useProjects, useQuietThreadShell } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
@@ -37,13 +50,14 @@ import { KnowledgePageViewerPane } from "./KnowledgePageViewerPane";
 import { KnowledgeSidebar } from "./KnowledgeSidebar";
 import { ProjectRuleEditorPane } from "./ProjectRuleEditorPane";
 import {
+  batchRefreshKnowledgePages,
   fetchKnowledgePages,
   isKnowledgeAbortError,
   isLinkedReadOnlyPathname,
-  searchKnowledgePages,
   type KnowledgeFolderNode,
   type KnowledgePageDetail,
   type KnowledgePagesResponse,
+  type KnowledgeStatusFilter,
 } from "./api";
 
 export interface KnowledgeSearchParams {
@@ -94,11 +108,13 @@ export function KnowledgePage({ search }: { readonly search?: KnowledgeSearchPar
   const localEnvironmentId = linked ? null : local;
 
   return (
-    <KnowledgePageInner
-      key={localEnvironmentId ?? "non-local"}
-      localEnvironmentId={localEnvironmentId}
-      {...(search ? { search } : {})}
-    />
+    <TooltipProvider>
+      <KnowledgePageInner
+        key={localEnvironmentId ?? "non-local"}
+        localEnvironmentId={localEnvironmentId}
+        {...(search ? { search } : {})}
+      />
+    </TooltipProvider>
   );
 }
 
@@ -148,10 +164,8 @@ function KnowledgePageInner({
   const [banksState, setBanksState] = useState<BanksLoadState | null>(null);
   const [pagesState, setPagesState] = useState<PagesLoadState | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [remoteSearchHits, setRemoteSearchHits] = useState<{
-    readonly key: string;
-    readonly ids: ReadonlySet<string>;
-  } | null>(null);
+  const [statusFilter, setStatusFilter] = useState<KnowledgeStatusFilter>("all");
+  const [batchRefreshingScope, setBatchRefreshingScope] = useState<string | null>(null);
 
   const [selection, setSelection] = useState<ActiveSelection | null>(
     initialPageId ? { kind: "page", pageId: initialPageId } : null,
@@ -161,13 +175,13 @@ function KnowledgePageInner({
 
   const [narrowSidebarOpen, setNarrowSidebarOpen] = useState(false);
   const [folderDialog, setFolderDialog] = useState<
-    | { readonly mode: "create" }
+    | { readonly mode: "create"; readonly defaultParentId?: string | null }
     | { readonly mode: "edit"; readonly folder: KnowledgeFolderNode }
     | null
   >(null);
   const [deletingFolder, setDeletingFolder] = useState<KnowledgeFolderNode | null>(null);
   const [pageDialog, setPageDialog] = useState<
-    | { readonly mode: "create" }
+    | { readonly mode: "create"; readonly defaultParentId?: string | null }
     | { readonly mode: "edit"; readonly page: KnowledgePageDetail }
     | null
   >(null);
@@ -265,40 +279,6 @@ function KnowledgePageInner({
     };
   }, [localEnvironmentId, activeBankId, bankKey, pagesKey]);
 
-  const trimmedSearch = searchQuery.trim();
-  const remoteSearchKey =
-    localEnvironmentId && activeBankId && trimmedSearch.length >= 2
-      ? `${localEnvironmentId}\0${activeBankId}\0${trimmedSearch}`
-      : null;
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- queries Hindsight in-page search so sidebar search also matches page bodies
-  useEffect(() => {
-    if (!localEnvironmentId || !activeBankId || !remoteSearchKey) return;
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      void searchKnowledgePages({
-        environmentId: localEnvironmentId,
-        bankId: activeBankId,
-        q: trimmedSearch,
-        signal: controller.signal,
-      })
-        .then((res) => {
-          if (controller.signal.aborted) return;
-          setRemoteSearchHits({
-            key: remoteSearchKey,
-            ids: new Set(res.hits.map((hit) => hit.pageId)),
-          });
-        })
-        .catch(() => {
-          // Sidebar local filtering remains active even if semantic search fails.
-        });
-    }, 200);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [localEnvironmentId, activeBankId, remoteSearchKey, trimmedSearch]);
-
   if (localEnvironmentId === null) {
     return (
       <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
@@ -330,6 +310,17 @@ function KnowledgePageInner({
     ...systemPages.map((p) => p.id),
   ]);
   const firstPageId = customPages[0]?.id ?? systemPages[0]?.id ?? null;
+
+  const totalPageCount = customPages.length + systemPages.length;
+  const stalePageCount =
+    customPages.filter((page) => page.isStale).length +
+    systemPages.filter((page) => page.isStale).length;
+  const capacityWarningCount = customPages.filter(
+    (page) => page.capacityLevel === "warning" || page.capacityLevel === "critical",
+  ).length;
+  const failedPageCount =
+    customPages.filter((page) => page.lastRefreshFailedAt !== null).length +
+    systemPages.filter((page) => page.lastRefreshFailedAt !== null).length;
 
   const primaryRuleTargets = buildInstructionScopeTargets({
     currentRoot,
@@ -428,6 +419,7 @@ function KnowledgePageInner({
       return;
     }
     setSelectedBankOverride(action.bankId);
+    setStatusFilter("all");
     setSelection(null);
   };
 
@@ -441,6 +433,107 @@ function KnowledgePageInner({
       return;
     }
     executeAction(action);
+  };
+
+  const handleToggleStatusFilter = (next: KnowledgeStatusFilter) => {
+    setStatusFilter((prev) => (next === "all" || prev === next ? "all" : next));
+  };
+
+  const handleRefreshStalePages = async () => {
+    if (!activeBankId || batchRefreshingScope !== null || stalePageCount === 0) return;
+    setBatchRefreshingScope("stale");
+    try {
+      const result = await batchRefreshKnowledgePages({
+        environmentId: localEnvironmentId,
+        bankId: activeBankId,
+        mode: "delta",
+        staleOnly: true,
+      });
+      setBatchRefreshingScope(null);
+      if (result.total === 0) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "info",
+            title: "没有可刷新的待刷新页",
+          }),
+        );
+      } else if (result.failed > 0) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: `已提交 ${String(result.succeeded)}/${String(result.total)} 个待刷新页`,
+            description: `${String(result.failed)} 页触发失败，请稍后重试。`,
+          }),
+        );
+      } else {
+        toastManager.add(
+          stackedThreadToast({
+            type: "success",
+            title: `已提交刷新 ${String(result.succeeded)} 个待刷新页`,
+          }),
+        );
+      }
+      setReloadNonce((n) => n + 1);
+      setPageDetailReloadNonce((n) => n + 1);
+    } catch (error: unknown) {
+      setBatchRefreshingScope(null);
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "批量刷新待刷新页失败",
+          description: error instanceof Error ? error.message : "请稍后重试。",
+        }),
+      );
+    }
+  };
+
+  const handleRefreshFolder = async (folder: KnowledgeFolderNode, mode: "delta" | "full") => {
+    if (!activeBankId || batchRefreshingScope !== null) return;
+    setBatchRefreshingScope(`folder:${folder.id}`);
+    try {
+      const result = await batchRefreshKnowledgePages({
+        environmentId: localEnvironmentId,
+        bankId: activeBankId,
+        folderId: folder.id,
+        mode,
+      });
+      setBatchRefreshingScope(null);
+      const modeLabel = mode === "full" ? "全量" : "增量";
+      if (result.total === 0) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "info",
+            title: `目录「${folder.name}」下暂无可刷新知识页`,
+          }),
+        );
+      } else if (result.failed > 0) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: `目录「${folder.name}」${modeLabel}刷新：${String(result.succeeded)}/${String(result.total)} 成功`,
+            description: `${String(result.failed)} 页触发失败。`,
+          }),
+        );
+      } else {
+        toastManager.add(
+          stackedThreadToast({
+            type: "success",
+            title: `已提交目录「${folder.name}」${modeLabel}刷新（${String(result.succeeded)} 页）`,
+          }),
+        );
+      }
+      setReloadNonce((n) => n + 1);
+      setPageDetailReloadNonce((n) => n + 1);
+    } catch (error: unknown) {
+      setBatchRefreshingScope(null);
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: `刷新目录「${folder.name}」失败`,
+          description: error instanceof Error ? error.message : "请稍后重试。",
+        }),
+      );
+    }
   };
 
   const bankChoices: readonly string[] = (() => {
@@ -459,31 +552,38 @@ function KnowledgePageInner({
     return ids;
   })();
 
-  const remoteHitIds: ReadonlySet<string> =
-    remoteSearchKey !== null && remoteSearchHits?.key === remoteSearchKey
-      ? remoteSearchHits.ids
-      : new Set<string>();
-
   const folderOptions = flattenFolderOptions(tree);
   const editFolderOptions =
     folderDialog?.mode === "edit"
       ? flattenFolderOptions(tree, folderDialog.folder.id)
       : folderOptions;
 
+  const refreshingFolderId = batchRefreshingScope?.startsWith("folder:")
+    ? batchRefreshingScope.slice("folder:".length)
+    : null;
+
   const sidebarNode = (
     <KnowledgeSidebar
+      environmentId={localEnvironmentId}
       searchQuery={searchQuery}
       onSearchQueryChange={setSearchQuery}
-      remoteHitIds={remoteHitIds}
+      statusFilter={statusFilter}
+      onClearStatusFilter={() => setStatusFilter("all")}
       activeBankId={activeBankId}
       banksError={banksError}
       pagesLoading={pagesLoading}
       pagesError={pagesError}
       tree={tree}
       systemPages={systemPages}
+      refreshingFolderId={refreshingFolderId}
       onRetryPages={() => setReloadNonce((n) => n + 1)}
-      onOpenCreateFolder={() => setFolderDialog({ mode: "create" })}
-      onOpenCreatePage={() => setPageDialog({ mode: "create" })}
+      onOpenCreateFolder={(parentId = null) =>
+        setFolderDialog({ mode: "create", defaultParentId: parentId })
+      }
+      onOpenCreatePage={(parentId = null) =>
+        setPageDialog({ mode: "create", defaultParentId: parentId })
+      }
+      onRefreshFolder={(folder, mode) => void handleRefreshFolder(folder, mode)}
       onEditFolder={(folder) => setFolderDialog({ mode: "edit", folder })}
       onDeleteFolder={(folder) => setDeletingFolder(folder)}
       selectedPageId={selectedPageId}
@@ -495,6 +595,8 @@ function KnowledgePageInner({
       hasConversationContext={currentRoot !== null}
     />
   );
+
+  const showHealthBar = Boolean(activeBankId && !banksError && !pagesError && pagesData !== null);
 
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
@@ -565,23 +667,133 @@ function KnowledgePageInner({
             ) : null}
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="ghost"
-              aria-label="刷新"
-              data-knowledge-refresh-btn="true"
-              onClick={() => {
-                setReloadNonce((n) => n + 1);
-                setPageDetailReloadNonce((n) => n + 1);
-                setRuleReloadNonce((n) => n + 1);
-              }}
-            >
-              <RefreshCwIcon className="size-3.5" />
-            </Button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label="刷新"
+                    data-knowledge-refresh-btn="true"
+                    onClick={() => {
+                      setReloadNonce((n) => n + 1);
+                      setPageDetailReloadNonce((n) => n + 1);
+                      setRuleReloadNonce((n) => n + 1);
+                    }}
+                  >
+                    <RefreshCwIcon className="size-3.5" />
+                  </Button>
+                }
+              />
+              <TooltipPopup side="bottom">重新加载知识库与规则文件</TooltipPopup>
+            </Tooltip>
           </div>
         </header>
+
+        {showHealthBar ? (
+          <div
+            data-knowledge-health-bar="true"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/20 px-4 py-1.5"
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-knowledge-health-filter="all"
+                aria-pressed={statusFilter === "all"}
+                onClick={() => handleToggleStatusFilter("all")}
+                className={cn(
+                  "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-2xs font-medium transition-colors",
+                  statusFilter === "all"
+                    ? "border-primary/40 bg-primary/10 text-foreground"
+                    : "border-border/70 bg-background/70 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                )}
+              >
+                <LayersIcon className="size-3" aria-hidden="true" />
+                <span>总页数</span>
+                <span className="tabular-nums font-semibold">{totalPageCount}</span>
+              </button>
+
+              <button
+                type="button"
+                data-knowledge-health-filter="stale"
+                aria-pressed={statusFilter === "stale"}
+                onClick={() => handleToggleStatusFilter("stale")}
+                className={cn(
+                  "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-2xs font-medium transition-colors",
+                  statusFilter === "stale"
+                    ? "border-warning/60 bg-warning/15 text-warning-foreground"
+                    : stalePageCount > 0
+                      ? "border-warning/30 bg-warning/5 text-warning-foreground hover:bg-warning/15"
+                      : "border-border/70 bg-background/70 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                )}
+              >
+                <ClockIcon className="size-3" aria-hidden="true" />
+                <span>待刷新</span>
+                <span className="tabular-nums font-semibold">{stalePageCount}</span>
+              </button>
+
+              <button
+                type="button"
+                data-knowledge-health-filter="capacity"
+                aria-pressed={statusFilter === "capacity"}
+                onClick={() => handleToggleStatusFilter("capacity")}
+                className={cn(
+                  "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-2xs font-medium transition-colors",
+                  statusFilter === "capacity"
+                    ? "border-warning/60 bg-warning/15 text-warning-foreground"
+                    : capacityWarningCount > 0
+                      ? "border-warning/30 bg-warning/5 text-warning-foreground hover:bg-warning/15"
+                      : "border-border/70 bg-background/70 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                )}
+              >
+                <GaugeIcon className="size-3" aria-hidden="true" />
+                <span>容量预警</span>
+                <span className="tabular-nums font-semibold">{capacityWarningCount}</span>
+              </button>
+
+              <button
+                type="button"
+                data-knowledge-health-filter="failed"
+                aria-pressed={statusFilter === "failed"}
+                onClick={() => handleToggleStatusFilter("failed")}
+                className={cn(
+                  "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-2xs font-medium transition-colors",
+                  statusFilter === "failed"
+                    ? "border-destructive/60 bg-destructive/15 text-destructive"
+                    : failedPageCount > 0
+                      ? "border-destructive/30 bg-destructive/5 text-destructive hover:bg-destructive/15"
+                      : "border-border/70 bg-background/70 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                )}
+              >
+                <AlertTriangleIcon className="size-3" aria-hidden="true" />
+                <span>上次失败</span>
+                <span className="tabular-nums font-semibold">{failedPageCount}</span>
+              </button>
+            </div>
+
+            {stalePageCount > 0 ? (
+              <div className="flex shrink-0 items-center">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={batchRefreshingScope !== null}
+                  data-knowledge-refresh-stale-btn="true"
+                  onClick={() => void handleRefreshStalePages()}
+                >
+                  {batchRefreshingScope === "stale" ? (
+                    <Spinner size="xs" aria-hidden="true" />
+                  ) : (
+                    <RefreshCwIcon className="size-3" aria-hidden="true" />
+                  )}
+                  <span>刷新待刷新页 ({stalePageCount})</span>
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
           <aside className="hidden w-72 shrink-0 flex-col border-r border-border/70 bg-muted/10 md:flex">
@@ -609,7 +821,7 @@ function KnowledgePageInner({
                 className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-warning/40 bg-warning/10 px-4 py-2 text-xs text-warning-foreground"
               >
                 <span>当前内容有未保存修改，切换将丢弃草稿。</span>
-                <div className="flex items-center gap-1.5">
+                <div className="flex shrink-0 items-center gap-1.5">
                   <Button
                     type="button"
                     size="xs"
@@ -662,12 +874,20 @@ function KnowledgePageInner({
 
         {folderDialog && activeBankId ? (
           <KnowledgeFolderDialog
+            key={
+              folderDialog.mode === "edit"
+                ? `edit-folder:${folderDialog.folder.id}`
+                : `create-folder:${folderDialog.defaultParentId ?? ""}`
+            }
             open
             mode={folderDialog.mode}
             environmentId={localEnvironmentId}
             bankId={activeBankId}
             folderOptions={editFolderOptions}
             initialFolder={folderDialog.mode === "edit" ? folderDialog.folder : null}
+            defaultParentId={
+              folderDialog.mode === "create" ? (folderDialog.defaultParentId ?? null) : null
+            }
             onSaved={() => setReloadNonce((n) => n + 1)}
             onClose={() => setFolderDialog(null)}
           />
@@ -689,12 +909,20 @@ function KnowledgePageInner({
 
         {pageDialog && activeBankId ? (
           <KnowledgePageDialog
+            key={
+              pageDialog.mode === "edit"
+                ? `edit-page:${pageDialog.page.id}`
+                : `create-page:${pageDialog.defaultParentId ?? ""}`
+            }
             open
             mode={pageDialog.mode}
             environmentId={localEnvironmentId}
             bankId={activeBankId}
             folderOptions={folderOptions}
             initialPage={pageDialog.mode === "edit" ? pageDialog.page : null}
+            defaultParentId={
+              pageDialog.mode === "create" ? (pageDialog.defaultParentId ?? null) : null
+            }
             onSaved={(savedPage) => {
               setActiveDirty(false);
               setDiscardNonce((n) => n + 1);

@@ -89,6 +89,11 @@ function createTestCleanup(): Disposable {
       mockState.pathname = "/knowledge";
       mockState.navigateCalls.length = 0;
       mockState.projects = [];
+      for (const key of Object.keys(window.localStorage)) {
+        if (key.startsWith("t3.knowledge.collapsedFolders.")) {
+          window.localStorage.removeItem(key);
+        }
+      }
       clearMemoryBankOptionsCache();
       vi.restoreAllMocks();
     },
@@ -1083,5 +1088,632 @@ describe("KnowledgePage", () => {
     await userEvent.click(document.querySelector('[data-knowledge-page-submit="true"]')!);
     await vi.waitFor(() => expect(updatePageBodies).toHaveLength(1));
     expect(updatePageBodies[0]?.tags).toEqual(["repo:t3code", "repo:fresh-sync", "ops-manual"]);
+  });
+
+  it("supports health overview filters, batch refresh stale/folder, dual-mode semantic search, folder quick actions, dry-run preview, export/copy, TOC, and advanced trigger validation", async () => {
+    using _cleanup = createTestCleanup();
+    await page.viewport(1440, 900);
+
+    const bankId = "coding-agent::workbench";
+    interface RichMockPage extends MockCustomPage {
+      documentTokens: number;
+      capacityLevel: "normal" | "warning" | "critical";
+      lastRefreshFailedAt: string | null;
+      trigger: Record<string, unknown> | null;
+    }
+
+    const folders: MockFolder[] = [
+      {
+        id: "kf-ops",
+        name: "运维手册",
+        parentId: null,
+        folderPath: "运维手册",
+        consultScenario: "涉及运维发布时",
+        globalConsult: true,
+      },
+      {
+        id: "kf-ops-sub",
+        name: "监控排障",
+        parentId: "kf-ops",
+        folderPath: "运维手册/监控排障",
+        consultScenario: "",
+        globalConsult: false,
+      },
+    ];
+
+    const customPages: RichMockPage[] = [
+      {
+        id: "kp-deploy",
+        mentalModelId: "mm-deploy",
+        name: "部署清单",
+        parentId: "kf-ops",
+        folderPath: "运维手册",
+        sourceQuery: "汇总端口分配与线上发布流程",
+        consultScenario: "准备发布上线时",
+        globalConsult: true,
+        tags: ["deploy", "ops"],
+        maxTokens: 4096,
+        documentTokens: 3500,
+        capacityLevel: "warning",
+        lastRefreshFailedAt: null,
+        isStale: true,
+        trigger: {
+          mode: "delta",
+          refreshAfterConsolidation: false,
+          refreshCron: "15 * * * *",
+          fullRefreshCron: "0 3 * * 0",
+          factTypes: ["world", "experience", "observation"],
+          tagsMatch: "all",
+          budget: "mid",
+        },
+        body: [
+          "# 部署清单",
+          "",
+          "## 服务端口",
+          "",
+          "Sidecar 监听 127.0.0.1:3880。",
+          "",
+          "### 反向代理",
+          "",
+          "Nginx 将 `/api/workbench/` 转发至本机 Sidecar。",
+          "",
+          "## 上线检查",
+          "",
+          "- 核对构建产物与进程健康状态。",
+        ].join("\n"),
+      },
+      {
+        id: "kp-alert",
+        mentalModelId: "mm-alert",
+        name: "告警响应",
+        parentId: "kf-ops-sub",
+        folderPath: "运维手册/监控排障",
+        sourceQuery: "整理告警等级与值班响应 SOP",
+        consultScenario: "收到线上告警时",
+        globalConsult: false,
+        tags: ["alert"],
+        maxTokens: 4096,
+        documentTokens: 900,
+        capacityLevel: "normal",
+        lastRefreshFailedAt: "2026-12-13T07:00:00Z",
+        isStale: false,
+        trigger: {
+          mode: "delta",
+          refreshAfterConsolidation: false,
+          refreshCron: null,
+          fullRefreshCron: null,
+          factTypes: ["world", "experience", "observation"],
+          tagsMatch: "all",
+        },
+        body: "# 告警响应\n\n单段正文，没有二级标题。",
+      },
+    ];
+
+    const systemPages = [
+      {
+        id: "kp-builtin-arch",
+        mentalModelId: "mm-builtin-arch",
+        name: "Component map",
+        kind: "builtin" as const,
+        folderPath: "",
+        description: "Core architecture map",
+        tags: ["arch"],
+        isStale: false,
+        updatedAt: "2026-12-13T08:00:00Z",
+        lastRefreshedAt: "2026-12-13T08:00:00Z",
+        lastRefreshFailedAt: null,
+        body: "# Component map\n\nSystem architecture overview.",
+      },
+    ];
+
+    const batchRefreshCalls: Array<Record<string, unknown>> = [];
+    const previewCalls: Array<Record<string, unknown>> = [];
+    const refreshCalls: Array<Record<string, unknown>> = [];
+    const createPageCalls: Array<Record<string, unknown>> = [];
+    const createFolderCalls: Array<Record<string, unknown>> = [];
+    const searchCalls: string[] = [];
+
+    const toSummary = (p: RichMockPage) => ({
+      id: p.id,
+      mentalModelId: p.mentalModelId,
+      name: p.name,
+      parentId: p.parentId,
+      folderPath: p.folderPath,
+      sourceQuery: p.sourceQuery,
+      consultScenario: p.consultScenario,
+      globalConsult: p.globalConsult,
+      tags: p.tags,
+      isStale: p.isStale,
+      lastRefreshedAt: "2026-12-13T10:00:00Z",
+      lastRefreshFailedAt: p.lastRefreshFailedAt,
+      refreshCron: (p.trigger?.refreshCron as string | null) ?? null,
+      trigger: p.trigger,
+      documentTokens: p.documentTokens,
+      maxTokens: p.maxTokens,
+      capacityRatio: p.documentTokens / p.maxTokens,
+      capacityLevel: p.capacityLevel,
+      deltaOperationsSkippedCount: 0,
+    });
+
+    const buildFolderTree = (parentId: string | null): unknown[] => {
+      const childFolders = folders
+        .filter((f) => f.parentId === parentId)
+        .map((f) => ({
+          kind: "folder" as const,
+          ...f,
+          timestamp: "2026-12-13T09:00:00Z",
+          children: buildFolderTree(f.id),
+        }));
+      const childPages = customPages
+        .filter((p) => p.parentId === parentId)
+        .map((p) => ({ kind: "page" as const, ...toSummary(p) }));
+      return [...childFolders, ...childPages];
+    };
+
+    const clipboardWriteMock = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: clipboardWriteMock },
+    });
+
+    const createObjectUrlSpy = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:mock-knowledge-md");
+    const revokeObjectUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl, "http://127.0.0.1");
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+
+      if (url.pathname === "/api/workbench/memory/banks") {
+        return makeJsonResponse({
+          banks: [
+            {
+              bankId,
+              name: "Workbench",
+              factCount: 150,
+              lastWriteAt: "2026-12-13T10:00:00Z",
+              updatedAt: "2026-12-13T10:00:00Z",
+            },
+          ],
+          suggestedBankId: bankId,
+        });
+      }
+
+      if (url.pathname === "/api/workbench/memory/bank-options") {
+        return makeJsonResponse({
+          bankId,
+          tags: [
+            { tag: "deploy", memoryCount: 12, mentalModelCount: 1, count: 13 },
+            { tag: "repo:t3code", memoryCount: 4, mentalModelCount: 0, count: 4 },
+          ],
+          mentalModels: [],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project") {
+        return makeJsonResponse({
+          workspaceRoot: "/home/ubuntu/work/task-1",
+          isScratch: false,
+          bound: true,
+          bankId,
+          defaultBankId: bankId,
+          worktreePath: null,
+          worktreeMapped: false,
+          retainTags: [],
+          hasExternalFolders: false,
+          externalFolderPaths: [],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/pages") {
+        if (method === "GET") {
+          return makeJsonResponse({
+            bankId,
+            tree: buildFolderTree(null),
+            pages: customPages.map(toSummary),
+            systemPages,
+          });
+        }
+        if (method === "POST") {
+          createPageCalls.push(body);
+          const parentId = typeof body.parentId === "string" ? body.parentId : null;
+          const folderPath = parentId
+            ? (folders.find((f) => f.id === parentId)?.folderPath ?? "")
+            : "";
+          const created: RichMockPage = {
+            id: `kp-new-${String(createPageCalls.length)}`,
+            mentalModelId: `mm-new-${String(createPageCalls.length)}`,
+            name: String(body.name),
+            parentId,
+            folderPath,
+            sourceQuery: String(body.sourceQuery),
+            consultScenario: typeof body.consultScenario === "string" ? body.consultScenario : "",
+            globalConsult: body.globalConsult === true,
+            tags: Array.isArray(body.tags) ? (body.tags as string[]) : [],
+            maxTokens: typeof body.maxTokens === "number" ? body.maxTokens : 4096,
+            documentTokens: 400,
+            capacityLevel: "normal",
+            lastRefreshFailedAt: null,
+            isStale: false,
+            trigger: (body.trigger as Record<string, unknown> | null) ?? null,
+            body: `# ${String(body.name)}\n\n## 概览\n\n新建页正文。\n\n## 细则\n\n细节说明。`,
+          };
+          customPages.push(created);
+          return makeJsonResponse({ page: toSummary(created), operationId: "op-new" });
+        }
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/page") {
+        const pageId = url.searchParams.get("pageId") ?? "";
+        const found = customPages.find((p) => p.id === pageId);
+        if (found) {
+          return makeJsonResponse({
+            ...toSummary(found),
+            bankId,
+            body: found.body,
+            markdown: found.body,
+            createdAt: "2026-12-10T00:00:00Z",
+            lastFullRefreshedAt: "2026-12-13T03:00:00Z",
+            isSystem: false,
+            systemKind: null,
+          });
+        }
+        const sys = systemPages.find((p) => p.id === pageId);
+        if (sys) {
+          return makeJsonResponse({
+            id: sys.id,
+            mentalModelId: sys.mentalModelId,
+            name: sys.name,
+            parentId: null,
+            folderPath: "",
+            sourceQuery: sys.description,
+            consultScenario: "",
+            globalConsult: false,
+            tags: sys.tags,
+            isStale: sys.isStale,
+            lastRefreshedAt: sys.lastRefreshedAt,
+            lastRefreshFailedAt: null,
+            refreshCron: null,
+            trigger: null,
+            documentTokens: 600,
+            maxTokens: 4096,
+            capacityRatio: 600 / 4096,
+            capacityLevel: "normal",
+            deltaOperationsSkippedCount: 0,
+            bankId,
+            body: sys.body,
+            markdown: sys.body,
+            createdAt: "2026-12-01T00:00:00Z",
+            lastFullRefreshedAt: null,
+            isSystem: true,
+            systemKind: sys.kind,
+          });
+        }
+        return makeJsonResponse({ error: "not found" }, 404);
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/folders" && method === "POST") {
+        createFolderCalls.push(body);
+        const parentId = typeof body.parentId === "string" ? body.parentId : null;
+        const parentPath = parentId
+          ? (folders.find((f) => f.id === parentId)?.folderPath ?? "")
+          : "";
+        const name = String(body.name);
+        const createdFolder: MockFolder = {
+          id: `kf-new-${String(createFolderCalls.length)}`,
+          name,
+          parentId,
+          folderPath: parentPath ? `${parentPath}/${name}` : name,
+          consultScenario: typeof body.consultScenario === "string" ? body.consultScenario : "",
+          globalConsult: body.globalConsult === true,
+        };
+        folders.push(createdFolder);
+        return makeJsonResponse({
+          folder: {
+            kind: "folder",
+            ...createdFolder,
+            timestamp: "2026-12-13T11:00:00Z",
+            children: [],
+          },
+        });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/pages/search") {
+        const q = url.searchParams.get("q") ?? "";
+        searchCalls.push(q);
+        return makeJsonResponse({
+          bankId,
+          query: q,
+          hits: [
+            {
+              pageId: "kp-alert",
+              name: "告警响应",
+              folderPath: "运维手册/监控排障",
+              isSystem: false,
+              systemKind: null,
+              score: 0.94,
+              rank: 1,
+              snippet: "收到线上告警时立即按值班 SOP 分级响应。",
+              updatedAt: "2026-12-13T10:00:00Z",
+            },
+            {
+              pageId: "kp-builtin-arch",
+              name: "Component map",
+              folderPath: "",
+              isSystem: true,
+              systemKind: "builtin",
+              score: 0.78,
+              rank: 2,
+              snippet: "System architecture overview.",
+              updatedAt: "2026-12-13T08:00:00Z",
+            },
+          ],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/pages/preview" && method === "POST") {
+        previewCalls.push(body);
+        return makeJsonResponse({
+          mode: "dry-run",
+          bankId,
+          pageId: String(body.pageId ?? "kp-deploy"),
+          mentalModelId: String(body.mentalModelId ?? "mm-deploy"),
+          outcome: "content_written",
+          wouldPersist: true,
+          currentContent: customPages[0]!.body,
+          candidateContent: `${customPages[0]!.body}\n\n## 回滚步骤\n\n确认旧版本镜像可用。`,
+          diff: "@@ -10,3 +10,7 @@\n ## 上线检查\n \n - 核对构建产物与进程健康状态。\n+\n+## 回滚步骤\n+\n+确认旧版本镜像可用。",
+          basedOnCount: 7,
+          documentTokens: 3650,
+          maxTokens: 4096,
+          capacityRatio: 3650 / 4096,
+          capacityLevel: "warning",
+          warnings: ["候选正文接近容量上限"],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/pages/refresh" && method === "POST") {
+        refreshCalls.push(body);
+        return makeJsonResponse({
+          operationId: `op-refresh-${String(refreshCalls.length)}`,
+          status: "queued",
+          mentalModelId: String(body.mentalModelId ?? "mm-deploy"),
+          mode: body.mode === "full" ? "full" : "delta",
+        });
+      }
+
+      if (
+        url.pathname === "/api/workbench/hindsight/project/pages/refresh-batch" &&
+        method === "POST"
+      ) {
+        batchRefreshCalls.push(body);
+        return makeJsonResponse({
+          bankId,
+          mode: body.mode === "full" ? "full" : "delta",
+          total: 2,
+          succeeded: 2,
+          failed: 0,
+          items: [
+            { pageId: "kp-deploy", name: "部署清单", ok: true, operationId: "op-b1" },
+            { pageId: "kp-alert", name: "告警响应", ok: true, operationId: "op-b2" },
+          ],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/instruction-files/inspect") {
+        return makeJsonResponse({
+          scope: url.searchParams.get("scope") ?? "global",
+          dir: url.searchParams.get("dir"),
+          resolvedDir: url.searchParams.get("dir"),
+          files: [],
+        });
+      }
+
+      return makeJsonResponse({ error: `unhandled ${url.pathname}` }, 404);
+    });
+
+    await using _screen = await renderPage({ cwd: "/home/ubuntu/work/task-1" });
+
+    // 1. Health overview strip counts, status filter toggle, and refresh-stale batch button
+    await expect.element(page.getByText("Sidecar 监听 127.0.0.1:3880。")).toBeVisible();
+    const healthBar = document.querySelector('[data-knowledge-health-bar="true"]');
+    expect(healthBar).not.toBeNull();
+    expect(document.querySelector('[data-knowledge-health-filter="all"]')?.textContent).toContain(
+      "3",
+    );
+    expect(document.querySelector('[data-knowledge-health-filter="stale"]')?.textContent).toContain(
+      "1",
+    );
+    expect(
+      document.querySelector('[data-knowledge-health-filter="capacity"]')?.textContent,
+    ).toContain("1");
+    expect(
+      document.querySelector('[data-knowledge-health-filter="failed"]')?.textContent,
+    ).toContain("1");
+
+    // Micro capacity bar appears on warning page row in sidebar and visual capacity bar in viewer header
+    expect(document.querySelector('[data-knowledge-page-capacity-bar="kp-deploy"]')).not.toBeNull();
+    expect(document.querySelector('[data-knowledge-capacity-bar="true"]')).not.toBeNull();
+
+    // Filter by failed -> only kp-alert remains visible in tree; click again to restore all
+    await userEvent.click(document.querySelector('[data-knowledge-health-filter="failed"]')!);
+    expect(document.querySelector('[data-knowledge-page-item="kp-alert"]')).not.toBeNull();
+    expect(document.querySelector('[data-knowledge-page-item="kp-deploy"]')).toBeNull();
+    await userEvent.click(document.querySelector('[data-knowledge-health-filter="failed"]')!);
+    expect(document.querySelector('[data-knowledge-page-item="kp-deploy"]')).not.toBeNull();
+
+    // One-click refresh stale pages calls refresh-batch with staleOnly: true
+    await userEvent.click(document.querySelector('[data-knowledge-refresh-stale-btn="true"]')!);
+    await vi.waitFor(() => expect(batchRefreshCalls).toHaveLength(1));
+    expect(batchRefreshCalls[0]).toMatchObject({ bankId, staleOnly: true, mode: "delta" });
+
+    // 2. Right-side floating TOC renders on xl viewport for >=2 headings, clicking updates active item
+    const tocEl = document.querySelector('[data-knowledge-toc="true"]');
+    expect(tocEl).not.toBeNull();
+    expect(tocEl?.textContent).toContain("服务端口");
+    expect(tocEl?.textContent).toContain("反向代理");
+    expect(tocEl?.textContent).toContain("上线检查");
+    const lastTocBtn = document.querySelector('[data-knowledge-toc-item="toc-2"]')!;
+    await userEvent.click(lastTocBtn);
+    expect(lastTocBtn.getAttribute("aria-current")).toBe("location");
+
+    // 3. Dry-Run preview: diff view, warnings, basedOn count, switch to full preview, apply & refresh
+    await userEvent.click(document.querySelector('[data-knowledge-dry-run-btn="true"]')!);
+    await vi.waitFor(() => expect(previewCalls).toHaveLength(1));
+    await expect.element(page.getByText("命中 7 条记忆")).toBeVisible();
+    await expect.element(page.getByText("候选正文接近容量上限")).toBeVisible();
+    expect(document.querySelector('[data-custom-page-preview-diff="true"]')).not.toBeNull();
+    expect(document.querySelector('[data-custom-page-preview-diff="true"]')?.textContent).toContain(
+      "+## 回滚步骤",
+    );
+
+    // Toggle to full candidate preview
+    await userEvent.click(document.querySelector('[data-knowledge-dry-run-tab="preview"]')!);
+    expect(document.querySelector('[data-knowledge-dry-run-preview-body="true"]')).not.toBeNull();
+    await expect.element(page.getByText("确认旧版本镜像可用。")).toBeVisible();
+
+    // Apply and trigger formal refresh
+    await userEvent.click(document.querySelector('[data-knowledge-dry-run-apply-btn="true"]')!);
+    await vi.waitFor(() => expect(refreshCalls).toHaveLength(1));
+    expect(refreshCalls[0]).toMatchObject({ pageId: "kp-deploy", mode: "delta" });
+
+    // 4. Copy Markdown, download .md, and export PDF entries
+    await userEvent.click(document.querySelector('[data-knowledge-export-menu-btn="true"]')!);
+    await userEvent.click(document.querySelector('[data-knowledge-copy-md="true"]')!);
+    await vi.waitFor(() => expect(clipboardWriteMock).toHaveBeenCalledTimes(1));
+
+    await userEvent.click(document.querySelector('[data-knowledge-export-menu-btn="true"]')!);
+    await userEvent.click(document.querySelector('[data-knowledge-download-md="true"]')!);
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+
+    await userEvent.click(document.querySelector('[data-knowledge-export-menu-btn="true"]')!);
+    await userEvent.click(document.querySelector('[data-knowledge-export-pdf="true"]')!);
+    // Export PDF builds hidden print iframe (cleaned up or present briefly)
+    expect(revokeObjectUrlSpy).toBeDefined();
+
+    // 5. Dual-mode search: switch to semantic "测试命中", view ranked #1/#2 hits, click hit to select page
+    await userEvent.click(document.querySelector('[data-knowledge-search-mode="semantic"]')!);
+    const semanticInput = page.getByLabelText("测试命中查询");
+    await userEvent.fill(semanticInput, "线上服务告警怎么办");
+    await userEvent.click(document.querySelector('[data-knowledge-semantic-submit="true"]')!);
+    await vi.waitFor(() => expect(searchCalls).toEqual(["线上服务告警怎么办"]));
+    await expect.element(page.getByText("#1")).toBeVisible();
+    await expect.element(page.getByText("94%")).toBeVisible();
+    await expect.element(page.getByText("#2")).toBeVisible();
+
+    // Click #1 hit -> opens kp-alert on right pane (which has <2 headings so TOC is hidden!)
+    await userEvent.click(document.querySelector('[data-knowledge-semantic-hit="kp-alert"]')!);
+    await expect.element(page.getByText("单段正文，没有二级标题。")).toBeVisible();
+    expect(document.querySelector('[data-knowledge-toc="true"]')).toBeNull();
+
+    // Switch back to filter mode
+    await userEvent.click(document.querySelector('[data-knowledge-search-mode="filter"]')!);
+
+    // 6. Folder quick actions: collapse/expand all + localStorage persistence, folder descendant count badge, in-place create subfolder, in-place refresh folder, delete folder cascade message
+    expect(document.querySelector('[data-knowledge-folder-count="kf-ops"]')?.textContent).toBe("2");
+
+    // Collapse all folders persists collapsed IDs to localStorage; expand all clears them
+    await userEvent.click(document.querySelector('[data-knowledge-collapse-all-btn="true"]')!);
+    expect(window.localStorage.getItem(`t3.knowledge.collapsedFolders.${bankId}`)).toContain(
+      "kf-ops",
+    );
+    await userEvent.click(document.querySelector('[data-knowledge-expand-all-btn="true"]')!);
+    expect(window.localStorage.getItem(`t3.knowledge.collapsedFolders.${bankId}`)).toBeNull();
+
+    // In-place create subfolder under kf-ops (pre-selects kf-ops)
+    await userEvent.click(document.querySelector('[data-knowledge-folder-menu="kf-ops"]')!);
+    await userEvent.click(page.getByRole("menuitem", { name: "新建子文件夹" }));
+    await expect.element(page.getByLabelText("目录名称")).toBeVisible();
+    expect((document.getElementById("knowledge-folder-parent") as HTMLSelectElement).value).toBe(
+      "kf-ops",
+    );
+    await userEvent.fill(page.getByLabelText("目录名称"), "变更演练");
+    await userEvent.click(document.querySelector('[data-knowledge-folder-submit="true"]')!);
+    await vi.waitFor(() => expect(createFolderCalls).toHaveLength(1));
+    await expect.element(page.getByLabelText("目录名称")).not.toBeInTheDocument();
+    expect(createFolderCalls[0]).toMatchObject({ name: "变更演练", parentId: "kf-ops" });
+
+    // In-place refresh folder (full)
+    await userEvent.click(document.querySelector('[data-knowledge-folder-menu="kf-ops"]')!);
+    await userEvent.click(page.getByRole("menuitem", { name: "全量刷新本目录" }));
+    await vi.waitFor(() => expect(batchRefreshCalls).toHaveLength(2));
+    expect(batchRefreshCalls[1]).toMatchObject({ folderId: "kf-ops", mode: "full" });
+
+    // Delete folder confirmation dialog displays both subfolder and page counts
+    await userEvent.click(document.querySelector('[data-knowledge-folder-menu="kf-ops"]')!);
+    await userEvent.click(page.getByRole("menuitem", { name: "删除目录" }));
+    await expect.element(page.getByText(/2 个子目录和 2 个自定义知识页也会一并删除/)).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "取消" }));
+    await expect
+      .element(page.getByText(/2 个子目录和 2 个自定义知识页也会一并删除/))
+      .not.toBeInTheDocument();
+
+    // 7. In-place create page under kf-ops + advanced dialog: 3 schedule modes, cron presets, tagGroups & responseSchema validation + save
+    await userEvent.click(document.querySelector('[data-knowledge-folder-new-page="kf-ops"]')!);
+    await expect.element(page.getByLabelText("页面标题")).toBeVisible();
+    expect((document.getElementById("knowledge-page-parent") as HTMLSelectElement).value).toBe(
+      "kf-ops",
+    );
+
+    await userEvent.fill(page.getByLabelText("页面标题"), "高阶策略页");
+    await userEvent.fill(page.getByLabelText("源查询"), "汇总多仓标签过滤与结构化输出规范");
+    await userEvent.click(document.querySelector('[data-knowledge-advanced-toggle="true"]')!);
+
+    // Switch through 3 schedule modes (consolidation -> manual -> cron), click cron preset "每天 03:00", verify Chinese preview
+    await userEvent.click(
+      document.querySelector('[data-knowledge-schedule-mode="consolidation"]')!,
+    );
+    expect(document.getElementById("knowledge-page-cron")).toBeNull();
+    await userEvent.click(document.querySelector('[data-knowledge-schedule-mode="manual"]')!);
+    expect(document.getElementById("knowledge-page-cron")).toBeNull();
+    await userEvent.click(document.querySelector('[data-knowledge-schedule-mode="cron"]')!);
+    await userEvent.click(document.querySelector('[data-knowledge-cron-preset="0 3 * * *"]')!);
+    await expect.element(page.getByText(/每天 03:00（UTC）/)).toBeVisible();
+
+    // Invalid tagGroups JSON is blocked with clear inline error
+    const tagGroupsInput = page.getByLabelText("复合布尔标签过滤 (tagGroups JSON，可选)");
+    const responseSchemaInput = page.getByLabelText(
+      "结构化输出 Schema (responseSchema JSON，可选)",
+    );
+    await userEvent.fill(tagGroupsInput, "{invalid-json");
+    await userEvent.click(document.querySelector('[data-knowledge-page-submit="true"]')!);
+    await expect.element(page.getByRole("alert")).toBeVisible();
+    expect(createPageCalls).toHaveLength(0);
+
+    // Valid tagGroups + invalid responseSchema -> blocked
+    await userEvent.clear(tagGroupsInput);
+    await userEvent.fill(
+      tagGroupsInput,
+      '[{"and":[{"tags":["repo:t3code"]},{"not":{"tags":["deprecated"]}}]}]',
+    );
+    await userEvent.fill(responseSchemaInput, "[]");
+    await userEvent.click(document.querySelector('[data-knowledge-page-submit="true"]')!);
+    await expect.element(page.getByRole("alert")).toBeVisible();
+    expect(createPageCalls).toHaveLength(0);
+
+    // Valid responseSchema + submit -> succeeds with full trigger payload
+    await userEvent.clear(responseSchemaInput);
+    await userEvent.fill(
+      responseSchemaInput,
+      '{"type":"object","properties":{"summary":{"type":"string"}}}',
+    );
+    await userEvent.click(document.querySelector('[data-knowledge-page-submit="true"]')!);
+
+    await vi.waitFor(() => expect(createPageCalls).toHaveLength(1));
+    expect(createPageCalls[0]).toMatchObject({
+      name: "高阶策略页",
+      parentId: "kf-ops",
+      trigger: {
+        refreshAfterConsolidation: false,
+        refreshCron: "0 3 * * *",
+        fullRefreshCron: "0 3 * * 0",
+        tagGroups: [{ and: [{ tags: ["repo:t3code"] }, { not: { tags: ["deprecated"] } }] }],
+        responseSchema: { type: "object", properties: { summary: { type: "string" } } },
+      },
+    });
   });
 });

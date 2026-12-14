@@ -11,6 +11,18 @@ const HINDSIGHT_BASE = "/api/workbench/hindsight";
 export type HindsightPageTriggerMode = "delta" | "full";
 export type KnowledgePageCapacityLevel = "normal" | "warning" | "critical";
 export type KnowledgeSystemPageKind = "builtin" | "initiative";
+export type KnowledgeStatusFilter = "all" | "stale" | "capacity" | "failed";
+export type HindsightTagGroupResolve = "exact" | "fuzzy";
+
+export type HindsightTagGroupData =
+  | {
+      readonly tags: readonly string[];
+      readonly match?: HindsightTagsMatch;
+      readonly resolve?: HindsightTagGroupResolve;
+    }
+  | { readonly and: readonly HindsightTagGroupData[] }
+  | { readonly or: readonly HindsightTagGroupData[] }
+  | { readonly not: HindsightTagGroupData };
 
 export interface HindsightPageTriggerData {
   readonly mode?: HindsightPageTriggerMode | null;
@@ -22,7 +34,7 @@ export interface HindsightPageTriggerData {
   readonly excludeMentalModels?: boolean | null;
   readonly excludeMentalModelIds?: readonly string[] | null;
   readonly tagsMatch?: HindsightTagsMatch | null;
-  readonly tagGroups?: readonly unknown[] | null;
+  readonly tagGroups?: readonly HindsightTagGroupData[] | null;
   readonly includeChunks?: boolean | null;
   readonly recallMaxTokens?: number | null;
   readonly recallChunksMaxTokens?: number | null;
@@ -120,6 +132,41 @@ interface KnowledgePageSearchResponse {
   readonly bankId: string | null;
   readonly query: string;
   readonly hits: readonly KnowledgePageSearchHit[];
+}
+
+export interface KnowledgePagePreviewResponse {
+  readonly mode: "dry-run";
+  readonly bankId: string;
+  readonly pageId: string | null;
+  readonly mentalModelId: string;
+  readonly outcome: string;
+  readonly wouldPersist: boolean;
+  readonly currentContent: string;
+  readonly candidateContent: string;
+  readonly diff: string;
+  readonly basedOnCount: number | null;
+  readonly documentTokens: number;
+  readonly maxTokens: number;
+  readonly capacityRatio: number | null;
+  readonly capacityLevel: KnowledgePageCapacityLevel;
+  readonly warnings: readonly string[];
+}
+
+interface KnowledgeBatchRefreshItem {
+  readonly pageId: string;
+  readonly name: string;
+  readonly ok: boolean;
+  readonly operationId?: string | null;
+  readonly error?: string;
+}
+
+export interface KnowledgeBatchRefreshResponse {
+  readonly bankId: string;
+  readonly mode: "delta" | "full";
+  readonly total: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly items: readonly KnowledgeBatchRefreshItem[];
 }
 
 export function isKnowledgeAbortError(error: unknown): boolean {
@@ -449,4 +496,52 @@ export async function searchKnowledgePages(input: {
       ...(input.signal ? { signal: input.signal } : {}),
     },
   );
+}
+
+export async function previewKnowledgePage(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly pageId?: string;
+  readonly mentalModelId?: string;
+  readonly maxTokens?: number;
+  readonly signal?: AbortSignal;
+}): Promise<KnowledgePagePreviewResponse> {
+  return requestKnowledgeJson<KnowledgePagePreviewResponse>("/project/pages/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      ...(input.bankId ? { bankId: input.bankId } : {}),
+      ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      ...(input.pageId ? { pageId: input.pageId } : {}),
+      ...(input.mentalModelId ? { mentalModelId: input.mentalModelId } : {}),
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+    }),
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+}
+
+export async function batchRefreshKnowledgePages(input: {
+  readonly environmentId: string;
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly mode: "delta" | "full";
+  readonly folderId?: string;
+  readonly pageIds?: readonly string[];
+  readonly staleOnly?: boolean;
+  readonly signal?: AbortSignal;
+}): Promise<KnowledgeBatchRefreshResponse> {
+  return requestKnowledgeJson<KnowledgeBatchRefreshResponse>("/project/pages/refresh-batch", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId: input.environmentId,
+      ...(input.bankId ? { bankId: input.bankId } : {}),
+      ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      mode: input.mode,
+      ...(input.folderId ? { folderId: input.folderId } : {}),
+      ...(input.pageIds !== undefined ? { pageIds: input.pageIds } : {}),
+      ...(input.staleOnly !== undefined ? { staleOnly: input.staleOnly } : {}),
+    }),
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
 }
