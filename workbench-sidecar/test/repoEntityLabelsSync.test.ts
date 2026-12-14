@@ -360,24 +360,32 @@ describe("RepoEntityLabelsSyncer", () => {
     assert.equal(group.key, "repo");
     assert.equal(group.type, "multi-values");
     assert.equal(group.tag, true);
-    assert.equal(group.optional, true);
+    assert.equal(group.optional, false);
     assert.equal(
       group.description,
-      "Repository or workspace root scope for this fact. Select one or more repository names when the fact belongs to specific repositories; select the workspace root name (Alpha, zeta) for cross-repo conventions, shared tooling, or host deployment/environment facts; leave empty if none applies.",
+      "Required repository or workspace root scope for every fact. Select one or more specific repository names whenever the fact belongs to specific repositories; for cross-repo conventions, global rules, shared tooling, host deployment/environment, or anything not tied to a specific repository, always select the workspace root name (Alpha, zeta). Never leave empty.",
     );
     assert.deepEqual(group.values, [
       {
         value: "Alpha",
-        description: "Workspace root (cross-repo conventions, shared tooling, or host environment)",
+        description:
+          "Workspace root (global rules, cross-repo conventions, shared tooling, host environment, or general fallback when no specific repository applies)",
       },
       {
         value: "zeta",
-        description: "Workspace root (cross-repo conventions, shared tooling, or host environment)",
+        description:
+          "Workspace root (global rules, cross-repo conventions, shared tooling, host environment, or general fallback when no specific repository applies)",
       },
       { value: "codexhost-workbench", description: "Repository codexhost-workbench" },
       { value: "Luxury", description: "Repository Luxury" },
       { value: "t3code", description: "Repository t3code" },
     ]);
+
+    const withoutRoot = buildRepoEntityLabelGroup({
+      rootNames: [],
+      repoNames: ["t3code"],
+    });
+    assert.equal(withoutRoot.optional, true);
   });
 
   it("preserves knowledge and user-created entity_labels groups, updates repo in place, and recognizes normalized equality with fields: {}", () => {
@@ -531,21 +539,21 @@ describe("RepoEntityLabelsSyncer", () => {
         assert.equal(repoGroup.key, "repo");
         assert.equal(repoGroup.type, "multi-values");
         assert.equal(repoGroup.tag, true);
-        assert.equal(repoGroup.optional, true);
+        assert.equal(repoGroup.optional, false);
         assert.equal(
           repoGroup.description,
-          "Repository or workspace root scope for this fact. Select one or more repository names when the fact belongs to specific repositories; select the workspace root name (agent, Extra) for cross-repo conventions, shared tooling, or host deployment/environment facts; leave empty if none applies.",
+          "Required repository or workspace root scope for every fact. Select one or more specific repository names whenever the fact belongs to specific repositories; for cross-repo conventions, global rules, shared tooling, host deployment/environment, or anything not tied to a specific repository, always select the workspace root name (agent, Extra). Never leave empty.",
         );
         assert.deepEqual(repoGroup.values, [
           {
             value: "agent",
             description:
-              "Workspace root (cross-repo conventions, shared tooling, or host environment)",
+              "Workspace root (global rules, cross-repo conventions, shared tooling, host environment, or general fallback when no specific repository applies)",
           },
           {
             value: "Extra",
             description:
-              "Workspace root (cross-repo conventions, shared tooling, or host environment)",
+              "Workspace root (global rules, cross-repo conventions, shared tooling, host environment, or general fallback when no specific repository applies)",
           },
           { value: "colab", description: "Repository colab" },
           { value: "Luxury", description: "Repository Luxury" },

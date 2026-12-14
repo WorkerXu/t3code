@@ -24,7 +24,7 @@ import type {
 
 const REPO_LABEL_GROUP_KEY = "repo";
 const WORKSPACE_ROOT_LABEL_DESCRIPTION =
-  "Workspace root (cross-repo conventions, shared tooling, or host environment)";
+  "Workspace root (global rules, cross-repo conventions, shared tooling, host environment, or general fallback when no specific repository applies)";
 const DEFAULT_INITIAL_DELAY_MS = 2_000;
 const DEFAULT_POLL_INTERVAL_MS = 30_000;
 
@@ -214,16 +214,16 @@ export function buildRepoEntityLabelGroup(input: {
   ];
 
   const rootNamesText = sortedRoots.join(", ");
-  const description =
-    rootNamesText.length > 0
-      ? `Repository or workspace root scope for this fact. Select one or more repository names when the fact belongs to specific repositories; select the workspace root name (${rootNamesText}) for cross-repo conventions, shared tooling, or host deployment/environment facts; leave empty if none applies.`
-      : "Repository or workspace root scope for this fact. Select one or more repository names when the fact belongs to specific repositories; leave empty if none applies.";
+  const hasRootFallback = rootNamesText.length > 0;
+  const description = hasRootFallback
+    ? `Required repository or workspace root scope for every fact. Select one or more specific repository names whenever the fact belongs to specific repositories; for cross-repo conventions, global rules, shared tooling, host deployment/environment, or anything not tied to a specific repository, always select the workspace root name (${rootNamesText}). Never leave empty.`
+    : "Repository or workspace root scope for this fact. Select one or more repository names when the fact belongs to specific repositories; leave empty if none applies.";
 
   return {
     key: REPO_LABEL_GROUP_KEY,
     type: "multi-values",
     tag: true,
-    optional: true,
+    optional: !hasRootFallback,
     description,
     values,
   };

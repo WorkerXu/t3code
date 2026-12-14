@@ -338,7 +338,7 @@ export interface HindsightRepoEntityLabelGroup {
   readonly key: "repo";
   readonly type: "multi-values";
   readonly tag: true;
-  readonly optional: true;
+  readonly optional: boolean;
   readonly description: string;
   readonly values: readonly HindsightRepoEntityLabelValue[];
 }
