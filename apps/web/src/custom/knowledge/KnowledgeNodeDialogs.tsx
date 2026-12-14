@@ -16,6 +16,10 @@ import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
 import { Switch } from "../../components/ui/switch";
 import { stackedThreadToast, toastManager } from "../../components/ui/toast";
+import {
+  SearchableMultiSelect,
+  type SearchableMultiSelectOption,
+} from "../memory-assist/SearchableMultiSelect";
 import { useMemoryBankOptions } from "../memory-assist/useMemoryBankOptions";
 import type { HindsightBudget, HindsightFactType, HindsightTagsMatch } from "../workbench/api";
 import {
@@ -62,10 +66,11 @@ export function flattenFolderOptions(
   return out;
 }
 
-function parseTagList(raw: string): string[] {
+function normalizeInitialTags(values: readonly string[] | undefined): string[] {
+  if (!values) return [];
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const part of raw.split(/[,，\n]/u)) {
+  for (const part of values) {
     const trimmed = part.trim();
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
@@ -374,7 +379,7 @@ export function KnowledgePageDialog({
   readonly onClose: () => void;
 }) {
   const existingTrigger = initialPage?.trigger ?? null;
-  const bankOptions = useMemoryBankOptions(environmentId, bankId, open);
+  const bankOptions = useMemoryBankOptions(environmentId, bankId, open, { staleTimeMs: 0 });
 
   const [name, setName] = useState(initialPage?.name ?? "");
   const [parentId, setParentId] = useState(initialPage?.parentId ?? "");
@@ -383,7 +388,9 @@ export function KnowledgePageDialog({
   const [globalConsult, setGlobalConsult] = useState(initialPage?.globalConsult ?? false);
 
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [tagsText, setTagsText] = useState((initialPage?.tags ?? []).join(", "));
+  const [tags, setTags] = useState<readonly string[]>(() =>
+    normalizeInitialTags(initialPage?.tags),
+  );
   const [tagsMatch, setTagsMatch] = useState<HindsightTagsMatch>(
     existingTrigger?.tagsMatch ?? "all",
   );
@@ -429,12 +436,6 @@ export function KnowledgePageDialog({
     setFactTypes((prev) =>
       prev.includes(value) ? prev.filter((item) => item !== value) : [...prev, value],
     );
-  };
-
-  const appendSuggestedTag = (tag: string) => {
-    const existing = parseTagList(tagsText);
-    if (existing.includes(tag)) return;
-    setTagsText([...existing, tag].join(", "));
   };
 
   const handleSubmit = async (event: FormEvent) => {
@@ -528,7 +529,7 @@ export function KnowledgePageDialog({
     setSaving(true);
     setError(null);
     try {
-      const tags = parseTagList(tagsText);
+      const submittedTags = normalizeInitialTags(tags);
       const targetParentId = parentId.trim() || null;
       const result =
         mode === "edit" && initialPage
@@ -542,7 +543,7 @@ export function KnowledgePageDialog({
               sourceQuery: trimmedQuery,
               consultScenario: consultScenario.trim(),
               globalConsult,
-              tags,
+              tags: submittedTags,
               maxTokens: parsedMaxTokens,
               trigger: nextTrigger,
             })
@@ -554,7 +555,7 @@ export function KnowledgePageDialog({
               sourceQuery: trimmedQuery,
               consultScenario: consultScenario.trim(),
               globalConsult,
-              tags,
+              tags: submittedTags,
               maxTokens: parsedMaxTokens,
               trigger: nextTrigger,
             });
@@ -573,7 +574,13 @@ export function KnowledgePageDialog({
     }
   };
 
-  const suggestedTags = (bankOptions.data?.tags ?? []).slice(0, 8);
+  const tagSelectOptions: SearchableMultiSelectOption[] = (bankOptions.data?.tags ?? []).map(
+    (item) => ({
+      value: item.tag,
+      label: item.tag,
+      ...(item.count > 0 ? { count: item.count } : { badge: "已配置" }),
+    }),
+  );
 
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => (!nextOpen ? onClose() : undefined)}>
@@ -709,29 +716,21 @@ export function KnowledgePageDialog({
                         htmlFor="knowledge-page-tags"
                         className="text-xs font-medium text-foreground"
                       >
-                        标签（逗号分隔）
+                        标签
                       </label>
-                      <Input
+                      <SearchableMultiSelect
                         id="knowledge-page-tags"
+                        ariaLabel="标签"
+                        dataTestId="knowledge-page-tags"
                         size="sm"
-                        value={tagsText}
-                        onChange={(event) => setTagsText(event.currentTarget.value)}
-                        placeholder="例如：deploy, ops"
+                        values={tags}
+                        options={tagSelectOptions}
+                        allowCustom
+                        loading={bankOptions.loading}
+                        placeholder="搜索或输入标签…"
+                        emptyText="暂无已有标签，可直接输入添加"
+                        onChange={setTags}
                       />
-                      {suggestedTags.length > 0 ? (
-                        <div className="flex flex-wrap gap-1 pt-1">
-                          {suggestedTags.map((item) => (
-                            <button
-                              key={item.tag}
-                              type="button"
-                              onClick={() => appendSuggestedTag(item.tag)}
-                              className="cursor-pointer rounded border border-border bg-background px-1.5 py-0.5 text-2xs text-muted-foreground hover:bg-accent hover:text-foreground"
-                            >
-                              + {item.tag}
-                            </button>
-                          ))}
-                        </div>
-                      ) : null}
                     </div>
 
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

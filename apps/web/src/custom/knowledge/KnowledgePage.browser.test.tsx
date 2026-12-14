@@ -409,6 +409,7 @@ describe("KnowledgePage", () => {
           if (typeof body.consultScenario === "string")
             target.consultScenario = body.consultScenario;
           if (typeof body.globalConsult === "boolean") target.globalConsult = body.globalConsult;
+          if (Array.isArray(body.tags)) target.tags = body.tags as string[];
           return makeJsonResponse({ page: toPageSummary(target) });
         }
         if (method === "DELETE") {
@@ -613,11 +614,17 @@ describe("KnowledgePage", () => {
     await userEvent.fill(page.getByLabelText("源查询"), "整理常见故障定位与排查命令");
     await userEvent.fill(page.getByLabelText("自动查阅场景（可选）"), "遇到服务异常时");
     await userEvent.click(document.querySelector('[data-knowledge-advanced-toggle="true"]')!);
-    await expect.element(page.getByLabelText("标签（逗号分隔）")).toBeVisible();
-    await userEvent.fill(page.getByLabelText("标签（逗号分隔）"), "debug, ops");
+    const tagsInput = page.getByLabelText("标签");
+    await expect.element(tagsInput).toBeVisible();
+    await userEvent.click(tagsInput);
+    await userEvent.fill(tagsInput, "debug");
+    await userEvent.keyboard("{Enter}");
+    await userEvent.fill(tagsInput, "ops");
+    await userEvent.keyboard("{Enter}");
     await userEvent.click(document.querySelector('[data-knowledge-page-submit="true"]')!);
 
     await vi.waitFor(() => expect(createPageBodies).toHaveLength(1));
+    expect(createPageBodies[0]?.tags).toEqual(["debug", "ops"]);
     expect("body" in createPageBodies[0]!).toBe(false);
     expect("content" in createPageBodies[0]!).toBe(false);
     await expect.element(page.getByText("由记忆引擎生成的正文。")).toBeVisible();
@@ -770,5 +777,311 @@ describe("KnowledgePage", () => {
     await expect
       .element(page.getByLabelText("规则文件内容"))
       .toHaveValue("# Global Fallback Rules\n");
+  });
+
+  it("supports searchable portaled multi-select tags beyond top 8, zero-count configured labels, custom tags, edit echo, and stale-while-revalidate refresh", async () => {
+    using _cleanup = createTestCleanup();
+    await page.viewport(1280, 820);
+
+    const bankId = "coding-agent::workbench";
+    const customPages: MockCustomPage[] = [
+      {
+        id: "kp-existing",
+        mentalModelId: "mm-existing",
+        name: "既有知识页",
+        parentId: null,
+        folderPath: "",
+        sourceQuery: "整理既有标签页内容",
+        consultScenario: "",
+        globalConsult: false,
+        tags: ["legacy-1", "repo:t3code"],
+        maxTokens: 4096,
+        body: "# 既有知识页\n\n初始正文。",
+        isStale: false,
+      },
+    ];
+    const createPageBodies: Array<Record<string, unknown>> = [];
+    const updatePageBodies: Array<Record<string, unknown>> = [];
+    let bankOptionsFetchCount = 0;
+    const secondBankOptionsDeferred = Promise.withResolvers<Response>();
+
+    const initialTags = [
+      { tag: "legacy-1", memoryCount: 90, mentalModelCount: 2, count: 92 },
+      { tag: "legacy-2", memoryCount: 80, mentalModelCount: 0, count: 80 },
+      { tag: "legacy-3", memoryCount: 70, mentalModelCount: 0, count: 70 },
+      { tag: "legacy-4", memoryCount: 60, mentalModelCount: 0, count: 60 },
+      { tag: "legacy-5", memoryCount: 50, mentalModelCount: 0, count: 50 },
+      { tag: "legacy-6", memoryCount: 40, mentalModelCount: 0, count: 40 },
+      { tag: "legacy-7", memoryCount: 30, mentalModelCount: 0, count: 30 },
+      { tag: "legacy-8", memoryCount: 20, mentalModelCount: 0, count: 20 },
+      { tag: "repo:agent", memoryCount: 1, mentalModelCount: 0, count: 1 },
+      { tag: "repo:colab", memoryCount: 1, mentalModelCount: 0, count: 1 },
+      { tag: "repo:t3code", memoryCount: 1, mentalModelCount: 0, count: 1 },
+      { tag: "knowledge:convention", memoryCount: 0, mentalModelCount: 0, count: 0 },
+      { tag: "repo:product-hub", memoryCount: 0, mentalModelCount: 0, count: 0 },
+    ];
+
+    const toPageSummary = (p: MockCustomPage) => ({
+      id: p.id,
+      mentalModelId: p.mentalModelId,
+      name: p.name,
+      parentId: p.parentId,
+      folderPath: p.folderPath,
+      sourceQuery: p.sourceQuery,
+      consultScenario: p.consultScenario,
+      globalConsult: p.globalConsult,
+      tags: p.tags,
+      isStale: p.isStale,
+      lastRefreshedAt: "2026-12-13T10:00:00Z",
+      lastRefreshFailedAt: null,
+      refreshCron: "15 * * * *",
+      trigger: {
+        mode: "delta",
+        refreshAfterConsolidation: false,
+        refreshCron: "15 * * * *",
+        fullRefreshCron: "0 3 * * 0",
+        factTypes: ["world", "experience", "observation"],
+        tagsMatch: "all",
+      },
+      documentTokens: 600,
+      maxTokens: p.maxTokens,
+      capacityRatio: 600 / p.maxTokens,
+      capacityLevel: "normal",
+      deltaOperationsSkippedCount: 0,
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl, "http://127.0.0.1");
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+
+      if (url.pathname === "/api/workbench/memory/banks") {
+        return makeJsonResponse({
+          banks: [
+            {
+              bankId,
+              name: "Workbench",
+              factCount: 120,
+              lastWriteAt: "2026-12-13T10:00:00Z",
+              updatedAt: "2026-12-13T10:00:00Z",
+            },
+          ],
+          suggestedBankId: bankId,
+        });
+      }
+
+      if (url.pathname === "/api/workbench/memory/bank-options") {
+        bankOptionsFetchCount += 1;
+        if (bankOptionsFetchCount === 2) {
+          return secondBankOptionsDeferred.promise;
+        }
+        return makeJsonResponse({
+          bankId,
+          tags: initialTags,
+          mentalModels: [],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project") {
+        return makeJsonResponse({
+          workspaceRoot: "/home/ubuntu/work/task-1",
+          isScratch: false,
+          bound: true,
+          bankId,
+          defaultBankId: bankId,
+          worktreePath: null,
+          worktreeMapped: false,
+          retainTags: [],
+          hasExternalFolders: false,
+          externalFolderPaths: [],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/pages") {
+        if (method === "GET") {
+          return makeJsonResponse({
+            bankId,
+            tree: customPages.map((p) => ({ kind: "page" as const, ...toPageSummary(p) })),
+            pages: customPages.map(toPageSummary),
+            systemPages: [],
+          });
+        }
+        if (method === "POST") {
+          createPageBodies.push(body);
+          const created: MockCustomPage = {
+            id: `kp-created-${String(createPageBodies.length)}`,
+            mentalModelId: `mm-created-${String(createPageBodies.length)}`,
+            name: String(body.name),
+            parentId: null,
+            folderPath: "",
+            sourceQuery: String(body.sourceQuery),
+            consultScenario: "",
+            globalConsult: false,
+            tags: Array.isArray(body.tags) ? (body.tags as string[]) : [],
+            maxTokens: 4096,
+            body: "# 新建知识页\n\n生成正文。",
+            isStale: false,
+          };
+          customPages.push(created);
+          return makeJsonResponse({ page: toPageSummary(created), operationId: "op-create-tags" });
+        }
+        if (method === "PUT" || method === "PATCH") {
+          updatePageBodies.push(body);
+          const target = customPages.find((p) => p.id === String(body.pageId));
+          if (!target) return makeJsonResponse({ error: "not found" }, 404);
+          if (typeof body.name === "string") target.name = body.name;
+          if (typeof body.sourceQuery === "string") target.sourceQuery = body.sourceQuery;
+          if (Array.isArray(body.tags)) target.tags = body.tags as string[];
+          return makeJsonResponse({ page: toPageSummary(target) });
+        }
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/page") {
+        const pageId = url.searchParams.get("pageId") ?? "";
+        const custom = customPages.find((p) => p.id === pageId);
+        if (custom) {
+          return makeJsonResponse({
+            ...toPageSummary(custom),
+            bankId,
+            body: custom.body,
+            markdown: custom.body,
+            createdAt: "2026-12-10T00:00:00Z",
+            lastFullRefreshedAt: null,
+            isSystem: false,
+            systemKind: null,
+          });
+        }
+        return makeJsonResponse({ error: "not found" }, 404);
+      }
+
+      if (url.pathname === "/api/workbench/instruction-files/inspect") {
+        return makeJsonResponse({
+          scope: url.searchParams.get("scope") ?? "global",
+          dir: url.searchParams.get("dir"),
+          resolvedDir: url.searchParams.get("dir"),
+          files: [],
+        });
+      }
+
+      return makeJsonResponse({ error: `unhandled ${url.pathname}` }, 404);
+    });
+
+    await using _screen = await renderPage({
+      cwd: "/home/ubuntu/work/task-1",
+      returnTo: "/env-local/thread-1",
+    });
+
+    await expect.element(page.getByText("初始正文。")).toBeVisible();
+
+    // 1. Open create dialog and verify portaled dropdown + searching tags ranked past top 8
+    await userEvent.click(document.querySelector('[data-knowledge-new-page-btn="true"]')!);
+    await expect.element(page.getByLabelText("页面标题")).toBeVisible();
+    await userEvent.fill(page.getByLabelText("页面标题"), "多仓标签页");
+    await userEvent.fill(page.getByLabelText("源查询"), "整理多仓标签相关约定");
+
+    await userEvent.click(document.querySelector('[data-knowledge-advanced-toggle="true"]')!);
+    const tagCombobox = page.getByLabelText("标签");
+    await userEvent.click(tagCombobox);
+
+    // Dropdown MUST be portaled directly under document.body and NOT inside dialog popup
+    await vi.waitFor(() => {
+      const portalEl = document.querySelector<HTMLElement>(
+        '[data-multi-select-portal="knowledge-page-tags"]',
+      );
+      const dialogEl = document.querySelector<HTMLElement>('[data-knowledge-page-dialog="true"]');
+      expect(portalEl).not.toBeNull();
+      expect(portalEl?.parentElement).toBe(document.body);
+      expect(dialogEl?.contains(portalEl)).toBe(false);
+      expect(Number(getComputedStyle(portalEl!).zIndex)).toBeGreaterThan(50);
+    });
+
+    // Low-count tags past rank 8 and zero-count configured labels are searchable and selectable without closing dialog
+    await userEvent.fill(tagCombobox, "t3");
+    await expect.element(page.getByRole("option", { name: /repo:t3code/ })).toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /repo:t3code/ }));
+    expect(document.querySelector('[data-knowledge-page-dialog="true"]')).not.toBeNull();
+
+    await userEvent.fill(tagCombobox, "colab");
+    await expect.element(page.getByRole("option", { name: /repo:colab/ })).toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /repo:colab/ }));
+
+    await userEvent.fill(tagCombobox, "agent");
+    await expect.element(page.getByRole("option", { name: /repo:agent/ })).toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /repo:agent/ }));
+
+    await userEvent.fill(tagCombobox, "product-hub");
+    const zeroCountOption = page.getByRole("option", { name: /repo:product-hub/ });
+    await expect.element(zeroCountOption).toBeVisible();
+    expect(zeroCountOption.element().textContent).toContain("已配置");
+    await userEvent.click(zeroCountOption);
+
+    // Remove one selected tag via chip close button
+    await userEvent.click(page.getByRole("button", { name: "移除 repo:colab" }));
+    expect(document.querySelector('[data-multi-select-chip="repo:colab"]')).toBeNull();
+
+    // Add a custom tag not in candidates
+    await userEvent.fill(tagCombobox, "deploy-custom");
+    await expect.element(page.getByRole("option", { name: /添加 "deploy-custom"/ })).toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /添加 "deploy-custom"/ }));
+
+    // Pressing Escape while dropdown is open closes ONLY the dropdown, keeping outer Dialog open
+    await userEvent.keyboard("{Escape}");
+    expect(document.querySelector('[data-multi-select-portal="knowledge-page-tags"]')).toBeNull();
+    expect(document.querySelector('[data-knowledge-page-dialog="true"]')).not.toBeNull();
+
+    // Submit create dialog and verify exact tags payload
+    await userEvent.click(document.querySelector('[data-knowledge-page-submit="true"]')!);
+    await vi.waitFor(() => expect(createPageBodies).toHaveLength(1));
+    expect(createPageBodies[0]?.tags).toEqual([
+      "repo:t3code",
+      "repo:agent",
+      "repo:product-hub",
+      "deploy-custom",
+    ]);
+
+    // 2. Open edit dialog on existing page: echoes existing tags, shows stale cache immediately, then updates when SWR completes
+    await userEvent.click(document.querySelector('[data-knowledge-page-item="kp-existing"]')!);
+    await expect.element(page.getByText("初始正文。")).toBeVisible();
+    await userEvent.click(document.querySelector('[data-knowledge-edit-page-btn="true"]')!);
+    await expect.element(page.getByLabelText("页面标题")).toHaveValue("既有知识页");
+
+    await userEvent.click(document.querySelector('[data-knowledge-advanced-toggle="true"]')!);
+    expect(document.querySelector('[data-multi-select-chip="legacy-1"]')).not.toBeNull();
+    expect(document.querySelector('[data-multi-select-chip="repo:t3code"]')).not.toBeNull();
+
+    // Cached options render immediately while background SWR fetch is still pending
+    const editTagCombobox = page.getByLabelText("标签");
+    await userEvent.click(editTagCombobox);
+    await expect.element(page.getByRole("option", { name: /repo:product-hub/ })).toBeVisible();
+    expect(bankOptionsFetchCount).toBe(2);
+
+    // Resolve background SWR fetch with a newly synced configured label
+    secondBankOptionsDeferred.resolve(
+      makeJsonResponse({
+        bankId,
+        tags: [
+          ...initialTags,
+          { tag: "repo:fresh-sync", memoryCount: 0, mentalModelCount: 0, count: 0 },
+        ],
+        mentalModels: [],
+      }),
+    );
+
+    await userEvent.fill(editTagCombobox, "fresh-sync");
+    await expect.element(page.getByRole("option", { name: /repo:fresh-sync/ })).toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /repo:fresh-sync/ }));
+
+    // Remove legacy-1 and add custom tag on edit
+    await userEvent.click(page.getByRole("button", { name: "移除 legacy-1" }));
+    await userEvent.fill(editTagCombobox, "ops-manual");
+    await userEvent.keyboard("{Enter}");
+    await userEvent.keyboard("{Tab}");
+    expect(document.querySelector('[data-multi-select-portal="knowledge-page-tags"]')).toBeNull();
+
+    await userEvent.click(document.querySelector('[data-knowledge-page-submit="true"]')!);
+    await vi.waitFor(() => expect(updatePageBodies).toHaveLength(1));
+    expect(updatePageBodies[0]?.tags).toEqual(["repo:t3code", "repo:fresh-sync", "ops-manual"]);
   });
 });

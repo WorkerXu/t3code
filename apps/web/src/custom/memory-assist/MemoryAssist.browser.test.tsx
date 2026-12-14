@@ -35,7 +35,7 @@ import {
   useMemoryAssistStore,
 } from "./memoryAssistStore";
 import type { TurnReflectSnapshot } from "./turnContextExtractor";
-import { clearMemoryBankOptionsCache } from "./useMemoryBankOptions";
+import { clearMemoryBankOptionsCache, useMemoryBankOptions } from "./useMemoryBankOptions";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -843,5 +843,89 @@ describe("Hindsight Memory Reflect UI", () => {
         .not.toBeInTheDocument();
     }
     resetWorkbenchHealthCache();
+  });
+
+  it("aborts in-flight bank-options requests on bank switch and preserves stale cache when background SWR fails", async () => {
+    using env = stubEnvironment();
+    let abortedBankA = false;
+    let bankBFetchCount = 0;
+    const bankADeferred = Promise.withResolvers<Response>();
+    const bankBFirstDeferred = Promise.withResolvers<Response>();
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/memory/bank-options")) {
+        const parsed = new URL(url, "http://127.0.0.1");
+        const targetBank = parsed.searchParams.get("bankId");
+        if (targetBank === "bank-a") {
+          init?.signal?.addEventListener("abort", () => {
+            abortedBankA = true;
+          });
+          return bankADeferred.promise;
+        }
+        if (targetBank === "bank-b") {
+          bankBFetchCount += 1;
+          if (bankBFetchCount === 1) {
+            return bankBFirstDeferred.promise;
+          }
+          return jsonResponse({ error: { code: "hindsight_unreachable", message: "down" } }, 502);
+        }
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    function BankOptionsProbe({
+      bankId,
+      enabled,
+      staleTimeMs = 0,
+    }: {
+      readonly bankId: string;
+      readonly enabled: boolean;
+      readonly staleTimeMs?: number;
+    }) {
+      const { data, loading } = useMemoryBankOptions("env-local", bankId, enabled, {
+        staleTimeMs,
+      });
+      return (
+        <div>
+          <span data-probe-loading={String(loading)}>{loading ? "loading" : "ready"}</span>
+          <span data-probe-tags="true">{(data?.tags ?? []).map((t) => t.tag).join(",")}</span>
+        </div>
+      );
+    }
+
+    await using screen = await render(<BankOptionsProbe bankId="bank-a" enabled />);
+    await expect.element(page.getByText("loading")).toBeVisible();
+
+    // Switch to bank-b before bank-a resolves -> bank-a is aborted
+    await screen.rerender(<BankOptionsProbe bankId="bank-b" enabled />);
+    await vi.waitFor(() => expect(abortedBankA).toBe(true));
+
+    // Resolve bank-b first, then late bank-a response must never overwrite bank-b
+    bankBFirstDeferred.resolve(
+      jsonResponse({
+        bankId: "bank-b",
+        tags: [{ tag: "repo:t3code", memoryCount: 1, mentalModelCount: 0, count: 1 }],
+        mentalModels: [],
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-probe-tags="true"]')?.textContent).toBe("repo:t3code"),
+    );
+
+    bankADeferred.resolve(
+      jsonResponse({
+        bankId: "bank-a",
+        tags: [{ tag: "stale-bank-a-tag", memoryCount: 99, mentalModelCount: 0, count: 99 }],
+        mentalModels: [],
+      }),
+    );
+    expect(document.querySelector('[data-probe-tags="true"]')?.textContent).toBe("repo:t3code");
+
+    // Re-enable bank-b triggers SWR which fails with 502 -> stale cached tag is preserved
+    await screen.rerender(<BankOptionsProbe bankId="bank-b" enabled={false} />);
+    await screen.rerender(<BankOptionsProbe bankId="bank-b" enabled />);
+    await vi.waitFor(() => expect(bankBFetchCount).toBe(2));
+    expect(document.querySelector('[data-probe-tags="true"]')?.textContent).toBe("repo:t3code");
   });
 });
