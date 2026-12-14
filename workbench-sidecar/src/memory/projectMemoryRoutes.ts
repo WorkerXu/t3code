@@ -608,6 +608,105 @@ export async function handleProjectMemoryRoute(
     return;
   }
 
+  if (action === "project/pages/preview") {
+    if (request.method !== "POST") {
+      throw new SidecarError(
+        "method_not_allowed",
+        "Use POST for hindsight project/pages/preview.",
+        405,
+      );
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId");
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+    const bankId = readString(body, "bankId");
+    const workspaceRoot = readString(body, "workspaceRoot");
+    const pageId = readString(body, "pageId");
+    const mentalModelId = readString(body, "mentalModelId");
+    const maxTokens = readOptionalInt(body, "maxTokens");
+    const disconnect = watchDisconnect(response);
+    try {
+      const result = await projectMemory.previewKnowledgePage(
+        {
+          ...(bankId !== null ? { bankId } : {}),
+          ...(workspaceRoot !== null ? { workspaceRoot } : {}),
+          ...(pageId !== null ? { pageId } : {}),
+          ...(mentalModelId !== null ? { mentalModelId } : {}),
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
+        },
+        disconnect.signal,
+      );
+      sendJson(response, 200, result);
+    } finally {
+      disconnect.cleanup();
+    }
+    return;
+  }
+
+  if (action === "project/pages/refresh-batch") {
+    if (request.method !== "POST") {
+      throw new SidecarError(
+        "method_not_allowed",
+        "Use POST for hindsight project/pages/refresh-batch.",
+        405,
+      );
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readJsonBody(request);
+    const environmentId = readString(body, "environmentId");
+    if (!environmentId) {
+      throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
+    }
+    await helpers.requireLocalEnv(environmentId);
+    const bankId = readString(body, "bankId");
+    const workspaceRoot = readString(body, "workspaceRoot");
+    const folderId = readString(body, "folderId");
+    const pageIds = readOptionalStringArray(body, "pageIds");
+    const staleOnly = readOptionalBoolean(body, "staleOnly");
+    const rawMode = body.mode;
+    if (
+      rawMode !== undefined &&
+      rawMode !== null &&
+      rawMode !== "delta" &&
+      rawMode !== "full" &&
+      rawMode !== "default"
+    ) {
+      throw new SidecarError(
+        "invalid_request",
+        '"mode" must be "delta", "full", "default", or null.',
+        400,
+      );
+    }
+    const normalizedMode: "delta" | "full" | "default" | null | undefined =
+      rawMode === "delta" || rawMode === "full" || rawMode === "default" || rawMode === null
+        ? rawMode
+        : undefined;
+    const disconnect = watchDisconnect(response);
+    try {
+      const result = await projectMemory.batchRefreshKnowledgePages(
+        {
+          ...(bankId !== null ? { bankId } : {}),
+          ...(workspaceRoot !== null ? { workspaceRoot } : {}),
+          ...(folderId !== null ? { folderId } : {}),
+          ...(pageIds !== undefined ? { pageIds } : {}),
+          ...(staleOnly !== undefined ? { staleOnly } : {}),
+          ...(normalizedMode !== undefined ? { mode: normalizedMode } : {}),
+        },
+        disconnect.signal,
+      );
+      sendJson(response, 200, result);
+    } finally {
+      disconnect.cleanup();
+    }
+    return;
+  }
+
   if (action === "project/pages/refresh") {
     if (request.method !== "POST") {
       throw new SidecarError(

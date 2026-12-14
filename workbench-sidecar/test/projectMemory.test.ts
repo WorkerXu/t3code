@@ -233,6 +233,9 @@ function createFakeHindsightBackend(bankId: string) {
   ]);
 
   const refreshCalls: Array<{ readonly mmId: string; readonly body: Record<string, unknown> }> = [];
+  const dryRunCalls: Array<{ readonly mmId: string }> = [];
+  const failRefreshMentalModelIds = new Set<string>();
+  const dryRunOverrides = new Map<string, Record<string, unknown>>();
   const createPagePayloads: Array<Record<string, unknown>> = [];
   const updateNodePayloads: Array<{
     readonly nodeId: string;
@@ -445,12 +448,47 @@ function createFakeHindsightBackend(bankId: string) {
     if (
       request.method === "POST" &&
       pathname.startsWith(`${bankPrefix}/mental-models/`) &&
+      pathname.endsWith("/dry-run-refresh")
+    ) {
+      const mmId = decodeURIComponent(
+        pathname.slice(`${bankPrefix}/mental-models/`.length, -"/dry-run-refresh".length),
+      );
+      dryRunCalls.push({ mmId });
+      const mm = mentalModels.get(mmId);
+      if (!mm) return jsonResponse({ detail: "mental model not found" }, 404);
+      const override = dryRunOverrides.get(mmId);
+      if (override) return jsonResponse(override);
+      const candidate = `${mm.content}\n\n## 新增检查项\n\n- 确认端口与健康检查通过。`;
+      return jsonResponse({
+        mental_model_id: mm.id,
+        name: mm.name,
+        outcome: "content_written",
+        would_persist: true,
+        current_content: mm.content,
+        candidate_content: candidate,
+        preview_content: candidate,
+        diff: "",
+        based_on: {
+          memories: [{ id: "m1" }, { id: "m2" }, { id: "m3" }],
+          observations: [{ id: "o1" }],
+        },
+        document_tokens: 3600,
+        warnings: ["接近容量上限，建议拆分页面"],
+      });
+    }
+
+    if (
+      request.method === "POST" &&
+      pathname.startsWith(`${bankPrefix}/mental-models/`) &&
       pathname.endsWith("/refresh")
     ) {
       const mmId = decodeURIComponent(
         pathname.slice(`${bankPrefix}/mental-models/`.length, -"/refresh".length),
       );
       refreshCalls.push({ mmId, body });
+      if (failRefreshMentalModelIds.has(mmId)) {
+        return jsonResponse({ detail: `refresh failed for ${mmId}` }, 500);
+      }
       return jsonResponse({ operation_id: `op-refresh-${refreshCalls.length}`, status: "queued" });
     }
 
@@ -464,7 +502,18 @@ function createFakeHindsightBackend(bankId: string) {
     return jsonResponse({ detail: `unhandled ${request.method} ${pathname}` }, 404);
   });
 
-  return { fetch, refreshCalls, createPagePayloads, updateNodePayloads };
+  return {
+    fetch,
+    roots,
+    bodies,
+    mentalModels,
+    refreshCalls,
+    dryRunCalls,
+    failRefreshMentalModelIds,
+    dryRunOverrides,
+    createPagePayloads,
+    updateNodePayloads,
+  };
 }
 
 function makeTestConfig(overrides: Partial<SidecarConfig>): SidecarConfig {
@@ -1191,7 +1240,427 @@ describe("ProjectMemoryService", () => {
     );
   });
 
-  it("keeps removed draft, seed, preview, and pinned-pages routes returning 404 not_found", async () => {
+  it("supports dry-run preview, batch refresh (folderId, pageIds, staleOnly, partial failure isolation), and full advanced page parameter round-trip over HTTP", async () => {
+    const homeDir = createTempDir("t3-pm-advanced-");
+    const workbenchDataDir = path.join(homeDir, ".config", "t3code-workbench");
+    const configPath = path.join(homeDir, ".hindsight", "coding-agent.json");
+    const workspaceRoot = path.join(homeDir, "projects", "workbench");
+    mkdirSync(workspaceRoot, { recursive: true });
+    mkdirSync(workbenchDataDir, { recursive: true });
+
+    const bankId = "coding-agent::workbench";
+    const fake = createFakeHindsightBackend(bankId);
+
+    // Add a nested subfolder with a stale page and an orphan page without mentalModelId inside kf-ops
+    const opsFolder = fake.roots.find((node) => node.id === "kf-ops")!;
+    opsFolder.children.push({
+      id: "kf-ops-sub",
+      kind: "folder",
+      name: "监控告警",
+      parent_id: "kf-ops",
+      mental_model_id: null,
+      managed: false,
+      description: null,
+      tags: [],
+      timestamp: "2026-12-13T08:00:00Z",
+      is_stale: false,
+      last_refresh_failed_at: null,
+      trigger: null,
+      children: [
+        {
+          id: "kp-ops-sub-1",
+          kind: "page",
+          name: "告警阈值",
+          parent_id: "kf-ops-sub",
+          mental_model_id: "mm-ops-sub-1",
+          managed: false,
+          description: "汇总告警阈值",
+          tags: ["alert"],
+          timestamp: "2026-12-13T08:00:00Z",
+          is_stale: true,
+          last_refresh_failed_at: null,
+          trigger: null,
+          children: [],
+        },
+        {
+          id: "kp-ops-orphan",
+          kind: "page",
+          name: "无模型占位页",
+          parent_id: "kf-ops-sub",
+          mental_model_id: null,
+          managed: false,
+          description: "placeholder",
+          tags: [],
+          timestamp: null,
+          is_stale: true,
+          last_refresh_failed_at: null,
+          trigger: null,
+          children: [],
+        },
+      ],
+    });
+    fake.bodies.set("kp-ops-sub-1", "# 告警阈值\n\nCPU > 85% 触发告警。");
+    fake.mentalModels.set("mm-ops-sub-1", {
+      id: "mm-ops-sub-1",
+      bank_id: bankId,
+      name: "告警阈值",
+      source_query: "汇总告警阈值",
+      content: "# 告警阈值\n\nCPU > 85% 触发告警。",
+      tags: ["alert"],
+      max_tokens: 4096,
+      trigger: null,
+      is_stale: true,
+      last_refreshed_at: "2026-12-13T08:00:00Z",
+      last_full_refreshed_at: null,
+      created_at: "2026-12-10T00:00:00Z",
+      reflect_response: { document_tokens: 600, document_budget: 4096 },
+    });
+
+    const hindsight = new HindsightClient({
+      configPath,
+      apiUrl: "http://127.0.0.1:8888",
+      homeDir,
+      fetchImpl: fake.fetch,
+    });
+    const pageScenarioStore = new PageScenarioStore({ dataDir: workbenchDataDir });
+    const service = new ProjectMemoryService({
+      configPath,
+      homeDir,
+      t3StateDir: path.join(homeDir, ".t3", "userdata"),
+      hindsight,
+      pageScenarioStore,
+    });
+    await service.bindProject({ workspaceRoot, bankId });
+
+    const authGetHeaders = { cookie: "t3_session=valid" };
+
+    await withSidecarServer(
+      { homeDir, workbenchDataDir, projectMemory: service },
+      async (origin) => {
+        const writeHeaders = {
+          "content-type": "application/json",
+          cookie: "t3_session=valid",
+          origin,
+        };
+
+        // 1. Dry-run preview on custom page computes unified diff and does not mutate online content
+        const bodyBefore = fake.bodies.get("kp-ops-1");
+        const previewRes = await fetch(`${origin}/api/workbench/hindsight/project/pages/preview`, {
+          method: "POST",
+          headers: writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            bankId,
+            pageId: "kp-ops-1",
+          }),
+        });
+        assert.equal(previewRes.status, 200);
+        const preview = (await previewRes.json()) as {
+          mode: string;
+          pageId: string;
+          mentalModelId: string;
+          currentContent: string;
+          candidateContent: string;
+          diff: string;
+          basedOnCount: number | null;
+          documentTokens: number;
+          maxTokens: number;
+          capacityRatio: number;
+          capacityLevel: string;
+          warnings: string[];
+        };
+        assert.equal(preview.mode, "dry-run");
+        assert.equal(preview.pageId, "kp-ops-1");
+        assert.equal(preview.mentalModelId, "mm-ops-1");
+        assert.equal(preview.currentContent, bodyBefore);
+        assert.match(preview.candidateContent, /新增检查项/);
+        assert.match(preview.diff, /^@@ /mu);
+        assert.match(preview.diff, /^\+## 新增检查项/mu);
+        assert.equal(preview.basedOnCount, 4);
+        assert.equal(preview.documentTokens, 3600);
+        assert.equal(preview.maxTokens, 4096);
+        assert.equal(preview.capacityLevel, "warning");
+        assert.deepEqual(preview.warnings, ["接近容量上限，建议拆分页面"]);
+        assert.equal(fake.bodies.get("kp-ops-1"), bodyBefore);
+
+        // Dry-run preview validation errors
+        const missingTargetRes = await fetch(
+          `${origin}/api/workbench/hindsight/project/pages/preview`,
+          {
+            method: "POST",
+            headers: writeHeaders,
+            body: JSON.stringify({ environmentId: "env-local", bankId }),
+          },
+        );
+        assert.equal(missingTargetRes.status, 400);
+
+        const missingModelRes = await fetch(
+          `${origin}/api/workbench/hindsight/project/pages/preview`,
+          {
+            method: "POST",
+            headers: writeHeaders,
+            body: JSON.stringify({
+              environmentId: "env-local",
+              bankId,
+              pageId: "kp-ops-orphan",
+            }),
+          },
+        );
+        assert.equal(missingModelRes.status, 404);
+
+        // 2. Batch refresh by folderId (recursively refreshes descendant pages with mentalModelId, skips orphan)
+        const folderBatchRes = await fetch(
+          `${origin}/api/workbench/hindsight/project/pages/refresh-batch`,
+          {
+            method: "POST",
+            headers: writeHeaders,
+            body: JSON.stringify({
+              environmentId: "env-local",
+              bankId,
+              folderId: "kf-ops",
+              mode: "full",
+            }),
+          },
+        );
+        assert.equal(folderBatchRes.status, 200);
+        const folderBatch = (await folderBatchRes.json()) as {
+          mode: string;
+          total: number;
+          succeeded: number;
+          failed: number;
+          items: Array<{ pageId: string; name: string; ok: boolean; error?: string }>;
+        };
+        assert.equal(folderBatch.mode, "full");
+        assert.equal(folderBatch.total, 2);
+        assert.equal(folderBatch.succeeded, 2);
+        assert.equal(folderBatch.failed, 0);
+        assert.deepEqual(
+          folderBatch.items.map((item) => item.pageId),
+          ["kp-ops-1", "kp-ops-sub-1"],
+        );
+        assert.deepEqual(fake.refreshCalls.slice(-2), [
+          { mmId: "mm-ops-1", body: { mode: "full" } },
+          { mmId: "mm-ops-sub-1", body: { mode: "full" } },
+        ]);
+
+        // 3. Batch refresh by staleOnly: true (includes stale system + custom pages, skips orphan)
+        const staleBatchRes = await fetch(
+          `${origin}/api/workbench/hindsight/project/pages/refresh-batch`,
+          {
+            method: "POST",
+            headers: writeHeaders,
+            body: JSON.stringify({
+              environmentId: "env-local",
+              bankId,
+              staleOnly: true,
+              mode: "delta",
+            }),
+          },
+        );
+        assert.equal(staleBatchRes.status, 200);
+        const staleBatch = (await staleBatchRes.json()) as {
+          total: number;
+          succeeded: number;
+          failed: number;
+          items: Array<{ pageId: string; ok: boolean }>;
+        };
+        assert.equal(staleBatch.total, 2);
+        assert.equal(staleBatch.succeeded, 2);
+        assert.equal(staleBatch.failed, 0);
+        assert.deepEqual(
+          staleBatch.items.map((item) => item.pageId),
+          ["kp-init-1", "kp-ops-sub-1"],
+        );
+
+        // 4. Batch refresh by pageIds with partial failure isolation
+        fake.failRefreshMentalModelIds.add("mm-ops-sub-1");
+        const partialBatchRes = await fetch(
+          `${origin}/api/workbench/hindsight/project/pages/refresh-batch`,
+          {
+            method: "POST",
+            headers: writeHeaders,
+            body: JSON.stringify({
+              environmentId: "env-local",
+              bankId,
+              pageIds: ["kp-ops-1", "kp-ops-sub-1", "kp-ops-orphan", "kp-nonexistent"],
+              mode: "delta",
+            }),
+          },
+        );
+        assert.equal(partialBatchRes.status, 200);
+        const partialBatch = (await partialBatchRes.json()) as {
+          total: number;
+          succeeded: number;
+          failed: number;
+          items: Array<{ pageId: string; name: string; ok: boolean; error?: string }>;
+        };
+        assert.equal(partialBatch.total, 2);
+        assert.equal(partialBatch.succeeded, 1);
+        assert.equal(partialBatch.failed, 1);
+        assert.equal(partialBatch.items[0]?.pageId, "kp-ops-1");
+        assert.equal(partialBatch.items[0]?.ok, true);
+        assert.equal(partialBatch.items[1]?.pageId, "kp-ops-sub-1");
+        assert.equal(partialBatch.items[1]?.ok, false);
+        assert.ok(partialBatch.items[1]?.error);
+        fake.failRefreshMentalModelIds.clear();
+
+        // Missing selector rejected with 400; missing folder rejected with 404
+        const noSelectorRes = await fetch(
+          `${origin}/api/workbench/hindsight/project/pages/refresh-batch`,
+          {
+            method: "POST",
+            headers: writeHeaders,
+            body: JSON.stringify({ environmentId: "env-local", bankId }),
+          },
+        );
+        assert.equal(noSelectorRes.status, 400);
+
+        const missingFolderRes = await fetch(
+          `${origin}/api/workbench/hindsight/project/pages/refresh-batch`,
+          {
+            method: "POST",
+            headers: writeHeaders,
+            body: JSON.stringify({
+              environmentId: "env-local",
+              bankId,
+              folderId: "kf-missing",
+            }),
+          },
+        );
+        assert.equal(missingFolderRes.status, 404);
+
+        // 5. Full advanced parameters write + readback on createCustomPage & updateCustomPage
+        const tagGroups = [
+          {
+            and: [
+              { tags: ["repo:t3code"], match: "all" },
+              { not: { tags: ["deprecated"], match: "any" } },
+            ],
+          },
+        ];
+        const responseSchema = {
+          type: "object",
+          properties: {
+            summary: { type: "string" },
+            checks: { type: "array", items: { type: "string" } },
+          },
+          required: ["summary"],
+        };
+        const createAdvRes = await fetch(`${origin}/api/workbench/hindsight/project/pages`, {
+          method: "POST",
+          headers: writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            bankId,
+            parentId: "kf-ops",
+            name: "高阶配置页",
+            sourceQuery: "汇总高阶配置策略与约束",
+            consultScenario: "调整 Hindsight 知识页刷新参数时",
+            globalConsult: true,
+            tags: ["repo:t3code", "knowledge:convention"],
+            maxTokens: 6144,
+            trigger: {
+              mode: "delta",
+              refreshAfterConsolidation: false,
+              refreshCron: "0 3 * * *",
+              fullRefreshCron: "0 3 1 * *",
+              budget: "high",
+              tagsMatch: "any_strict",
+              tagGroups,
+              responseSchema,
+              excludeMentalModels: true,
+              includeChunks: true,
+            },
+          }),
+        });
+        assert.equal(createAdvRes.status, 200);
+        const createdAdv = (await createAdvRes.json()) as { page: { id: string } };
+
+        const readBackRes = await fetch(
+          `${origin}/api/workbench/hindsight/project/page?environmentId=env-local&bankId=${encodeURIComponent(bankId)}&pageId=${encodeURIComponent(createdAdv.page.id)}`,
+          { headers: authGetHeaders },
+        );
+        assert.equal(readBackRes.status, 200);
+        const readBack = (await readBackRes.json()) as {
+          tags: string[];
+          maxTokens: number;
+          consultScenario: string;
+          globalConsult: boolean;
+          trigger: {
+            tagsMatch: string;
+            tagGroups: unknown;
+            responseSchema: unknown;
+            refreshAfterConsolidation: boolean;
+            refreshCron: string | null;
+            fullRefreshCron: string | null;
+            budget: string;
+            excludeMentalModels: boolean;
+            includeChunks: boolean;
+          };
+        };
+        assert.deepEqual(readBack.tags, ["repo:t3code", "knowledge:convention"]);
+        assert.equal(readBack.maxTokens, 6144);
+        assert.equal(readBack.consultScenario, "调整 Hindsight 知识页刷新参数时");
+        assert.equal(readBack.globalConsult, true);
+        assert.equal(readBack.trigger.tagsMatch, "any_strict");
+        assert.deepEqual(readBack.trigger.tagGroups, tagGroups);
+        assert.deepEqual(readBack.trigger.responseSchema, responseSchema);
+        assert.equal(readBack.trigger.refreshAfterConsolidation, false);
+        assert.equal(readBack.trigger.refreshCron, "0 3 * * *");
+        assert.equal(readBack.trigger.fullRefreshCron, "0 3 1 * *");
+        assert.equal(readBack.trigger.budget, "high");
+        assert.equal(readBack.trigger.excludeMentalModels, true);
+        assert.equal(readBack.trigger.includeChunks, true);
+
+        // Update advanced parameters: switch to refreshAfterConsolidation=true and clear tagGroups/responseSchema
+        const updateAdvRes = await fetch(`${origin}/api/workbench/hindsight/project/pages`, {
+          method: "PUT",
+          headers: writeHeaders,
+          body: JSON.stringify({
+            environmentId: "env-local",
+            bankId,
+            pageId: createdAdv.page.id,
+            maxTokens: 3072,
+            consultScenario: "仅本地查阅场景",
+            globalConsult: false,
+            trigger: {
+              refreshAfterConsolidation: true,
+              refreshCron: null,
+              fullRefreshCron: null,
+              budget: "low",
+              tagsMatch: "exact",
+              tagGroups: null,
+              responseSchema: null,
+              excludeMentalModels: false,
+              includeChunks: false,
+            },
+          }),
+        });
+        assert.equal(updateAdvRes.status, 200);
+
+        const readAfterUpdateRes = await fetch(
+          `${origin}/api/workbench/hindsight/project/page?environmentId=env-local&bankId=${encodeURIComponent(bankId)}&pageId=${encodeURIComponent(createdAdv.page.id)}`,
+          { headers: authGetHeaders },
+        );
+        assert.equal(readAfterUpdateRes.status, 200);
+        const readAfterUpdate = (await readAfterUpdateRes.json()) as typeof readBack;
+        assert.equal(readAfterUpdate.maxTokens, 3072);
+        assert.equal(readAfterUpdate.consultScenario, "仅本地查阅场景");
+        assert.equal(readAfterUpdate.globalConsult, false);
+        assert.equal(readAfterUpdate.trigger.refreshAfterConsolidation, true);
+        assert.equal(readAfterUpdate.trigger.refreshCron, null);
+        assert.equal(readAfterUpdate.trigger.fullRefreshCron, null);
+        assert.equal(readAfterUpdate.trigger.budget, "low");
+        assert.equal(readAfterUpdate.trigger.tagsMatch, "exact");
+        assert.equal(readAfterUpdate.trigger.tagGroups, null);
+        assert.equal(readAfterUpdate.trigger.responseSchema, null);
+        assert.equal(readAfterUpdate.trigger.excludeMentalModels, false);
+        assert.equal(readAfterUpdate.trigger.includeChunks, false);
+      },
+    );
+  });
+
+  it("keeps removed draft, seed, and pinned-pages routes returning 404 not_found", async () => {
     const homeDir = createTempDir("t3-pm-route-");
     const t3StateDir = path.join(homeDir, ".t3", "userdata");
     const configPath = path.join(homeDir, ".hindsight", "coding-agent.json");
@@ -1206,7 +1675,6 @@ describe("ProjectMemoryService", () => {
 
     const removedRoutes: ReadonlyArray<{ readonly method: string; readonly action: string }> = [
       { method: "POST", action: "project/seed" },
-      { method: "POST", action: "project/pages/preview" },
       { method: "GET", action: "project/page-draft" },
       { method: "POST", action: "project/page-draft/apply" },
       { method: "GET", action: "thread-pinned-pages" },

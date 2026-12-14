@@ -16,6 +16,7 @@ import {
   type HindsightCreateFolderPayload,
   type HindsightCreatePagePayload,
   type HindsightCreatePageResult,
+  type HindsightDryRunRefreshResult,
   type HindsightFactType,
   type HindsightMentalModelDetail,
   type HindsightMentalModelSummary,
@@ -1158,5 +1159,56 @@ export class HindsightClient {
       });
     }
     return hits;
+  }
+
+  async dryRunRefreshMentalModel(
+    bankId: string,
+    mentalModelId: string,
+    signal?: AbortSignal,
+  ): Promise<HindsightDryRunRefreshResult> {
+    const raw = await this.#requestJson<unknown>(
+      "POST",
+      `/v1/default/banks/${encodeURIComponent(bankId)}/mental-models/${encodeURIComponent(mentalModelId)}/dry-run-refresh`,
+      {
+        timeoutMs: this.#reflectTimeoutMs,
+        signal,
+      },
+    );
+    if (!isRecord(raw)) {
+      throw new SidecarError("hindsight_bad_response", "Hindsight 预演刷新返回格式无效。", 502);
+    }
+    let basedOnCount: number | null = null;
+    if (isRecord(raw.based_on)) {
+      let sum = 0;
+      for (const value of Object.values(raw.based_on)) {
+        if (Array.isArray(value)) sum += value.length;
+      }
+      basedOnCount = sum;
+    } else if (isRecord(raw.facts) && isRecord(raw.facts.used)) {
+      let sum = 0;
+      for (const value of Object.values(raw.facts.used)) {
+        sum += readNumber(value, 0);
+      }
+      basedOnCount = sum;
+    }
+    const documentTokens =
+      typeof raw.document_tokens === "number" &&
+      Number.isFinite(raw.document_tokens) &&
+      raw.document_tokens >= 0
+        ? Math.round(raw.document_tokens)
+        : null;
+    return {
+      mentalModelId: readOptionalString(raw.mental_model_id) ?? mentalModelId,
+      name: readOptionalString(raw.name) ?? mentalModelId,
+      outcome: readOptionalString(raw.outcome) ?? "content_written",
+      wouldPersist: raw.would_persist === true,
+      currentContent: typeof raw.current_content === "string" ? raw.current_content : "",
+      candidateContent: typeof raw.candidate_content === "string" ? raw.candidate_content : "",
+      previewContent: typeof raw.preview_content === "string" ? raw.preview_content : "",
+      diff: typeof raw.diff === "string" ? raw.diff : "",
+      basedOnCount,
+      documentTokens,
+      warnings: readStringArray(raw.warnings),
+    };
   }
 }

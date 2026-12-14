@@ -49,6 +49,7 @@ const PAGE_MIN_TOKENS = 256;
 const PAGE_MAX_TOKENS = 8192;
 const DEFAULT_PAGE_MAX_TOKENS = 4096;
 const MENTAL_MODEL_FETCH_CONCURRENCY = 6;
+const BATCH_REFRESH_CONCURRENCY = 3;
 export const DEFAULT_FULL_REFRESH_CRON = "0 3 * * 0";
 const DEFAULT_TOOL_GUIDE_HEADER =
   "命中以下场景时在动手前先调 hindsight_search_pages / hindsight_read_page 查阅对应页面：";
@@ -214,6 +215,58 @@ export interface ProjectKnowledgePageRefreshInput {
   readonly pageId?: string;
   readonly mentalModelId?: string;
   readonly mode?: "delta" | "full" | "default" | null;
+}
+
+export interface ProjectKnowledgePagePreviewInput {
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly pageId?: string | null;
+  readonly mentalModelId?: string | null;
+  readonly maxTokens?: number;
+}
+
+export interface ProjectKnowledgePagePreviewResponse {
+  readonly mode: "dry-run";
+  readonly bankId: string;
+  readonly pageId: string | null;
+  readonly mentalModelId: string;
+  readonly outcome: string;
+  readonly wouldPersist: boolean;
+  readonly currentContent: string;
+  readonly candidateContent: string;
+  readonly diff: string;
+  readonly basedOnCount: number | null;
+  readonly documentTokens: number;
+  readonly maxTokens: number;
+  readonly capacityRatio: number | null;
+  readonly capacityLevel: ProjectCustomPageCapacityLevel;
+  readonly warnings: readonly string[];
+}
+
+export interface ProjectKnowledgePageBatchRefreshInput {
+  readonly bankId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly mode?: "delta" | "full" | "default" | null;
+  readonly folderId?: string | null;
+  readonly pageIds?: readonly string[];
+  readonly staleOnly?: boolean;
+}
+
+export interface ProjectKnowledgePageBatchRefreshItem {
+  readonly pageId: string;
+  readonly name: string;
+  readonly ok: boolean;
+  readonly operationId?: string | null;
+  readonly error?: string;
+}
+
+export interface ProjectKnowledgePageBatchRefreshResponse {
+  readonly bankId: string;
+  readonly mode: "delta" | "full";
+  readonly total: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly items: readonly ProjectKnowledgePageBatchRefreshItem[];
 }
 
 export interface ProjectCustomFolderCreateInput {
@@ -912,6 +965,22 @@ function findAnyPageNodeById(
   return null;
 }
 
+function collectAllPageNodes(
+  nodes: readonly HindsightPageNode[],
+  out: HindsightPageNode[] = [],
+): HindsightPageNode[] {
+  for (const node of nodes) {
+    if (node.kind === "page") {
+      out.push(node);
+      continue;
+    }
+    if (node.children.length > 0) {
+      collectAllPageNodes(node.children, out);
+    }
+  }
+  return out;
+}
+
 function collectSubtreeNodeIds(
   node: HindsightPageNode,
   pageIds: Set<string>,
@@ -1347,6 +1416,158 @@ function estimateTokensFromText(body: string): number {
   return Math.max(1, Math.ceil(nonAscii * 0.95 + ascii * 0.28));
 }
 
+function capacityLevelFromRatio(capacityRatio: number | null): ProjectCustomPageCapacityLevel {
+  if (capacityRatio === null || capacityRatio < 0.8) return "normal";
+  return capacityRatio < 0.95 ? "warning" : "critical";
+}
+
+function splitDiffLines(text: string): string[] {
+  const normalized = text.replace(/\r\n/gu, "\n");
+  if (normalized.length === 0) return [];
+  const lines = normalized.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  return lines;
+}
+
+function computeUnifiedDiff(oldText: string, newText: string, contextLines = 3): string {
+  const oldLines = splitDiffLines(oldText);
+  const newLines = splitDiffLines(newText);
+  if (
+    oldLines.length === newLines.length &&
+    oldLines.every((line, idx) => line === newLines[idx])
+  ) {
+    return "";
+  }
+
+  let prefix = 0;
+  while (
+    prefix < oldLines.length &&
+    prefix < newLines.length &&
+    oldLines[prefix] === newLines[prefix]
+  ) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < oldLines.length - prefix &&
+    suffix < newLines.length - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const oldMid = oldLines.slice(prefix, oldLines.length - suffix);
+  const newMid = newLines.slice(prefix, newLines.length - suffix);
+
+  type DiffOp = { readonly kind: "equal" | "del" | "add"; readonly text: string };
+  const ops: DiffOp[] = [];
+  for (let i = 0; i < prefix; i += 1) {
+    ops.push({ kind: "equal", text: oldLines[i] ?? "" });
+  }
+
+  const m = oldMid.length;
+  const n = newMid.length;
+  if (m * n <= 400_000) {
+    const dp = new Int32Array((m + 1) * (n + 1));
+    const stride = n + 1;
+    for (let i = m - 1; i >= 0; i -= 1) {
+      for (let j = n - 1; j >= 0; j -= 1) {
+        if (oldMid[i] === newMid[j]) {
+          dp[i * stride + j] = (dp[(i + 1) * stride + (j + 1)] ?? 0) + 1;
+        } else {
+          const down = dp[(i + 1) * stride + j] ?? 0;
+          const right = dp[i * stride + (j + 1)] ?? 0;
+          dp[i * stride + j] = down >= right ? down : right;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (oldMid[i] === newMid[j]) {
+        ops.push({ kind: "equal", text: oldMid[i] ?? "" });
+        i += 1;
+        j += 1;
+      } else if ((dp[(i + 1) * stride + j] ?? 0) >= (dp[i * stride + (j + 1)] ?? 0)) {
+        ops.push({ kind: "del", text: oldMid[i] ?? "" });
+        i += 1;
+      } else {
+        ops.push({ kind: "add", text: newMid[j] ?? "" });
+        j += 1;
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: "del", text: oldMid[i] ?? "" });
+      i += 1;
+    }
+    while (j < n) {
+      ops.push({ kind: "add", text: newMid[j] ?? "" });
+      j += 1;
+    }
+  } else {
+    for (const line of oldMid) ops.push({ kind: "del", text: line });
+    for (const line of newMid) ops.push({ kind: "add", text: line });
+  }
+
+  for (let i = oldLines.length - suffix; i < oldLines.length; i += 1) {
+    ops.push({ kind: "equal", text: oldLines[i] ?? "" });
+  }
+
+  const changedIndices: number[] = [];
+  for (let idx = 0; idx < ops.length; idx += 1) {
+    if (ops[idx]?.kind !== "equal") changedIndices.push(idx);
+  }
+  if (changedIndices.length === 0) return "";
+
+  const hunks: Array<{ start: number; end: number }> = [];
+  for (const idx of changedIndices) {
+    const start = Math.max(0, idx - contextLines);
+    const end = Math.min(ops.length - 1, idx + contextLines);
+    const last = hunks[hunks.length - 1];
+    if (last && start <= last.end + 1) {
+      last.end = Math.max(last.end, end);
+    } else {
+      hunks.push({ start, end });
+    }
+  }
+
+  const out: string[] = [];
+  for (const hunk of hunks) {
+    let oldStart = 1;
+    let newStart = 1;
+    for (let i = 0; i < hunk.start; i += 1) {
+      const kind = ops[i]?.kind;
+      if (kind !== "add") oldStart += 1;
+      if (kind !== "del") newStart += 1;
+    }
+    let oldCount = 0;
+    let newCount = 0;
+    const bodyLines: string[] = [];
+    for (let i = hunk.start; i <= hunk.end; i += 1) {
+      const op = ops[i];
+      if (!op) continue;
+      if (op.kind === "equal") {
+        oldCount += 1;
+        newCount += 1;
+        bodyLines.push(` ${op.text}`);
+      } else if (op.kind === "del") {
+        oldCount += 1;
+        bodyLines.push(`-${op.text}`);
+      } else {
+        newCount += 1;
+        bodyLines.push(`+${op.text}`);
+      }
+    }
+    out.push(
+      `@@ -${String(oldStart)},${String(oldCount)} +${String(newStart)},${String(newCount)} @@`,
+    );
+    out.push(...bodyLines);
+  }
+  return out.join("\n");
+}
+
 function computePageCapacity(input: {
   readonly mentalModel?: HindsightMentalModelDetail | null;
   readonly fallbackBody?: string | null;
@@ -1375,12 +1596,7 @@ function computePageCapacity(input: {
     documentTokens !== null && maxTokens !== null && maxTokens > 0
       ? documentTokens / maxTokens
       : null;
-  const capacityLevel: ProjectCustomPageCapacityLevel =
-    capacityRatio === null || capacityRatio < 0.8
-      ? "normal"
-      : capacityRatio < 0.95
-        ? "warning"
-        : "critical";
+  const capacityLevel = capacityLevelFromRatio(capacityRatio);
   return {
     documentTokens,
     maxTokens,
@@ -2620,6 +2836,200 @@ export class ProjectMemoryService {
       status: result.status,
       mentalModelId,
       mode: effectiveMode,
+    };
+  }
+
+  async previewKnowledgePage(
+    input: ProjectKnowledgePagePreviewInput,
+    signal?: AbortSignal,
+  ): Promise<ProjectKnowledgePagePreviewResponse> {
+    const hindsight = this.#requireHindsight();
+    const rawConfig = readConfigObject(this.#configPath);
+    const bankId = this.#resolveBankId(input, rawConfig);
+    if (!bankId) {
+      throw new SidecarError("invalid_request", '"bankId" is required.', 400);
+    }
+
+    const pageId = input.pageId?.trim() || null;
+    let resolvedMentalModelId = input.mentalModelId?.trim() || null;
+    if (!pageId && !resolvedMentalModelId) {
+      throw new SidecarError("invalid_request", '"pageId" or "mentalModelId" is required.', 400);
+    }
+
+    let pageBody = "";
+    let resolvedMaxTokens =
+      input.maxTokens !== undefined ? validatePageMaxTokens(input.maxTokens) : null;
+
+    if (pageId) {
+      const [page, roots] = await Promise.all([
+        hindsight.getPage(bankId, pageId, signal).catch(() => null),
+        hindsight.getPageTree(bankId, signal).catch(() => []),
+      ]);
+      pageBody = page?.body ?? "";
+      if (!resolvedMentalModelId) {
+        const foundNode = findAnyPageNodeById(roots, pageId);
+        resolvedMentalModelId = foundNode?.mentalModelId ?? null;
+      }
+    }
+
+    if (!resolvedMentalModelId) {
+      throw new SidecarError(
+        "hindsight_not_found",
+        "知识页不存在或缺少底层心智模型，无法执行试刷预览。",
+        404,
+      );
+    }
+
+    if (resolvedMaxTokens === null || pageBody.length === 0) {
+      const existingModel = await hindsight
+        .getMentalModel(bankId, resolvedMentalModelId, signal)
+        .catch(() => null);
+      if (resolvedMaxTokens === null) {
+        resolvedMaxTokens =
+          existingModel?.documentBudget ?? existingModel?.maxTokens ?? DEFAULT_PAGE_MAX_TOKENS;
+      }
+      if (pageBody.length === 0 && existingModel?.content) {
+        pageBody = existingModel.content;
+      }
+    }
+
+    const dryRun = await hindsight.dryRunRefreshMentalModel(bankId, resolvedMentalModelId, signal);
+    const currentContent = dryRun.currentContent || pageBody;
+    const candidateContent = dryRun.previewContent || dryRun.candidateContent;
+    const diff = dryRun.diff || computeUnifiedDiff(currentContent, candidateContent);
+    const documentTokens =
+      dryRun.documentTokens ??
+      (candidateContent.trim().length > 0 ? estimateTokensFromText(candidateContent) : 0);
+    const capacityRatio = resolvedMaxTokens > 0 ? documentTokens / resolvedMaxTokens : null;
+
+    return {
+      mode: "dry-run",
+      bankId,
+      pageId,
+      mentalModelId: resolvedMentalModelId,
+      outcome: dryRun.outcome,
+      wouldPersist: dryRun.wouldPersist,
+      currentContent,
+      candidateContent,
+      diff,
+      basedOnCount: dryRun.basedOnCount,
+      documentTokens,
+      maxTokens: resolvedMaxTokens,
+      capacityRatio,
+      capacityLevel: capacityLevelFromRatio(capacityRatio),
+      warnings: dryRun.warnings,
+    };
+  }
+
+  async batchRefreshKnowledgePages(
+    input: ProjectKnowledgePageBatchRefreshInput,
+    signal?: AbortSignal,
+  ): Promise<ProjectKnowledgePageBatchRefreshResponse> {
+    const hindsight = this.#requireHindsight();
+    const rawConfig = readConfigObject(this.#configPath);
+    const bankId = this.#resolveBankId(input, rawConfig);
+    if (!bankId) {
+      throw new SidecarError("invalid_request", '"bankId" is required.', 400);
+    }
+
+    const folderId = input.folderId?.trim() || null;
+    const normalizedPageIds =
+      input.pageIds !== undefined ? normalizeUniqueIdList(input.pageIds) : null;
+    const staleOnly = input.staleOnly === true;
+
+    if (!folderId && (!normalizedPageIds || normalizedPageIds.length === 0) && !staleOnly) {
+      throw new SidecarError(
+        "invalid_request",
+        '请至少指定 "folderId"、非空 "pageIds" 或 "staleOnly: true"。',
+        400,
+      );
+    }
+
+    const effectiveMode: "delta" | "full" = input.mode === "full" ? "full" : "delta";
+    const wireMode: "full" | null = effectiveMode === "full" ? "full" : null;
+
+    const roots = await hindsight.getPageTree(bankId, signal);
+    let candidateNodes: HindsightPageNode[];
+    if (folderId) {
+      const foundFolder = findCustomNodeById(filterCustomRawTree(roots), folderId, "folder");
+      if (!foundFolder) {
+        throw new SidecarError("hindsight_not_found", "目标文件夹不存在。", 404);
+      }
+      candidateNodes = collectAllPageNodes(foundFolder.node.children);
+    } else {
+      candidateNodes = collectAllPageNodes(roots);
+    }
+
+    const requestedIds = normalizedPageIds ? new Set(normalizedPageIds) : null;
+    const seenIds = new Set<string>();
+    const targets: Array<{ readonly id: string; readonly name: string; readonly mmId: string }> =
+      [];
+    for (const node of candidateNodes) {
+      if (seenIds.has(node.id)) continue;
+      if (requestedIds && !requestedIds.has(node.id)) continue;
+      if (staleOnly && !node.isStale) continue;
+      const mmId = node.mentalModelId?.trim() || "";
+      if (!mmId) continue;
+      seenIds.add(node.id);
+      targets.push({ id: node.id, name: node.name, mmId });
+    }
+
+    if (targets.length === 0) {
+      return {
+        bankId,
+        mode: effectiveMode,
+        total: 0,
+        succeeded: 0,
+        failed: 0,
+        items: [],
+      };
+    }
+
+    const items = new Array<ProjectKnowledgePageBatchRefreshItem>(targets.length);
+    let cursor = 0;
+    const workerCount = Math.min(BATCH_REFRESH_CONCURRENCY, targets.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < targets.length) {
+        if (signal?.aborted) return;
+        const index = cursor;
+        cursor += 1;
+        const target = targets[index];
+        if (!target) continue;
+        try {
+          const result = await hindsight.refreshMentalModel(bankId, target.mmId, wireMode, signal);
+          items[index] = {
+            pageId: target.id,
+            name: target.name,
+            ok: true,
+            operationId: result.operationId || null,
+          };
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          const message = error instanceof Error ? error.message : String(error);
+          items[index] = {
+            pageId: target.id,
+            name: target.name,
+            ok: false,
+            error: message,
+          };
+        }
+      }
+    });
+    await Promise.all(workers);
+
+    const completedItems = items.filter(
+      (item): item is ProjectKnowledgePageBatchRefreshItem => item !== undefined,
+    );
+    const succeeded = completedItems.filter((item) => item.ok).length;
+    const failed = completedItems.length - succeeded;
+
+    return {
+      bankId,
+      mode: effectiveMode,
+      total: completedItems.length,
+      succeeded,
+      failed,
+      items: completedItems,
     };
   }
 

@@ -308,6 +308,20 @@ export interface HindsightRefreshMentalModelResult {
   readonly status: string;
 }
 
+export interface HindsightDryRunRefreshResult {
+  readonly mentalModelId: string;
+  readonly name: string;
+  readonly outcome: string;
+  readonly wouldPersist: boolean;
+  readonly currentContent: string;
+  readonly candidateContent: string;
+  readonly previewContent: string;
+  readonly diff: string;
+  readonly basedOnCount: number | null;
+  readonly documentTokens: number | null;
+  readonly warnings: readonly string[];
+}
+
 export interface HindsightPageSearchHit {
   readonly id: string;
   readonly name: string;
