@@ -1,5 +1,6 @@
 import path from "node:path";
 
+import { ArchifyWorkspaceRootsResolver } from "./archify/workspaceRoots.ts";
 import { LocalEnvironmentResolver, SessionAuthenticator } from "./auth.ts";
 import { readConfig } from "./config.ts";
 import { DingTalkAgentCatalog, DingTalkAgentSettingsStore } from "./dingtalk/agents.ts";
@@ -293,6 +294,9 @@ const libraryClipToken = new LibraryClipTokenStore({
   secrets,
   logger,
 });
+const archifyWorkspaceRoots = new ArchifyWorkspaceRootsResolver({
+  projectWorkspaces: threadLaunchRelations,
+});
 const slackConfigStore = new SlackConfigStore({
   dataDir: config.workbenchDataDir,
   secrets,
@@ -444,6 +448,11 @@ const server = createServer({
     mentions: libraryMentions,
     clip: libraryClipService,
     clipToken: libraryClipToken,
+    archifyWorkspaceRoots,
+  },
+  archify: {
+    workspaceRoots: archifyWorkspaceRoots,
+    libraryStorage,
   },
   slack: {
     service: slackService,

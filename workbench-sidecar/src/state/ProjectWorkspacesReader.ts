@@ -21,12 +21,24 @@ export interface ThreadWorktreeSnapshot {
   readonly skillOverrides: Readonly<Record<string, boolean>> | null;
 }
 
+export interface ThreadWorkspaceRootsSnapshot {
+  readonly found: boolean;
+  readonly threadId: string;
+  readonly projectId: string | null;
+  readonly workspaceRoot: string | null;
+  readonly worktreePath: string | null;
+  readonly subRepoPaths: readonly string[];
+}
+
 export interface ProjectWorkspacesReaderLike {
   readProjectWorkspaces(input: { readonly projectId: string }): Promise<ProjectWorkspacesSnapshot>;
   readThreadWorktree?(input: {
     readonly projectId: string;
     readonly threadId: string;
   }): Promise<ThreadWorktreeSnapshot>;
+  readThreadWorkspaceByThreadId?(input: {
+    readonly threadId: string;
+  }): Promise<ThreadWorkspaceRootsSnapshot>;
 }
 
 function openReadOnly(databasePath: string): DatabaseSync {
@@ -281,6 +293,216 @@ export class ProjectWorkspacesReader implements ProjectWorkspacesReaderLike {
         workspaceRoot,
         worktreePath,
         skillOverrides: parseSkillOverrides(threadRow?.tool_overrides_json),
+      };
+    } catch (error) {
+      if (error instanceof SidecarError) throw error;
+      throw new SidecarError("state_unavailable", "无法读取本地 T3 会话工作区信息。", 503);
+    } finally {
+      db?.close();
+    }
+  }
+
+  async readThreadWorkspaceByThreadId(input: {
+    readonly threadId: string;
+  }): Promise<ThreadWorkspaceRootsSnapshot> {
+    const threadId = input.threadId.trim();
+    if (!threadId) {
+      return {
+        found: false,
+        threadId: "",
+        projectId: null,
+        workspaceRoot: null,
+        worktreePath: null,
+        subRepoPaths: [],
+      };
+    }
+    if (!fs.existsSync(this.#databasePath)) {
+      throw new SidecarError("state_unavailable", "未找到本地 T3 数据库。", 503);
+    }
+
+    let db: DatabaseSync | null = null;
+    try {
+      db = openReadOnly(this.#databasePath);
+      const tables = listTableNames(db);
+      let projectId: string | null = null;
+      let worktreePath: string | null = null;
+      let found = false;
+
+      if (tables.has("orchestration_v2_projection_threads")) {
+        const columns = listColumnNames(db, "orchestration_v2_projection_threads");
+        const hasDeletedAt = columns.has("deleted_at");
+        const row = db
+          .prepare(
+            `SELECT
+               project_id,
+               CASE WHEN json_valid(payload_json)
+                 THEN json_extract(payload_json, '$.worktreePath')
+                 ELSE NULL END AS worktree_path
+             FROM orchestration_v2_projection_threads
+             WHERE thread_id = ?
+               ${hasDeletedAt ? "AND deleted_at IS NULL" : ""}
+             LIMIT 1`,
+          )
+          .get(threadId) as
+          | { readonly project_id?: unknown; readonly worktree_path?: unknown }
+          | undefined;
+        if (row !== undefined) {
+          found = true;
+          projectId =
+            typeof row.project_id === "string" && row.project_id.trim()
+              ? row.project_id.trim()
+              : null;
+          worktreePath =
+            typeof row.worktree_path === "string" && row.worktree_path.trim()
+              ? row.worktree_path.trim()
+              : null;
+        }
+      }
+
+      if (!found && tables.has("projection_threads")) {
+        const columns = listColumnNames(db, "projection_threads");
+        const hasDeletedAt = columns.has("deleted_at");
+        const hasWorktreePath = columns.has("worktree_path");
+        const row = db
+          .prepare(
+            `SELECT
+               project_id,
+               ${hasWorktreePath ? "worktree_path" : "NULL AS worktree_path"}
+             FROM projection_threads
+             WHERE thread_id = ?
+               ${hasDeletedAt ? "AND deleted_at IS NULL" : ""}
+             LIMIT 1`,
+          )
+          .get(threadId) as
+          | { readonly project_id?: unknown; readonly worktree_path?: unknown }
+          | undefined;
+        if (row !== undefined) {
+          found = true;
+          projectId =
+            typeof row.project_id === "string" && row.project_id.trim()
+              ? row.project_id.trim()
+              : null;
+          worktreePath =
+            typeof row.worktree_path === "string" && row.worktree_path.trim()
+              ? row.worktree_path.trim()
+              : null;
+        }
+      }
+
+      if (!found) {
+        return {
+          found: false,
+          threadId,
+          projectId: null,
+          workspaceRoot: null,
+          worktreePath: null,
+          subRepoPaths: [],
+        };
+      }
+
+      let workspaceRoot: string | null = null;
+      if (projectId && tables.has("projection_projects")) {
+        const projectCols = listColumnNames(db, "projection_projects");
+        const hasDeletedAt = projectCols.has("deleted_at");
+        const projectRow = db
+          .prepare(
+            `SELECT workspace_root
+             FROM projection_projects
+             WHERE project_id = ?
+               ${hasDeletedAt ? "AND deleted_at IS NULL" : ""}
+             LIMIT 1`,
+          )
+          .get(projectId) as { readonly workspace_root?: unknown } | undefined;
+        workspaceRoot =
+          typeof projectRow?.workspace_root === "string" && projectRow.workspace_root.trim()
+            ? projectRow.workspace_root.trim()
+            : null;
+      }
+
+      const subRepoSet = new Set<string>();
+      const addSubRepo = (candidate: unknown) => {
+        if (typeof candidate !== "string") return;
+        const trimmed = candidate.trim();
+        if (!trimmed || trimmed === worktreePath || trimmed === workspaceRoot) return;
+        subRepoSet.add(trimmed);
+      };
+
+      if (worktreePath && tables.has("task_folders")) {
+        const tfCols = listColumnNames(db, "task_folders");
+        const hasRealRoot = tfCols.has("real_root");
+        const hasProjectPath = tfCols.has("project_path");
+        const hasRepositoriesJson = tfCols.has("repositories_json");
+        const whereClause = projectId && tfCols.has("project_id") ? "WHERE project_id = ?" : "";
+        const rows = (
+          whereClause
+            ? db
+                .prepare(
+                  `SELECT
+                     root,
+                     ${hasRealRoot ? "real_root" : "NULL AS real_root"},
+                     ${hasProjectPath ? "project_path" : "NULL AS project_path"},
+                     ${hasRepositoriesJson ? "repositories_json" : "NULL AS repositories_json"}
+                   FROM task_folders
+                   ${whereClause}`,
+                )
+                .all(projectId)
+            : db
+                .prepare(
+                  `SELECT
+                     root,
+                     ${hasRealRoot ? "real_root" : "NULL AS real_root"},
+                     ${hasProjectPath ? "project_path" : "NULL AS project_path"},
+                     ${hasRepositoriesJson ? "repositories_json" : "NULL AS repositories_json"}
+                   FROM task_folders`,
+                )
+                .all()
+        ) as Array<{
+          readonly root?: unknown;
+          readonly real_root?: unknown;
+          readonly project_path?: unknown;
+          readonly repositories_json?: unknown;
+        }>;
+
+        const matchesThreadWorktree = (candidate: unknown): boolean => {
+          if (typeof candidate !== "string" || !candidate.trim()) return false;
+          const base = candidate.trim().replace(/\/+$/u, "");
+          const target = worktreePath.replace(/\/+$/u, "");
+          return target === base || target.startsWith(`${base}/`) || base.startsWith(`${target}/`);
+        };
+
+        for (const row of rows) {
+          const matched =
+            matchesThreadWorktree(row.root) ||
+            matchesThreadWorktree(row.real_root) ||
+            matchesThreadWorktree(row.project_path);
+          if (!matched) continue;
+          addSubRepo(row.root);
+          addSubRepo(row.real_root);
+          addSubRepo(row.project_path);
+          if (typeof row.repositories_json === "string" && row.repositories_json.trim()) {
+            try {
+              const parsed: unknown = JSON.parse(row.repositories_json);
+              if (Array.isArray(parsed)) {
+                for (const repo of parsed) {
+                  if (isRecord(repo)) {
+                    addSubRepo(repo.worktreePath);
+                  }
+                }
+              }
+            } catch {
+              // Ignore malformed repositories_json; primary worktreePath / workspaceRoot still apply.
+            }
+          }
+        }
+      }
+
+      return {
+        found: true,
+        threadId,
+        projectId,
+        workspaceRoot,
+        worktreePath,
+        subRepoPaths: [...subRepoSet],
       };
     } catch (error) {
       if (error instanceof SidecarError) throw error;

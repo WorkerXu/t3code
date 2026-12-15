@@ -305,6 +305,89 @@ function formatFileBlock(input: {
   };
 }
 
+function formatArchifyBlueprintBlock(input: {
+  readonly fileName: string;
+  readonly path: string;
+  readonly htmlAbsPath: string;
+  readonly blueprintAbsPath: string;
+  readonly blueprintFormat: "json" | "markdown";
+  readonly blueprintContent: string;
+}): ExpandedLibraryMentionBlock {
+  const headerLines = [
+    `# Archify 架构图蓝图上下文 · ${input.fileName}`,
+    `- 路径：${input.path}`,
+    `- HTML 绝对路径：${input.htmlAbsPath}`,
+    `- 蓝图绝对路径：${input.blueprintAbsPath}`,
+    `- 蓝图格式：${input.blueprintFormat}`,
+  ];
+  const header = headerLines.join("\n");
+  const fenceLang = input.blueprintFormat === "markdown" ? "markdown" : "json";
+  const openFence = `\n\n\`\`\`${fenceLang}\n`;
+  const closeFence = "\n```";
+  const full = `${header}${openFence}${input.blueprintContent}${closeFence}`;
+
+  let text = full;
+  if (full.length > LIBRARY_MENTION_MAX_FILE_CHARS) {
+    const truncNotice = `\n\n…（蓝图内容超过 48,000 字符上限，已截断；请使用 read_file 读取完整蓝图：${input.blueprintAbsPath}）`;
+    const budget = Math.max(
+      0,
+      LIBRARY_MENTION_MAX_FILE_CHARS -
+        header.length -
+        openFence.length -
+        closeFence.length -
+        truncNotice.length,
+    );
+    const sliced = input.blueprintContent.slice(0, budget).trimEnd();
+    text = `${header}${openFence}${sliced}${closeFence}${truncNotice}`;
+  }
+
+  return {
+    sourceId: "library",
+    delivery: "attachment",
+    filename: `library-${safeMentionAttachmentSlug(input.fileName)}.md`,
+    text,
+    title: `${input.fileName}（Archify 蓝图）`,
+  };
+}
+
+function formatArchifyDigestBlock(input: {
+  readonly fileName: string;
+  readonly path: string;
+  readonly htmlAbsPath: string;
+  readonly blueprintStatus?: "fresh" | "stale" | "missing";
+  readonly digest: string;
+}): ExpandedLibraryMentionBlock {
+  const headerLines = [
+    `# Archify 架构图语义摘要 · ${input.fileName}`,
+    `- 路径：${input.path}`,
+    `- HTML 绝对路径：${input.htmlAbsPath}`,
+    ...(input.blueprintStatus === "stale"
+      ? ["- 说明：配对蓝图已过期（stale），以下内容提取自最新 HTML 语义信息。"]
+      : ["- 说明：当前未附带蓝图 JSON，以下内容为精炼语义摘要。"]),
+  ];
+  const header = headerLines.join("\n");
+  const separator = "\n\n";
+  const full = `${header}${separator}${input.digest}`;
+
+  let text = full;
+  if (full.length > LIBRARY_MENTION_MAX_FILE_CHARS) {
+    const truncNotice = "\n\n…（摘要内容超过 48,000 字符上限，已截断）";
+    const budget = Math.max(
+      0,
+      LIBRARY_MENTION_MAX_FILE_CHARS - header.length - separator.length - truncNotice.length,
+    );
+    text = `${header}${separator}${input.digest.slice(0, budget).trimEnd()}${truncNotice}`;
+  }
+
+  return {
+    sourceId: "library",
+    delivery: "attachment",
+    filename: `library-${safeMentionAttachmentSlug(input.fileName)}.md`,
+    text,
+    title: `${input.fileName}（Archify 摘要）`,
+  };
+}
+
 function formatMultimodalFileBlock(input: {
   readonly fileName: string;
   readonly path: string;
@@ -401,7 +484,7 @@ export class LibraryMentionService {
       }
       const payload = decodeLibraryMentionItemId(mention.itemId);
       if (payload.kind === "snippet") {
-        const loaded = await this.#storage.readFileText(payload.path);
+        const loaded = await this.#storage.readIndexableText(payload.path);
         const fileName = path.posix.basename(loaded.relPath);
         blocks.push(
           formatSnippetBlock({
@@ -440,15 +523,45 @@ export class LibraryMentionService {
 
       const info = await this.#storage.resolveExistingFile(payload.path);
       if (info.mediaType === "text") {
-        const loaded = await this.#storage.readFileText(info.relPath);
-        blocks.push(
-          formatFileBlock({
-            fileName: loaded.name,
-            path: loaded.relPath,
-            absPath: loaded.absPath,
-            fileText: loaded.text,
-          }),
-        );
+        const loaded = await this.#storage.readIndexableText(info.relPath);
+        if (loaded.isArchify) {
+          if (
+            loaded.blueprintStatus === "fresh" &&
+            loaded.blueprintContent !== null &&
+            loaded.blueprintContent !== undefined &&
+            loaded.blueprintAbsPath
+          ) {
+            blocks.push(
+              formatArchifyBlueprintBlock({
+                fileName: loaded.name,
+                path: loaded.relPath,
+                htmlAbsPath: loaded.absPath,
+                blueprintAbsPath: loaded.blueprintAbsPath,
+                blueprintFormat: loaded.blueprintFormat ?? "json",
+                blueprintContent: loaded.blueprintContent,
+              }),
+            );
+          } else {
+            blocks.push(
+              formatArchifyDigestBlock({
+                fileName: loaded.name,
+                path: loaded.relPath,
+                htmlAbsPath: loaded.absPath,
+                ...(loaded.blueprintStatus ? { blueprintStatus: loaded.blueprintStatus } : {}),
+                digest: loaded.text,
+              }),
+            );
+          }
+        } else {
+          blocks.push(
+            formatFileBlock({
+              fileName: loaded.name,
+              path: loaded.relPath,
+              absPath: loaded.absPath,
+              fileText: loaded.text,
+            }),
+          );
+        }
       } else {
         blocks.push(
           formatMultimodalFileBlock({

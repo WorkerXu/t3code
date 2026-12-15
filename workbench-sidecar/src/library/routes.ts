@@ -1,7 +1,19 @@
 import { createReadStream } from "node:fs";
+import fs from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 
+import {
+  MAX_ARCHIFY_BLUEPRINT_BYTES,
+  MAX_ARCHIFY_HTML_BYTES,
+  detectArchifyHtmlContent,
+  pairWorkspaceBlueprint,
+} from "../archify/detect.ts";
+import type { ArchifyBlueprintFormat, ArchifyBlueprintPairing } from "../archify/types.ts";
+import {
+  resolveWorkspacePath,
+  type ArchifyWorkspaceRootsResolver,
+} from "../archify/workspaceRoots.ts";
 import { SidecarError } from "../errors.ts";
 import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
 import {
@@ -55,6 +67,7 @@ function serializeFileEntry(entry: LibraryEntry) {
     mimeType: entry.mimeType ?? getLibraryMimeType(ext || entry.name),
     sizeBytes: entry.sizeBytes,
     updatedAt: Math.round(entry.mtimeMs),
+    ...(entry.archify ? { archify: entry.archify } : {}),
   };
 }
 
@@ -140,18 +153,21 @@ export interface LibraryRouteDeps {
   readonly mentions: LibraryMentionService;
   readonly clip?: LibraryClipService;
   readonly clipToken?: LibraryClipTokenStore;
+  readonly archifyWorkspaceRoots?: ArchifyWorkspaceRootsResolver;
 }
 
 const MAX_CAPTURE_BODY_BYTES = 5 * 1024 * 1024;
+const MAX_ARCHIFY_SAVE_BODY_BYTES = 20 * 1024 * 1024;
 
 async function readBoundedJsonBody(
   request: IncomingMessage,
   maxBytes: number,
+  tooLargeMessage = "剪藏提交体积超出 5 MiB 上限。",
 ): Promise<Readonly<Record<string, unknown>>> {
   const rawLength = request.headers["content-length"];
   if (typeof rawLength === "string" && /^\d+$/u.test(rawLength.trim())) {
     if (Number(rawLength.trim()) > maxBytes) {
-      throw new SidecarError("body_too_large", "剪藏提交体积超出 5 MiB 上限。", 413);
+      throw new SidecarError("body_too_large", tooLargeMessage, 413);
     }
   }
   const chunks: Buffer[] = [];
@@ -160,7 +176,7 @@ async function readBoundedJsonBody(
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
     total += buffer.byteLength;
     if (total > maxBytes) {
-      throw new SidecarError("body_too_large", "剪藏提交体积超出 5 MiB 上限。", 413);
+      throw new SidecarError("body_too_large", tooLargeMessage, 413);
     }
     chunks.push(buffer);
   }
@@ -432,6 +448,27 @@ async function streamFileRange(
   });
 }
 
+const SANDBOXED_RAW_MIME_TYPES: ReadonlySet<string> = new Set([
+  "text/html",
+  "image/svg+xml",
+  "application/xml",
+  "text/xml",
+]);
+
+const SANDBOXED_RAW_EXTENSIONS: ReadonlySet<string> = new Set([".html", ".htm", ".svg", ".xml"]);
+
+export const LIBRARY_RAW_SANDBOX_CSP = "sandbox allow-scripts allow-downloads";
+
+export function shouldSandboxRawResponse(fileInfo: {
+  readonly name: string;
+  readonly mimeType: string;
+}): boolean {
+  const baseMime = (fileInfo.mimeType.split(";")[0] ?? "").trim().toLowerCase();
+  if (SANDBOXED_RAW_MIME_TYPES.has(baseMime)) return true;
+  const ext = path.posix.extname(fileInfo.name.trim()).toLowerCase();
+  return SANDBOXED_RAW_EXTENSIONS.has(ext);
+}
+
 async function sendRawFileStreamResponse(
   request: IncomingMessage,
   response: ServerResponse,
@@ -456,6 +493,9 @@ async function sendRawFileStreamResponse(
   response.setHeader("accept-ranges", "bytes");
   response.setHeader("x-content-type-options", "nosniff");
   response.setHeader("cache-control", options.cacheControl);
+  if (shouldSandboxRawResponse(fileInfo)) {
+    response.setHeader("content-security-policy", LIBRARY_RAW_SANDBOX_CSP);
+  }
   response.setHeader(
     "content-disposition",
     `${options.download ? "attachment" : "inline"}; ${encodeContentDispositionFileName(fileInfo.name)}`,
@@ -1234,6 +1274,186 @@ export async function handleLibraryRoute(
       `${download ? "attachment" : "inline"}; filename="${CLIPPER_SCRIPT_FILENAME}"`,
     );
     response.end(body);
+    return;
+  }
+
+  if (action === "archify/save") {
+    if (request.method !== "POST") {
+      throw new SidecarError("method_not_allowed", "Use POST for library archify save.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:operate");
+    helpers.requireJsonContentType(request);
+    const body = await readBoundedJsonBody(
+      request,
+      MAX_ARCHIFY_SAVE_BODY_BYTES,
+      "Archify 保存体积超出 20 MiB 上限。",
+    );
+    await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
+
+    const threadId = optionalBodyString(body, "threadId", 256);
+    const htmlPath = optionalBodyString(body, "htmlPath", 4_096);
+    const rawHtmlContent = optionalRawBodyString(body, "htmlContent");
+    const blueprintPath = optionalBodyString(body, "blueprintPath", 4_096);
+    const rawBlueprintContent = optionalRawBodyString(body, "blueprintContent");
+    const folder = optionalBodyString(body, "folder", 512);
+    const requestedName = optionalBodyString(body, "name", 256);
+
+    if (!htmlPath && (rawHtmlContent === undefined || rawHtmlContent.length === 0)) {
+      throw new SidecarError(
+        "invalid_request",
+        'Either "htmlPath" or non-empty "htmlContent" is required.',
+        400,
+      );
+    }
+
+    let htmlContent: string;
+    let htmlBuffer: Buffer | undefined;
+    let resolvedHtmlRealPath: string | null = null;
+    let resolvedWorkspace: Awaited<ReturnType<ArchifyWorkspaceRootsResolver["resolveForThread"]>> | null =
+      null;
+
+    if (htmlPath) {
+      if (!threadId || threadId.trim().length === 0) {
+        throw new SidecarError(
+          "invalid_request",
+          '"threadId" is required when "htmlPath" is supplied.',
+          400,
+        );
+      }
+      if (!deps.archifyWorkspaceRoots) {
+        throw new SidecarError("service_unavailable", "Archify 工作区解析服务未启用。", 503);
+      }
+      resolvedWorkspace = await deps.archifyWorkspaceRoots.resolveForThread(threadId);
+      const target = await resolveWorkspacePath(resolvedWorkspace, htmlPath, { expect: "file" });
+      if (target.stat.size > MAX_ARCHIFY_HTML_BYTES) {
+        throw new SidecarError("payload_too_large", "Archify HTML 文件超过 15 MB 上限。", 413);
+      }
+      htmlBuffer = await fs.readFile(target.realPath);
+      htmlContent = htmlBuffer.toString("utf8");
+      resolvedHtmlRealPath = target.realPath;
+    } else {
+      htmlContent = rawHtmlContent!;
+      if (Buffer.byteLength(htmlContent, "utf8") > MAX_ARCHIFY_HTML_BYTES) {
+        throw new SidecarError("payload_too_large", "Archify HTML 文件超过 15 MB 上限。", 413);
+      }
+    }
+
+    const detection = detectArchifyHtmlContent(htmlContent);
+    if (!detection.isArchify || !detection.kind) {
+      throw new SidecarError("not_archify_html", "目标内容不是有效的 Archify HTML 产物。", 400);
+    }
+
+    let blueprintContent: string | null = null;
+    let blueprintFormat: ArchifyBlueprintFormat | null = null;
+    let blueprintPairing: ArchifyBlueprintPairing | null = null;
+
+    const decodeDirectBlueprint = (
+      content: string,
+      hintPath?: string,
+    ): { readonly content: string; readonly format: ArchifyBlueprintFormat } => {
+      if (Buffer.byteLength(content, "utf8") > MAX_ARCHIFY_BLUEPRINT_BYTES) {
+        throw new SidecarError("payload_too_large", "Archify 蓝图内容超过 2 MB 上限。", 413);
+      }
+      const lowerHint = (hintPath ?? "").toLowerCase();
+      if (lowerHint.endsWith(".md")) {
+        return { content, format: "markdown" };
+      }
+      try {
+        JSON.parse(content);
+        return { content, format: "json" };
+      } catch {
+        if (detection.kind === "explainer") {
+          return { content, format: "markdown" };
+        }
+        throw new SidecarError("invalid_request", "蓝图内容必须是有效的 JSON。", 400);
+      }
+    };
+
+    if (rawBlueprintContent !== undefined && rawBlueprintContent.trim().length > 0) {
+      const decoded = decodeDirectBlueprint(rawBlueprintContent);
+      blueprintContent = decoded.content;
+      blueprintFormat = decoded.format;
+      blueprintPairing = "verified";
+    } else if (blueprintPath && blueprintPath.trim().length > 0) {
+      if (!resolvedWorkspace) {
+        if (!threadId || threadId.trim().length === 0) {
+          throw new SidecarError(
+            "invalid_request",
+            '"threadId" is required when "blueprintPath" is supplied.',
+            400,
+          );
+        }
+        if (!deps.archifyWorkspaceRoots) {
+          throw new SidecarError("service_unavailable", "Archify 工作区解析服务未启用。", 503);
+        }
+        resolvedWorkspace = await deps.archifyWorkspaceRoots.resolveForThread(threadId);
+      }
+      const bpTarget = await resolveWorkspacePath(resolvedWorkspace, blueprintPath, {
+        expect: "file",
+      });
+      if (bpTarget.stat.size > MAX_ARCHIFY_BLUEPRINT_BYTES) {
+        throw new SidecarError("payload_too_large", "Archify 蓝图文件超过 2 MB 上限。", 413);
+      }
+      const bpText = await fs.readFile(bpTarget.realPath, "utf8");
+      const decoded = decodeDirectBlueprint(bpText, bpTarget.realPath);
+      blueprintContent = decoded.content;
+      blueprintFormat = decoded.format;
+      blueprintPairing = "verified";
+    } else if (resolvedHtmlRealPath && resolvedWorkspace) {
+      const paired = await pairWorkspaceBlueprint({
+        htmlRealPath: resolvedHtmlRealPath,
+        ...(htmlBuffer ? { htmlBuffer } : {}),
+        kind: detection.kind,
+        workspace: resolvedWorkspace,
+      });
+      if (paired.hasBlueprint && paired.content && paired.format) {
+        blueprintContent = paired.content;
+        blueprintFormat = paired.format;
+        blueprintPairing = paired.blueprintPairing;
+      }
+    }
+
+    const derivedName =
+      requestedName?.trim() ||
+      (htmlPath ? path.basename(htmlPath) : undefined) ||
+      detection.title ||
+      (detection.kind === "explainer" ? "explainer" : "diagram");
+
+    const saved = await deps.storage.saveArchifyBundle({
+      htmlContent,
+      kind: detection.kind,
+      ...(blueprintContent !== null ? { blueprintContent } : {}),
+      ...(blueprintFormat !== null ? { blueprintFormat } : {}),
+      blueprintPairing,
+      ...(folder !== undefined ? { folder } : {}),
+      name: derivedName,
+    });
+    triggerBackgroundIndex(deps.runner);
+
+    sendJson(response, 200, {
+      entry: serializeFileEntry(saved.entry),
+      hasBlueprint: saved.hasBlueprint,
+      blueprintPairing: saved.blueprintPairing,
+    });
+    return;
+  }
+
+  if (action === "archify/blueprint") {
+    if (request.method !== "GET") {
+      throw new SidecarError("method_not_allowed", "Use GET for library archify blueprint.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+    const relPath = requireQueryString(url, "path");
+    const bp = await deps.storage.readArchifyBlueprint(relPath);
+    sendJson(response, 200, {
+      path: bp.path,
+      status: bp.status,
+      format: bp.format,
+      content: bp.content,
+      sizeBytes: bp.sizeBytes,
+      mtimeMs: bp.mtimeMs,
+    });
     return;
   }
 

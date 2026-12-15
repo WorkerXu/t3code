@@ -6,8 +6,24 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
+import {
+  MAX_ARCHIFY_BLUEPRINT_BYTES,
+  MAX_ARCHIFY_HTML_BYTES,
+  inspectArchifyHtmlFile,
+} from "../archify/detect.ts";
+import type {
+  ArchifyBlueprintFormat,
+  ArchifyBlueprintPairing,
+  ArchifyBlueprintStatus,
+  ArchifyKind,
+  LibraryEntryArchifyMeta,
+} from "../archify/types.ts";
 import { SidecarError } from "../errors.ts";
 import { isRecord, readString } from "../util.ts";
+import {
+  readLibraryIndexableText,
+  type LoadedIndexableLibraryText,
+} from "./archifyText.ts";
 import type {
   HistoricalAttachmentItem,
   ImportedAttachmentsResult,
@@ -17,6 +33,9 @@ import type {
   LibraryStorageSummary,
   LibraryTreeResponse,
 } from "./types.ts";
+
+export const ARCHIFY_BLUEPRINTS_DIR = ".archify-blueprints";
+export const DEFAULT_ARCHIFY_LIBRARY_FOLDER = "架构图";
 
 export const MAX_LIBRARY_UPLOAD_BYTES = 200 * 1024 * 1024;
 export const BINARY_SNIFF_BYTES = 4 * 1024;
@@ -354,6 +373,57 @@ function fileExtensionOf(name: string): string {
   const lower = name.toLowerCase();
   if (ALLOWED_LIBRARY_BASENAMES.has(lower)) return lower;
   return path.posix.extname(lower);
+}
+
+function sanitizeArchifyBundleFileName(rawName: string | undefined, kind: ArchifyKind): string {
+  const fallbackStem = kind === "explainer" ? "explainer" : "diagram";
+  if (typeof rawName !== "string" || rawName.trim() === "") {
+    return `${fallbackStem}.archify.html`;
+  }
+  let cleaned = rawName
+    .trim()
+    .replace(/[\u0000-\u001f\u007f/\\]+/gu, "-")
+    .replace(/\s+/gu, " ")
+    .replace(/^\.+/u, "")
+    .trim();
+  if (/\.archify\.html?$/iu.test(cleaned)) {
+    cleaned = cleaned.replace(/\.archify\.html?$/iu, "").trim();
+  } else if (/\.html?$/iu.test(cleaned)) {
+    cleaned = cleaned.replace(/\.html?$/iu, "").trim();
+  }
+  const stem = cleaned.replace(/^\.+|\.+$/gu, "").trim() || fallbackStem;
+  return sanitizeLibraryFileName(`${stem}.archify.html`);
+}
+
+interface ArchifyBlueprintPaths {
+  readonly relPath: string;
+  readonly absPath: string;
+  readonly realRoot: string;
+  readonly dirAbs: string;
+  readonly jsonAbs: string;
+  readonly mdAbs: string;
+  readonly metaAbs: string;
+}
+
+interface StoredBlueprintMeta {
+  readonly status?: ArchifyBlueprintStatus;
+  readonly format?: ArchifyBlueprintFormat;
+  readonly pairing?: ArchifyBlueprintPairing | null;
+  readonly updatedAt?: number;
+}
+
+export interface LibraryArchifyBlueprintStat {
+  readonly status: ArchifyBlueprintStatus;
+  readonly format: ArchifyBlueprintFormat | null;
+  readonly pairing: ArchifyBlueprintPairing | null;
+  readonly sizeBytes: number;
+  readonly mtimeMs: number | null;
+  readonly absPath: string | null;
+}
+
+export interface LibraryArchifyBlueprintReadResult extends LibraryArchifyBlueprintStat {
+  readonly path: string;
+  readonly content: string | null;
 }
 
 function dedupCandidateName(fileName: string, attempt: number): string {
@@ -822,6 +892,10 @@ export class LibraryStorage {
         const stat = await fs.stat(childAbs).catch(() => null);
         if (!stat) continue;
         const ext = fileExtensionOf(dirent.name);
+        const archify =
+          ext === ".html" || ext === ".htm"
+            ? await this.#detectLibraryArchifyMeta(childAbs, childRel, stat.size, stat.mtimeMs)
+            : undefined;
         files.push({
           kind: "file",
           name: dirent.name,
@@ -832,6 +906,7 @@ export class LibraryStorage {
           ext,
           mediaType: getLibraryMediaCategory(ext) ?? "text",
           mimeType: getLibraryMimeType(ext),
+          ...(archify ? { archify } : {}),
         });
       }
     }
@@ -873,6 +948,7 @@ export class LibraryStorage {
       readonly mimeType: string;
       readonly sizeBytes: number;
       readonly updatedAt: number;
+      readonly archify?: LibraryEntryArchifyMeta;
     }[];
     readonly totalFiles: number;
     readonly totalSizeBytes: number;
@@ -910,6 +986,7 @@ export class LibraryStorage {
       readonly mimeType: string;
       readonly sizeBytes: number;
       readonly updatedAt: number;
+      readonly archify?: LibraryEntryArchifyMeta;
     }> = [];
     let totalFiles = 0;
     let totalSizeBytes = 0;
@@ -946,6 +1023,10 @@ export class LibraryStorage {
           totalSizeBytes += stat.size;
           if (folderMatchesPrefix(relPrefix)) {
             const ext = fileExtensionOf(dirent.name);
+            const archify =
+              ext === ".html" || ext === ".htm"
+                ? await this.#detectLibraryArchifyMeta(childAbs, childRel, stat.size, stat.mtimeMs)
+                : undefined;
             matchedFiles.push({
               path: childRel,
               name: dirent.name,
@@ -955,6 +1036,7 @@ export class LibraryStorage {
               mimeType: getLibraryMimeType(ext),
               sizeBytes: stat.size,
               updatedAt: Math.round(stat.mtimeMs),
+              ...(archify ? { archify } : {}),
             });
           }
         }
@@ -1283,11 +1365,364 @@ export class LibraryStorage {
         fileName,
         overwrite: true,
       });
+      await this.markArchifyBlueprintStale(relPath);
       return committed.file;
     } catch (error) {
       await fs.rm(partPath, { force: true }).catch(() => undefined);
       throw error;
     }
+  }
+
+  /**
+   * Computes controlled sibling paths under `.archify-blueprints/` for a validated HTML relative
+   * path without passing `.archify-blueprints` through public `validateLibraryRelativePath`.
+   */
+  async #blueprintPathFor(htmlRelPath: string): Promise<ArchifyBlueprintPaths> {
+    const resolved = await this.resolveSafePath(htmlRelPath, { allowEmpty: false });
+    const parentDir = path.dirname(resolved.absPath);
+    const baseName = path.posix.basename(resolved.relPath);
+    const dirAbs = path.join(parentDir, ARCHIFY_BLUEPRINTS_DIR);
+    const jsonAbs = path.join(dirAbs, `${baseName}.json`);
+    const mdAbs = path.join(dirAbs, `${baseName}.md`);
+    const metaAbs = path.join(dirAbs, `${baseName}.meta.json`);
+    if (
+      !isWithinRoot(dirAbs, resolved.realRoot) ||
+      !isWithinRoot(jsonAbs, resolved.realRoot) ||
+      !isWithinRoot(mdAbs, resolved.realRoot) ||
+      !isWithinRoot(metaAbs, resolved.realRoot)
+    ) {
+      throw new SidecarError("invalid_path", "蓝图路径超出资料库根目录范围。", 400);
+    }
+    return {
+      relPath: resolved.relPath,
+      absPath: resolved.absPath,
+      realRoot: resolved.realRoot,
+      dirAbs,
+      jsonAbs,
+      mdAbs,
+      metaAbs,
+    };
+  }
+
+  async #readStoredBlueprintMeta(metaAbs: string): Promise<StoredBlueprintMeta | null> {
+    try {
+      const stat = await fs.lstat(metaAbs);
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 16 * 1024) return null;
+      const raw = await fs.readFile(metaAbs, "utf8");
+      const parsed: unknown = JSON.parse(raw);
+      if (!isRecord(parsed)) return null;
+      const status =
+        parsed.status === "fresh" || parsed.status === "stale" ? parsed.status : undefined;
+      const format =
+        parsed.format === "json" || parsed.format === "markdown" ? parsed.format : undefined;
+      const pairing =
+        parsed.pairing === "verified" || parsed.pairing === "weak"
+          ? parsed.pairing
+          : parsed.pairing === null
+            ? null
+            : undefined;
+      const updatedAt = typeof parsed.updatedAt === "number" ? parsed.updatedAt : undefined;
+      return {
+        ...(status !== undefined ? { status } : {}),
+        ...(format !== undefined ? { format } : {}),
+        ...(pairing !== undefined ? { pairing } : {}),
+        ...(updatedAt !== undefined ? { updatedAt } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async #writeBlueprintAtomic(dirAbs: string, targetAbs: string, data: Buffer): Promise<void> {
+    const tmpPath = path.join(dirAbs, `.t3-bp-${randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(tmpPath, data, { mode: 0o600 });
+      await fs.rename(tmpPath, targetAbs);
+    } catch (error) {
+      await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async #detectLibraryArchifyMeta(
+    absPath: string,
+    relPath: string,
+    sizeBytes: number,
+    mtimeMs: number,
+  ): Promise<LibraryEntryArchifyMeta | undefined> {
+    let inspected;
+    try {
+      inspected = await inspectArchifyHtmlFile(absPath, { sizeBytes, mtimeMs });
+    } catch {
+      return undefined;
+    }
+    if (!inspected.detection.isArchify || !inspected.detection.kind) {
+      return undefined;
+    }
+    const bpStat = await this.getArchifyBlueprintStat(relPath).catch(() => null);
+    const blueprintStatus: ArchifyBlueprintStatus = bpStat?.status ?? "missing";
+    return {
+      isArchify: true,
+      kind: inspected.detection.kind,
+      hasBlueprint: blueprintStatus !== "missing",
+      blueprintStatus,
+    };
+  }
+
+  async getArchifyBlueprintStat(rawHtmlRelPath: string): Promise<LibraryArchifyBlueprintStat> {
+    const bp = await this.#blueprintPathFor(rawHtmlRelPath);
+    try {
+      const dirStat = await fs.lstat(bp.dirAbs);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        return {
+          status: "missing",
+          format: null,
+          pairing: null,
+          sizeBytes: 0,
+          mtimeMs: null,
+          absPath: null,
+        };
+      }
+      const realDir = await fs.realpath(bp.dirAbs);
+      if (!isWithinRoot(realDir, bp.realRoot)) {
+        return {
+          status: "missing",
+          format: null,
+          pairing: null,
+          sizeBytes: 0,
+          mtimeMs: null,
+          absPath: null,
+        };
+      }
+    } catch {
+      return {
+        status: "missing",
+        format: null,
+        pairing: null,
+        sizeBytes: 0,
+        mtimeMs: null,
+        absPath: null,
+      };
+    }
+
+    let bpAbs: string | null = null;
+    let format: ArchifyBlueprintFormat | null = null;
+    let bpStat: Awaited<ReturnType<typeof fs.lstat>> | null = null;
+
+    for (const candidate of [
+      { abs: bp.jsonAbs, fmt: "json" as const },
+      { abs: bp.mdAbs, fmt: "markdown" as const },
+    ]) {
+      try {
+        const st = await fs.lstat(candidate.abs);
+        if (!st.isSymbolicLink() && st.isFile()) {
+          const realCandidate = await fs.realpath(candidate.abs);
+          if (isWithinRoot(realCandidate, bp.realRoot)) {
+            bpAbs = realCandidate;
+            format = candidate.fmt;
+            bpStat = st;
+            break;
+          }
+        }
+      } catch {
+        // Not present; try next format.
+      }
+    }
+
+    if (!bpAbs || !format || !bpStat) {
+      return {
+        status: "missing",
+        format: null,
+        pairing: null,
+        sizeBytes: 0,
+        mtimeMs: null,
+        absPath: null,
+      };
+    }
+
+    const meta = await this.#readStoredBlueprintMeta(bp.metaAbs);
+    const status: ArchifyBlueprintStatus = meta?.status === "stale" ? "stale" : "fresh";
+    return {
+      status,
+      format: meta?.format ?? format,
+      pairing: meta?.pairing ?? null,
+      sizeBytes: bpStat.size,
+      mtimeMs: bpStat.mtimeMs,
+      absPath: bpAbs,
+    };
+  }
+
+  async readArchifyBlueprint(rawHtmlRelPath: string): Promise<LibraryArchifyBlueprintReadResult> {
+    const htmlInfo = await this.resolveExistingFile(rawHtmlRelPath);
+    const stat = await this.getArchifyBlueprintStat(htmlInfo.relPath);
+    if (stat.status === "missing" || !stat.absPath || !stat.format) {
+      return {
+        path: htmlInfo.relPath,
+        status: "missing",
+        format: null,
+        pairing: null,
+        content: null,
+        sizeBytes: 0,
+        mtimeMs: null,
+        absPath: null,
+      };
+    }
+    if (stat.sizeBytes > MAX_ARCHIFY_BLUEPRINT_BYTES) {
+      throw new SidecarError("payload_too_large", "配对蓝图文件超过 2 MB 上限。", 413);
+    }
+    const raw = await fs.readFile(stat.absPath);
+    if (containsNulByte(raw)) {
+      throw new SidecarError("unsupported_file_type", "配对蓝图文件包含非法二进制字节。", 400);
+    }
+    return {
+      path: htmlInfo.relPath,
+      status: stat.status,
+      format: stat.format,
+      pairing: stat.pairing,
+      content: raw.toString("utf8"),
+      sizeBytes: stat.sizeBytes,
+      mtimeMs: stat.mtimeMs,
+      absPath: stat.absPath,
+    };
+  }
+
+  async markArchifyBlueprintStale(rawHtmlRelPath: string): Promise<boolean> {
+    const stat = await this.getArchifyBlueprintStat(rawHtmlRelPath);
+    if (stat.status === "missing" || !stat.format) return false;
+    const bp = await this.#blueprintPathFor(rawHtmlRelPath);
+    const payload: StoredBlueprintMeta = {
+      status: "stale",
+      format: stat.format,
+      pairing: stat.pairing,
+      updatedAt: Date.now(),
+    };
+    await this.#writeBlueprintAtomic(
+      bp.dirAbs,
+      bp.metaAbs,
+      Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, "utf8"),
+    );
+    return true;
+  }
+
+  async saveArchifyBundle(input: {
+    readonly htmlContent: string;
+    readonly kind: ArchifyKind;
+    readonly blueprintContent?: string | null;
+    readonly blueprintFormat?: ArchifyBlueprintFormat | null;
+    readonly blueprintPairing?: ArchifyBlueprintPairing | null;
+    readonly folder?: string;
+    readonly name?: string;
+  }): Promise<{
+    readonly entry: LibraryEntry;
+    readonly hasBlueprint: boolean;
+    readonly blueprintPath: string | null;
+    readonly blueprintPairing: ArchifyBlueprintPairing | null;
+  }> {
+    const htmlBuffer = Buffer.from(input.htmlContent, "utf8");
+    if (htmlBuffer.byteLength === 0) {
+      throw new SidecarError("empty_upload", "不能写入空 HTML 文件。", 400);
+    }
+    if (htmlBuffer.byteLength > MAX_ARCHIFY_HTML_BYTES) {
+      throw new SidecarError("payload_too_large", "Archify HTML 文件超过 15 MB 上限。", 413);
+    }
+    if (containsNulByte(htmlBuffer)) {
+      throw new SidecarError("unsupported_file_type", UNSUPPORTED_FILE_TYPE_MESSAGE, 400);
+    }
+
+    let blueprintBuffer: Buffer | null = null;
+    let blueprintFormat: ArchifyBlueprintFormat | null = null;
+    if (typeof input.blueprintContent === "string" && input.blueprintContent.trim().length > 0) {
+      blueprintBuffer = Buffer.from(input.blueprintContent, "utf8");
+      if (blueprintBuffer.byteLength > MAX_ARCHIFY_BLUEPRINT_BYTES) {
+        throw new SidecarError("payload_too_large", "Archify 蓝图内容超过 2 MB 上限。", 413);
+      }
+      if (containsNulByte(blueprintBuffer)) {
+        throw new SidecarError("unsupported_file_type", "蓝图内容包含非法二进制字节。", 400);
+      }
+      blueprintFormat = input.blueprintFormat ?? "json";
+      if (blueprintFormat === "json") {
+        try {
+          JSON.parse(input.blueprintContent);
+        } catch {
+          throw new SidecarError("invalid_request", "JSON 蓝图格式无效。", 400);
+        }
+      }
+    }
+
+    const folder = input.folder === undefined ? DEFAULT_ARCHIFY_LIBRARY_FOLDER : input.folder;
+    const fileName = sanitizeArchifyBundleFileName(input.name, input.kind);
+    const saved = await this.saveTextFile({
+      fileName,
+      content: input.htmlContent,
+      folder,
+      overwrite: false,
+    });
+
+    let blueprintPath: string | null = null;
+    let hasBlueprint = false;
+    let blueprintPairing: ArchifyBlueprintPairing | null = null;
+
+    if (blueprintBuffer !== null && blueprintFormat !== null) {
+      const bp = await this.#blueprintPathFor(saved.file.path);
+      try {
+        try {
+          const dirStat = await fs.lstat(bp.dirAbs);
+          if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+            throw new SidecarError("invalid_path", "蓝图存储目录被非法对象占用。", 409);
+          }
+        } catch (error) {
+          if (error instanceof SidecarError) throw error;
+          const errno = error as NodeJS.ErrnoException;
+          if (errno.code !== "ENOENT") throw error;
+          await fs.mkdir(bp.dirAbs, { recursive: true, mode: 0o700 });
+        }
+        const realBpDir = await fs.realpath(bp.dirAbs);
+        if (!isWithinRoot(realBpDir, bp.realRoot)) {
+          throw new SidecarError("invalid_path", "蓝图存储目录超出资料库根目录范围。", 400);
+        }
+        const targetAbs = blueprintFormat === "markdown" ? bp.mdAbs : bp.jsonAbs;
+        const alternateAbs = blueprintFormat === "markdown" ? bp.jsonAbs : bp.mdAbs;
+        await this.#writeBlueprintAtomic(bp.dirAbs, targetAbs, blueprintBuffer);
+        await fs.rm(alternateAbs, { force: true }).catch(() => undefined);
+        blueprintPairing = input.blueprintPairing ?? null;
+        const meta: StoredBlueprintMeta = {
+          status: "fresh",
+          format: blueprintFormat,
+          pairing: blueprintPairing,
+          updatedAt: Date.now(),
+        };
+        await this.#writeBlueprintAtomic(
+          bp.dirAbs,
+          bp.metaAbs,
+          Buffer.from(`${JSON.stringify(meta, null, 2)}\n`, "utf8"),
+        );
+        blueprintPath = await fs.realpath(targetAbs);
+        hasBlueprint = true;
+      } catch (error) {
+        await fs.unlink(bp.absPath).catch(() => undefined);
+        throw error;
+      }
+    }
+
+    const entry: LibraryEntry = {
+      ...saved.file,
+      archify: {
+        isArchify: true,
+        kind: input.kind,
+        hasBlueprint,
+        blueprintStatus: hasBlueprint ? "fresh" : "missing",
+      },
+    };
+    return {
+      entry,
+      hasBlueprint,
+      blueprintPath,
+      blueprintPairing,
+    };
+  }
+
+  async readIndexableText(rawPath: string): Promise<LoadedIndexableLibraryText> {
+    return readLibraryIndexableText(this, rawPath);
   }
 
   async readFileText(rawPath: string): Promise<{
@@ -1418,9 +1853,105 @@ export class LibraryStorage {
       if (errno.code !== "ENOENT") throw error;
     }
 
+    const srcBp = await this.#blueprintPathFor(src.relPath);
+    const dstBp = await this.#blueprintPathFor(dst.relPath);
+    const srcBpFiles: Array<{ readonly src: string; readonly dst: string }> = [];
+    for (const pair of [
+      { src: srcBp.jsonAbs, dst: dstBp.jsonAbs },
+      { src: srcBp.mdAbs, dst: dstBp.mdAbs },
+      { src: srcBp.metaAbs, dst: dstBp.metaAbs },
+    ]) {
+      try {
+        const st = await fs.lstat(pair.src);
+        if (!st.isSymbolicLink() && st.isFile()) {
+          srcBpFiles.push(pair);
+        }
+      } catch {
+        // Paired file does not exist.
+      }
+    }
+
     await fs.rename(src.absPath, dst.absPath);
+
+    if (srcBpFiles.length > 0) {
+      const movedPairs: Array<{ readonly src: string; readonly dst: string }> = [];
+      const backedUpDst: Array<{ readonly orig: string; readonly backup: string }> = [];
+      try {
+        try {
+          const dirStat = await fs.lstat(dstBp.dirAbs);
+          if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+            throw new SidecarError("blueprint_move_failed", "目标蓝图目录不可用。", 500);
+          }
+        } catch (error) {
+          if (error instanceof SidecarError) throw error;
+          const errno = error as NodeJS.ErrnoException;
+          if (errno.code !== "ENOENT") throw error;
+          await fs.mkdir(dstBp.dirAbs, { recursive: true, mode: 0o700 });
+        }
+        const realDstBpDir = await fs.realpath(dstBp.dirAbs);
+        if (!isWithinRoot(realDstBpDir, dstBp.realRoot)) {
+          throw new SidecarError("blueprint_move_failed", "目标蓝图目录超出资料库范围。", 500);
+        }
+
+        // Displace any stale leftover blueprint files at destination before moving source files.
+        for (const dstCandidate of [dstBp.jsonAbs, dstBp.mdAbs, dstBp.metaAbs]) {
+          let existingStat: Awaited<ReturnType<typeof fs.lstat>> | null = null;
+          try {
+            existingStat = await fs.lstat(dstCandidate);
+          } catch (error) {
+            const errno = error as NodeJS.ErrnoException;
+            if (errno.code === "ENOENT") continue;
+            throw error;
+          }
+          if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+            throw new SidecarError(
+              "blueprint_move_failed",
+              "目标蓝图路径存在冲突目录或符号链接。",
+              500,
+            );
+          }
+          const backupPath = path.join(dstBp.dirAbs, `.t3-bp-backup-${randomUUID()}`);
+          await fs.rename(dstCandidate, backupPath);
+          backedUpDst.push({ orig: dstCandidate, backup: backupPath });
+        }
+
+        for (const pair of srcBpFiles) {
+          await fs.rename(pair.src, pair.dst);
+          movedPairs.push(pair);
+        }
+
+        for (const backup of backedUpDst) {
+          await fs.rm(backup.backup, { force: true }).catch(() => undefined);
+        }
+        if (srcBp.dirAbs !== dstBp.dirAbs) {
+          await fs.rmdir(srcBp.dirAbs).catch(() => undefined);
+        }
+      } catch (bpError) {
+        // Roll back moved blueprint files, displaced destination backups, and HTML rename.
+        for (let i = movedPairs.length - 1; i >= 0; i -= 1) {
+          const pair = movedPairs[i]!;
+          await fs.rename(pair.dst, pair.src).catch(() => undefined);
+        }
+        for (let i = backedUpDst.length - 1; i >= 0; i -= 1) {
+          const backup = backedUpDst[i]!;
+          await fs.rename(backup.backup, backup.orig).catch(() => undefined);
+        }
+        await fs.rename(dst.absPath, src.absPath).catch(() => undefined);
+        throw bpError;
+      }
+    }
+
     const nextStat = await fs.stat(dst.absPath);
     const dstExt = fileExtensionOf(dstName);
+    const archify =
+      dstExt === ".html" || dstExt === ".htm"
+        ? await this.#detectLibraryArchifyMeta(
+            dst.absPath,
+            dst.relPath,
+            nextStat.size,
+            nextStat.mtimeMs,
+          )
+        : undefined;
     return {
       kind: "file",
       name: dstName,
@@ -1431,6 +1962,7 @@ export class LibraryStorage {
       ext: dstExt,
       mediaType: getLibraryMediaCategory(dstExt) ?? "text",
       mimeType: getLibraryMimeType(dstExt),
+      ...(archify ? { archify } : {}),
     };
   }
 
@@ -1449,7 +1981,14 @@ export class LibraryStorage {
     if (stat.isSymbolicLink() || !stat.isFile()) {
       throw new SidecarError("invalid_path", "目标不是普通文件。", 400);
     }
+    const bp = await this.#blueprintPathFor(relPath);
     await fs.unlink(absPath);
+    await Promise.all([
+      fs.rm(bp.jsonAbs, { force: true }).catch(() => undefined),
+      fs.rm(bp.mdAbs, { force: true }).catch(() => undefined),
+      fs.rm(bp.metaAbs, { force: true }).catch(() => undefined),
+    ]);
+    await fs.rmdir(bp.dirAbs).catch(() => undefined);
     return { path: relPath };
   }
 
@@ -1743,6 +2282,9 @@ export class LibraryStorage {
       await fs.rename(input.partPath, destPath);
       const stat = await fs.stat(destPath);
       const relPath = input.folderRel ? `${input.folderRel}/${input.fileName}` : input.fileName;
+      if (existed) {
+        await this.markArchifyBlueprintStale(relPath).catch(() => undefined);
+      }
       const ext = fileExtensionOf(input.fileName);
       return {
         file: {

@@ -1,3 +1,5 @@
+import type { LibraryEntryArchifyMeta } from "../archify/types.ts";
+
 export const LIBRARY_MEDIA_CATEGORIES = ["text", "document", "image", "audio", "video"] as const;
 export type LibraryMediaCategory = (typeof LIBRARY_MEDIA_CATEGORIES)[number];
 
@@ -55,6 +57,7 @@ export interface LibraryEntry {
   readonly mediaType?: LibraryMediaCategory;
   readonly mimeType?: string;
   readonly fileCount?: number;
+  readonly archify?: LibraryEntryArchifyMeta;
 }
 
 export interface LibraryTreeResponse {

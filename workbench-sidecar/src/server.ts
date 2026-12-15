@@ -12,6 +12,8 @@ import type { Installer, InstallResolution, TargetMode } from "./skills/installe
 import type { SkillsShService } from "./skills/skills-sh.ts";
 import { requireCommitSha } from "./skills/skills-sh.ts";
 import { describeTargets, type TargetDescription } from "./skills/targets.ts";
+import { handleArchifyRoute, type ArchifyRouteDeps } from "./archify/routes.ts";
+import { ArchifyWorkspaceRootsResolver } from "./archify/workspaceRoots.ts";
 import type { DingTalkRouteDeps } from "./dingtalk/routes.ts";
 import { handleDingTalkRoute } from "./dingtalk/routes.ts";
 import { FirecrawlService } from "./firecrawl/service.ts";
@@ -93,6 +95,7 @@ export interface ServerDependencies {
   readonly instructionFiles?: InstructionFilesService;
   readonly firecrawl?: FirecrawlService;
   readonly library?: LibraryRouteDeps;
+  readonly archify?: ArchifyRouteDeps;
   readonly slack?: SlackRouteDeps;
   readonly hostDisk?: HostDiskServiceLike;
   readonly promptPredict?: PromptPredictServiceLike;
@@ -151,6 +154,7 @@ const FS_PICKER_PREFIX = "/api/workbench/fs-picker/";
 const INSTRUCTION_FILES_PREFIX = "/api/workbench/instruction-files/";
 const LIBRARY_PREFIX = "/api/workbench/library/";
 const LIBRARY_EXT_PREFIX = "/api/workbench/library/ext/";
+const ARCHIFY_PREFIX = "/api/workbench/archify/";
 const SLACK_PREFIX = "/api/workbench/slack/";
 const WEBPAGE_SCRAPE_PATH = "/api/workbench/webpage/scrape";
 const MENTIONS_PREFIX = "/api/workbench/mentions/";
@@ -653,9 +657,30 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       homeDir: config.homeDir,
       now,
     });
+  const archifyWorkspaceRoots =
+    dependencies.archify?.workspaceRoots ??
+    dependencies.library?.archifyWorkspaceRoots ??
+    new ArchifyWorkspaceRootsResolver({
+      projectWorkspaces: new ProjectWorkspacesReader(config.t3DatabasePath),
+    });
+  const archifyDeps: ArchifyRouteDeps = dependencies.archify
+    ? {
+        ...dependencies.archify,
+        ...(dependencies.archify.libraryStorage
+          ? {}
+          : dependencies.library?.storage
+            ? { libraryStorage: dependencies.library.storage }
+            : {}),
+      }
+    : {
+        workspaceRoots: archifyWorkspaceRoots,
+        ...(dependencies.library?.storage ? { libraryStorage: dependencies.library.storage } : {}),
+      };
   const libraryDeps: LibraryRouteDeps | undefined = dependencies.library
     ? {
         ...dependencies.library,
+        archifyWorkspaceRoots:
+          dependencies.library.archifyWorkspaceRoots ?? archifyDeps.workspaceRoots,
         clip:
           dependencies.library.clip ??
           new LibraryClipService({
@@ -1435,6 +1460,23 @@ export function createServer(dependencies: ServerDependencies): http.Server {
           requireJsonContentType,
           resolveTrustedOrigin: ({ sessionOrigin, requestedOrigin }) =>
             resolveTrustedClipperOrigin(request, config, sessionOrigin, requestedOrigin),
+        },
+      );
+      return;
+    }
+
+    if (pathname.startsWith(ARCHIFY_PREFIX)) {
+      await handleArchifyRoute(
+        pathname.slice(ARCHIFY_PREFIX.length),
+        request,
+        response,
+        archifyDeps,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
         },
       );
       return;

@@ -33,6 +33,7 @@ import {
 } from "./types.ts";
 
 export const LIBRARY_SYNC_MANIFEST_FILENAME = ".hindsight-kb-sync.json";
+export const LIBRARY_SYNC_INDEX_FORMAT_VERSION = 2;
 // Ingest text files one at a time to avoid peak memory spikes in local Hindsight embedding workers.
 const TEXT_INGEST_BATCH_SIZE = 1;
 const DEFAULT_SEARCH_LIMIT = 10;
@@ -79,10 +80,14 @@ export interface LibrarySyncManifestEntry {
   readonly status: "ready" | "pending" | "failed";
   readonly operationId: string | null;
   readonly lastError: string | null;
+  readonly blueprintSizeBytes?: number | null;
+  readonly blueprintMtimeMs?: number | null;
+  readonly blueprintStatus?: "fresh" | "stale" | "missing" | null;
 }
 
 export interface LibrarySyncManifest {
   readonly version: 1;
+  readonly indexFormatVersion?: number;
   readonly bankId: string;
   readonly updatedAt: number;
   readonly files: Readonly<Record<string, LibrarySyncManifestEntry>>;
@@ -348,6 +353,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
   async #readManifest(): Promise<LibrarySyncManifest> {
     const empty: LibrarySyncManifest = {
       version: 1,
+      indexFormatVersion: LIBRARY_SYNC_INDEX_FORMAT_VERSION,
       bankId: this.#bankId,
       updatedAt: 0,
       files: {},
@@ -368,6 +374,12 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
           entry.status === "ready" || entry.status === "pending" || entry.status === "failed"
             ? entry.status
             : "ready";
+        const blueprintStatus =
+          entry.blueprintStatus === "fresh" ||
+          entry.blueprintStatus === "stale" ||
+          entry.blueprintStatus === "missing"
+            ? entry.blueprintStatus
+            : null;
         files[relPath] = {
           documentId: entry.documentId,
           sizeBytes: typeof entry.sizeBytes === "number" ? entry.sizeBytes : 0,
@@ -385,10 +397,22 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
             typeof entry.lastError === "string" && entry.lastError.trim().length > 0
               ? entry.lastError.trim()
               : null,
+          ...(typeof entry.blueprintSizeBytes === "number" || entry.blueprintSizeBytes === null
+            ? { blueprintSizeBytes: entry.blueprintSizeBytes }
+            : {}),
+          ...(typeof entry.blueprintMtimeMs === "number" || entry.blueprintMtimeMs === null
+            ? { blueprintMtimeMs: entry.blueprintMtimeMs }
+            : {}),
+          ...(blueprintStatus !== null ? { blueprintStatus } : {}),
         };
       }
       return {
         version: 1,
+        indexFormatVersion:
+          typeof parsed.indexFormatVersion === "number" &&
+          Number.isFinite(parsed.indexFormatVersion)
+            ? parsed.indexFormatVersion
+            : 1,
         bankId: this.#bankId,
         updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
         files,
@@ -404,6 +428,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
     const tmpPath = path.join(rootDir, `.hindsight-kb-sync-${randomUUID()}.tmp`);
     const payload: LibrarySyncManifest = {
       version: 1,
+      indexFormatVersion: LIBRARY_SYNC_INDEX_FORMAT_VERSION,
       bankId: this.#bankId,
       updatedAt: this.#now(),
       files,
@@ -673,19 +698,66 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
       const nextManifestFiles: Record<string, LibrarySyncManifestEntry> = {};
       const textToIngest: Array<(typeof localFiles)[number]> = [];
       const binaryToIngest: Array<(typeof localFiles)[number]> = [];
+      const blueprintFingerprintByPath = new Map<
+        string,
+        {
+          readonly blueprintSizeBytes: number | null;
+          readonly blueprintMtimeMs: number | null;
+          readonly blueprintStatus: "fresh" | "stale" | "missing";
+        }
+      >();
+      const formatUpgraded =
+        (existingManifest.indexFormatVersion ?? 1) < LIBRARY_SYNC_INDEX_FORMAT_VERSION;
 
       for (const file of localFiles) {
         const docId = libraryDocumentIdForPath(file.relPath);
         const prevEntry = input.rebuild ? undefined : existingManifest.files[file.relPath];
         const remoteDoc = input.rebuild ? undefined : remoteById.get(docId);
+        const isHtml = file.ext === ".html" || file.ext === ".htm";
+
+        let bpFingerprint: {
+          readonly blueprintSizeBytes: number | null;
+          readonly blueprintMtimeMs: number | null;
+          readonly blueprintStatus: "fresh" | "stale" | "missing";
+        } | null = null;
+        if (isHtml) {
+          const bpStat = await this.#storage
+            .getArchifyBlueprintStat(file.relPath)
+            .catch(() => null);
+          bpFingerprint = {
+            blueprintSizeBytes:
+              bpStat && bpStat.status !== "missing" ? bpStat.sizeBytes : null,
+            blueprintMtimeMs:
+              bpStat && bpStat.status !== "missing" && bpStat.mtimeMs !== null
+                ? bpStat.mtimeMs
+                : null,
+            blueprintStatus: bpStat?.status ?? "missing",
+          };
+          blueprintFingerprintByPath.set(file.relPath, bpFingerprint);
+        }
+
+        const blueprintUnchanged =
+          !isHtml ||
+          bpFingerprint === null ||
+          (prevEntry !== undefined &&
+            (prevEntry.blueprintSizeBytes ?? null) === bpFingerprint.blueprintSizeBytes &&
+            (typeof prevEntry.blueprintMtimeMs === "number"
+              ? Math.round(prevEntry.blueprintMtimeMs)
+              : null) ===
+              (bpFingerprint.blueprintMtimeMs !== null
+                ? Math.round(bpFingerprint.blueprintMtimeMs)
+                : null) &&
+            (prevEntry.blueprintStatus ?? "missing") === bpFingerprint.blueprintStatus);
 
         const unchanged =
           !input.rebuild &&
+          !(formatUpgraded && isHtml) &&
           prevEntry !== undefined &&
           remoteDoc !== undefined &&
           prevEntry.documentId === docId &&
           prevEntry.sizeBytes === file.sizeBytes &&
           Math.round(prevEntry.mtimeMs) === Math.round(file.mtimeMs) &&
+          blueprintUnchanged &&
           normalizeRemoteDocStatus(remoteDoc.status) !== "failed";
 
         if (unchanged && remoteDoc) {
@@ -698,6 +770,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
             status: remoteStatus,
             operationId: remoteStatus === "pending" ? prevEntry.operationId : null,
             lastError: remoteStatus === "failed" ? (remoteDoc.error ?? prevEntry.lastError) : null,
+            ...(bpFingerprint ? bpFingerprint : {}),
           };
           continue;
         }
@@ -717,8 +790,9 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
         const batchFiles: Array<(typeof localFiles)[number]> = [];
 
         for (const file of batch) {
+          const bpFp = blueprintFingerprintByPath.get(file.relPath);
           try {
-            const loaded = await this.#storage.readFileText(file.relPath);
+            const loaded = await this.#storage.readIndexableText(file.relPath);
             if (loaded.text.length === 0) {
               nextManifestFiles[file.relPath] = {
                 documentId: libraryDocumentIdForPath(file.relPath),
@@ -728,6 +802,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
                 status: "failed",
                 operationId: null,
                 lastError: "文本文件内容为空。",
+                ...(bpFp ? bpFp : {}),
               };
               continue;
             }
@@ -747,6 +822,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
               status: "failed",
               operationId: null,
               lastError: error instanceof Error ? error.message : "读取本地文本文件失败。",
+              ...(bpFp ? bpFp : {}),
             };
           }
         }
@@ -763,6 +839,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
           for (const file of batchFiles) {
             const docId = libraryDocumentIdForPath(file.relPath);
             const isPending = opId !== null && !unchangedSet.has(docId);
+            const bpFp = blueprintFingerprintByPath.get(file.relPath);
             nextManifestFiles[file.relPath] = {
               documentId: docId,
               sizeBytes: file.sizeBytes,
@@ -771,6 +848,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
               status: isPending ? "pending" : "ready",
               operationId: isPending ? opId : null,
               lastError: null,
+              ...(bpFp ? bpFp : {}),
             };
           }
         } catch (error) {
@@ -779,6 +857,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
           for (let i = 0; i < batchFiles.length; i += 1) {
             const file = batchFiles[i]!;
             const item = batchItems[i]!;
+            const bpFp = blueprintFingerprintByPath.get(file.relPath);
             try {
               const singleRes = await this.#hindsight.ingestKnowledgeText(this.#bankId, [item], {
                 async: true,
@@ -795,6 +874,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
                 status: isPending ? "pending" : "ready",
                 operationId: isPending ? opId : null,
                 lastError: null,
+                ...(bpFp ? bpFp : {}),
               };
             } catch (singleErr) {
               if (isTerminalFailure(singleErr)) throw singleErr;
@@ -806,6 +886,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
                 status: "failed",
                 operationId: null,
                 lastError: singleErr instanceof Error ? singleErr.message : "文本入库失败。",
+                ...(bpFp ? bpFp : {}),
               };
             }
           }
@@ -1178,7 +1259,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
         let fileText = textCache.get(relPath);
         if (fileText === undefined) {
           try {
-            fileText = (await this.#storage.readFileText(relPath)).text;
+            fileText = (await this.#storage.readIndexableText(relPath)).text;
           } catch {
             fileText = null;
           }
