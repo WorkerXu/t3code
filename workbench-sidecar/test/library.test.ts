@@ -923,6 +923,27 @@ describe("LibraryStorage security, multimodal support, CRUD, deduplication & his
               mimeType: "application/pdf",
               sizeBytes: 256,
             },
+            {
+              type: "file",
+              id: "thread-1-self-lib",
+              name: "library-deploy.md",
+              mimeType: "text/markdown",
+              sizeBytes: 64,
+            },
+            {
+              type: "file",
+              id: "thread-1-self-kb",
+              name: "knowledge-guide.md",
+              mimeType: "text/markdown",
+              sizeBytes: 64,
+            },
+            {
+              type: "file",
+              id: "thread-1-user-lib-img",
+              name: "library-diagram.png",
+              mimeType: "image/png",
+              sizeBytes: 64,
+            },
           ],
         }),
       );
@@ -942,6 +963,20 @@ describe("LibraryStorage security, multimodal support, CRUD, deduplication & his
         Buffer.from([0x25, 0x50, 0x44, 0x46, 0x00, 0x2d]),
       );
       await fs.writeFile(
+        path.join(attachmentsDir, "thread-1-self-lib.md"),
+        "# 本地资料 · deploy.md",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(attachmentsDir, "thread-1-self-kb.md"),
+        "# 知识页 · guide.md",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(attachmentsDir, "thread-1-user-lib-img.png"),
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      );
+      await fs.writeFile(
         path.join(attachmentsDir, "thread-1-ccc-txt.txt"),
         Buffer.from([0x61, 0x00, 0x62]), // binary NUL disguised as txt -> rejected
       );
@@ -949,6 +984,10 @@ describe("LibraryStorage security, multimodal support, CRUD, deduplication & his
         path.join(attachmentsDir, "thread-1-ddd.zip"),
         Buffer.from([0x50, 0x4b, 0x03, 0x04]), // unsupported zip -> rejected
       );
+      const outsideSecret = path.join(tmp, "outside-secret.png");
+      await fs.writeFile(outsideSecret, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01]));
+      await fs.symlink(outsideSecret, path.join(attachmentsDir, "escape-link.png"));
+      await fs.mkdir(path.join(attachmentsDir, "nested-dir.png"), { recursive: true });
 
       const storage = new LibraryStorage({
         libraryDir: path.join(tmp, "library"),
@@ -957,13 +996,55 @@ describe("LibraryStorage security, multimodal support, CRUD, deduplication & his
       });
 
       const list = await storage.listHistoricalAttachments();
-      assert.equal(list.length, 3);
+      assert.equal(list.length, 4);
       const byId = new Map(list.map((item) => [item.attachmentId, item]));
       assert.equal(byId.get("thread-1-aaa-md")?.mediaType, "text");
       assert.equal(byId.get("thread-1-bbb")?.mediaType, "image");
       assert.equal(byId.get("thread-1-bbb")?.name, "screenshot.png");
       assert.equal(byId.get("thread-1-pdf")?.mediaType, "document");
       assert.equal(byId.get("thread-1-pdf")?.name, "白皮书.pdf");
+      assert.equal(byId.get("thread-1-user-lib-img")?.mediaType, "image");
+      assert.equal(byId.has("thread-1-self-lib"), false);
+      assert.equal(byId.has("thread-1-self-kb"), false);
+
+      // resolveHistoricalAttachmentFile matches attachmentId / diskName / diskStem and rejects unsafe targets
+      const resolvedById = await storage.resolveHistoricalAttachmentFile("thread-1-bbb");
+      assert.equal(resolvedById.name, "screenshot.png");
+      assert.equal(resolvedById.diskName, "thread-1-bbb.png");
+      assert.equal(resolvedById.mediaType, "image");
+      assert.equal(resolvedById.mimeType, "image/png");
+      assert.equal(resolvedById.sizeBytes, 5);
+      const resolvedByDiskName = await storage.resolveHistoricalAttachmentFile("thread-1-pdf.pdf");
+      assert.equal(resolvedByDiskName.name, "白皮书.pdf");
+      assert.equal(resolvedByDiskName.mimeType, "application/pdf");
+      const resolvedByStem = await storage.resolveHistoricalAttachmentFile("thread-1-aaa-md");
+      assert.equal(resolvedByStem.name, "架构方案.md");
+      assert.equal(resolvedByStem.mimeType, "text/markdown; charset=utf-8");
+
+      await assert.rejects(
+        () => storage.resolveHistoricalAttachmentFile("../outside-secret.png"),
+        (err: unknown) => err instanceof SidecarError && err.status === 400,
+      );
+      await assert.rejects(
+        () => storage.resolveHistoricalAttachmentFile("escape-link.png"),
+        (err: unknown) =>
+          err instanceof SidecarError && err.code === "not_found" && err.status === 404,
+      );
+      await assert.rejects(
+        () => storage.resolveHistoricalAttachmentFile("nested-dir.png"),
+        (err: unknown) =>
+          err instanceof SidecarError && err.code === "not_found" && err.status === 404,
+      );
+      await assert.rejects(
+        () => storage.resolveHistoricalAttachmentFile("thread-1-self-lib"),
+        (err: unknown) =>
+          err instanceof SidecarError && err.code === "not_found" && err.status === 404,
+      );
+      await assert.rejects(
+        () => storage.resolveHistoricalAttachmentFile("does-not-exist"),
+        (err: unknown) =>
+          err instanceof SidecarError && err.code === "not_found" && err.status === 404,
+      );
 
       const imported = await storage.importHistoricalAttachments({
         attachmentIds: ["thread-1-aaa-md", "thread-1-bbb", "thread-1-pdf", "missing-id"],
@@ -1653,6 +1734,11 @@ describe("End-to-end HTTP routes via createServer (Hindsight KB + multimodal)", 
       path.join(t3StateDir, "attachments", "t1-22222222-2222-2222-2222-222222222222.png"),
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     );
+    await fs.writeFile(
+      path.join(t3StateDir, "attachments", "library-self-context.md"),
+      "# 本地资料 · 自动附带上下文",
+      "utf8",
+    );
 
     const mockKb = await startMockHindsightKbServer();
     const config = makeConfig({
@@ -2102,7 +2188,7 @@ describe("End-to-end HTTP routes via createServer (Hindsight KB + multimodal)", 
       );
       assert.equal(cancelDoneRes.status, 200);
 
-      // 11. Historical multimodal attachments list & import
+      // 11. Historical multimodal attachments list, attachment-raw preview streaming & import
       const attListRes = await fetch(
         `${baseUrl}/api/workbench/library/attachments?environmentId=env-local`,
         { headers: cookieHeaders },
@@ -2112,7 +2198,95 @@ describe("End-to-end HTTP routes via createServer (Hindsight KB + multimodal)", 
         items: Array<{ attachmentId: string; fileName: string; mediaType: string }>;
       };
       assert.equal(attList.items.length, 2);
-      assert.ok(attList.items.some((item) => item.mediaType === "image"));
+      assert.equal(
+        attList.items.some((item) => item.fileName === "library-self-context.md"),
+        false,
+      );
+      const pngItem = attList.items.find((item) => item.mediaType === "image")!;
+      const mdItem = attList.items.find((item) => item.mediaType === "text")!;
+      assert.ok(pngItem);
+      assert.ok(mdItem);
+
+      // 11b. GET & HEAD /attachment-raw (image, text, Range 206, 416, security guards)
+      const attRawPngRes = await fetch(
+        `${baseUrl}/api/workbench/library/attachment-raw?environmentId=env-local&attachmentId=${encodeURIComponent(pngItem.attachmentId)}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(attRawPngRes.status, 200);
+      assert.equal(attRawPngRes.headers.get("content-type"), "image/png");
+      assert.equal(attRawPngRes.headers.get("accept-ranges"), "bytes");
+      assert.equal(attRawPngRes.headers.get("cache-control"), "private, max-age=60");
+      assert.equal(attRawPngRes.headers.get("x-content-type-options"), "nosniff");
+      assert.deepEqual(
+        Buffer.from(await attRawPngRes.arrayBuffer()),
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      );
+
+      const attRawMdRes = await fetch(
+        `${baseUrl}/api/workbench/library/attachment-raw?environmentId=env-local&attachmentId=${encodeURIComponent(mdItem.attachmentId)}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(attRawMdRes.status, 200);
+      assert.equal(attRawMdRes.headers.get("content-type"), "text/markdown; charset=utf-8");
+      assert.equal(await attRawMdRes.text(), "# 历史附件\n来自旧对话的笔记");
+
+      const attRawHeadRes = await fetch(
+        `${baseUrl}/api/workbench/library/attachment-raw?environmentId=env-local&attachmentId=${encodeURIComponent(pngItem.attachmentId)}&download=1`,
+        { method: "HEAD", headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(attRawHeadRes.status, 200);
+      assert.equal(attRawHeadRes.headers.get("content-type"), "image/png");
+      assert.equal(attRawHeadRes.headers.get("content-length"), "8");
+      assert.match(attRawHeadRes.headers.get("content-disposition") ?? "", /^attachment;/u);
+      assert.equal((await attRawHeadRes.arrayBuffer()).byteLength, 0);
+
+      const attRawRangeRes = await fetch(
+        `${baseUrl}/api/workbench/library/attachment-raw?environmentId=env-local&attachmentId=${encodeURIComponent(pngItem.attachmentId)}`,
+        { headers: { cookie: "t3_session=ok", range: "bytes=0-3" } },
+      );
+      assert.equal(attRawRangeRes.status, 206);
+      assert.equal(attRawRangeRes.headers.get("content-type"), "image/png");
+      assert.equal(attRawRangeRes.headers.get("content-range"), "bytes 0-3/8");
+      assert.equal(attRawRangeRes.headers.get("content-length"), "4");
+      assert.deepEqual(
+        Buffer.from(await attRawRangeRes.arrayBuffer()),
+        Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+      );
+
+      const attRawBadRangeRes = await fetch(
+        `${baseUrl}/api/workbench/library/attachment-raw?environmentId=env-local&attachmentId=${encodeURIComponent(pngItem.attachmentId)}`,
+        { headers: { cookie: "t3_session=ok", range: "bytes=999-1000" } },
+      );
+      assert.equal(attRawBadRangeRes.status, 416);
+
+      const attRawTraversalRes = await fetch(
+        `${baseUrl}/api/workbench/library/attachment-raw?environmentId=env-local&attachmentId=${encodeURIComponent("../secret.png")}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(attRawTraversalRes.status, 400);
+
+      const attRawMissingRes = await fetch(
+        `${baseUrl}/api/workbench/library/attachment-raw?environmentId=env-local&attachmentId=missing-attachment`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(attRawMissingRes.status, 404);
+
+      const attRawSelfFilteredRes = await fetch(
+        `${baseUrl}/api/workbench/library/attachment-raw?environmentId=env-local&attachmentId=${encodeURIComponent("library-self-context.md")}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(attRawSelfFilteredRes.status, 404);
+
+      const attRawUnauthRes = await fetch(
+        `${baseUrl}/api/workbench/library/attachment-raw?environmentId=env-local&attachmentId=${encodeURIComponent(pngItem.attachmentId)}`,
+      );
+      assert.equal(attRawUnauthRes.status, 401);
+
+      const attRawRemoteRes = await fetch(
+        `${baseUrl}/api/workbench/library/attachment-raw?environmentId=env-remote&attachmentId=${encodeURIComponent(pngItem.attachmentId)}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(attRawRemoteRes.status, 400);
 
       const importRes = await fetch(`${baseUrl}/api/workbench/library/import-attachments`, {
         method: "POST",

@@ -432,6 +432,69 @@ async function streamFileRange(
   });
 }
 
+async function sendRawFileStreamResponse(
+  request: IncomingMessage,
+  response: ServerResponse,
+  fileInfo: {
+    readonly absPath: string;
+    readonly name: string;
+    readonly mediaType: LibraryMediaCategory;
+    readonly mimeType: string;
+    readonly sizeBytes: number;
+  },
+  options: {
+    readonly download: boolean;
+    readonly cacheControl: string;
+  },
+): Promise<void> {
+  const contentType =
+    fileInfo.mediaType === "text" && !/charset=/iu.test(fileInfo.mimeType)
+      ? `${fileInfo.mimeType}; charset=utf-8`
+      : fileInfo.mimeType;
+
+  response.setHeader("content-type", contentType);
+  response.setHeader("accept-ranges", "bytes");
+  response.setHeader("x-content-type-options", "nosniff");
+  response.setHeader("cache-control", options.cacheControl);
+  response.setHeader(
+    "content-disposition",
+    `${options.download ? "attachment" : "inline"}; ${encodeContentDispositionFileName(fileInfo.name)}`,
+  );
+
+  const rangeHeader = typeof request.headers.range === "string" ? request.headers.range : null;
+  if (rangeHeader) {
+    const parsedRange = parseSingleByteRange(rangeHeader, fileInfo.sizeBytes);
+    if (!parsedRange) {
+      response.statusCode = 416;
+      response.setHeader("content-range", `bytes */${String(fileInfo.sizeBytes)}`);
+      response.setHeader("content-length", "0");
+      response.end();
+      return;
+    }
+    const chunkLength = parsedRange.end - parsedRange.start + 1;
+    response.statusCode = 206;
+    response.setHeader(
+      "content-range",
+      `bytes ${String(parsedRange.start)}-${String(parsedRange.end)}/${String(fileInfo.sizeBytes)}`,
+    );
+    response.setHeader("content-length", String(chunkLength));
+    if (request.method === "HEAD") {
+      response.end();
+      return;
+    }
+    await streamFileRange(fileInfo.absPath, response, parsedRange);
+    return;
+  }
+
+  response.statusCode = 200;
+  response.setHeader("content-length", String(fileInfo.sizeBytes));
+  if (request.method === "HEAD") {
+    response.end();
+    return;
+  }
+  await streamFileRange(fileInfo.absPath, response);
+}
+
 export async function handleLibraryRoute(
   action: string,
   request: IncomingMessage,
@@ -602,47 +665,32 @@ export async function handleLibraryRoute(
     const rawDownload = url.searchParams.get("download");
     const download = rawDownload === "1" || rawDownload === "true";
 
-    response.setHeader("content-type", fileInfo.mimeType);
-    response.setHeader("accept-ranges", "bytes");
-    response.setHeader("x-content-type-options", "nosniff");
-    response.setHeader("cache-control", "private, no-cache");
-    response.setHeader(
-      "content-disposition",
-      `${download ? "attachment" : "inline"}; ${encodeContentDispositionFileName(fileInfo.name)}`,
-    );
+    await sendRawFileStreamResponse(request, response, fileInfo, {
+      download,
+      cacheControl: "private, no-cache",
+    });
+    return;
+  }
 
-    const rangeHeader = typeof request.headers.range === "string" ? request.headers.range : null;
-    if (rangeHeader) {
-      const parsedRange = parseSingleByteRange(rangeHeader, fileInfo.sizeBytes);
-      if (!parsedRange) {
-        response.statusCode = 416;
-        response.setHeader("content-range", `bytes */${String(fileInfo.sizeBytes)}`);
-        response.setHeader("content-length", "0");
-        response.end();
-        return;
-      }
-      const chunkLength = parsedRange.end - parsedRange.start + 1;
-      response.statusCode = 206;
-      response.setHeader(
-        "content-range",
-        `bytes ${String(parsedRange.start)}-${String(parsedRange.end)}/${String(fileInfo.sizeBytes)}`,
+  if (action === "attachment-raw") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      throw new SidecarError(
+        "method_not_allowed",
+        "Use GET or HEAD for library historical attachment raw file.",
+        405,
       );
-      response.setHeader("content-length", String(chunkLength));
-      if (request.method === "HEAD") {
-        response.end();
-        return;
-      }
-      await streamFileRange(fileInfo.absPath, response, parsedRange);
-      return;
     }
+    await helpers.requireSessionScope("orchestration:read");
+    await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+    const attachmentId = requireQueryString(url, "attachmentId");
+    const fileInfo = await deps.storage.resolveHistoricalAttachmentFile(attachmentId);
+    const rawDownload = url.searchParams.get("download");
+    const download = rawDownload === "1" || rawDownload === "true";
 
-    response.statusCode = 200;
-    response.setHeader("content-length", String(fileInfo.sizeBytes));
-    if (request.method === "HEAD") {
-      response.end();
-      return;
-    }
-    await streamFileRange(fileInfo.absPath, response);
+    await sendRawFileStreamResponse(request, response, fileInfo, {
+      download,
+      cacheControl: "private, max-age=60",
+    });
     return;
   }
 

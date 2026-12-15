@@ -386,6 +386,36 @@ function attachmentFileExtension(fileName: string): string {
   return extension;
 }
 
+function isSelfGeneratedLibraryAttachmentName(displayName: string): boolean {
+  const lower = displayName.trim().toLowerCase();
+  if (!lower.endsWith(".md")) return false;
+  return lower.startsWith("library-") || lower.startsWith("knowledge-");
+}
+
+function matchHistoricalAttachment(
+  available: readonly HistoricalAttachmentItem[],
+  requestedId: string,
+): HistoricalAttachmentItem | null {
+  let byDiskName: HistoricalAttachmentItem | null = null;
+  let byDiskStem: HistoricalAttachmentItem | null = null;
+  for (const item of available) {
+    if (item.attachmentId === requestedId) {
+      return item;
+    }
+    if (byDiskName === null && item.diskName === requestedId) {
+      byDiskName = item;
+    }
+    if (byDiskStem === null) {
+      const ext = path.extname(item.diskName);
+      const stem = ext ? item.diskName.slice(0, -ext.length) : item.diskName;
+      if (stem && stem === requestedId) {
+        byDiskStem = item;
+      }
+    }
+  }
+  return byDiskName ?? byDiskStem;
+}
+
 interface AttachmentDbMeta {
   readonly attachmentId: string;
   readonly name: string;
@@ -1481,6 +1511,8 @@ export class LibraryStorage {
             ? `${rawDisplayName}${extFromDisk}`
             : rawDisplayName;
 
+      if (isSelfGeneratedLibraryAttachmentName(displayName)) continue;
+
       const mediaType = getLibraryMediaCategory(displayName);
       if (!mediaType) continue;
 
@@ -1508,6 +1540,76 @@ export class LibraryStorage {
     items.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const maxItems = options.maxItems ?? MAX_HISTORICAL_ATTACHMENTS;
     return Number.isFinite(maxItems) ? items.slice(0, maxItems) : items;
+  }
+
+  async resolveHistoricalAttachmentFile(rawAttachmentId: string): Promise<{
+    readonly absPath: string;
+    readonly diskName: string;
+    readonly name: string;
+    readonly mediaType: LibraryMediaCategory;
+    readonly mimeType: string;
+    readonly sizeBytes: number;
+  }> {
+    if (
+      typeof rawAttachmentId !== "string" ||
+      rawAttachmentId.trim() === "" ||
+      rawAttachmentId.length > 512 ||
+      /[\u0000-\u001f\u007f/\\]/u.test(rawAttachmentId)
+    ) {
+      throw new SidecarError("invalid_request", "无效的历史附件 ID。", 400);
+    }
+    const requestedId = rawAttachmentId.trim();
+    if (requestedId === "." || requestedId === "..") {
+      throw new SidecarError("invalid_request", "无效的历史附件 ID。", 400);
+    }
+    if (!this.#t3StateDir) {
+      throw new SidecarError("not_found", "历史附件不存在。", 404);
+    }
+    const attachmentsDir = path.join(this.#t3StateDir, "attachments");
+    const realAttachmentsDir = await fs.realpath(attachmentsDir).catch(() => null);
+    if (!realAttachmentsDir) {
+      throw new SidecarError("not_found", "历史附件不存在。", 404);
+    }
+
+    const available = await this.listHistoricalAttachments({ maxItems: Number.POSITIVE_INFINITY });
+    const match = matchHistoricalAttachment(available, requestedId);
+    if (!match || path.basename(match.diskName) !== match.diskName) {
+      throw new SidecarError("not_found", "历史附件不存在或不支持预览。", 404);
+    }
+
+    const srcAbs = path.join(realAttachmentsDir, match.diskName);
+    let lstat: Awaited<ReturnType<typeof fs.lstat>>;
+    try {
+      lstat = await fs.lstat(srcAbs);
+    } catch (error) {
+      const errno = error as NodeJS.ErrnoException;
+      if (errno.code === "ENOENT") {
+        throw new SidecarError("not_found", "历史附件不存在。", 404);
+      }
+      throw error;
+    }
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      throw new SidecarError("not_found", "历史附件不存在。", 404);
+    }
+
+    const realSrc = await fs.realpath(srcAbs).catch(() => null);
+    if (!realSrc || !isWithinRoot(realSrc, realAttachmentsDir)) {
+      throw new SidecarError("not_found", "历史附件不存在。", 404);
+    }
+
+    const stat = await fs.stat(realSrc).catch(() => null);
+    if (!stat || !stat.isFile() || stat.size === 0 || stat.size > MAX_LIBRARY_UPLOAD_BYTES) {
+      throw new SidecarError("not_found", "历史附件不存在。", 404);
+    }
+
+    return {
+      absPath: realSrc,
+      diskName: match.diskName,
+      name: match.name,
+      mediaType: match.mediaType,
+      mimeType: match.mimeType,
+      sizeBytes: stat.size,
+    };
   }
 
   async importHistoricalAttachments(input: {
