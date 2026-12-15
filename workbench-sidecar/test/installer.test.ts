@@ -12,6 +12,7 @@ import {
   atomicReplaceDirectory,
   normalizeMagpieSource,
   removeBackup,
+  resolveMagpieTargetAgents,
   resolvePathLockKey,
   safeSkillDirName,
 } from "../src/skills/installer.ts";
@@ -1200,5 +1201,218 @@ test("Magpie conflict check and overwrite match via Magpie probe when preview pa
       "/api/library/skills/update",
       "/api/library/skills/agents",
     ],
+  );
+});
+
+test("Magpie fresh install syncs all enabled supported agents from instructions.agents", async () => {
+  const { installer, magpie } = makeInstaller({
+    target: target("/tmp/unused", {
+      available: true,
+      sharedMode: false,
+      agentId: "codex",
+      libraryDir: "/tmp/library",
+      routerEnabled: false,
+    }),
+    library: {
+      instructions: {
+        agents: ["codex", "agy", "cursor", 42, null, "claude", "agy"],
+      },
+      skills: [],
+    },
+  });
+
+  const result = await installer.install({
+    environmentId: "env-local",
+    instanceId: "codex",
+    targetMode: "magpie",
+    source: "anthropics/skills",
+    skillId: "pdf",
+    commitSha: SHA,
+    resolution: "ask",
+  });
+
+  assert.equal(result.status, "installed");
+  assert.deepEqual(magpie.calls, [
+    {
+      path: "/api/library/skills/probe",
+      body: { source: "anthropics/skills" },
+    },
+    {
+      path: "/api/library/skills/install",
+      body: {
+        source: "anthropics/skills",
+        paths: ["pdf"],
+        agents: ["agy", "claude", "codex"],
+      },
+    },
+  ]);
+});
+
+test("Magpie fresh install supports live instruction agent objects and falls back to [agentId] when empty", async () => {
+  const liveRun = makeInstaller({
+    target: target("/tmp/unused", {
+      available: true,
+      sharedMode: false,
+      agentId: "codex",
+      libraryDir: "/tmp/library",
+      routerEnabled: false,
+    }),
+    library: {
+      instructions: {
+        agents: [
+          { agent: "agy", on: true },
+          { agent: "claude", on: true },
+          { agent: "codex", on: false },
+          { agent: "cursor", on: true },
+        ],
+      },
+      skills: [],
+    },
+  });
+  await liveRun.installer.install({
+    environmentId: "env-local",
+    instanceId: "codex",
+    targetMode: "magpie",
+    source: "anthropics/skills",
+    skillId: "pdf",
+    commitSha: SHA,
+    resolution: "ask",
+  });
+  assert.deepEqual(liveRun.magpie.calls[1], {
+    path: "/api/library/skills/install",
+    body: {
+      source: "anthropics/skills",
+      paths: ["pdf"],
+      agents: ["agy", "claude", "codex"],
+    },
+  });
+
+  const fallbackRun = makeInstaller({
+    target: target("/tmp/unused", {
+      available: true,
+      sharedMode: false,
+      agentId: "agy",
+      libraryDir: "/tmp/library",
+      routerEnabled: false,
+    }),
+    library: {
+      instructions: { agents: ["cursor", null, 123] },
+      skills: [],
+    },
+  });
+  await fallbackRun.installer.install({
+    environmentId: "env-local",
+    instanceId: "antigravity",
+    targetMode: "magpie",
+    source: "anthropics/skills",
+    skillId: "pdf",
+    commitSha: SHA,
+    resolution: "ask",
+  });
+  assert.deepEqual(fallbackRun.magpie.calls[1], {
+    path: "/api/library/skills/install",
+    body: {
+      source: "anthropics/skills",
+      paths: ["pdf"],
+      agents: ["agy"],
+    },
+  });
+});
+
+test("Magpie reuse and overwrite merge enabled agents while preserving externally bound agents", async () => {
+  const sharedLibrary = {
+    skillRouter: false,
+    instructions: {
+      agents: ["agy", "claude", "codex"],
+    },
+    skills: [
+      {
+        name: "pdf",
+        source: { kind: "github", repo: "anthropics/skills", path: "pdf" },
+        agents: ["cursor", "claude", "windsurf"],
+      },
+    ],
+  };
+
+  const reuseRun = makeInstaller({
+    target: target("/tmp/unused", {
+      available: true,
+      sharedMode: false,
+      agentId: "codex",
+      libraryDir: "/tmp/library",
+      routerEnabled: false,
+    }),
+    library: sharedLibrary,
+  });
+  const reused = await reuseRun.installer.install({
+    environmentId: "env-local",
+    instanceId: "codex",
+    targetMode: "magpie",
+    source: "anthropics/skills",
+    skillId: "pdf",
+    commitSha: SHA,
+    resolution: "reuse",
+  });
+  assert.equal(reused.status, "reused");
+  assert.deepEqual(reuseRun.magpie.calls, [
+    {
+      path: "/api/library/skills/agents",
+      body: {
+        name: "pdf",
+        agents: ["cursor", "claude", "windsurf", "agy", "codex"],
+      },
+    },
+  ]);
+
+  const overwriteRun = makeInstaller({
+    target: target("/tmp/unused", {
+      available: true,
+      sharedMode: false,
+      agentId: "agy",
+      libraryDir: "/tmp/library",
+      routerEnabled: false,
+    }),
+    library: sharedLibrary,
+  });
+  const overwritten = await overwriteRun.installer.install({
+    environmentId: "env-local",
+    instanceId: "antigravity",
+    targetMode: "magpie",
+    source: "anthropics/skills",
+    skillId: "pdf",
+    commitSha: SHA,
+    resolution: "overwrite",
+  });
+  assert.equal(overwritten.status, "overwritten");
+  assert.deepEqual(overwriteRun.magpie.calls, [
+    {
+      path: "/api/library/skills/update",
+      body: { name: "pdf", replace: true },
+    },
+    {
+      path: "/api/library/skills/agents",
+      body: {
+        name: "pdf",
+        agents: ["cursor", "claude", "windsurf", "agy", "codex"],
+      },
+    },
+  ]);
+});
+
+test("resolveMagpieTargetAgents deduplicates and keeps deterministic ordering", () => {
+  assert.deepEqual(
+    resolveMagpieTargetAgents({
+      agentId: "codex",
+      library: {},
+    }),
+    ["codex"],
+  );
+  assert.deepEqual(
+    resolveMagpieTargetAgents({
+      existingAgents: ["windsurf", "claude", "windsurf"],
+      agentId: "codex",
+      library: { instructions: { agents: ["codex", "agy", "claude"] } },
+    }),
+    ["windsurf", "claude", "agy", "codex"],
   );
 });

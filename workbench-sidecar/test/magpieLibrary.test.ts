@@ -120,6 +120,25 @@ test("enriches live string sources with the disk structured source by name", () 
   ]);
 });
 
+test("keeps live instructions authoritative while enriching missing live instructions from disk", () => {
+  const fromDisk = mergeMagpieLibrary(
+    { dir: "/tmp/library", sharedSkills: false, skills: [] },
+    { instructions: { agents: ["agy", "claude", "codex"] }, skills: [] },
+  );
+  assert.deepEqual(fromDisk.instructions, { agents: ["agy", "claude", "codex"] });
+
+  const liveWins = mergeMagpieLibrary(
+    {
+      dir: "/tmp/library",
+      sharedSkills: false,
+      instructions: { agents: [{ agent: "codex", on: true }] },
+      skills: [],
+    },
+    { instructions: { agents: ["agy", "claude", "codex"] }, skills: [] },
+  );
+  assert.deepEqual(liveWins.instructions, { agents: [{ agent: "codex", on: true }] });
+});
+
 test("recognizes a live string source and a disk structured source as the same skill", async () => {
   const library = mergeMagpieLibrary(
     {

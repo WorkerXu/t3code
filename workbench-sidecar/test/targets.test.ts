@@ -8,6 +8,7 @@ import { SidecarError } from "../src/errors.ts";
 import {
   detectMagpie,
   describeTargets,
+  readMagpieEnabledAgents,
   readMagpieLibrarySnapshot,
   readDriver,
   readProviderInstance,
@@ -402,6 +403,76 @@ test("an unreadable library file is reported instead of treated as missing", asy
     });
     assert.equal(status.available, false);
     assert.match(status.disabledReason ?? "", /not JSON/u);
+  } finally {
+    await fs.rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("readMagpieEnabledAgents filters, deduplicates, and stably sorts disk and live instruction agents", () => {
+  assert.deepEqual(
+    readMagpieEnabledAgents({
+      instructions: {
+        agents: ["codex", "agy", 42, null, "cursor", "claude", "agy"],
+      },
+    }),
+    ["agy", "claude", "codex"],
+  );
+  assert.deepEqual(
+    readMagpieEnabledAgents({
+      instructions: {
+        agents: [
+          { agent: "codex", on: true },
+          { agent: "claude", on: false },
+          { agent: "agy", on: true },
+          { agent: "cursor", on: true },
+        ],
+      },
+    }),
+    ["agy", "codex"],
+  );
+  assert.deepEqual(readMagpieEnabledAgents({ skills: [] }), []);
+  assert.deepEqual(readMagpieEnabledAgents({ instructions: { agents: ["cursor", 123] } }), []);
+});
+
+test("detectMagpie exposes filtered enabledAgents from disk and live library snapshots", async () => {
+  const configDir = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-magpie-agents-"));
+  const libraryDir = path.join(configDir, "library");
+  await fs.writeFile(
+    path.join(configDir, "library.json"),
+    JSON.stringify({
+      instructions: { agents: ["codex", "cursor", "agy", "claude"] },
+      skills: [],
+    }),
+    "utf8",
+  );
+  try {
+    const diskStatus = await detectMagpie({
+      configDir,
+      libraryDir,
+      driver: "codex",
+      processEnv: {},
+    });
+    assert.equal(diskStatus.available, true);
+    assert.deepEqual(diskStatus.enabledAgents, ["agy", "claude", "codex"]);
+
+    const liveStatus = await detectMagpie({
+      configDir,
+      libraryDir,
+      driver: "codex",
+      processEnv: {},
+      readLiveLibrary: async () => ({
+        sharedSkills: false,
+        instructions: {
+          agents: [
+            { agent: "agy", on: true },
+            { agent: "claude", on: false },
+            { agent: "codex", on: true },
+          ],
+        },
+      }),
+    });
+    assert.equal(liveStatus.available, true);
+    assert.deepEqual(liveStatus.enabledAgents, ["agy", "codex"]);
   } finally {
     await fs.rm(configDir, { recursive: true, force: true });
   }

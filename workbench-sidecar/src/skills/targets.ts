@@ -14,11 +14,16 @@ export const MAGPIE_AGENT_ID_BY_DRIVER: Readonly<Record<SkillDriver, string>> = 
   claudeAgent: "claude",
 };
 
+const SUPPORTED_MAGPIE_AGENT_IDS: ReadonlySet<string> = new Set(
+  Object.values(MAGPIE_AGENT_ID_BY_DRIVER),
+);
+
 export interface MagpieStatus {
   readonly available: boolean;
   readonly disabledReason?: string;
   readonly libraryDir?: string;
   readonly agentId?: string;
+  readonly enabledAgents?: readonly string[];
   readonly routerEnabled?: boolean;
   readonly sharedMode?: boolean;
 }
@@ -251,6 +256,31 @@ export async function readMagpieLibrarySnapshot(input: {
   return { kind: "missing" };
 }
 
+/**
+ * Extracts the supported Magpie agent ids enabled in `library.instructions.agents`.
+ * Supports both on-disk `library.json` string arrays (`["agy", "claude", "codex"]`)
+ * and live `GET /api/library` instruction-agent objects (`{ agent: "agy", on: true }`).
+ */
+export function readMagpieEnabledAgents(
+  library: Readonly<Record<string, unknown>>,
+): readonly string[] {
+  const instructions = library.instructions;
+  if (!isRecord(instructions) || !Array.isArray(instructions.agents)) return [];
+  const enabled = new Set<string>();
+  for (const entry of instructions.agents) {
+    const id =
+      typeof entry === "string"
+        ? entry
+        : isRecord(entry) && typeof entry.agent === "string" && entry.on === true
+          ? entry.agent
+          : null;
+    if (id !== null && SUPPORTED_MAGPIE_AGENT_IDS.has(id)) {
+      enabled.add(id);
+    }
+  }
+  return [...enabled].sort();
+}
+
 export async function detectMagpie(input: {
   readonly configDir: string;
   readonly libraryDir: string;
@@ -293,10 +323,12 @@ export async function detectMagpie(input: {
     // The live endpoint is authoritative while Magpie is running.
     library = { ...library, ...live };
   }
+  const enabledAgents = readMagpieEnabledAgents(library);
   const status: MagpieStatus = {
     available: true,
     libraryDir,
     agentId: MAGPIE_AGENT_ID_BY_DRIVER[input.driver],
+    ...(enabledAgents.length > 0 ? { enabledAgents } : {}),
     routerEnabled: library.skillRouter === true,
     sharedMode: library.sharedSkills === true,
   };

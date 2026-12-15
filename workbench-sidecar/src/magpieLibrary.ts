@@ -33,6 +33,9 @@ export function mergeMagpieLibrary(
   const diskSkills = Array.isArray(disk.skills) ? disk.skills.filter(isRecord) : [];
   return {
     ...live,
+    ...(live.instructions === undefined && isRecord(disk.instructions)
+      ? { instructions: disk.instructions }
+      : {}),
     skills: liveSkills.map((liveSkill) => {
       if (!isRecord(liveSkill) || typeof liveSkill.name !== "string") return liveSkill;
       if (isRecord(liveSkill.source)) return liveSkill;

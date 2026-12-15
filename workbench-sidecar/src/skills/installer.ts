@@ -15,7 +15,12 @@ import {
   writeTarEntries,
   type TarLimits,
 } from "./tar.ts";
-import type { MagpieLibrarySnapshot, MagpieStatus, TargetDescription } from "./targets.ts";
+import {
+  readMagpieEnabledAgents,
+  type MagpieLibrarySnapshot,
+  type MagpieStatus,
+  type TargetDescription,
+} from "./targets.ts";
 
 export type TargetMode = "agent" | "magpie";
 export type InstallResolution = "ask" | "reuse" | "overwrite";
@@ -289,6 +294,28 @@ function readAgents(entry: Readonly<Record<string, unknown>>): string[] {
   const agents = entry.agents;
   if (!Array.isArray(agents)) return [];
   return agents.filter((agent): agent is string => typeof agent === "string");
+}
+
+export function resolveMagpieTargetAgents(input: {
+  readonly existingAgents?: readonly string[];
+  readonly agentId: string;
+  readonly library: Readonly<Record<string, unknown>>;
+}): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const add = (id: string) => {
+    if (id.length === 0 || seen.has(id)) return;
+    seen.add(id);
+    result.push(id);
+  };
+  for (const existing of input.existingAgents ?? []) {
+    add(existing);
+  }
+  const desired = new Set<string>([input.agentId, ...readMagpieEnabledAgents(input.library)]);
+  for (const id of [...desired].sort()) {
+    add(id);
+  }
+  return result;
 }
 
 function readMagpieSource(entry: Readonly<Record<string, unknown>>): string | null {
@@ -673,12 +700,15 @@ export class Installer {
         );
       }
       const stored = readMagpieSource(existing);
-      const agents = new Set(readAgents(existing));
-      agents.add(agentId);
+      const targetAgents = resolveMagpieTargetAgents({
+        existingAgents: readAgents(existing),
+        agentId,
+        library,
+      });
       if (input.input.resolution === "reuse") {
         await this.#magpie.call("/api/library/skills/agents", {
           name: input.skillName,
-          agents: [...agents],
+          agents: targetAgents,
         });
         await this.#ensureRouterTurnedOn(routerEnabled, input.skillName);
         if (manualOnly) {
@@ -719,7 +749,7 @@ export class Installer {
       );
       await this.#magpie.call("/api/library/skills/agents", {
         name: input.skillName,
-        agents: [...agents],
+        agents: targetAgents,
       });
       await this.#ensureRouterTurnedOn(routerEnabled, input.skillName);
       if (manualOnly) {
@@ -735,11 +765,12 @@ export class Installer {
       };
     }
 
+    const targetAgents = resolveMagpieTargetAgents({ agentId, library });
     const installedName = await this.#installNewToMagpie({
       source: input.input.source,
       skillId: input.input.skillId,
       skillName: input.skillName,
-      agentId,
+      agents: targetAgents,
       library,
       libraryDir,
     });
@@ -762,7 +793,7 @@ export class Installer {
     readonly source: string;
     readonly skillId: string;
     readonly skillName: string;
-    readonly agentId: string;
+    readonly agents: readonly string[];
     readonly library: Readonly<Record<string, unknown>>;
     readonly libraryDir: string;
   }): Promise<string> {
@@ -806,7 +837,7 @@ export class Installer {
       {
         source: input.source,
         paths: [candidate.path],
-        agents: [input.agentId],
+        agents: [...input.agents],
       },
       { timeoutMs: MAGPIE_INSTALL_TIMEOUT_MS },
     );
