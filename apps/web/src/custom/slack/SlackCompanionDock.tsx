@@ -532,7 +532,7 @@ function SlackSettingsPanel({
     try {
       const manifest = await fetchSlackManifest(environmentId);
       setManifestUrl(manifest.appCreateUrl);
-      const copied = await copyTextToClipboard(manifest.yaml || manifest.json);
+      const copied = await copyTextToClipboard(manifest.json || manifest.yaml);
       if (copied) {
         setManifestCopied(true);
         window.setTimeout(() => setManifestCopied(false), 2_000);
@@ -1405,8 +1405,8 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
       style={{ width: `${width}px` }}
       className={cn(
         mode === "float"
-          ? "fixed top-2 right-2 bottom-2 z-40 flex max-w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-2xl border border-border bg-card/95 text-card-foreground shadow-2xl backdrop-blur-md"
-          : "relative flex h-full max-w-[55vw] shrink-0 flex-col overflow-hidden border-l border-border bg-card text-card-foreground",
+          ? "fixed top-[calc(var(--workspace-topbar-height,52px)+4px)] right-3 bottom-3 z-[60] flex max-w-[calc(100vw-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border bg-card/95 text-card-foreground shadow-2xl backdrop-blur-md"
+          : "relative flex h-full max-w-[55vw] shrink-0 flex-col overflow-hidden border-l border-border bg-card pt-(--workspace-topbar-height) text-card-foreground",
       )}
     >
       <div
@@ -1431,7 +1431,12 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
         className="absolute inset-y-0 left-0 z-20 w-1.5 cursor-col-resize outline-hidden transition-colors hover:bg-primary/30 focus-visible:bg-primary/40"
       />
 
-      <header className="flex shrink-0 items-center justify-between gap-1.5 border-b border-border/80 bg-card/90 px-2.5 py-2">
+      <header
+        className={cn(
+          "flex shrink-0 items-center justify-between gap-1.5 border-b border-border/80 bg-card/90 px-2.5 py-2",
+          mode === "dock" && "border-t border-border/80",
+        )}
+      >
         <div className="flex min-w-0 flex-1 items-center gap-1">
           <button
             type="button"

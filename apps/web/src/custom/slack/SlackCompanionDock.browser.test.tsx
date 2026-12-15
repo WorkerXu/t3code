@@ -109,7 +109,9 @@ describe("SlackCompanionDock browser workflow", () => {
       if (url.includes("/api/workbench/slack/manifest")) {
         return jsonResponse({
           yaml: "display_information:\n  name: T3 Slack Companion\n",
-          json: "{}",
+          json: {
+            display_information: { name: "T3 Slack Companion" },
+          },
           appCreateUrl: "https://api.slack.com/apps?new_app=1",
         });
       }
@@ -285,12 +287,16 @@ describe("SlackCompanionDock browser workflow", () => {
     await userEvent.click(page.getByRole("button", { name: "左侧 T3 对话操作" }));
     expect(leftClicked).toHaveBeenCalledTimes(1);
 
-    // Copy manifest
+    // Copy manifest (JSON by default to match Slack's default JSON editor tab)
     await userEvent.click(
       document.querySelector<HTMLButtonElement>("button[data-slack-copy-manifest]")!,
     );
     await vi.waitFor(() => expect(copiedTexts).toHaveLength(1));
-    expect(copiedTexts[0]).toContain("T3 Slack Companion");
+    expect(JSON.parse(copiedTexts[0]!)).toEqual({
+      display_information: { name: "T3 Slack Companion" },
+    });
+    // Float dock must clear the 52px workspace topbar so T3 top-right controls never overlap dock actions
+    expect(dockEl!.getBoundingClientRect().top).toBeGreaterThanOrEqual(52);
 
     // Paste token and save
     const tokenInput = document.querySelector<HTMLInputElement>("input[data-slack-token-input]")!;
