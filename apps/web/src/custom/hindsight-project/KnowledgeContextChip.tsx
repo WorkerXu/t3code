@@ -4,7 +4,9 @@ import {
   BookOpenIcon,
   BrainIcon,
   ExternalLinkIcon,
+  GitCompareArrowsIcon,
   GlobeIcon,
+  NetworkIcon,
   PlugIcon,
   ScanSearchIcon,
   ZapIcon,
@@ -17,6 +19,10 @@ import {
   parseThreadSkillsContextRecord,
   stripThreadSkillsTagForDisplay,
 } from "../mcp-tools/threadSkillContextRecords";
+import {
+  parseArchifyContextRecord,
+  stripArchifyTagForDisplay,
+} from "../workbench-mentions/archifyContextRecords";
 import { parseCamoucatContextRecord } from "../workbench-mentions/camoucatContextRecords";
 import {
   parseMcpToolContextRecord,
@@ -215,6 +221,44 @@ export function renderCustomUserMessageContextChip(input: {
       <ContextChipPopover
         kind="mention"
         icon={<PlugIcon aria-hidden="true" />}
+        label={chipLabel}
+        accessibleLabel={payload.subtitle ? `${payload.title}，${payload.subtitle}` : payload.title}
+        copyMarkdown={input.copyMarkdown}
+      >
+        <div className="max-w-full overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-border/60 px-2 py-1.5">
+            <div className="min-w-0 truncate text-xs font-medium text-popover-foreground">
+              {payload.title}
+            </div>
+            {payload.subtitle ? (
+              <span className="shrink-0 text-2xs text-muted-foreground">{payload.subtitle}</span>
+            ) : null}
+          </div>
+          <div className="max-h-64 overflow-y-auto px-2 py-2">
+            <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-popover-foreground">
+              {displayBody}
+            </pre>
+          </div>
+        </div>
+      </ContextChipPopover>
+    );
+  }
+
+  const parsedArchify = parseArchifyContextRecord(input.record);
+  if (parsedArchify) {
+    const { payload } = parsedArchify;
+    const displayBody = stripArchifyTagForDisplay(payload.content);
+    const chipLabel = input.reference.label || payload.title;
+    return (
+      <ContextChipPopover
+        kind="mention"
+        icon={
+          parsedArchify.kind === "node" ? (
+            <NetworkIcon aria-hidden="true" />
+          ) : (
+            <GitCompareArrowsIcon aria-hidden="true" />
+          )
+        }
         label={chipLabel}
         accessibleLabel={payload.subtitle ? `${payload.title}，${payload.subtitle}` : payload.title}
         copyMarkdown={input.copyMarkdown}

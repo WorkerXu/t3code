@@ -2,11 +2,13 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   CheckIcon,
+  Code2Icon,
   CopyIcon,
   DownloadIcon,
   ExternalLinkIcon,
   EyeIcon,
   FileIcon,
+  FileJsonIcon,
   FileTextIcon,
   FilmIcon,
   FolderIcon,
@@ -16,6 +18,7 @@ import {
   ImageIcon,
   LibraryBigIcon,
   MusicIcon,
+  NetworkIcon,
   PanelLeftIcon,
   PaperclipIcon,
   PencilIcon,
@@ -45,6 +48,7 @@ import {
   createLibraryFolder,
   deleteLibraryFile,
   deleteLibraryFolder,
+  fetchLibraryArchifyBlueprint,
   fetchLibraryCrawlJobs,
   fetchLibraryFile,
   fetchLibraryStatus,
@@ -54,6 +58,8 @@ import {
   resolveWorkbenchLocalEnvironment,
   searchLibrary,
   uploadLibraryFile,
+  type LibraryArchifyBlueprintResponse,
+  type LibraryArchifyMetadata,
   type LibraryClipCommitResponse,
   type LibraryCrawlJobData,
   type LibraryFileContentResponse,
@@ -67,6 +73,7 @@ import {
   type LibraryStatusData,
   type LibraryTreeResponse,
 } from "../workbench/api";
+import { ArchifyViewer } from "../archify/ArchifyViewer";
 import { LibraryClipDialog } from "./LibraryClipDialog";
 import { LibraryCrawlDialog } from "./LibraryCrawlDialog";
 import { LibraryImportAttachmentsDialog } from "./LibraryImportAttachmentsDialog";
@@ -327,9 +334,37 @@ function renderIndexStatusPill(status: LibraryStatusData | null) {
   }
 }
 
+type ArchifyPreviewTab = "interactive" | "blueprint" | "source";
+
+const ARCHIFY_HTML_FILENAME_RE = /\.archify\.html?$/iu;
+
+function formatArchifyBlueprintContent(blueprint: LibraryArchifyBlueprintResponse): string {
+  const raw = blueprint.content ?? "";
+  if (!raw) return "";
+  if (blueprint.format === "json") {
+    try {
+      return JSON.stringify(JSON.parse(raw), null, 2);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+function downloadTextBlob(content: string, filename: string, mimeType: string): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
 interface PreviewModalState {
   readonly path: string;
   readonly mediaType?: LibraryMediaType | undefined;
+  readonly archify?: LibraryArchifyMetadata | undefined;
   readonly lineRange?: { readonly startLine: number; readonly endLine: number } | undefined;
   readonly page?: number | null | undefined;
   readonly startMs?: number | null | undefined;
@@ -352,13 +387,32 @@ function LibraryFilePreviewModal({
   readonly onClose: () => void;
 }) {
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [copiedBlueprintPath, setCopiedBlueprintPath] = useState<string | null>(null);
   const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
+  const [archifyTabState, setArchifyTabState] = useState<{
+    readonly path: string;
+    readonly tab: ArchifyPreviewTab;
+  } | null>(null);
+  const [blueprintState, setBlueprintState] = useState<{
+    readonly key: string;
+    readonly error: string | null;
+    readonly data: LibraryArchifyBlueprintResponse | null;
+  } | null>(null);
+  const [blueprintRetryNonce, setBlueprintRetryNonce] = useState(0);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const open = preview !== null;
   const resolvedDisplayName = preview
     ? (preview.data?.file.name ?? preview.path.split("/").at(-1) ?? preview.path)
     : "";
+  const resolvedPath = preview ? (preview.data?.file.path ?? preview.path) : "";
+  const blueprintRequestKey = `${resolvedPath}\0${String(blueprintRetryNonce)}`;
+  const archifyMeta = preview ? (preview.data?.file.archify ?? preview.archify) : undefined;
+  const isArchifyAsset = Boolean(
+    preview && (archifyMeta?.isArchify || ARCHIFY_HTML_FILENAME_RE.test(resolvedPath)),
+  );
+  const activeArchifyTab: ArchifyPreviewTab =
+    preview && archifyTabState?.path === preview.path ? archifyTabState.tab : "interactive";
   const resolvedMediaType = preview
     ? (preview.data?.mediaType ??
       preview.mediaType ??
@@ -368,7 +422,8 @@ function LibraryFilePreviewModal({
         mimeType: preview.data?.mimeType,
       }))
     : null;
-  const isImageLightboxActive = open && resolvedMediaType === "image" && imageLightboxOpen;
+  const isImageLightboxActive =
+    open && !isArchifyAsset && resolvedMediaType === "image" && imageLightboxOpen;
 
   const handleClose = () => {
     setImageLightboxOpen(false);
@@ -378,15 +433,43 @@ function LibraryFilePreviewModal({
   useFocusLibraryDialogInput(open, dialogRef, closeButtonRef, preview?.path ?? "");
   useLibraryDialogEscape(open && !isImageLightboxActive, handleClose);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads paired Archify blueprint lazily when the user opens the JSON blueprint preview tab
+  useEffect(() => {
+    if (!open || !isArchifyAsset || activeArchifyTab !== "blueprint" || !envId || !resolvedPath) {
+      return;
+    }
+    const controller = new AbortController();
+
+    void fetchLibraryArchifyBlueprint(envId, resolvedPath, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setBlueprintState({ key: blueprintRequestKey, error: null, data });
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setBlueprintState({
+          key: blueprintRequestKey,
+          error: err instanceof WorkbenchApiError ? err.message : "读取 Archify 配对蓝图失败。",
+          data: null,
+        });
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeArchifyTab, blueprintRequestKey, envId, isArchifyAsset, open, resolvedPath]);
+
   if (!preview || !resolvedMediaType) return null;
 
   const copied = copiedPath === preview.path;
+  const copiedBlueprint = copiedBlueprintPath === resolvedPath;
   const activePreviewPath = preview.path;
   const displayName = resolvedDisplayName;
-  const resolvedPath = preview.data?.file.path ?? preview.path;
   const mediaType = resolvedMediaType;
-  const isTextPreview = preview.data ? preview.data.previewableAsText : mediaType === "text";
+  const isTextPreview =
+    !isArchifyAsset && (preview.data ? preview.data.previewableAsText : mediaType === "text");
   const isPdf =
+    !isArchifyAsset &&
     mediaType === "document" &&
     isPdfLibraryFile({
       name: displayName,
@@ -396,9 +479,13 @@ function LibraryFilePreviewModal({
   const rawUrl = envId ? buildLibraryRawUrl(envId, resolvedPath) : null;
   const downloadUrl = envId ? buildLibraryRawUrl(envId, resolvedPath, { download: true }) : null;
   const timeRange = formatLibraryTimeRange(preview.startMs, preview.endMs);
+  const currentBlueprint = blueprintState?.key === blueprintRequestKey ? blueprintState : null;
+  const blueprintLoading = currentBlueprint === null;
+  const formattedBlueprintText = currentBlueprint?.data
+    ? formatArchifyBlueprintContent(currentBlueprint.data)
+    : "";
 
-  const handleCopy = async () => {
-    const text = preview.data?.content;
+  const handleCopyText = async (text: string, mode: "source" | "blueprint") => {
     if (!text) return;
     if (!navigator.clipboard?.writeText) {
       toastManager.add(
@@ -412,10 +499,17 @@ function LibraryFilePreviewModal({
     }
     try {
       await navigator.clipboard.writeText(text);
-      setCopiedPath(activePreviewPath);
-      window.setTimeout(() => {
-        setCopiedPath((prev) => (prev === activePreviewPath ? null : prev));
-      }, 1_800);
+      if (mode === "blueprint") {
+        setCopiedBlueprintPath(resolvedPath);
+        window.setTimeout(() => {
+          setCopiedBlueprintPath((prev) => (prev === resolvedPath ? null : prev));
+        }, 1_800);
+      } else {
+        setCopiedPath(activePreviewPath);
+        window.setTimeout(() => {
+          setCopiedPath((prev) => (prev === activePreviewPath ? null : prev));
+        }, 1_800);
+      }
     } catch {
       toastManager.add(
         stackedThreadToast({
@@ -425,6 +519,20 @@ function LibraryFilePreviewModal({
         }),
       );
     }
+  };
+
+  const handleDownloadBlueprint = () => {
+    const blueprint = currentBlueprint?.data;
+    if (!blueprint || !formattedBlueprintText) return;
+    const stem =
+      displayName.replace(/\.archify\.html?$/iu, "").replace(/\.html?$/iu, "") ||
+      "archify-blueprint";
+    const isMarkdown = blueprint.format === "markdown";
+    downloadTextBlob(
+      formattedBlueprintText,
+      `${stem}.${isMarkdown ? "md" : "json"}`,
+      isMarkdown ? "text/markdown;charset=utf-8" : "application/json;charset=utf-8",
+    );
   };
 
   const content = (
@@ -442,13 +550,28 @@ function LibraryFilePreviewModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-2 backdrop-blur-xs sm:p-4"
     >
       <div className="flex h-[88vh] max-h-full w-[min(94vw,1280px)] max-w-none flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl">
-        <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
-            <LibraryMediaIcon mediaType={mediaType} className="size-4 shrink-0 text-primary" />
+            {isArchifyAsset ? (
+              <NetworkIcon className="size-4 shrink-0 text-primary" aria-hidden="true" />
+            ) : (
+              <LibraryMediaIcon mediaType={mediaType} className="size-4 shrink-0 text-primary" />
+            )}
             <h2 className="min-w-0 truncate text-sm font-semibold text-foreground">
               {displayName}
             </h2>
-            {mediaType !== "text" ? (
+            {isArchifyAsset ? (
+              <>
+                <Badge variant="info" size="sm">
+                  {archifyMeta?.kind === "explainer" ? "Archify 说明页" : "Archify 架构图"}
+                </Badge>
+                {archifyMeta?.hasBlueprint ? (
+                  <Badge variant="secondary" size="sm">
+                    含蓝图
+                  </Badge>
+                ) : null}
+              </>
+            ) : mediaType !== "text" ? (
               <Badge variant="secondary" size="sm">
                 {libraryMediaTypeLabel(mediaType)}
               </Badge>
@@ -469,13 +592,75 @@ function LibraryFilePreviewModal({
               </Badge>
             ) : null}
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {isTextPreview ? (
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {isArchifyAsset ? (
+              <div
+                role="tablist"
+                aria-label="Archify 视图模式"
+                className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5"
+              >
+                {(
+                  [
+                    { id: "interactive", label: "交互视图", icon: EyeIcon },
+                    { id: "blueprint", label: "JSON 蓝图", icon: FileJsonIcon },
+                    { id: "source", label: "HTML 源码", icon: Code2Icon },
+                  ] as const
+                ).map((tab) => {
+                  const Icon = tab.icon;
+                  const selected = activeArchifyTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      onClick={() => setArchifyTabState({ path: activePreviewPath, tab: tab.id })}
+                      className={`inline-flex items-center gap-1 rounded px-2 py-1 text-xs transition-colors ${
+                        selected
+                          ? "bg-background font-medium text-foreground shadow-2xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <Icon className="size-3.5" aria-hidden="true" />
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {isArchifyAsset && activeArchifyTab === "blueprint" && formattedBlueprintText ? (
+              <>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => void handleCopyText(formattedBlueprintText, "blueprint")}
+                >
+                  {copiedBlueprint ? (
+                    <>
+                      <CheckIcon className="size-3.5 text-success" />
+                      已复制蓝图
+                    </>
+                  ) : (
+                    <>
+                      <CopyIcon className="size-3.5" />
+                      复制蓝图
+                    </>
+                  )}
+                </Button>
+                <Button size="xs" variant="outline" onClick={handleDownloadBlueprint}>
+                  <DownloadIcon className="size-3.5" />
+                  {currentBlueprint?.data?.format === "markdown" ? "下载 .md" : "下载 .json"}
+                </Button>
+              </>
+            ) : null}
+
+            {isTextPreview || (isArchifyAsset && activeArchifyTab === "source") ? (
               <Button
                 size="xs"
                 variant="outline"
                 disabled={!preview.data?.content}
-                onClick={() => void handleCopy()}
+                onClick={() => void handleCopyText(preview.data?.content ?? "", "source")}
               >
                 {copied ? (
                   <>
@@ -490,7 +675,9 @@ function LibraryFilePreviewModal({
                 )}
               </Button>
             ) : null}
-            {!isTextPreview &&
+
+            {!isArchifyAsset &&
+            !isTextPreview &&
             rawUrl &&
             (mediaType === "image" || isPdf || mediaType === "video") ? (
               <a
@@ -507,16 +694,18 @@ function LibraryFilePreviewModal({
                 新标签打开
               </a>
             ) : null}
-            {!isTextPreview && downloadUrl ? (
+
+            {(isArchifyAsset || !isTextPreview) && downloadUrl ? (
               <a
                 href={downloadUrl}
                 download={displayName}
                 className="inline-flex h-7 items-center gap-1 rounded-md border border-input bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
               >
                 <DownloadIcon className="size-3.5" aria-hidden="true" />
-                下载
+                {isArchifyAsset ? "下载 HTML" : "下载"}
               </a>
             ) : null}
+
             <Button
               ref={closeButtonRef}
               size="icon-xs"
@@ -535,7 +724,7 @@ function LibraryFilePreviewModal({
             <>
               <span>·</span>
               <span>{formatLibraryBytes(preview.data.file.sizeBytes)}</span>
-              {isTextPreview ? (
+              {isTextPreview || (isArchifyAsset && activeArchifyTab === "source") ? (
                 <>
                   <span>·</span>
                   <span>{preview.data.totalChars.toLocaleString()} 字</span>
@@ -553,7 +742,7 @@ function LibraryFilePreviewModal({
               {preview.heading}
             </Badge>
           ) : null}
-          {preview.data?.truncated ? (
+          {preview.data?.truncated && (!isArchifyAsset || activeArchifyTab === "source") ? (
             <Badge variant="warning" size="sm">
               已截断显示
             </Badge>
@@ -561,7 +750,85 @@ function LibraryFilePreviewModal({
         </div>
 
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-4">
-          {preview.loading ? (
+          {isArchifyAsset ? (
+            activeArchifyTab === "interactive" ? (
+              envId ? (
+                <ArchifyViewer
+                  environmentId={envId}
+                  source="library"
+                  path={resolvedPath}
+                  embed={false}
+                  className="min-h-0 flex-1 rounded-lg border border-border"
+                />
+              ) : (
+                <div className="flex h-full flex-1 items-center justify-center text-xs text-muted-foreground">
+                  当前环境不可用，无法加载交互视图。
+                </div>
+              )
+            ) : activeArchifyTab === "blueprint" ? (
+              blueprintLoading ? (
+                <div className="flex h-full flex-1 items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+                  <Spinner size="xs" aria-hidden="true" />
+                  <span>正在读取配对蓝图…</span>
+                </div>
+              ) : currentBlueprint.error ? (
+                <div
+                  role="alert"
+                  className="flex h-full flex-1 flex-col items-center justify-center gap-2 py-8 text-center text-xs text-destructive"
+                >
+                  <span>{currentBlueprint.error}</span>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => setBlueprintRetryNonce((n) => n + 1)}
+                  >
+                    重试
+                  </Button>
+                </div>
+              ) : currentBlueprint.data?.status === "missing" || !formattedBlueprintText ? (
+                <div className="flex h-full flex-1 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-muted/20 px-6 py-12 text-center text-xs text-muted-foreground">
+                  <FileJsonIcon className="size-8 text-muted-foreground/70" aria-hidden="true" />
+                  <span>该 Archify 文件暂无配对蓝图。</span>
+                </div>
+              ) : (
+                <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
+                  {currentBlueprint.data?.status === "stale" ? (
+                    <div
+                      role="status"
+                      className="flex items-center gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-1.5 text-xs text-warning-foreground"
+                    >
+                      <Badge variant="warning" size="sm">
+                        蓝图已过期
+                      </Badge>
+                      <span>HTML 文件更新时间晚于配对蓝图，蓝图内容可能与当前图示存在差异。</span>
+                    </div>
+                  ) : null}
+                  <pre className="h-full min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-muted/15 p-4 font-mono text-xs leading-relaxed text-foreground">
+                    {formattedBlueprintText}
+                  </pre>
+                </div>
+              )
+            ) : preview.loading ? (
+              <div className="flex h-full flex-1 items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+                <Spinner size="xs" aria-hidden="true" />
+                <span>正在读取 HTML 源码…</span>
+              </div>
+            ) : preview.error ? (
+              <div
+                role="alert"
+                className="flex h-full flex-1 flex-col items-center justify-center gap-2 py-8 text-center text-xs text-destructive"
+              >
+                <span>{preview.error}</span>
+                <Button size="xs" variant="outline" onClick={onRetry}>
+                  重试
+                </Button>
+              </div>
+            ) : (
+              <pre className="h-full min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-muted/15 p-4 font-mono text-xs leading-relaxed text-foreground">
+                {preview.data?.content || "（空文件）"}
+              </pre>
+            )
+          ) : preview.loading ? (
             <div className="flex h-full flex-1 items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
               <Spinner size="xs" aria-hidden="true" />
               <span>正在读取资料内容…</span>
@@ -1218,6 +1485,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
     path: string,
     options?: {
       readonly mediaType?: LibraryMediaType;
+      readonly archify?: LibraryArchifyMetadata;
       readonly lineRange?: { readonly startLine: number; readonly endLine: number };
       readonly page?: number | null;
       readonly startMs?: number | null;
@@ -1230,9 +1498,13 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
     const controller = new AbortController();
     previewAbortRef.current = controller;
 
+    const matchedArchify =
+      options?.archify ?? tree.files.find((entry) => entry.path === path)?.archify;
+
     setPreviewModal({
       path,
       mediaType: options?.mediaType,
+      archify: matchedArchify,
       lineRange: options?.lineRange,
       page: options?.page,
       startMs: options?.startMs,
@@ -2298,18 +2570,39 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                                       onClick={() =>
                                         void openFilePreview(file.path, {
                                           mediaType: inferLibraryMediaType(file),
+                                          ...(file.archify ? { archify: file.archify } : {}),
                                         })
                                       }
                                       className="flex min-w-0 flex-1 items-center gap-2 text-left"
                                     >
-                                      <LibraryMediaIcon
-                                        mediaType={inferLibraryMediaType(file)}
-                                        className="size-4 shrink-0 text-primary/85"
-                                      />
+                                      {file.archify?.isArchify ? (
+                                        <NetworkIcon
+                                          className="size-4 shrink-0 text-primary/85"
+                                          aria-hidden="true"
+                                        />
+                                      ) : (
+                                        <LibraryMediaIcon
+                                          mediaType={inferLibraryMediaType(file)}
+                                          className="size-4 shrink-0 text-primary/85"
+                                        />
+                                      )}
                                       <span className="truncate font-medium text-foreground hover:text-primary">
                                         {file.name}
                                       </span>
-                                      {inferLibraryMediaType(file) !== "text" ? (
+                                      {file.archify?.isArchify ? (
+                                        <>
+                                          <Badge variant="info" size="sm">
+                                            {file.archify.kind === "explainer"
+                                              ? "Archify 说明页"
+                                              : "Archify 架构图"}
+                                          </Badge>
+                                          {file.archify.hasBlueprint ? (
+                                            <Badge variant="secondary" size="sm">
+                                              含蓝图
+                                            </Badge>
+                                          ) : null}
+                                        </>
+                                      ) : inferLibraryMediaType(file) !== "text" ? (
                                         <Badge variant="outline" size="sm">
                                           {libraryMediaTypeLabel(inferLibraryMediaType(file))}
                                         </Badge>
@@ -2357,6 +2650,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                                             onClick={() =>
                                               void openFilePreview(file.path, {
                                                 mediaType: inferLibraryMediaType(file),
+                                                ...(file.archify ? { archify: file.archify } : {}),
                                               })
                                             }
                                           >
@@ -2445,6 +2739,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
           if (previewModal) {
             void openFilePreview(previewModal.path, {
               ...(previewModal.mediaType ? { mediaType: previewModal.mediaType } : {}),
+              ...(previewModal.archify ? { archify: previewModal.archify } : {}),
               ...(previewModal.lineRange ? { lineRange: previewModal.lineRange } : {}),
               ...(previewModal.page !== undefined ? { page: previewModal.page } : {}),
               ...(previewModal.startMs !== undefined ? { startMs: previewModal.startMs } : {}),

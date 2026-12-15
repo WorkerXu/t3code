@@ -152,6 +152,11 @@ import {
   setProjectFileQueryData,
   useProjectFileQuery,
 } from "./projectFilesQueryState";
+import {
+  FilePreviewArchifySurface,
+  FilePreviewArchifyToolbarActions,
+  useFilePreviewArchifyState,
+} from "~/custom/archify/FilePreviewArchifyControls";
 
 const NO_FILE_REVISION_ATOM = Atom.make(null);
 
@@ -1584,6 +1589,14 @@ function FilePreviewPanelContent({
       : relativePath && attachment === undefined
         ? resolvePathLinkTarget(relativePath, cwd)
         : null;
+  const archifyRevisionKey = withRefreshRevision(workspaceMutationId, fileRefreshRevision) ?? "0";
+  const archifyPreview = useFilePreviewArchifyState({
+    environmentId,
+    threadId: threadRef.threadId,
+    filePath: absolutePath,
+    enabled: Boolean(relativePath && attachment === undefined && !draft && isHtml && absolutePath),
+    revisionKey: archifyRevisionKey,
+  });
   const downloadFile = useFileDownload(environmentId);
   // PDFs, large text, and binary or document files render their own Save button.
   const rendersOwnSave = isPdf || showsLargeText || rendersDocumentPreview;
@@ -1783,6 +1796,16 @@ function FilePreviewPanelContent({
               copyContents={copyLargeText}
             />
           ) : null}
+          {renderBrowserFile && archifyPreview.isArchify ? (
+            <FilePreviewArchifyToolbarActions
+              environmentId={environmentId}
+              threadId={threadRef.threadId}
+              filePath={absolutePath}
+              probeItem={archifyPreview.probeItem}
+              enhancedMode={archifyPreview.enhancedMode}
+              onToggleEnhanced={archifyPreview.setEnhancedMode}
+            />
+          ) : null}
           {canOpenInBrowser ? (
             <FileSurfaceAction
               label={gt`Open file in preview browser`}
@@ -1893,17 +1916,29 @@ function FilePreviewPanelContent({
               workspaceMutationId={withRefreshRevision(workspaceMutationId, fileRefreshRevision)}
             />
           ) : relativePath && renderBrowserFile && absolutePath ? (
-            <WorkspaceBrowserPreview
-              key={absolutePath}
-              environmentId={environmentId}
-              threadRef={threadRef}
-              draft={draft}
-              absolutePath={absolutePath}
-              workspaceRoot={cwd}
-              title={relativePath}
-              workspaceMutationId={workspaceMutationId}
-              refreshRevision={fileRefreshRevision}
-            />
+            archifyPreview.enhancedMode ? (
+              <FilePreviewArchifySurface
+                key={`archify:${absolutePath}`}
+                environmentId={environmentId}
+                filePath={absolutePath}
+                threadRef={threadRef}
+                composerDraftTarget={composerDraftTarget}
+                cwd={cwd}
+                revisionKey={archifyRevisionKey}
+              />
+            ) : (
+              <WorkspaceBrowserPreview
+                key={absolutePath}
+                environmentId={environmentId}
+                threadRef={threadRef}
+                draft={draft}
+                absolutePath={absolutePath}
+                workspaceRoot={cwd}
+                title={relativePath}
+                workspaceMutationId={workspaceMutationId}
+                refreshRevision={fileRefreshRevision}
+              />
+            )
           ) : relativePath && absolutePath && showsLargeText ? (
             <WorkspaceLargeTextPreview
               key={`${threadRef.threadId}:${absolutePath}:${renderTable}:${renderMarkdown}:${fileRefreshRevision}`}

@@ -18,6 +18,7 @@ import {
   expandWorkbenchMentions,
   type WorkbenchMentionExpandItem,
 } from "../workbench/api";
+import { buildArchifyContextRecords } from "./archifyContextRecords";
 import { buildCamoucatContextRecords } from "./camoucatContextRecords";
 import { buildMcpToolContextRecords } from "./mcpToolContextRecords";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
@@ -121,10 +122,15 @@ export async function expandWorkbenchMentionsForSend(input: {
 
   expandSeq += 1;
   const requestId = `wm-${Date.now()}-${expandSeq}`;
+  const inlineArchifyChips: WorkbenchMentionChip[] = [];
   const inlineCamoucatChips: WorkbenchMentionChip[] = [];
   const inlineMcpToolChips: WorkbenchMentionChip[] = [];
   const payload: WorkbenchMentionExpandItem[] = [];
   for (const chip of input.mentions) {
+    if (chip.sourceId === "archify-node" || chip.sourceId === "archify-diff") {
+      inlineArchifyChips.push(chip);
+      continue;
+    }
     if (chip.sourceId === "camoucat") {
       inlineCamoucatChips.push(chip);
       continue;
@@ -242,6 +248,14 @@ export async function expandWorkbenchMentionsForSend(input: {
     });
   }
 
+  if (inlineArchifyChips.length > 0) {
+    contextRecords.push(
+      ...buildArchifyContextRecords({
+        requestId,
+        chips: inlineArchifyChips,
+      }),
+    );
+  }
   if (inlineMcpToolChips.length > 0) {
     contextRecords.push(
       ...buildMcpToolContextRecords({

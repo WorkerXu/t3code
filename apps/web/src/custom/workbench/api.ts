@@ -1770,6 +1770,16 @@ export interface LibraryFolderEntry {
   readonly updatedAt: number;
 }
 
+export type LibraryArchifyKind = "diagram" | "explainer";
+export type LibraryArchifyBlueprintStatus = "fresh" | "stale" | "missing";
+
+export interface LibraryArchifyMetadata {
+  readonly isArchify: true;
+  readonly kind: LibraryArchifyKind;
+  readonly hasBlueprint: boolean;
+  readonly blueprintStatus?: LibraryArchifyBlueprintStatus;
+}
+
 export interface LibraryFileEntry {
   readonly path: string;
   readonly name: string;
@@ -1779,6 +1789,7 @@ export interface LibraryFileEntry {
   readonly mimeType: string;
   readonly sizeBytes: number;
   readonly updatedAt: number;
+  readonly archify?: LibraryArchifyMetadata;
 }
 
 export interface LibraryTreeResponse {
@@ -2049,6 +2060,24 @@ function normalizeLibraryFolderEntry(raw: unknown): LibraryFolderEntry {
   };
 }
 
+function normalizeLibraryArchifyMetadata(raw: unknown): LibraryArchifyMetadata | undefined {
+  if (!isRecord(raw) || raw.isArchify !== true) return undefined;
+  const kind: LibraryArchifyKind = raw.kind === "explainer" ? "explainer" : "diagram";
+  const hasBlueprint = raw.hasBlueprint === true;
+  const blueprintStatus: LibraryArchifyBlueprintStatus | undefined =
+    raw.blueprintStatus === "fresh" ||
+    raw.blueprintStatus === "stale" ||
+    raw.blueprintStatus === "missing"
+      ? raw.blueprintStatus
+      : undefined;
+  return {
+    isArchify: true,
+    kind,
+    hasBlueprint,
+    ...(blueprintStatus !== undefined ? { blueprintStatus } : {}),
+  };
+}
+
 function normalizeLibraryFileEntry(raw: unknown): LibraryFileEntry {
   const rec = isRecord(raw) ? raw : {};
   const path = typeof rec.path === "string" ? rec.path : "";
@@ -2062,6 +2091,7 @@ function normalizeLibraryFileEntry(raw: unknown): LibraryFileEntry {
       : mediaType === "text"
         ? "text/plain; charset=utf-8"
         : "application/octet-stream";
+  const archify = normalizeLibraryArchifyMetadata(rec.archify);
   return {
     path,
     name,
@@ -2081,6 +2111,7 @@ function normalizeLibraryFileEntry(raw: unknown): LibraryFileEntry {
         : typeof rec.mtimeMs === "number"
           ? rec.mtimeMs
           : 0,
+    ...(archify !== undefined ? { archify } : {}),
   };
 }
 
@@ -3840,5 +3871,343 @@ export async function saveSlackToLibrary(
     path,
     title,
     indexTriggered: raw.indexTriggered === true,
+  };
+}
+
+export type ArchifyBlueprintPairing = "verified" | "weak";
+
+export interface ArchifyProbeItem {
+  readonly path: string;
+  readonly resolvedPath?: string;
+  readonly isArchify: boolean;
+  readonly kind?: LibraryArchifyKind;
+  readonly title?: string;
+  readonly diagramType?: string;
+  readonly hasBlueprint?: boolean;
+  readonly blueprintPath?: string;
+  readonly blueprintPairing?: ArchifyBlueprintPairing;
+  readonly hasSourceEvidence?: boolean;
+  readonly sizeBytes?: number;
+  readonly mtimeMs?: number;
+}
+
+export interface ArchifyProbeResponse {
+  readonly items: readonly ArchifyProbeItem[];
+}
+
+export type ArchifyViewSource = "workspace" | "library";
+
+export interface ArchifyViewResponse {
+  readonly html: string;
+  readonly kind: LibraryArchifyKind;
+  readonly title: string;
+  readonly diagramType: string;
+  readonly hasSourceEvidence: boolean;
+  readonly hasBlueprint: boolean;
+  readonly blueprintPath: string | null;
+  readonly blueprintPairing: ArchifyBlueprintPairing | null;
+  readonly repoRoot: string | null;
+  readonly repoMatched: boolean;
+  readonly revisionDrift: boolean;
+  readonly headSha: string | null;
+  readonly evidenceRevision: string | null;
+  readonly sizeBytes: number;
+  readonly mtimeMs: number;
+}
+
+export type ArchifyDiffKind = "branch" | "unstaged" | "commit" | "turn";
+
+export interface ArchifyDiffFileEntry {
+  readonly path: string;
+  readonly status: string;
+  readonly additions: number;
+  readonly deletions: number;
+}
+
+export interface ArchifyDiffModuleSummaryEntry {
+  readonly module: string;
+  readonly fileCount: number;
+}
+
+export interface ArchifyDiffContextResponse {
+  readonly repoPath: string;
+  readonly repoName: string;
+  readonly kind: ArchifyDiffKind;
+  readonly branchName: string | null;
+  readonly headSha: string | null;
+  readonly baseRef: string | null;
+  readonly mergeBaseSha: string | null;
+  readonly hasOriginRemote: boolean;
+  readonly recommendedSkill: "archify-pr" | "archify-compare";
+  readonly totalChangedFiles: number;
+  readonly totalAdditions: number;
+  readonly totalDeletions: number;
+  readonly truncated: boolean;
+  readonly files: readonly ArchifyDiffFileEntry[];
+  readonly moduleSummary: readonly ArchifyDiffModuleSummaryEntry[];
+}
+
+export interface SaveArchifyToLibraryResponse {
+  readonly entry: LibraryFileEntry;
+  readonly hasBlueprint: boolean;
+  readonly blueprintPairing: ArchifyBlueprintPairing | null;
+}
+
+export interface LibraryArchifyBlueprintResponse {
+  readonly path: string;
+  readonly status: LibraryArchifyBlueprintStatus;
+  readonly format: "json" | "markdown" | null;
+  readonly content: string | null;
+  readonly sizeBytes: number;
+  readonly mtimeMs: number | null;
+}
+
+function normalizeArchifyBlueprintPairing(raw: unknown): ArchifyBlueprintPairing | undefined {
+  return raw === "verified" || raw === "weak" ? raw : undefined;
+}
+
+function normalizeArchifyProbeItem(raw: unknown): ArchifyProbeItem | null {
+  if (!isRecord(raw) || typeof raw.path !== "string") return null;
+  const kind: LibraryArchifyKind | undefined =
+    raw.kind === "diagram" || raw.kind === "explainer" ? raw.kind : undefined;
+  const blueprintPairing = normalizeArchifyBlueprintPairing(raw.blueprintPairing);
+  return {
+    path: raw.path,
+    ...(typeof raw.resolvedPath === "string" ? { resolvedPath: raw.resolvedPath } : {}),
+    isArchify: raw.isArchify === true,
+    ...(kind !== undefined ? { kind } : {}),
+    ...(typeof raw.title === "string" ? { title: raw.title } : {}),
+    ...(typeof raw.diagramType === "string" ? { diagramType: raw.diagramType } : {}),
+    ...(typeof raw.hasBlueprint === "boolean" ? { hasBlueprint: raw.hasBlueprint } : {}),
+    ...(typeof raw.blueprintPath === "string" ? { blueprintPath: raw.blueprintPath } : {}),
+    ...(blueprintPairing !== undefined ? { blueprintPairing } : {}),
+    ...(typeof raw.hasSourceEvidence === "boolean"
+      ? { hasSourceEvidence: raw.hasSourceEvidence }
+      : {}),
+    ...(typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes)
+      ? { sizeBytes: raw.sizeBytes }
+      : {}),
+    ...(typeof raw.mtimeMs === "number" && Number.isFinite(raw.mtimeMs)
+      ? { mtimeMs: raw.mtimeMs }
+      : {}),
+  };
+}
+
+export async function probeArchifyFiles(
+  environmentId: string,
+  input: {
+    readonly threadId: string;
+    readonly paths: readonly string[];
+  },
+  signal?: AbortSignal,
+): Promise<ArchifyProbeResponse> {
+  const raw = await requestJson<Record<string, unknown>>("/archify/probe", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      threadId: input.threadId,
+      paths: input.paths,
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  const rawItems = Array.isArray(raw.items) ? raw.items : [];
+  const items: ArchifyProbeItem[] = [];
+  for (const item of rawItems) {
+    const normalized = normalizeArchifyProbeItem(item);
+    if (normalized) items.push(normalized);
+  }
+  return { items };
+}
+
+export async function fetchArchifyView(
+  environmentId: string,
+  input: {
+    readonly source: ArchifyViewSource;
+    readonly path: string;
+    readonly threadId?: string;
+    readonly bridgeToken: string;
+    readonly embed?: boolean;
+  },
+  signal?: AbortSignal,
+): Promise<ArchifyViewResponse> {
+  const raw = await requestJson<Record<string, unknown>>("/archify/view", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      source: input.source,
+      path: input.path,
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      bridgeToken: input.bridgeToken,
+      ...(input.embed !== undefined ? { embed: input.embed } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  if (typeof raw.html !== "string") {
+    throw new WorkbenchApiError(
+      "invalid_response",
+      "服务返回的 Archify 视图内容无效，请重试。",
+      200,
+    );
+  }
+  return {
+    html: raw.html,
+    kind: raw.kind === "explainer" ? "explainer" : "diagram",
+    title: typeof raw.title === "string" ? raw.title : "",
+    diagramType: typeof raw.diagramType === "string" ? raw.diagramType : "unknown",
+    hasSourceEvidence: raw.hasSourceEvidence === true,
+    hasBlueprint: raw.hasBlueprint === true,
+    blueprintPath: typeof raw.blueprintPath === "string" ? raw.blueprintPath : null,
+    blueprintPairing: normalizeArchifyBlueprintPairing(raw.blueprintPairing) ?? null,
+    repoRoot: typeof raw.repoRoot === "string" ? raw.repoRoot : null,
+    repoMatched: raw.repoMatched === true,
+    revisionDrift: raw.revisionDrift === true,
+    headSha: typeof raw.headSha === "string" ? raw.headSha : null,
+    evidenceRevision: typeof raw.evidenceRevision === "string" ? raw.evidenceRevision : null,
+    sizeBytes:
+      typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) ? raw.sizeBytes : 0,
+    mtimeMs: typeof raw.mtimeMs === "number" && Number.isFinite(raw.mtimeMs) ? raw.mtimeMs : 0,
+  };
+}
+
+export async function fetchArchifyDiffContext(
+  environmentId: string,
+  input: {
+    readonly threadId: string;
+    readonly repoPath: string;
+    readonly kind: ArchifyDiffKind;
+    readonly baseRef?: string;
+    readonly commitSha?: string;
+  },
+  signal?: AbortSignal,
+): Promise<ArchifyDiffContextResponse> {
+  const raw = await requestJson<Record<string, unknown>>("/archify/diff-context", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      threadId: input.threadId,
+      repoPath: input.repoPath,
+      kind: input.kind,
+      ...(input.baseRef ? { baseRef: input.baseRef } : {}),
+      ...(input.commitSha ? { commitSha: input.commitSha } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  const kind: ArchifyDiffKind =
+    raw.kind === "branch" || raw.kind === "unstaged" || raw.kind === "commit" || raw.kind === "turn"
+      ? raw.kind
+      : input.kind;
+  const rawFiles = Array.isArray(raw.files) ? raw.files : [];
+  const files: ArchifyDiffFileEntry[] = [];
+  for (const item of rawFiles) {
+    if (!isRecord(item) || typeof item.path !== "string") continue;
+    files.push({
+      path: item.path,
+      status: typeof item.status === "string" ? item.status : "M",
+      additions:
+        typeof item.additions === "number" && Number.isFinite(item.additions) ? item.additions : 0,
+      deletions:
+        typeof item.deletions === "number" && Number.isFinite(item.deletions) ? item.deletions : 0,
+    });
+  }
+  const rawModules = Array.isArray(raw.moduleSummary) ? raw.moduleSummary : [];
+  const moduleSummary: ArchifyDiffModuleSummaryEntry[] = [];
+  for (const item of rawModules) {
+    if (!isRecord(item) || typeof item.module !== "string") continue;
+    moduleSummary.push({
+      module: item.module,
+      fileCount:
+        typeof item.fileCount === "number" && Number.isFinite(item.fileCount) ? item.fileCount : 0,
+    });
+  }
+  return {
+    repoPath: typeof raw.repoPath === "string" ? raw.repoPath : input.repoPath,
+    repoName:
+      typeof raw.repoName === "string" && raw.repoName ? raw.repoName : baseNameOf(input.repoPath),
+    kind,
+    branchName: typeof raw.branchName === "string" ? raw.branchName : null,
+    headSha: typeof raw.headSha === "string" ? raw.headSha : null,
+    baseRef: typeof raw.baseRef === "string" ? raw.baseRef : null,
+    mergeBaseSha: typeof raw.mergeBaseSha === "string" ? raw.mergeBaseSha : null,
+    hasOriginRemote: raw.hasOriginRemote === true,
+    recommendedSkill: raw.recommendedSkill === "archify-pr" ? "archify-pr" : "archify-compare",
+    totalChangedFiles:
+      typeof raw.totalChangedFiles === "number" && Number.isFinite(raw.totalChangedFiles)
+        ? raw.totalChangedFiles
+        : files.length,
+    totalAdditions:
+      typeof raw.totalAdditions === "number" && Number.isFinite(raw.totalAdditions)
+        ? raw.totalAdditions
+        : 0,
+    totalDeletions:
+      typeof raw.totalDeletions === "number" && Number.isFinite(raw.totalDeletions)
+        ? raw.totalDeletions
+        : 0,
+    truncated: raw.truncated === true,
+    files,
+    moduleSummary,
+  };
+}
+
+export async function saveArchifyToLibrary(
+  environmentId: string,
+  input: {
+    readonly threadId?: string;
+    readonly htmlPath?: string;
+    readonly htmlContent?: string;
+    readonly blueprintPath?: string;
+    readonly blueprintContent?: string;
+    readonly folder?: string;
+    readonly name?: string;
+  },
+  signal?: AbortSignal,
+): Promise<SaveArchifyToLibraryResponse> {
+  const raw = await requestJson<Record<string, unknown>>("/library/archify/save", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(input.htmlPath ? { htmlPath: input.htmlPath } : {}),
+      ...(input.htmlContent !== undefined ? { htmlContent: input.htmlContent } : {}),
+      ...(input.blueprintPath ? { blueprintPath: input.blueprintPath } : {}),
+      ...(input.blueprintContent !== undefined ? { blueprintContent: input.blueprintContent } : {}),
+      ...(input.folder ? { folder: input.folder } : {}),
+      ...(input.name ? { name: input.name } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  return {
+    entry: normalizeLibraryFileEntry(raw.entry),
+    hasBlueprint: raw.hasBlueprint === true,
+    blueprintPairing: normalizeArchifyBlueprintPairing(raw.blueprintPairing) ?? null,
+  };
+}
+
+export async function fetchLibraryArchifyBlueprint(
+  environmentId: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<LibraryArchifyBlueprintResponse> {
+  const params = new URLSearchParams({ environmentId, path });
+  const raw = await requestJson<Record<string, unknown>>(
+    `/library/archify/blueprint?${params.toString()}`,
+    {
+      method: "GET",
+      ...(signal ? { signal } : {}),
+    },
+  );
+  const status: LibraryArchifyBlueprintStatus =
+    raw.status === "fresh" || raw.status === "stale" || raw.status === "missing"
+      ? raw.status
+      : "missing";
+  const format: "json" | "markdown" | null =
+    raw.format === "json" || raw.format === "markdown" ? raw.format : null;
+  return {
+    path: typeof raw.path === "string" ? raw.path : path,
+    status,
+    format,
+    content: typeof raw.content === "string" ? raw.content : null,
+    sizeBytes:
+      typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) ? raw.sizeBytes : 0,
+    mtimeMs: typeof raw.mtimeMs === "number" && Number.isFinite(raw.mtimeMs) ? raw.mtimeMs : null,
   };
 }

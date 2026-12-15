@@ -2784,16 +2784,34 @@ describe("LibraryPage", () => {
     const searchInput = document.querySelector<HTMLInputElement>(
       'input[aria-label="语义检索本地资料库"]',
     );
-    await userEvent.type(searchInput!, "季度总结{Enter}");
-    await vi.waitFor(() => expect(document.body.textContent).toContain("第三页季度架构指标汇总。"));
-    expect(document.body.textContent).toContain("第 3 页");
-    expect(document.body.textContent).toContain("00:12–00:25");
-    const passageThumb = document.querySelector<HTMLImageElement>(
-      'img[src*="/api/workbench/library/passage-media"]',
-    );
-    expect(passageThumb).not.toBeNull();
-    expect(passageThumb?.getAttribute("src")).toContain("documentId=lib-manual");
-    expect(passageThumb?.getAttribute("src")).toContain("index=2");
+    let observedPassageThumbSrc: string | null = null;
+    const thumbObserver = new MutationObserver(() => {
+      if (observedPassageThumbSrc) return;
+      const img = document.querySelector<HTMLImageElement>(
+        'img[src*="/api/workbench/library/passage-media"]',
+      );
+      if (img) {
+        observedPassageThumbSrc = img.getAttribute("src");
+      }
+    });
+    thumbObserver.observe(document.body, { childList: true, subtree: true });
+    try {
+      await userEvent.type(searchInput!, "季度总结{Enter}");
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain("第三页季度架构指标汇总。"),
+      );
+      expect(document.body.textContent).toContain("第 3 页");
+      expect(document.body.textContent).toContain("00:12–00:25");
+      const passageThumbSrc =
+        document
+          .querySelector<HTMLImageElement>('img[src*="/api/workbench/library/passage-media"]')
+          ?.getAttribute("src") ?? observedPassageThumbSrc;
+      expect(passageThumbSrc).not.toBeNull();
+      expect(passageThumbSrc).toContain("documentId=lib-manual");
+      expect(passageThumbSrc).toContain("index=2");
+    } finally {
+      thumbObserver.disconnect();
+    }
 
     // 5. Open PDF hit preview -> renders <iframe> with #page=3
     const openPreviewButtons = [...document.querySelectorAll("button")].filter(
@@ -3456,6 +3474,197 @@ describe("LibraryPage", () => {
     });
     await vi.waitFor(() => {
       expect(dialog.querySelector('section[aria-label="附件内容预览"] img')).toBeNull();
+    });
+  });
+
+  it("renders Archify badges in file list, opens 3-view preview modal (interactive, stale JSON blueprint, HTML source), and never uses rawUrl as open-in-new-tab", async () => {
+    using env = stubFetch("env-local");
+    const files: LibraryFileEntry[] = [
+      {
+        path: "架构图/system-flow.archify.html",
+        name: "system-flow.archify.html",
+        folder: "架构图",
+        extension: ".html",
+        mediaType: "text",
+        mimeType: "text/html",
+        sizeBytes: 4096,
+        updatedAt: 1760000000000,
+        archify: {
+          isArchify: true,
+          kind: "diagram",
+          hasBlueprint: true,
+          blueprintStatus: "stale",
+        },
+      },
+    ];
+    const folders: LibraryFolderEntry[] = [
+      {
+        path: "架构图",
+        name: "架构图",
+        parentPath: "",
+        fileCount: 1,
+        updatedAt: 1760000000000,
+      },
+    ];
+    const viewRequests: Array<{ source: string; path: string; embed?: boolean | undefined }> = [];
+    const blueprintRequests: string[] = [];
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/library/status")) {
+        return jsonResponse(makeStatus());
+      }
+      if (url.includes("/api/workbench/library/tree")) {
+        return jsonResponse({
+          folders,
+          files,
+          totalFiles: files.length,
+          totalSizeBytes: 4096,
+        });
+      }
+      if (url.includes("/api/workbench/library/crawl")) {
+        return jsonResponse({ jobs: [] });
+      }
+      if (url.includes("/api/workbench/library/file") && method === "GET") {
+        return jsonResponse({
+          file: files[0],
+          previewableAsText: true,
+          mediaType: "text",
+          mimeType: "text/html",
+          content:
+            "<!doctype html><html><head><title>System Flow</title></head><body><h1>Archify HTML Source</h1></body></html>",
+          truncated: false,
+          totalChars: 112,
+          totalLines: 1,
+        });
+      }
+      if (url.includes("/api/workbench/archify/view") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          source: string;
+          path: string;
+          embed?: boolean;
+        };
+        viewRequests.push({ source: body.source, path: body.path, embed: body.embed });
+        return jsonResponse({
+          html: "<!doctype html><html><body><div>Archify Interactive Preview</div></body></html>",
+          kind: "diagram",
+          title: "System Flow Diagram",
+          diagramType: "architecture",
+          hasSourceEvidence: true,
+          hasBlueprint: true,
+          blueprintPath: null,
+          blueprintPairing: null,
+          repoRoot: null,
+          repoMatched: false,
+          revisionDrift: false,
+          headSha: null,
+          evidenceRevision: null,
+          sizeBytes: 4096,
+          mtimeMs: 1760000000000,
+        });
+      }
+      if (url.includes("/api/workbench/library/archify/blueprint") && method === "GET") {
+        blueprintRequests.push(url);
+        return jsonResponse({
+          path: "架构图/system-flow.archify.html",
+          status: "stale",
+          format: "json",
+          content: JSON.stringify({
+            schema_version: "1.0",
+            diagram_type: "architecture",
+            meta: { title: "System Flow Diagram" },
+          }),
+          sizeBytes: 128,
+          mtimeMs: 1759999900000,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <SidebarProvider defaultOpen>
+        <ToastProvider>
+          <LibraryPage />
+        </ToastProvider>
+      </SidebarProvider>,
+    );
+
+    // File list shows Archify + Blueprint badges
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("system-flow.archify.html");
+      expect(document.body.textContent).toContain("Archify 架构图");
+      expect(document.body.textContent).toContain("含蓝图");
+    });
+
+    // Click file row to open preview modal
+    const fileBtn = [...document.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("system-flow.archify.html"),
+    );
+    expect(fileBtn).toBeDefined();
+    await act(async () => {
+      fileBtn!.click();
+    });
+
+    const dialog = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLElement>(
+        'div[role="dialog"][aria-label="预览资料文档"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    // Default tab is 交互视图, loads ArchifyViewer (source="library", embed=false) with safe sandbox
+    await vi.waitFor(() => {
+      expect(viewRequests).toEqual([
+        { source: "library", path: "架构图/system-flow.archify.html", embed: false },
+      ]);
+      const iframe = dialog.querySelector<HTMLIFrameElement>("iframe");
+      expect(iframe).not.toBeNull();
+      expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts allow-downloads allow-modals");
+      expect(iframe?.getAttribute("sandbox")).not.toContain("allow-same-origin");
+      expect(iframe?.getAttribute("src")).toBeNull();
+    });
+
+    // Download HTML uses download=1; NEVER exposes rawUrl as open-in-new-tab
+    const links = [...dialog.querySelectorAll("a")];
+    const downloadLink = links.find((a) => a.textContent?.includes("下载 HTML"));
+    expect(downloadLink?.getAttribute("href")).toContain("download=1");
+    expect(links.some((a) => a.textContent?.includes("新标签打开"))).toBe(false);
+
+    // Switch to JSON 蓝图 tab -> fetches blueprint, displays stale warning + formatted JSON + copy/download buttons
+    const blueprintTab = [...dialog.querySelectorAll('[role="tab"]')].find((el) =>
+      el.textContent?.includes("JSON 蓝图"),
+    ) as HTMLButtonElement | undefined;
+    expect(blueprintTab).toBeDefined();
+    await act(async () => {
+      blueprintTab!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(blueprintRequests).toHaveLength(1);
+      expect(dialog.textContent).toContain("蓝图已过期");
+      expect(dialog.textContent).toContain('"schema_version": "1.0"');
+      expect(dialog.textContent).toContain("复制蓝图");
+      expect(dialog.textContent).toContain("下载 .json");
+    });
+
+    // Switch to HTML 源码 tab -> displays HTML source content
+    const sourceTab = [...dialog.querySelectorAll('[role="tab"]')].find((el) =>
+      el.textContent?.includes("HTML 源码"),
+    ) as HTMLButtonElement | undefined;
+    expect(sourceTab).toBeDefined();
+    await act(async () => {
+      sourceTab!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(dialog.textContent).toContain("Archify HTML Source");
+      expect(dialog.textContent).toContain("复制内容");
     });
   });
 });

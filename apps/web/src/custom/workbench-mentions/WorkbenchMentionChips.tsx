@@ -1,10 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench mention chips */
 import {
   BugIcon,
+  GitCompareArrowsIcon,
   GlobeIcon,
   HashIcon,
   LibraryBigIcon,
   MessageSquareDotIcon,
+  NetworkIcon,
   PlugIcon,
   XIcon,
 } from "lucide-react";
@@ -27,7 +29,11 @@ export function WorkbenchMentionChips({ draftKey }: { readonly draftKey: string 
           key={`${chip.sourceId}:${chip.itemId}`}
           className="inline-flex max-w-64 items-center gap-1 rounded-md border border-border bg-secondary/70 px-2 py-0.5 text-xs text-foreground"
         >
-          {chip.sourceId === "dingtalk" ? (
+          {chip.sourceId === "archify-node" ? (
+            <NetworkIcon className="size-3 shrink-0 text-primary" />
+          ) : chip.sourceId === "archify-diff" ? (
+            <GitCompareArrowsIcon className="size-3 shrink-0 text-primary" />
+          ) : chip.sourceId === "dingtalk" ? (
             <MessageSquareDotIcon className="size-3 shrink-0 text-primary" />
           ) : chip.sourceId === "camoucat" ? (
             <GlobeIcon className="size-3 shrink-0 text-primary" />

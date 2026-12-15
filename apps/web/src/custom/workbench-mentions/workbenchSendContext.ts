@@ -73,7 +73,12 @@ export function workbenchExtrasChanged(
   for (let index = 0; index < before.mentions.length; index += 1) {
     const prev = before.mentions[index]!;
     const next = currentMentions[index]!;
-    if (prev.sourceId !== next.sourceId || prev.itemId !== next.itemId) {
+    if (
+      prev.sourceId !== next.sourceId ||
+      prev.itemId !== next.itemId ||
+      prev.label !== next.label ||
+      prev.inlineArchify !== next.inlineArchify
+    ) {
       return true;
     }
   }
