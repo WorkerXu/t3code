@@ -70,6 +70,7 @@ export interface WorkbenchMentionPickerProps {
   readonly source: "dingtalk" | "jarvis" | "webpage" | "library" | "mcp-tool";
   readonly environmentId: string;
   readonly projectId?: string | null | undefined;
+  readonly threadId?: string | null | undefined;
   readonly driver?: string | null | undefined;
   readonly cwd?: string | null | undefined;
   readonly initialQuery?: string | undefined;
@@ -130,6 +131,7 @@ export function WorkbenchMentionPicker({
   source,
   environmentId,
   projectId,
+  threadId,
   driver,
   cwd,
   initialQuery,
@@ -161,9 +163,10 @@ export function WorkbenchMentionPicker({
       />
     ) : source === "mcp-tool" ? (
       <McpToolMentionPicker
-        key={`${environmentId}:${projectId ?? ""}:${driver ?? ""}:${cwd ?? ""}:${initialQuery ?? ""}`}
+        key={`${environmentId}:${projectId ?? ""}:${threadId ?? ""}:${driver ?? ""}:${cwd ?? ""}:${initialQuery ?? ""}`}
         environmentId={environmentId}
         projectId={projectId}
+        threadId={threadId}
         driver={driver}
         cwd={cwd}
         initialQuery={initialQuery}

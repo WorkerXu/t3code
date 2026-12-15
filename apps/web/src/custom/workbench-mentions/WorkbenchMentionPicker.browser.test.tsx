@@ -4,6 +4,7 @@ import {
   McpServerName,
   ProjectId,
   type ServerSettings,
+  type ThreadToolOverrides,
 } from "@t3tools/contracts";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -16,7 +17,23 @@ import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
 const serverSettingsMocks = vi.hoisted(() => ({
   settingsAtom: null as Atom.Writable<ServerSettings | null> | null,
+  threadToolOverridesByKey: new Map<string, ThreadToolOverrides>(),
 }));
+
+vi.mock(import("../../state/entities"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    useQuietThreadProjection: (ref) => {
+      if (ref === null) return null;
+      const overrides = serverSettingsMocks.threadToolOverridesByKey.get(
+        `${ref.environmentId}:${ref.threadId}`,
+      );
+      if (overrides === undefined) return null;
+      return { projection: { thread: { toolOverrides: overrides } } } as never;
+    },
+  };
+});
 
 vi.mock(import("../../state/server"), async (original) => {
   const actual = await original();
@@ -1498,5 +1515,111 @@ describe("WorkbenchMentionPicker", () => {
 
     await userEvent.keyboard("{Escape}");
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("respects thread-level toolOverrides when enabling project-disabled MCPs and disabling project-enabled MCPs", async () => {
+    using env = stubFetch();
+    const registry = AtomRegistry.make();
+    const projectId = ProjectId.make("proj-thread-override");
+    const threadId = "thread-override-1";
+    const settings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpServers: {
+        [McpServerName.make("exa")]: {
+          enabled: true,
+          transport: { type: "http", url: "https://mcp.exa.ai/mcp", headers: [] },
+        },
+        [McpServerName.make("tencent-gh-reader")]: {
+          enabled: true,
+          transport: { type: "stdio", command: "gh-reader", args: [], env: [] },
+        },
+      },
+      projectSettingsOverrides: {
+        [projectId]: {
+          mcpServers: {
+            [McpServerName.make("tencent-gh-reader")]: { enabled: false },
+          },
+        },
+      },
+    };
+    registry.set(serverSettingsMocks.settingsAtom!, settings);
+    serverSettingsMocks.threadToolOverridesByKey.set(`env-local:${threadId}`, {
+      mcpServers: {
+        [McpServerName.make("exa")]: false,
+        [McpServerName.make("tencent-gh-reader")]: true,
+      },
+    });
+
+    env.fetchMock.mockImplementation(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/tools/metadata")) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            probingMcpNames: [],
+            servers: {
+              exa: {
+                name: "exa",
+                source: "probed",
+                tools: [{ name: "web_search_exa", description: "Exa search" }],
+                instructions: null,
+                note: "",
+                probing: false,
+                lastError: null,
+                updatedAt: "2026-12-15T00:00:00Z",
+              },
+              "tencent-gh-reader": {
+                name: "tencent-gh-reader",
+                source: "probed",
+                tools: [{ name: "gh_reader_list_sites", description: "List reader sites" }],
+                instructions: null,
+                note: "",
+                probing: false,
+                lastError: null,
+                updatedAt: "2026-12-15T00:00:00Z",
+              },
+            },
+            nativeServers: [],
+          },
+        });
+      }
+      if (url.includes("/api/workbench/tools/translate-descriptions")) {
+        return jsonResponse({
+          ok: true,
+          data: { translations: {}, degraded: false, cachedCount: 0, translatedCount: 0 },
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    try {
+      await using _screen = await render(
+        <RegistryContext.Provider value={registry}>
+          <WorkbenchMentionPicker
+            source="mcp-tool"
+            environmentId="env-local"
+            projectId={projectId}
+            threadId={threadId}
+            driver="antigravity"
+            cwd="/work/repo"
+            onSelect={vi.fn()}
+            onClose={vi.fn()}
+          />
+        </RegistryContext.Provider>,
+      );
+
+      const dialog = document.body.querySelector<HTMLDivElement>(
+        'div[data-mcp-tool-mention-picker="true"]',
+      )!;
+      await vi.waitFor(() => expect(dialog.textContent).toContain("gh_reader_list_sites"));
+      expect(dialog.textContent).not.toContain("web_search_exa");
+      expect(
+        dialog.querySelector('button[data-mcp-picker-server-pill="tencent-gh-reader"]'),
+      ).not.toBeNull();
+      expect(dialog.querySelector('button[data-mcp-picker-server-pill="exa"]')).toBeNull();
+    } finally {
+      serverSettingsMocks.threadToolOverridesByKey.delete(`env-local:${threadId}`);
+    }
   });
 });

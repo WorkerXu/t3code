@@ -4837,6 +4837,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           initialQuery={workbenchMentionPicker.initialQuery}
           environmentId={environmentId}
           projectId={activeProjectId ?? null}
+          threadId={draftId ? null : activeThreadId}
           driver={selectedProviderEntry?.driverKind ?? null}
           cwd={gitCwd ?? null}
           onClose={() => setWorkbenchMentionPicker(null)}

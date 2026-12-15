@@ -1,6 +1,13 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom MCP tool @ mention picker */
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId, ProjectId, ServerSettings } from "@t3tools/contracts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type {
+  EnvironmentId,
+  ProjectId,
+  ServerSettings,
+  ThreadId,
+  ThreadToolOverrides,
+} from "@t3tools/contracts";
 import {
   AlertCircleIcon,
   CheckIcon,
@@ -16,6 +23,7 @@ import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
 import { useStableCallback } from "../../hooks/useStableCallback";
+import { useQuietThreadProjection } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { deriveGlobalMcpRows, deriveThreadMcpRows } from "../mcp-tools/mcpOverrides";
 import {
@@ -42,6 +50,7 @@ const MAX_TRANSLATABLE_TOOLS = 128;
 export interface McpToolMentionPickerProps {
   readonly environmentId: string;
   readonly projectId?: string | null | undefined;
+  readonly threadId?: string | null | undefined;
   readonly driver?: string | null | undefined;
   readonly cwd?: string | null | undefined;
   readonly initialQuery?: string | undefined;
@@ -70,6 +79,7 @@ interface PickerMcpToolItem {
 function buildEnabledServerEntries(input: {
   readonly settings: ServerSettings | null;
   readonly projectId: string | null;
+  readonly threadToolOverrides?: ThreadToolOverrides | undefined;
   readonly serversMap: Readonly<Record<string, McpServerMetadataData>>;
   readonly nativeServers: readonly NativeMcpServerData[];
   readonly probingMcpNames: readonly string[];
@@ -79,6 +89,7 @@ function buildEnabledServerEntries(input: {
     const managedRows = deriveGlobalMcpRows({
       settings: input.settings,
       projectId: input.projectId ? (input.projectId as ProjectId) : null,
+      threadToolOverrides: input.threadToolOverrides,
     });
     const mergedRows = deriveThreadMcpRows({
       mcpRows: managedRows,
@@ -140,6 +151,7 @@ function buildEnabledServerEntries(input: {
 export function McpToolMentionPicker({
   environmentId,
   projectId = null,
+  threadId = null,
   driver = null,
   cwd = null,
   initialQuery,
@@ -149,6 +161,10 @@ export function McpToolMentionPicker({
   const settings = useAtomValue(
     serverEnvironment.settingsValueAtom(environmentId as EnvironmentId),
   );
+  const detailRef = threadId
+    ? scopeThreadRef(environmentId as EnvironmentId, threadId as ThreadId)
+    : null;
+  const threadToolOverrides = useQuietThreadProjection(detailRef)?.projection?.thread.toolOverrides;
 
   const [query, setQuery] = useState(initialQuery ?? "");
   const [selectedServer, setSelectedServer] = useState<string | null>(null);
@@ -241,6 +257,7 @@ export function McpToolMentionPicker({
   const enabledServers = buildEnabledServerEntries({
     settings,
     projectId,
+    threadToolOverrides,
     serversMap,
     nativeServers,
     probingMcpNames,
