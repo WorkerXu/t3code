@@ -45,35 +45,19 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 function makeStatus(overrides: Partial<LibraryStatusData> = {}): LibraryStatusData {
   return {
+    engine: "hindsight_kb",
+    bankId: "workbench-library",
     available: true,
     errorCode: null,
     errorMessage: null,
-    zgExecutable: "/usr/local/bin/zg",
-    zgVersion: "0.4.0",
     libraryDir: "/home/ubuntu/.t3/library",
-    embeddingModel: "bge-small-zh-v1.5",
-    availableModels: [
-      {
-        id: "bge-small-zh-v1.5",
-        label: "BGE Small ZH",
-        dims: 512,
-        sizeLabel: "95MB",
-        description: "中文轻量语义模型",
-      },
-      {
-        id: "bge-m3",
-        label: "BGE M3",
-        dims: 1024,
-        sizeLabel: "560MB",
-        description: "多语言高精度模型",
-      },
-    ],
     index: {
       state: "ready",
       indexedFiles: 1,
+      pendingFiles: 0,
+      failedFiles: 0,
       totalFiles: 1,
-      activeModel: "bge-small-zh-v1.5",
-      ftsInfo: "ok",
+      documentsByMediaType: { text: 1, document: 0, image: 0, audio: 0, video: 0 },
       lastIndexedAt: 1760000000000,
       lastError: null,
     },
@@ -147,9 +131,16 @@ describe("LibraryPage", () => {
             index: {
               state: files.length > 0 ? "ready" : "empty",
               indexedFiles: files.length,
+              pendingFiles: 0,
+              failedFiles: 0,
               totalFiles: files.length,
-              activeModel: "bge-small-zh-v1.5",
-              ftsInfo: "ok",
+              documentsByMediaType: {
+                text: files.filter((f) => f.mediaType === "text").length,
+                document: files.filter((f) => f.mediaType === "document").length,
+                image: files.filter((f) => f.mediaType === "image").length,
+                audio: files.filter((f) => f.mediaType === "audio").length,
+                video: files.filter((f) => f.mediaType === "video").length,
+              },
               lastIndexedAt: 1760000000000,
               lastError: null,
             },
@@ -186,11 +177,14 @@ describe("LibraryPage", () => {
         const decodedName = encodedName ? decodeURIComponent(encodedName) : "doc.md";
         const parsedUrl = new URL(url, "http://localhost");
         const folder = parsedUrl.searchParams.get("folder") ?? "";
+        const isPdf = decodedName.toLowerCase().endsWith(".pdf");
         const entry: LibraryFileEntry = {
           path: folder ? `${folder}/${decodedName}` : decodedName,
           name: decodedName,
           folder,
-          extension: ".md",
+          extension: isPdf ? ".pdf" : ".md",
+          mediaType: isPdf ? "document" : "text",
+          mimeType: isPdf ? "application/pdf" : "text/markdown",
           sizeBytes: 128,
           updatedAt: 1760000000000,
         };
@@ -231,7 +225,7 @@ describe("LibraryPage", () => {
     });
     await vi.waitFor(() => expect(document.body.textContent).toContain("设计文档"));
 
-    // Upload a Markdown document + an unsupported PDF in one batch
+    // Upload a Markdown document + a supported PDF + an unsupported ZIP in one batch
     const uploadInput = document.querySelector<HTMLInputElement>(
       'input[data-library-upload-input="true"]',
     );
@@ -240,26 +234,32 @@ describe("LibraryPage", () => {
       type: "text/markdown",
     });
     const pdfFile = new File(["%PDF-1.4"], "手册.pdf", { type: "application/pdf" });
-    await userEvent.upload(uploadInput!, [mdFile, pdfFile]);
+    const zipFile = new File(["PK\x03\x04"], "归档.zip", { type: "application/zip" });
+    await userEvent.upload(uploadInput!, [mdFile, pdfFile, zipFile]);
 
-    await vi.waitFor(() => expect(uploadedHeaders).toHaveLength(1));
+    await vi.waitFor(() => expect(uploadedHeaders).toHaveLength(2));
     expect(uploadedHeaders[0]?.contentType).toBe("application/octet-stream");
     expect(uploadedHeaders[0]?.encodedName).toBe(encodeURIComponent("架构指南.md"));
     expect(uploadedHeaders[0]?.url).toContain(encodeURIComponent("设计文档"));
+    expect(uploadedHeaders[1]?.contentType).toBe("application/octet-stream");
+    expect(uploadedHeaders[1]?.encodedName).toBe(encodeURIComponent("手册.pdf"));
+    expect(uploadedHeaders[1]?.url).toContain(encodeURIComponent("设计文档"));
 
     await vi.waitFor(() => expect(document.body.textContent).toContain("架构指南.md"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("手册.pdf"));
     await vi.waitFor(() => expect(document.body.textContent).toContain("不支持的文件格式"));
   });
 
-  it("runs semantic search, opens portaled preview modal and closes on Escape, switches model rebuild, crawls with polling & cancel, and imports historical attachments", async () => {
+  it("runs semantic search, opens portaled preview modal and closes on Escape, triggers rebuild without model selector, crawls with polling & cancel, and imports historical attachments", async () => {
     using env = stubFetch("env-local");
-    let currentModel = "bge-small-zh-v1.5";
     const files: LibraryFileEntry[] = [
       {
         path: "guides/auth.md",
         name: "auth.md",
         folder: "guides",
         extension: ".md",
+        mediaType: "text",
+        mimeType: "text/markdown",
         sizeBytes: 512,
         updatedAt: 1760000000000,
       },
@@ -284,6 +284,8 @@ describe("LibraryPage", () => {
         attachmentId: "att-1",
         fileName: "release-notes.md",
         extension: ".md",
+        mediaType: "text",
+        mimeType: "text/markdown",
         sizeBytes: 340,
         threadTitle: "发版回顾对话",
         createdAt: 1760000000000,
@@ -319,14 +321,20 @@ describe("LibraryPage", () => {
         if (url.includes("/api/workbench/library/status")) {
           return jsonResponse(
             makeStatus({
-              embeddingModel: currentModel,
               activeCrawlJobs: crawlJob && crawlJob.state === "running" ? 1 : 0,
               index: {
                 state: "ready",
                 indexedFiles: files.length,
+                pendingFiles: 0,
+                failedFiles: 0,
                 totalFiles: files.length,
-                activeModel: currentModel,
-                ftsInfo: "ok",
+                documentsByMediaType: {
+                  text: files.length,
+                  document: 0,
+                  image: 0,
+                  audio: 0,
+                  video: 0,
+                },
                 lastIndexedAt: 1760000000000,
                 lastError: null,
               },
@@ -344,8 +352,6 @@ describe("LibraryPage", () => {
         if (url.includes("/api/workbench/library/search") && method === "POST") {
           return jsonResponse({
             query: "OAuth 鉴权流程",
-            mode: "hybrid",
-            embeddingModel: currentModel,
             durationMs: 18,
             hits: [
               {
@@ -353,6 +359,14 @@ describe("LibraryPage", () => {
                 path: "guides/auth.md",
                 fileName: "auth.md",
                 folder: "guides",
+                mediaType: "text",
+                mimeType: "text/markdown",
+                documentId: "lib-auth",
+                passageIndex: 0,
+                page: null,
+                startMs: null,
+                endMs: null,
+                hasPassageMedia: false,
                 rank: 1,
                 score: 0.92,
                 kind: "section",
@@ -368,6 +382,9 @@ describe("LibraryPage", () => {
         if (url.includes("/api/workbench/library/file") && method === "GET") {
           return jsonResponse({
             file: files[0]!,
+            mediaType: "text",
+            mimeType: "text/markdown",
+            previewableAsText: true,
             content: "# 鉴权说明\n\n使用 OAuth2 Bearer Token 完成会话校验。",
             truncated: false,
             totalChars: 28,
@@ -376,18 +393,22 @@ describe("LibraryPage", () => {
         if (url.includes("/api/workbench/library/reindex") && method === "POST") {
           const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
           reindexPayloads.push(body);
-          if (typeof body.embeddingModel === "string") {
-            currentModel = body.embeddingModel;
-          }
           return jsonResponse({
             ok: true,
             started: true,
             index: {
               state: "ready",
               indexedFiles: files.length,
+              pendingFiles: 0,
+              failedFiles: 0,
               totalFiles: files.length,
-              activeModel: currentModel,
-              ftsInfo: "ok",
+              documentsByMediaType: {
+                text: files.length,
+                document: 0,
+                image: 0,
+                audio: 0,
+                video: 0,
+              },
               lastIndexedAt: 1760000001000,
               lastError: null,
             },
@@ -456,6 +477,8 @@ describe("LibraryPage", () => {
             name: "release-notes.md",
             folder: "guides",
             extension: ".md",
+            mediaType: "text",
+            mimeType: "text/markdown",
             sizeBytes: 340,
             updatedAt: 1760000002000,
           };
@@ -507,17 +530,19 @@ describe("LibraryPage", () => {
         expect(document.body.querySelector('div[role="dialog"][aria-modal="true"]')).toBeNull(),
       );
 
-      // 2. Switch local embedding model -> triggers reindex with rebuild + embeddingModel
-      const modelSelect = document.querySelector<HTMLSelectElement>(
-        'select[aria-label="选择向量模型"]',
+      // 2. Local embedding model selector is removed; clicking 重建索引 triggers Hindsight KB rebuild
+      expect(document.querySelector('select[aria-label="选择向量模型"]')).toBeNull();
+      const rebuildBtn = [...document.querySelectorAll("button")].find(
+        (btn) => btn.textContent?.trim() === "重建索引",
       );
-      expect(modelSelect).not.toBeNull();
-      await userEvent.selectOptions(modelSelect!, "bge-m3");
+      expect(rebuildBtn).toBeDefined();
+      await act(async () => {
+        rebuildBtn!.click();
+      });
       await vi.waitFor(() => expect(reindexPayloads).toHaveLength(1));
-      expect(reindexPayloads[0]).toMatchObject({
+      expect(reindexPayloads[0]).toEqual({
         environmentId: "env-local",
         rebuild: true,
-        embeddingModel: "bge-m3",
       });
 
       // 3. Open crawl dialog -> submit whole-site crawl -> verify progress polling -> cancel
@@ -620,37 +645,30 @@ describe("LibraryPage", () => {
       }
       if (url.includes("/api/workbench/library/status")) {
         return jsonResponse({
-          engine: { available: true, binary: "/usr/local/bin/zg", version: "0.4.0" },
+          engine: "hindsight_kb",
+          bankId: "workbench-library",
+          available: true,
+          errorCode: null,
+          errorMessage: null,
+          libraryDir: "/tmp/library",
           index: {
             state: deleted ? "empty" : "ready",
             indexing: false,
             queued: false,
             indexedFiles: deleted ? 0 : 1,
+            pendingFiles: 0,
+            failedFiles: 0,
             totalFiles: deleted ? 0 : 1,
-            coveragePercent: deleted ? 0 : 100,
-            embeddingModel: "local/multilingual-e5-small",
-            activeEmbeddingModel: "local/multilingual-e5-small",
-            dims: 384,
-            fts: "ready",
-            storage: "local",
+            documentsByMediaType: {
+              text: deleted ? 0 : 1,
+              document: 0,
+              image: 0,
+              audio: 0,
+              video: 0,
+            },
             lastIndexedAt: 1760000000000,
             lastError: null,
           },
-          storage: {
-            rootDir: "/tmp/library",
-            fileCount: deleted ? 0 : 1,
-            folderCount: 1,
-            totalBytes: deleted ? 0 : 256,
-          },
-          models: [
-            {
-              id: "local/multilingual-e5-small",
-              label: "Multilingual E5 Small",
-              dims: 384,
-              sizeLabel: "118 MB",
-              description: "中英双语",
-            },
-          ],
           activeCrawlJobs: 0,
         });
       }
@@ -1018,7 +1036,7 @@ describe("LibraryPage", () => {
     expect(document.body.textContent).toContain("忽略 robots");
   });
 
-  it("renders quick save-to-library button only for supported non-library text attachments and imports into 对话导入", async () => {
+  it("renders quick save-to-library button for supported multimodal non-library attachments and imports into 对话导入", async () => {
     mockLocalEnvironmentId = "env-local";
     resetWorkbenchHealthCache();
     const importPayloads: Array<Record<string, unknown>> = [];
@@ -1039,6 +1057,8 @@ describe("LibraryPage", () => {
               name: "spec.md",
               folder: "对话导入",
               extension: ".md",
+              mediaType: "text",
+              mimeType: "text/markdown",
               sizeBytes: 120,
               updatedAt: 1760000000000,
             },
@@ -1084,13 +1104,33 @@ describe("LibraryPage", () => {
                 sizeBytes: 4096,
               }}
             />
+            <SaveAttachmentToLibraryButton
+              environmentId="env-local"
+              file={{
+                type: "image",
+                id: "att-img-1",
+                name: "diagram.png",
+                mimeType: "image/png",
+                sizeBytes: 2048,
+              }}
+            />
+            <SaveAttachmentToLibraryButton
+              environmentId="env-local"
+              file={{
+                type: "file",
+                id: "att-zip-1",
+                name: "archive.zip",
+                mimeType: "application/zip",
+                sizeBytes: 8192,
+              }}
+            />
           </div>
         </ToastProvider>,
       );
 
       await vi.waitFor(() => {
         const btns = document.querySelectorAll('button[aria-label="存入本地资料库"]');
-        expect(btns).toHaveLength(1);
+        expect(btns).toHaveLength(3);
       });
 
       const saveBtn = document.querySelector<HTMLButtonElement>(
@@ -1241,6 +1281,8 @@ describe("LibraryPage", () => {
         name: "auth.md",
         folder: "guides",
         extension: ".md",
+        mediaType: "text",
+        mimeType: "text/markdown",
         sizeBytes: 512,
         updatedAt: 1760000000000,
       },
@@ -1278,9 +1320,16 @@ describe("LibraryPage", () => {
               index: {
                 state: indexingDone ? "ready" : "indexing",
                 indexedFiles: indexingDone ? 1 : 0,
+                pendingFiles: indexingDone ? 0 : 1,
+                failedFiles: 0,
                 totalFiles: 1,
-                activeModel: "bge-small-zh-v1.5",
-                ftsInfo: "ok",
+                documentsByMediaType: {
+                  text: indexingDone ? 1 : 0,
+                  document: 0,
+                  image: 0,
+                  audio: 0,
+                  video: 0,
+                },
                 lastIndexedAt: 1760000000000,
                 lastError: null,
               },
@@ -1303,8 +1352,6 @@ describe("LibraryPage", () => {
           if (!indexingDone) {
             return jsonResponse({
               query: "OAuth 鉴权",
-              mode: "hybrid",
-              embeddingModel: "bge-small-zh-v1.5",
               durationMs: 2,
               indexState: "indexing",
               notice: "资料库正在后台构建索引，暂不可执行检索，请等待索引完成后重试。",
@@ -1313,8 +1360,6 @@ describe("LibraryPage", () => {
           }
           return jsonResponse({
             query: "OAuth 鉴权",
-            mode: "hybrid",
-            embeddingModel: "bge-small-zh-v1.5",
             durationMs: 12,
             hits: [
               {
@@ -1322,6 +1367,14 @@ describe("LibraryPage", () => {
                 path: "guides/auth.md",
                 fileName: "auth.md",
                 folder: "guides",
+                mediaType: "text",
+                mimeType: "text/markdown",
+                documentId: "lib-auth",
+                passageIndex: 0,
+                page: null,
+                startMs: null,
+                endMs: null,
+                hasPassageMedia: false,
                 rank: 1,
                 score: 0.94,
                 kind: "section",
@@ -1427,9 +1480,16 @@ describe("LibraryPage", () => {
             index: {
               state: files.length > 0 ? "ready" : "empty",
               indexedFiles: files.length,
+              pendingFiles: 0,
+              failedFiles: 0,
               totalFiles: files.length,
-              activeModel: "bge-small-zh-v1.5",
-              ftsInfo: "ok",
+              documentsByMediaType: {
+                text: files.length,
+                document: 0,
+                image: 0,
+                audio: 0,
+                video: 0,
+              },
               lastIndexedAt: 1760000000000,
               lastError: null,
             },
@@ -1456,6 +1516,8 @@ describe("LibraryPage", () => {
           name: "剪藏架构笔记.md",
           folder,
           extension: ".md",
+          mediaType: "text",
+          mimeType: "text/markdown",
           sizeBytes: 256,
           updatedAt: 1760000002000,
         };
@@ -1602,6 +1664,8 @@ describe("LibraryPage", () => {
         name: "topic.md",
         folder: "web/linux-do",
         extension: ".md",
+        mediaType: "text",
+        mimeType: "text/markdown",
         sizeBytes: 120,
         updatedAt: 1760000000000,
       },
@@ -1650,6 +1714,8 @@ describe("LibraryPage", () => {
               name: "topic-2.md",
               folder: "web/linux-do",
               extension: ".md",
+              mediaType: "text",
+              mimeType: "text/markdown",
               sizeBytes: 180,
               updatedAt: 1760000005000,
             };
@@ -2238,6 +2304,8 @@ describe("LibraryPage", () => {
               name: "popup-note.md",
               folder: "",
               extension: ".md",
+              mediaType: "text",
+              mimeType: "text/markdown",
               sizeBytes: 64,
               updatedAt: 1760000001000,
             },
@@ -2335,5 +2403,321 @@ describe("LibraryPage", () => {
       closeSpy.mockRestore();
       window.history.replaceState(null, "", originalHref);
     }
+  });
+
+  it("supports multimodal previews, media type filter capsules, and passage thumbnails/badges without embedding model selector", async () => {
+    using env = stubFetch("env-local");
+    const files: LibraryFileEntry[] = [
+      {
+        path: "media/poster.png",
+        name: "poster.png",
+        folder: "media",
+        extension: ".png",
+        mediaType: "image",
+        mimeType: "image/png",
+        sizeBytes: 4096,
+        updatedAt: 1760000000000,
+      },
+      {
+        path: "docs/report.docx",
+        name: "report.docx",
+        folder: "docs",
+        extension: ".docx",
+        mediaType: "document",
+        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        sizeBytes: 16384,
+        updatedAt: 1760000000000,
+      },
+      {
+        path: "media/podcast.mp3",
+        name: "podcast.mp3",
+        folder: "media",
+        extension: ".mp3",
+        mediaType: "audio",
+        mimeType: "audio/mpeg",
+        sizeBytes: 32768,
+        updatedAt: 1760000000000,
+      },
+      {
+        path: "docs/manual.pdf",
+        name: "manual.pdf",
+        folder: "docs",
+        extension: ".pdf",
+        mediaType: "document",
+        mimeType: "application/pdf",
+        sizeBytes: 65536,
+        updatedAt: 1760000000000,
+      },
+      {
+        path: "media/demo.mp4",
+        name: "demo.mp4",
+        folder: "media",
+        extension: ".mp4",
+        mediaType: "video",
+        mimeType: "video/mp4",
+        sizeBytes: 131072,
+        updatedAt: 1760000000000,
+      },
+    ];
+    const searchPayloads: Array<Record<string, unknown>> = [];
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/library/status")) {
+        return jsonResponse(
+          makeStatus({
+            index: {
+              state: "ready",
+              indexedFiles: files.length,
+              pendingFiles: 0,
+              failedFiles: 0,
+              totalFiles: files.length,
+              documentsByMediaType: {
+                text: 0,
+                document: 2,
+                image: 1,
+                audio: 1,
+                video: 1,
+              },
+              lastIndexedAt: 1760000000000,
+              lastError: null,
+            },
+          }),
+        );
+      }
+      if (url.includes("/api/workbench/library/tree")) {
+        return jsonResponse({
+          folders: [
+            {
+              path: "docs",
+              name: "docs",
+              parentPath: "",
+              fileCount: 2,
+              updatedAt: 1760000000000,
+            },
+            {
+              path: "media",
+              name: "media",
+              parentPath: "",
+              fileCount: 3,
+              updatedAt: 1760000000000,
+            },
+          ],
+          files,
+          totalFiles: files.length,
+          totalSizeBytes: files.reduce((sum, f) => sum + f.sizeBytes, 0),
+        });
+      }
+      if (url.includes("/api/workbench/library/crawl")) {
+        return jsonResponse({ jobs: [] });
+      }
+      if (url.includes("/api/workbench/library/file") && method === "GET") {
+        const parsed = new URL(url, "http://localhost");
+        const targetPath = parsed.searchParams.get("path") ?? "";
+        const found = files.find((f) => f.path === targetPath) ?? files[0]!;
+        return jsonResponse({
+          file: found,
+          mediaType: found.mediaType,
+          mimeType: found.mimeType,
+          previewableAsText: false,
+          content: "",
+          truncated: false,
+          totalChars: 0,
+        });
+      }
+      if (url.includes("/api/workbench/library/search") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        searchPayloads.push(body);
+        const mediaFilter = Array.isArray(body.mediaTypes) ? body.mediaTypes : [];
+        const allHits = [
+          {
+            id: "hit-pdf",
+            path: "docs/manual.pdf",
+            fileName: "manual.pdf",
+            folder: "docs",
+            mediaType: "document",
+            mimeType: "application/pdf",
+            documentId: "lib-manual",
+            passageIndex: 2,
+            page: 3,
+            startMs: null,
+            endMs: null,
+            hasPassageMedia: true,
+            rank: 1,
+            score: null,
+            kind: "passage",
+            heading: null,
+            scope: null,
+            startLine: 1,
+            endLine: 1,
+            snippet: "第三页季度架构指标汇总。",
+          },
+          {
+            id: "hit-video",
+            path: "media/demo.mp4",
+            fileName: "demo.mp4",
+            folder: "media",
+            mediaType: "video",
+            mimeType: "video/mp4",
+            documentId: "lib-demo",
+            passageIndex: 1,
+            page: null,
+            startMs: 12_000,
+            endMs: 25_000,
+            hasPassageMedia: false,
+            rank: 2,
+            score: null,
+            kind: "passage",
+            heading: null,
+            scope: null,
+            startLine: 1,
+            endLine: 1,
+            snippet: "演示多模态知识库检索流程。",
+          },
+        ];
+        const filtered =
+          mediaFilter.length > 0
+            ? allHits.filter((hit) => mediaFilter.includes(hit.mediaType))
+            : allHits;
+        return jsonResponse({
+          query: String(body.query ?? ""),
+          durationMs: 24,
+          hits: filtered,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <SidebarProvider defaultOpen>
+        <ToastProvider>
+          <LibraryPage />
+        </ToastProvider>
+      </SidebarProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("poster.png"));
+    expect(document.querySelector('select[aria-label="选择向量模型"]')).toBeNull();
+
+    // 1. Preview image file -> renders <img> pointing to /api/workbench/library/raw
+    const previewImgBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="预览 poster.png"]',
+    );
+    await act(async () => {
+      previewImgBtn!.click();
+    });
+    await vi.waitFor(() => {
+      const modal = document.body.querySelector('div[role="dialog"][aria-modal="true"]');
+      const img = modal?.querySelector<HTMLImageElement>("img");
+      expect(img).not.toBeNull();
+      expect(img?.getAttribute("src")).toContain("/api/workbench/library/raw?");
+      expect(img?.getAttribute("src")).toContain(encodeURIComponent("media/poster.png"));
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
+    // 2. Preview Office .docx file -> renders download card
+    const previewDocxBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="预览 report.docx"]',
+    );
+    await act(async () => {
+      previewDocxBtn!.click();
+    });
+    await vi.waitFor(() => {
+      const modal = document.body.querySelector('div[role="dialog"][aria-modal="true"]');
+      expect(modal?.textContent).toContain("下载原文件");
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
+    // 3. Preview audio file -> renders <audio controls>
+    const previewAudioBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="预览 podcast.mp3"]',
+    );
+    await act(async () => {
+      previewAudioBtn!.click();
+    });
+    await vi.waitFor(() => {
+      const modal = document.body.querySelector('div[role="dialog"][aria-modal="true"]');
+      const audio = modal?.querySelector<HTMLAudioElement>("audio");
+      expect(audio).not.toBeNull();
+      expect(audio?.getAttribute("src")).toContain("/api/workbench/library/raw?");
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
+    // 4. Multimodal search -> renders page badge, timestamp badge, passage thumbnail
+    const searchInput = document.querySelector<HTMLInputElement>(
+      'input[aria-label="语义检索本地资料库"]',
+    );
+    await userEvent.type(searchInput!, "季度总结{Enter}");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("第三页季度架构指标汇总。"));
+    expect(document.body.textContent).toContain("第 3 页");
+    expect(document.body.textContent).toContain("00:12–00:25");
+    const passageThumb = document.querySelector<HTMLImageElement>(
+      'img[src*="/api/workbench/library/passage-media"]',
+    );
+    expect(passageThumb).not.toBeNull();
+    expect(passageThumb?.getAttribute("src")).toContain("documentId=lib-manual");
+    expect(passageThumb?.getAttribute("src")).toContain("index=2");
+
+    // 5. Open PDF hit preview -> renders <iframe> with #page=3
+    const openPreviewButtons = [...document.querySelectorAll("button")].filter(
+      (btn) => btn.textContent?.trim() === "打开预览",
+    );
+    expect(openPreviewButtons).toHaveLength(2);
+    await act(async () => {
+      openPreviewButtons[0]!.click();
+    });
+    await vi.waitFor(() => {
+      const modal = document.body.querySelector('div[role="dialog"][aria-modal="true"]');
+      const iframe = modal?.querySelector<HTMLIFrameElement>("iframe");
+      expect(iframe).not.toBeNull();
+      expect(iframe?.getAttribute("src")).toContain("/api/workbench/library/raw?");
+      expect(iframe?.getAttribute("src")).toContain("#page=3");
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
+    // 6. Open video hit preview -> renders <video controls>
+    await act(async () => {
+      openPreviewButtons[1]!.click();
+    });
+    await vi.waitFor(() => {
+      const modal = document.body.querySelector('div[role="dialog"][aria-modal="true"]');
+      const video = modal?.querySelector<HTMLVideoElement>("video");
+      expect(video).not.toBeNull();
+      expect(video?.getAttribute("src")).toContain("/api/workbench/library/raw?");
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
+    // 7. Click media type filter capsule「文档」-> re-runs search with mediaTypes: ["document"]
+    const filterGroup = document.querySelector('[role="group"][aria-label="按媒体类型筛选"]');
+    expect(filterGroup).not.toBeNull();
+    const docFilterBtn = [...filterGroup!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "文档",
+    );
+    expect(docFilterBtn).toBeDefined();
+    await act(async () => {
+      docFilterBtn!.click();
+    });
+    await vi.waitFor(() => expect(searchPayloads).toHaveLength(2));
+    expect(searchPayloads[1]).toMatchObject({
+      query: "季度总结",
+      mediaTypes: ["document"],
+    });
+    await vi.waitFor(() => expect(document.body.textContent).not.toContain("demo.mp4"));
   });
 });

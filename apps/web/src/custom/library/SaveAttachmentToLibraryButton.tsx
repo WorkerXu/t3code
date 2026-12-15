@@ -8,7 +8,7 @@ import { SharedTooltipTrigger } from "../../components/ui/shared-tooltip";
 import { Spinner } from "../../components/ui/spinner";
 import { stackedThreadToast, toastManager } from "../../components/ui/toast";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
-import type { ChatFileAttachment } from "../../types";
+import type { ChatFileAttachment, ChatImageAttachment } from "../../types";
 import { useWorkbenchLocalEnvironment } from "../skill-search/useSkillSearchInstall";
 import { WorkbenchApiError, importLibraryHistoricalAttachments } from "../workbench/api";
 import { isLibrarySelfAttachmentName, isSupportedLibraryFileDescriptor } from "./libraryHelpers";
@@ -20,14 +20,14 @@ export function SaveAttachmentToLibraryButton({
   file,
 }: {
   readonly environmentId: string;
-  readonly file: ChatFileAttachment;
+  readonly file: ChatFileAttachment | ChatImageAttachment;
 }) {
   const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const isLocalWorkbenchReachable = useWorkbenchLocalEnvironment(localEnvironmentId);
   const [status, setStatus] = useState<"idle" | "saving" | "saved">("idle");
 
   if (
-    file.downloadable === false ||
+    ("downloadable" in file && file.downloadable === false) ||
     localEnvironmentId === null ||
     localEnvironmentId !== environmentId ||
     !isLocalWorkbenchReachable ||

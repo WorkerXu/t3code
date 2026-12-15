@@ -1,5 +1,6 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench mention menu items */
 import type { ComposerCommandItem } from "../../components/chat/ComposerCommandMenu";
+import type { LibraryMediaType } from "../workbench/api";
 
 function toBase64Url(text: string): string {
   const bytes = new TextEncoder().encode(text);
@@ -70,6 +71,35 @@ export function encodeLibrarySnippetMentionItemId(input: {
   )}`;
 }
 
+export function encodeLibraryPassageMentionItemId(input: {
+  readonly path: string;
+  readonly mediaType?: LibraryMediaType;
+  readonly documentId?: string;
+  readonly passageIndex?: number;
+  readonly page?: number | null;
+  readonly startMs?: number | null;
+  readonly endMs?: number | null;
+  readonly snippet?: string | null;
+}): string {
+  const snippet =
+    typeof input.snippet === "string" && input.snippet.trim().length > 0
+      ? input.snippet.trim().slice(0, 400)
+      : undefined;
+  return `lib:${toBase64Url(
+    JSON.stringify({
+      kind: "passage",
+      path: input.path,
+      ...(input.mediaType ? { mediaType: input.mediaType } : {}),
+      ...(input.documentId ? { documentId: input.documentId } : {}),
+      ...(typeof input.passageIndex === "number" ? { passageIndex: input.passageIndex } : {}),
+      ...(typeof input.page === "number" ? { page: input.page } : {}),
+      ...(typeof input.startMs === "number" ? { startMs: input.startMs } : {}),
+      ...(typeof input.endMs === "number" ? { endMs: input.endMs } : {}),
+      ...(snippet ? { snippet } : {}),
+    }),
+  )}`;
+}
+
 export function encodeMcpToolMentionItemId(serverName: string, toolName: string): string {
   return `mcp:${toBase64Url(JSON.stringify({ serverName, toolName }))}`;
 }
@@ -115,7 +145,7 @@ const WEBPAGE_KEYWORDS = [
   "http",
   "https",
 ];
-const LIBRARY_KEYWORDS = ["资料", "本地资料", "资料库", "library", "docs", "文档", "zvec"];
+const LIBRARY_KEYWORDS = ["资料", "本地资料", "资料库", "library", "docs", "文档", "pdf", "多模态"];
 const MCP_TOOL_KEYWORDS = [
   "mcp",
   "tool",
@@ -225,7 +255,7 @@ export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionC
       type: "workbench-mention",
       source: "library",
       label: "本地资料库",
-      description: "语义检索或选取本地资料库中的文档与片段",
+      description: "检索或选取本地资料库中的文档、图片与音视频片段",
     });
   }
   if (

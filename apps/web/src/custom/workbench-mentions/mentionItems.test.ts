@@ -6,6 +6,7 @@ import {
   encodeDingTalkMessagesItemId,
   encodeJarvisBugItemId,
   encodeLibraryFileMentionItemId,
+  encodeLibraryPassageMentionItemId,
   encodeLibrarySnippetMentionItemId,
   encodeMcpToolMentionItemId,
   encodeWebpageClipMentionItemId,
@@ -45,6 +46,16 @@ describe("workbench mention items & store", () => {
       heading: "鉴权说明",
     });
     expect(librarySnippetId.startsWith("lib:")).toBe(true);
+
+    const libraryPassageId = encodeLibraryPassageMentionItemId({
+      path: "docs/report.pdf",
+      mediaType: "document",
+      documentId: "lib-abc123",
+      passageIndex: 2,
+      page: 3,
+      snippet: "架构总览",
+    });
+    expect(libraryPassageId.startsWith("lib:")).toBe(true);
 
     const mcpToolId = encodeMcpToolMentionItemId("hindsight", "hindsight_recall");
     expect(mcpToolId.startsWith("mcp:")).toBe(true);
@@ -89,7 +100,9 @@ describe("workbench mention items & store", () => {
     expect(matchWorkbenchMentionMenuItems("本地资料").map((i) => i.source)).toEqual(["library"]);
     expect(matchWorkbenchMentionMenuItems("资料库").map((i) => i.source)).toEqual(["library"]);
     expect(matchWorkbenchMentionMenuItems("library").map((i) => i.source)).toEqual(["library"]);
-    expect(matchWorkbenchMentionMenuItems("zvec").map((i) => i.source)).toEqual(["library"]);
+    expect(matchWorkbenchMentionMenuItems("pdf").map((i) => i.source)).toEqual(["library"]);
+    expect(matchWorkbenchMentionMenuItems("多模态").map((i) => i.source)).toEqual(["library"]);
+    expect(matchWorkbenchMentionMenuItems("zvec")).toEqual([]);
     expect(matchWorkbenchMentionMenuItems("mcp").map((i) => i.source)).toEqual(["mcp-tool"]);
     expect(matchWorkbenchMentionMenuItems("工具").map((i) => i.source)).toEqual(["mcp-tool"]);
     expect(matchWorkbenchMentionMenuItems("插件").map((i) => i.source)).toEqual(["mcp-tool"]);

@@ -167,7 +167,7 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
     case "payload_too_large":
       return fallback ?? "提交内容体积超出限制，请精简选区后重试。";
     case "unsupported_file_type":
-      return fallback ?? "暂不支持该文件格式，仅支持 Markdown、纯文本和常见代码文档。";
+      return fallback ?? "不支持该文件格式，当前支持文本/代码、PDF/Office 文档、图片及音视频。";
     case "file_too_large":
       return fallback ?? "文件体积超出限制，无法上传到资料库。";
     case "file_exists":
@@ -180,9 +180,8 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
       return fallback ?? "该合集目录非空，请先移除其中的文档。";
     case "invalid_path":
       return fallback ?? "路径或名称格式无效，请检查后重试。";
-    case "zg_not_installed":
-    case "zg_unavailable":
-      return fallback ?? "本机未检测到语义检索组件，暂不可执行语义索引或检索。";
+    case "hindsight_kb_unavailable":
+      return fallback ?? "Hindsight 知识库暂不可用，请确认本机 Hindsight 服务正在运行。";
     case "gh_unavailable":
       return fallback ?? "本机未安装 gh CLI。";
     case "github_unauthenticated":
@@ -1728,29 +1727,22 @@ export function reportPromptAutocompleteFeedback(input: {
   }).catch(() => undefined);
 }
 
-export interface LibraryModelOptionData {
-  readonly id: string;
-  readonly label: string;
-  readonly dims: number;
-  readonly sizeLabel: string;
-  readonly description: string;
-}
+export type LibraryMediaType = "text" | "document" | "image" | "audio" | "video";
 
 export interface LibraryStatusData {
+  readonly engine: "hindsight_kb";
+  readonly bankId: string;
   readonly available: boolean;
   readonly errorCode: string | null;
   readonly errorMessage: string | null;
-  readonly zgExecutable: string;
-  readonly zgVersion: string | null;
   readonly libraryDir: string;
-  readonly embeddingModel: string;
-  readonly availableModels: readonly LibraryModelOptionData[];
   readonly index: {
     readonly state: "empty" | "ready" | "indexing" | "stale" | "error" | "unavailable";
     readonly indexedFiles: number;
+    readonly pendingFiles: number;
+    readonly failedFiles: number;
     readonly totalFiles: number;
-    readonly activeModel: string | null;
-    readonly ftsInfo: string | null;
+    readonly documentsByMediaType: Readonly<Partial<Record<LibraryMediaType, number>>>;
     readonly lastIndexedAt: number | null;
     readonly lastError: string | null;
   };
@@ -1770,6 +1762,8 @@ export interface LibraryFileEntry {
   readonly name: string;
   readonly folder: string;
   readonly extension: string;
+  readonly mediaType: LibraryMediaType;
+  readonly mimeType: string;
   readonly sizeBytes: number;
   readonly updatedAt: number;
 }
@@ -1783,12 +1777,14 @@ export interface LibraryTreeResponse {
 
 export interface LibraryFileContentResponse {
   readonly file: LibraryFileEntry;
+  readonly previewableAsText: boolean;
+  readonly mediaType: LibraryMediaType;
+  readonly mimeType: string;
   readonly content: string;
   readonly truncated: boolean;
   readonly totalChars: number;
+  readonly totalLines: number;
 }
-
-export type LibrarySearchMode = "hybrid" | "vector" | "fts";
 
 export interface LibrarySearchHitData {
   readonly id: string;
@@ -1796,13 +1792,22 @@ export interface LibrarySearchHitData {
   readonly fileName: string;
   readonly folder: string;
   readonly rank: number;
-  readonly score: number;
+  readonly score: number | null;
+  readonly mediaType: LibraryMediaType;
+  readonly mimeType: string;
+  readonly documentId: string;
+  readonly passageIndex: number;
+  readonly page: number | null;
+  readonly startMs: number | null;
+  readonly endMs: number | null;
+  readonly hasPassageMedia: boolean;
   readonly kind: string;
   readonly heading: string | null;
   readonly scope: string | null;
   readonly startLine: number;
   readonly endLine: number;
   readonly snippet: string;
+  readonly mentionItemId?: string;
 }
 
 export type LibraryIndexState =
@@ -1816,8 +1821,7 @@ export type LibraryIndexState =
 
 export interface LibrarySearchResponse {
   readonly query: string;
-  readonly mode: LibrarySearchMode;
-  readonly embeddingModel: string | null;
+  readonly mediaTypes: readonly LibraryMediaType[];
   readonly durationMs: number;
   readonly hits: readonly LibrarySearchHitData[];
   readonly indexState?: LibraryIndexState;
@@ -1851,6 +1855,8 @@ export interface LibraryHistoricalAttachmentData {
   readonly attachmentId: string;
   readonly fileName: string;
   readonly extension: string;
+  readonly mediaType: LibraryMediaType;
+  readonly mimeType: string;
   readonly sizeBytes: number;
   readonly threadTitle: string;
   readonly createdAt: number;
@@ -1884,6 +1890,70 @@ function safeHostOf(rawUrl: string): string {
   }
 }
 
+const VALID_LIBRARY_MEDIA_TYPES: ReadonlySet<string> = new Set<LibraryMediaType>([
+  "text",
+  "document",
+  "image",
+  "audio",
+  "video",
+]);
+
+function inferMediaTypeFromExt(extOrName: string): LibraryMediaType {
+  const lower = extOrName.trim().toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  const ext = dot >= 0 ? lower.slice(dot) : lower;
+  if (
+    ext === ".pdf" ||
+    ext === ".doc" ||
+    ext === ".docx" ||
+    ext === ".ppt" ||
+    ext === ".pptx" ||
+    ext === ".xls" ||
+    ext === ".xlsx" ||
+    ext === ".odt" ||
+    ext === ".epub"
+  ) {
+    return "document";
+  }
+  if (ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp" || ext === ".gif") {
+    return "image";
+  }
+  if (
+    ext === ".mp3" ||
+    ext === ".wav" ||
+    ext === ".m4a" ||
+    ext === ".ogg" ||
+    ext === ".flac" ||
+    ext === ".aac"
+  ) {
+    return "audio";
+  }
+  if (ext === ".mp4" || ext === ".mov" || ext === ".webm" || ext === ".mkv") {
+    return "video";
+  }
+  return "text";
+}
+
+function normalizeLibraryMediaType(raw: unknown, fallbackExtOrName = ""): LibraryMediaType {
+  if (typeof raw === "string" && VALID_LIBRARY_MEDIA_TYPES.has(raw)) {
+    return raw as LibraryMediaType;
+  }
+  return inferMediaTypeFromExt(fallbackExtOrName);
+}
+
+function normalizeDocumentsByMediaType(
+  raw: unknown,
+): Readonly<Partial<Record<LibraryMediaType, number>>> {
+  const out: Partial<Record<LibraryMediaType, number>> = {};
+  if (!isRecord(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (VALID_LIBRARY_MEDIA_TYPES.has(key) && typeof value === "number" && Number.isFinite(value)) {
+      out[key as LibraryMediaType] = Math.max(0, Math.round(value));
+    }
+  }
+  return out;
+}
+
 function normalizeLibraryIndexState(rawState: unknown): LibraryStatusData["index"]["state"] {
   switch (rawState) {
     case "ready":
@@ -1894,10 +1964,24 @@ function normalizeLibraryIndexState(rawState: unknown): LibraryStatusData["index
     case "empty":
       return rawState;
     case "not_indexed":
-      return "empty";
+      return "stale";
     default:
       return "empty";
   }
+}
+
+function normalizeLibraryIndex(rawIndex: unknown): LibraryStatusData["index"] {
+  const index = isRecord(rawIndex) ? rawIndex : {};
+  return {
+    state: normalizeLibraryIndexState(index.state),
+    indexedFiles: typeof index.indexedFiles === "number" ? index.indexedFiles : 0,
+    pendingFiles: typeof index.pendingFiles === "number" ? index.pendingFiles : 0,
+    failedFiles: typeof index.failedFiles === "number" ? index.failedFiles : 0,
+    totalFiles: typeof index.totalFiles === "number" ? index.totalFiles : 0,
+    documentsByMediaType: normalizeDocumentsByMediaType(index.documentsByMediaType),
+    lastIndexedAt: typeof index.lastIndexedAt === "number" ? index.lastIndexedAt : null,
+    lastError: typeof index.lastError === "string" ? index.lastError : null,
+  };
 }
 
 function normalizeLibraryStatus(raw: unknown): LibraryStatusData {
@@ -1908,46 +1992,28 @@ function normalizeLibraryStatus(raw: unknown): LibraryStatusData {
       200,
     );
   }
-  if (isRecord(raw.engine) && isRecord(raw.index)) {
-    const engine = raw.engine;
-    const index = raw.index;
-    const storage = isRecord(raw.storage) ? raw.storage : {};
-    const available = Boolean(engine.available);
-    const models = Array.isArray(raw.models)
-      ? (raw.models as readonly LibraryModelOptionData[])
-      : [];
-    return {
-      available,
-      errorCode: available ? null : "zg_unavailable",
-      errorMessage: typeof engine.error === "string" ? engine.error : null,
-      zgExecutable: typeof engine.binary === "string" ? engine.binary : "",
-      zgVersion: typeof engine.version === "string" ? engine.version : null,
-      libraryDir: typeof storage.rootDir === "string" ? storage.rootDir : "",
-      embeddingModel: typeof index.embeddingModel === "string" ? index.embeddingModel : "",
-      availableModels: models,
-      index: {
-        state: normalizeLibraryIndexState(index.state),
-        indexedFiles: typeof index.indexedFiles === "number" ? index.indexedFiles : 0,
-        totalFiles: typeof index.totalFiles === "number" ? index.totalFiles : 0,
-        activeModel:
-          typeof index.activeEmbeddingModel === "string"
-            ? index.activeEmbeddingModel
-            : typeof index.activeModel === "string"
-              ? index.activeModel
-              : null,
-        ftsInfo:
-          typeof index.fts === "string"
-            ? index.fts
-            : typeof index.ftsInfo === "string"
-              ? index.ftsInfo
-              : null,
-        lastIndexedAt: typeof index.lastIndexedAt === "number" ? index.lastIndexedAt : null,
-        lastError: typeof index.lastError === "string" ? index.lastError : null,
-      },
-      activeCrawlJobs: typeof raw.activeCrawlJobs === "number" ? raw.activeCrawlJobs : 0,
-    };
-  }
-  return raw as unknown as LibraryStatusData;
+  const storage = isRecord(raw.storage) ? raw.storage : {};
+  const available = Boolean(raw.available);
+  return {
+    engine: "hindsight_kb",
+    bankId: typeof raw.bankId === "string" && raw.bankId ? raw.bankId : "workbench-library",
+    available,
+    errorCode:
+      typeof raw.errorCode === "string"
+        ? raw.errorCode
+        : available
+          ? null
+          : "hindsight_kb_unavailable",
+    errorMessage: typeof raw.errorMessage === "string" ? raw.errorMessage : null,
+    libraryDir:
+      typeof raw.libraryDir === "string"
+        ? raw.libraryDir
+        : typeof storage.rootDir === "string"
+          ? storage.rootDir
+          : "",
+    index: normalizeLibraryIndex(raw.index),
+    activeCrawlJobs: typeof raw.activeCrawlJobs === "number" ? raw.activeCrawlJobs : 0,
+  };
 }
 
 function normalizeLibraryFolderEntry(raw: unknown): LibraryFolderEntry {
@@ -1971,6 +2037,15 @@ function normalizeLibraryFileEntry(raw: unknown): LibraryFileEntry {
   const rec = isRecord(raw) ? raw : {};
   const path = typeof rec.path === "string" ? rec.path : "";
   const name = typeof rec.name === "string" && rec.name ? rec.name : baseNameOf(path);
+  const extension =
+    typeof rec.extension === "string" ? rec.extension : typeof rec.ext === "string" ? rec.ext : "";
+  const mediaType = normalizeLibraryMediaType(rec.mediaType, extension || name);
+  const mimeType =
+    typeof rec.mimeType === "string" && rec.mimeType
+      ? rec.mimeType
+      : mediaType === "text"
+        ? "text/plain; charset=utf-8"
+        : "application/octet-stream";
   return {
     path,
     name,
@@ -1980,12 +2055,9 @@ function normalizeLibraryFileEntry(raw: unknown): LibraryFileEntry {
         : typeof rec.parentPath === "string"
           ? rec.parentPath
           : parentFolderOf(path),
-    extension:
-      typeof rec.extension === "string"
-        ? rec.extension
-        : typeof rec.ext === "string"
-          ? rec.ext
-          : "",
+    extension,
+    mediaType,
+    mimeType,
     sizeBytes: typeof rec.sizeBytes === "number" ? rec.sizeBytes : 0,
     updatedAt:
       typeof rec.updatedAt === "number"
@@ -2083,39 +2155,73 @@ function normalizeLibrarySearchResponse(raw: unknown): LibrarySearchResponse {
   const hits: LibrarySearchHitData[] = rawHits.map((entry, idx) => {
     const h = isRecord(entry) ? entry : {};
     const path = typeof h.path === "string" ? h.path : "";
+    const fileName = typeof h.fileName === "string" && h.fileName ? h.fileName : baseNameOf(path);
     const rank = typeof h.rank === "number" ? h.rank : idx + 1;
     const startLine = typeof h.startLine === "number" ? h.startLine : 1;
     const endLine = typeof h.endLine === "number" ? h.endLine : startLine;
+    const mediaType = normalizeLibraryMediaType(h.mediaType, fileName || path);
+    const mimeType =
+      typeof h.mimeType === "string" && h.mimeType
+        ? h.mimeType
+        : mediaType === "text"
+          ? "text/plain; charset=utf-8"
+          : "application/octet-stream";
+    const documentId = typeof h.documentId === "string" ? h.documentId : "";
+    const passageIndex =
+      typeof h.passageIndex === "number" && Number.isFinite(h.passageIndex)
+        ? Math.max(0, Math.round(h.passageIndex))
+        : 0;
+    const page =
+      typeof h.page === "number" && Number.isFinite(h.page) && h.page >= 1
+        ? Math.round(h.page)
+        : null;
+    const startMs =
+      typeof h.startMs === "number" && Number.isFinite(h.startMs) && h.startMs >= 0
+        ? Math.round(h.startMs)
+        : null;
+    const endMs =
+      typeof h.endMs === "number" && Number.isFinite(h.endMs) && h.endMs >= 0
+        ? Math.round(h.endMs)
+        : null;
+    const mentionItemId = readNonEmptyString(h.mentionItemId);
     return {
       id:
         typeof h.id === "string" && h.id
           ? h.id
-          : `${path}:${String(startLine)}-${String(endLine)}:${String(rank)}`,
+          : `${documentId || path}:${String(passageIndex)}:${String(rank)}`,
       path,
-      fileName: typeof h.fileName === "string" && h.fileName ? h.fileName : baseNameOf(path),
+      fileName,
       folder: typeof h.folder === "string" ? h.folder : parentFolderOf(path),
       rank,
-      score: typeof h.score === "number" ? h.score : 0,
-      kind:
-        typeof h.kind === "string"
-          ? h.kind
-          : typeof h.entityType === "string"
-            ? h.entityType
-            : "chunk",
+      score: typeof h.score === "number" && Number.isFinite(h.score) ? h.score : null,
+      mediaType,
+      mimeType,
+      documentId,
+      passageIndex,
+      page,
+      startMs,
+      endMs,
+      hasPassageMedia: h.hasPassageMedia === true,
+      kind: typeof h.kind === "string" ? h.kind : mediaType,
       heading: typeof h.heading === "string" ? h.heading : null,
       scope: typeof h.scope === "string" ? h.scope : null,
       startLine,
       endLine,
       snippet: typeof h.snippet === "string" ? h.snippet : "",
+      ...(mentionItemId !== undefined ? { mentionItemId } : {}),
     };
   });
-  const mode: LibrarySearchMode = rec.mode === "vector" || rec.mode === "fts" ? rec.mode : "hybrid";
+  const mediaTypes = Array.isArray(rec.mediaTypes)
+    ? rec.mediaTypes.filter(
+        (item): item is LibraryMediaType =>
+          typeof item === "string" && VALID_LIBRARY_MEDIA_TYPES.has(item),
+      )
+    : [];
   const indexState = parseOptionalLibraryIndexState(rec.indexState);
   const notice = readNonEmptyString(rec.notice);
   return {
     query: typeof rec.query === "string" ? rec.query : "",
-    mode,
-    embeddingModel: typeof rec.embeddingModel === "string" ? rec.embeddingModel : null,
+    mediaTypes,
     durationMs: typeof rec.durationMs === "number" ? rec.durationMs : 0,
     hits,
     ...(indexState !== undefined ? { indexState } : {}),
@@ -2317,6 +2423,7 @@ export async function fetchLibraryFile(
     ...(options.signal ? { signal: options.signal } : {}),
   });
   const fileRec = isRecord(raw.file) ? raw.file : {};
+  const file = normalizeLibraryFileEntry(fileRec);
   const content =
     typeof raw.content === "string"
       ? raw.content
@@ -2330,12 +2437,56 @@ export async function fetchLibraryFile(
         ? fileRec.truncated
         : false;
   const totalChars = typeof raw.totalChars === "number" ? raw.totalChars : content.length;
+  const totalLines =
+    typeof raw.totalLines === "number"
+      ? raw.totalLines
+      : typeof fileRec.totalLines === "number"
+        ? fileRec.totalLines
+        : content.length === 0
+          ? 0
+          : content.split(/\r?\n/u).length;
+  const mediaType = normalizeLibraryMediaType(
+    raw.mediaType ?? file.mediaType,
+    file.extension || file.name,
+  );
+  const mimeType = typeof raw.mimeType === "string" && raw.mimeType ? raw.mimeType : file.mimeType;
+  const previewableAsText =
+    typeof raw.previewableAsText === "boolean" ? raw.previewableAsText : mediaType === "text";
   return {
-    file: normalizeLibraryFileEntry(fileRec),
+    file,
+    previewableAsText,
+    mediaType,
+    mimeType,
     content,
     truncated,
     totalChars,
+    totalLines,
   };
+}
+
+export function buildLibraryRawUrl(
+  environmentId: string,
+  path: string,
+  options: { readonly download?: boolean } = {},
+): string {
+  const params = new URLSearchParams({ environmentId, path });
+  if (options.download) {
+    params.set("download", "1");
+  }
+  return `${WORKBENCH_BASE}/library/raw?${params.toString()}`;
+}
+
+export function buildLibraryPassageMediaUrl(
+  environmentId: string,
+  documentId: string,
+  index: number,
+): string {
+  const params = new URLSearchParams({
+    environmentId,
+    documentId,
+    index: String(index),
+  });
+  return `${WORKBENCH_BASE}/library/passage-media?${params.toString()}`;
 }
 
 export async function renameLibraryFile(
@@ -2377,7 +2528,7 @@ export async function searchLibrary(
     readonly query: string;
     readonly folder?: string;
     readonly limit?: number;
-    readonly mode?: LibrarySearchMode;
+    readonly mediaTypes?: readonly LibraryMediaType[];
   },
   signal?: AbortSignal,
 ): Promise<LibrarySearchResponse> {
@@ -2388,7 +2539,9 @@ export async function searchLibrary(
       query: input.query,
       ...(input.folder ? { folder: input.folder } : {}),
       ...(input.limit !== undefined ? { limit: input.limit } : {}),
-      ...(input.mode ? { mode: input.mode } : {}),
+      ...(input.mediaTypes && input.mediaTypes.length > 0
+        ? { mediaTypes: [...input.mediaTypes] }
+        : {}),
     }),
     ...(signal ? { signal } : {}),
   });
@@ -2399,7 +2552,6 @@ export async function reindexLibrary(
   environmentId: string,
   options: {
     readonly rebuild?: boolean;
-    readonly embeddingModel?: string;
     readonly wait?: boolean;
     readonly signal?: AbortSignal;
   } = {},
@@ -2413,7 +2565,6 @@ export async function reindexLibrary(
     body: JSON.stringify({
       environmentId,
       ...(options.rebuild !== undefined ? { rebuild: options.rebuild } : {}),
-      ...(options.embeddingModel !== undefined ? { embeddingModel: options.embeddingModel } : {}),
       ...(options.wait !== undefined ? { wait: options.wait } : {}),
     }),
     ...(options.signal ? { signal: options.signal } : {}),
@@ -2426,29 +2577,10 @@ export async function reindexLibrary(
       index: normalizedStatus.index,
     };
   }
-  const indexRec = isRecord(raw.index) ? raw.index : {};
   return {
     ok: true,
     started: Boolean(raw.started),
-    index: {
-      state: normalizeLibraryIndexState(indexRec.state),
-      indexedFiles: typeof indexRec.indexedFiles === "number" ? indexRec.indexedFiles : 0,
-      totalFiles: typeof indexRec.totalFiles === "number" ? indexRec.totalFiles : 0,
-      activeModel:
-        typeof indexRec.activeModel === "string"
-          ? indexRec.activeModel
-          : typeof indexRec.activeEmbeddingModel === "string"
-            ? indexRec.activeEmbeddingModel
-            : null,
-      ftsInfo:
-        typeof indexRec.ftsInfo === "string"
-          ? indexRec.ftsInfo
-          : typeof indexRec.fts === "string"
-            ? indexRec.fts
-            : null,
-      lastIndexedAt: typeof indexRec.lastIndexedAt === "number" ? indexRec.lastIndexedAt : null,
-      lastError: typeof indexRec.lastError === "string" ? indexRec.lastError : null,
-    },
+    index: normalizeLibraryIndex(raw.index),
   };
 }
 
@@ -2548,20 +2680,31 @@ export async function fetchLibraryHistoricalAttachments(
         : typeof rec.createdAt === "string"
           ? Date.parse(rec.createdAt) || mtimeMs
           : mtimeMs;
+    const fileName =
+      typeof rec.fileName === "string"
+        ? rec.fileName
+        : typeof rec.name === "string"
+          ? rec.name
+          : "";
+    const extension =
+      typeof rec.extension === "string"
+        ? rec.extension
+        : typeof rec.ext === "string"
+          ? rec.ext
+          : "";
+    const mediaType = normalizeLibraryMediaType(rec.mediaType, extension || fileName);
+    const mimeType =
+      typeof rec.mimeType === "string" && rec.mimeType
+        ? rec.mimeType
+        : mediaType === "text"
+          ? "text/plain; charset=utf-8"
+          : "application/octet-stream";
     return {
       attachmentId: typeof rec.attachmentId === "string" ? rec.attachmentId : "",
-      fileName:
-        typeof rec.fileName === "string"
-          ? rec.fileName
-          : typeof rec.name === "string"
-            ? rec.name
-            : "",
-      extension:
-        typeof rec.extension === "string"
-          ? rec.extension
-          : typeof rec.ext === "string"
-            ? rec.ext
-            : "",
+      fileName,
+      extension,
+      mediaType,
+      mimeType,
       sizeBytes: typeof rec.sizeBytes === "number" ? rec.sizeBytes : 0,
       threadTitle: typeof rec.threadTitle === "string" ? rec.threadTitle : "",
       createdAt,

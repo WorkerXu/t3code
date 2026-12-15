@@ -18,6 +18,8 @@ import {
 import {
   formatLibraryBytes,
   formatLibraryTimestamp,
+  inferLibraryMediaType,
+  libraryMediaTypeLabel,
   normalizeLibraryFolderPath,
   useFocusLibraryDialogInput,
   useLibraryDialogEscape,
@@ -91,7 +93,7 @@ function LibraryImportAttachmentsDialogInner({
     }
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads historical text attachments when the import dialog opens
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads historical multimodal attachments when the import dialog opens
   useEffect(() => {
     const controller = new AbortController();
     void fetchLibraryHistoricalAttachments(environmentId, controller.signal)
@@ -238,7 +240,7 @@ function LibraryImportAttachmentsDialogInner({
           </div>
           {visibleItems.length > 0 ? (
             <div className="flex items-center justify-between text-xs text-muted-foreground">
-              <span>共 {visibleItems.length} 个可导入文本文档</span>
+              <span>共 {visibleItems.length} 个可导入附件</span>
               <button
                 type="button"
                 onClick={toggleAllVisible}
@@ -254,7 +256,7 @@ function LibraryImportAttachmentsDialogInner({
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
               <Spinner size="xs" aria-hidden="true" />
-              <span>正在扫描历史文本附件…</span>
+              <span>正在扫描历史附件…</span>
             </div>
           ) : error ? (
             <div className="flex flex-col items-center gap-2 py-8 text-center text-xs text-destructive">
@@ -265,12 +267,18 @@ function LibraryImportAttachmentsDialogInner({
             </div>
           ) : visibleItems.length === 0 ? (
             <div className="py-10 text-center text-xs text-muted-foreground">
-              {items.length === 0 ? "暂无可导入的历史文本文档附件" : "没有匹配的历史附件"}
+              {items.length === 0 ? "暂无可导入的历史附件" : "没有匹配的历史附件"}
             </div>
           ) : (
             <div className="space-y-1">
               {visibleItems.map((item) => {
                 const checked = selectedIds.includes(item.attachmentId);
+                const mediaType = inferLibraryMediaType({
+                  name: item.fileName,
+                  extension: item.extension,
+                  mimeType: item.mimeType,
+                  mediaType: item.mediaType,
+                });
                 return (
                   <button
                     key={item.attachmentId}
@@ -295,6 +303,11 @@ function LibraryImportAttachmentsDialogInner({
                         <span className="truncate font-medium text-foreground">
                           {item.fileName}
                         </span>
+                        {mediaType !== "text" ? (
+                          <Badge variant="info" size="sm">
+                            {libraryMediaTypeLabel(mediaType)}
+                          </Badge>
+                        ) : null}
                         {item.extension ? (
                           <Badge variant="secondary" size="sm">
                             {item.extension}

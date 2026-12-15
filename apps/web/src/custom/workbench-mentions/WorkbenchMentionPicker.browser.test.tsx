@@ -661,20 +661,19 @@ describe("WorkbenchMentionPicker", () => {
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes("/api/workbench/library/status")) {
         return jsonResponse({
+          engine: "hindsight_kb",
+          bankId: "workbench-library",
           available: true,
           errorCode: null,
           errorMessage: null,
-          zgExecutable: "/usr/local/bin/zg",
-          zgVersion: "0.4.0",
           libraryDir: "/home/ubuntu/.t3/library",
-          embeddingModel: "bge-small-zh-v1.5",
-          availableModels: [],
           index: {
             state: "ready",
             indexedFiles: 2,
+            pendingFiles: 0,
+            failedFiles: 0,
             totalFiles: 2,
-            activeModel: "bge-small-zh-v1.5",
-            ftsInfo: "ok",
+            documentsByMediaType: { text: 2 },
             lastIndexedAt: 1760000000000,
             lastError: null,
           },
@@ -698,6 +697,8 @@ describe("WorkbenchMentionPicker", () => {
               name: "auth.md",
               folder: "specs",
               extension: ".md",
+              mediaType: "text",
+              mimeType: "text/markdown; charset=utf-8",
               sizeBytes: 420,
               updatedAt: 1760000000000,
             },
@@ -706,6 +707,8 @@ describe("WorkbenchMentionPicker", () => {
               name: "cache.md",
               folder: "specs",
               extension: ".md",
+              mediaType: "text",
+              mimeType: "text/markdown; charset=utf-8",
               sizeBytes: 320,
               updatedAt: 1760000000000,
             },
@@ -719,8 +722,7 @@ describe("WorkbenchMentionPicker", () => {
         searchBodies.push(body);
         return jsonResponse({
           query: String(body.query ?? ""),
-          mode: "hybrid",
-          embeddingModel: "bge-small-zh-v1.5",
+          mediaTypes: [],
           durationMs: 14,
           hits: [
             {
@@ -730,7 +732,15 @@ describe("WorkbenchMentionPicker", () => {
               folder: "specs",
               rank: 1,
               score: 0.91,
-              kind: "section",
+              mediaType: "text",
+              mimeType: "text/markdown; charset=utf-8",
+              documentId: "lib-auth-1",
+              passageIndex: 0,
+              page: null,
+              startMs: null,
+              endMs: null,
+              hasPassageMedia: false,
+              kind: "text",
               heading: "Token 刷新",
               scope: "specs",
               startLine: 10,
@@ -852,20 +862,19 @@ describe("WorkbenchMentionPicker", () => {
           typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url.includes("/api/workbench/library/status")) {
           return jsonResponse({
+            engine: "hindsight_kb",
+            bankId: "workbench-library",
             available: true,
             errorCode: null,
             errorMessage: null,
-            zgExecutable: "/usr/local/bin/zg",
-            zgVersion: "0.4.0",
             libraryDir: "/home/ubuntu/.t3/library",
-            embeddingModel: "bge-small-zh-v1.5",
-            availableModels: [],
             index: {
               state: indexingDone ? "ready" : "indexing",
               indexedFiles: indexingDone ? 2 : 0,
+              pendingFiles: indexingDone ? 0 : 2,
+              failedFiles: 0,
               totalFiles: 2,
-              activeModel: "bge-small-zh-v1.5",
-              ftsInfo: "ok",
+              documentsByMediaType: indexingDone ? { text: 2 } : {},
               lastIndexedAt: 1760000000000,
               lastError: null,
             },
@@ -987,20 +996,19 @@ describe("WorkbenchMentionPicker", () => {
           typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url.includes("/api/workbench/library/status")) {
           return jsonResponse({
+            engine: "hindsight_kb",
+            bankId: "workbench-library",
             available: true,
             errorCode: null,
             errorMessage: null,
-            zgExecutable: "/usr/local/bin/zg",
-            zgVersion: "0.4.0",
             libraryDir: "/home/ubuntu/.t3/library",
-            embeddingModel: "bge-small-zh-v1.5",
-            availableModels: [],
             index: {
               state: indexingDone ? "ready" : "stale",
               indexedFiles: indexingDone ? 1 : 0,
+              pendingFiles: 0,
+              failedFiles: 0,
               totalFiles: 1,
-              activeModel: "bge-small-zh-v1.5",
-              ftsInfo: "ok",
+              documentsByMediaType: indexingDone ? { text: 1 } : {},
               lastIndexedAt: 1760000000000,
               lastError: null,
             },
@@ -1016,6 +1024,8 @@ describe("WorkbenchMentionPicker", () => {
                 name: "auth.md",
                 folder: "specs",
                 extension: ".md",
+                mediaType: "text",
+                mimeType: "text/markdown; charset=utf-8",
                 sizeBytes: 420,
                 updatedAt: 1760000000000,
               },
@@ -1030,8 +1040,7 @@ describe("WorkbenchMentionPicker", () => {
           if (!indexingDone) {
             return jsonResponse({
               query: String(body.query ?? ""),
-              mode: "hybrid",
-              embeddingModel: "bge-small-zh-v1.5",
+              mediaTypes: [],
               durationMs: 1,
               indexState: "indexing",
               notice: "资料库正在后台构建索引，暂不可执行检索，请等待索引完成后重试。",
@@ -1040,8 +1049,7 @@ describe("WorkbenchMentionPicker", () => {
           }
           return jsonResponse({
             query: String(body.query ?? ""),
-            mode: "hybrid",
-            embeddingModel: "bge-small-zh-v1.5",
+            mediaTypes: [],
             durationMs: 10,
             hits: [
               {
@@ -1051,7 +1059,15 @@ describe("WorkbenchMentionPicker", () => {
                 folder: "specs",
                 rank: 1,
                 score: 0.91,
-                kind: "section",
+                mediaType: "text",
+                mimeType: "text/markdown; charset=utf-8",
+                documentId: "lib-auth-1",
+                passageIndex: 0,
+                page: null,
+                startMs: null,
+                endMs: null,
+                hasPassageMedia: false,
+                kind: "text",
                 heading: "Token 刷新",
                 scope: "specs",
                 startLine: 10,
@@ -1125,6 +1141,190 @@ describe("WorkbenchMentionPicker", () => {
     } finally {
       setIntervalSpy.mockRestore();
     }
+  });
+
+  it("supports multimodal @library search with media type filter pills, PDF page & video timestamp badges, and passage selection", async () => {
+    using env = stubFetch();
+    const searchBodies: Array<Record<string, unknown>> = [];
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/library/status")) {
+        return jsonResponse({
+          engine: "hindsight_kb",
+          bankId: "workbench-library",
+          available: true,
+          errorCode: null,
+          errorMessage: null,
+          libraryDir: "/home/ubuntu/.t3/library",
+          index: {
+            state: "ready",
+            indexedFiles: 2,
+            pendingFiles: 0,
+            failedFiles: 0,
+            totalFiles: 2,
+            documentsByMediaType: { document: 1, video: 1 },
+            lastIndexedAt: 1760000000000,
+            lastError: null,
+          },
+          activeCrawlJobs: 0,
+        });
+      }
+      if (url.includes("/api/workbench/library/tree")) {
+        return jsonResponse({
+          folders: [],
+          files: [
+            {
+              path: "docs/spec.pdf",
+              name: "spec.pdf",
+              folder: "docs",
+              extension: ".pdf",
+              mediaType: "document",
+              mimeType: "application/pdf",
+              sizeBytes: 2048,
+              updatedAt: 1760000000000,
+            },
+            {
+              path: "media/demo.mp4",
+              name: "demo.mp4",
+              folder: "media",
+              extension: ".mp4",
+              mediaType: "video",
+              mimeType: "video/mp4",
+              sizeBytes: 4096,
+              updatedAt: 1760000000000,
+            },
+          ],
+          totalFiles: 2,
+          totalSizeBytes: 6144,
+        });
+      }
+      if (url.includes("/api/workbench/library/search")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        searchBodies.push(body);
+        const mediaTypes = Array.isArray(body.mediaTypes) ? body.mediaTypes : [];
+        const allHits = [
+          {
+            id: "hit-pdf-1",
+            path: "docs/spec.pdf",
+            fileName: "spec.pdf",
+            folder: "docs",
+            rank: 1,
+            score: null,
+            mediaType: "document",
+            mimeType: "application/pdf",
+            documentId: "lib-pdf-1",
+            passageIndex: 2,
+            page: 3,
+            startMs: null,
+            endMs: null,
+            hasPassageMedia: true,
+            kind: "document",
+            heading: null,
+            scope: null,
+            startLine: 1,
+            endLine: 1,
+            snippet: "第 3 页系统架构图说明。",
+          },
+          {
+            id: "hit-vid-1",
+            path: "media/demo.mp4",
+            fileName: "demo.mp4",
+            folder: "media",
+            rank: 2,
+            score: null,
+            mediaType: "video",
+            mimeType: "video/mp4",
+            documentId: "lib-vid-1",
+            passageIndex: 1,
+            page: null,
+            startMs: 12_000,
+            endMs: 25_000,
+            hasPassageMedia: true,
+            kind: "video",
+            heading: null,
+            scope: null,
+            startLine: 1,
+            endLine: 1,
+            snippet: "演示多模态知识库配置流程。",
+          },
+        ];
+        const hits =
+          mediaTypes.length > 0
+            ? allHits.filter((hit) => mediaTypes.includes(hit.mediaType))
+            : allHits;
+        return jsonResponse({
+          query: String(body.query ?? ""),
+          mediaTypes,
+          durationMs: 18,
+          hits,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    const selected: WorkbenchMentionChip[] = [];
+    await using _screen = await render(
+      <WorkbenchMentionPicker
+        source="library"
+        environmentId="env-local"
+        onSelect={(chips) => selected.push(...chips)}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = document.body.querySelector<HTMLDivElement>(
+      'div[role="dialog"][aria-modal="true"][aria-label="引用本地资料库"]',
+    )!;
+    const searchInput = await vi.waitFor(() => {
+      const input = dialog.querySelector<HTMLInputElement>(
+        'input[placeholder="输入问题或关键词回车检索…"]',
+      );
+      expect(input).not.toBeNull();
+      return input!;
+    });
+
+    await userEvent.type(searchInput, "架构演示{Enter}");
+    await vi.waitFor(() => expect(dialog.textContent).toContain("第 3 页"));
+    expect(dialog.textContent).toContain("00:12–00:25");
+
+    // Filter by "视频" capsule
+    const filterGroup = dialog.querySelector('[role="group"][aria-label="按媒体类型筛选"]')!;
+    const videoFilterBtn = [...filterGroup.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "视频",
+    )!;
+    await act(async () => {
+      videoFilterBtn.click();
+    });
+    await vi.waitFor(() => expect(searchBodies).toHaveLength(2));
+    expect(searchBodies[1]).toMatchObject({
+      query: "架构演示",
+      mediaTypes: ["video"],
+    });
+    await vi.waitFor(() => expect(dialog.textContent).not.toContain("第 3 页"));
+    expect(dialog.textContent).toContain("00:12–00:25");
+
+    // Select the video passage chip
+    const videoPassageBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="选择片段 demo.mp4 00:12–00:25"]',
+    );
+    expect(videoPassageBtn).not.toBeNull();
+    await act(async () => {
+      videoPassageBtn!.click();
+    });
+    const insertBtn = [...dialog.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "插入引用",
+    )!;
+    await act(async () => {
+      insertBtn.click();
+    });
+
+    expect(selected).toHaveLength(1);
+    expect(selected[0]).toMatchObject({
+      sourceId: "library",
+      label: "demo.mp4 00:12–00:25",
+    });
+    expect(selected[0]?.itemId.startsWith("lib:")).toBe(true);
   });
 
   it("loads enabled T3 and native MCP tools, filters by server pill and bilingual search, and emits inlineMcpTool chips", async () => {

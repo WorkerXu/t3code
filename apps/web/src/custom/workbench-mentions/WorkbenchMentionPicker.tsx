@@ -6,10 +6,14 @@ import {
   BugIcon,
   CheckIcon,
   ClipboardPasteIcon,
+  FileIcon,
   FileTextIcon,
+  FilmIcon,
   GlobeIcon,
+  ImageIcon,
   LibraryBigIcon,
   MessageSquareDotIcon,
+  MusicIcon,
   RefreshCwIcon,
   SearchIcon,
   XIcon,
@@ -50,15 +54,22 @@ import {
   type LibraryFileEntry,
   type LibraryFolderEntry,
   type LibraryIndexState,
+  type LibraryMediaType,
   type LibrarySearchHitData,
   type LibraryStatusData,
   type WebpageScrapeData,
 } from "../workbench/api";
 import {
+  formatLibraryTimeRange,
+  inferLibraryMediaType,
+  libraryMediaTypeLabel,
+} from "../library/libraryHelpers";
+import {
   encodeDingTalkConversationItemId,
   encodeDingTalkMessagesItemId,
   encodeJarvisBugItemId,
   encodeLibraryFileMentionItemId,
+  encodeLibraryPassageMentionItemId,
   encodeLibrarySnippetMentionItemId,
   encodeWebpageClipMentionItemId,
   encodeWebpageMentionItemId,
@@ -1838,6 +1849,7 @@ function LibraryMentionPicker({
   const [files, setFiles] = useState<readonly LibraryFileEntry[]>([]);
 
   const [folderFilter, setFolderFilter] = useState("");
+  const [mediaTypeFilter, setMediaTypeFilter] = useState<LibraryMediaType | "">("");
   const [searchQuery, setSearchQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -1955,9 +1967,10 @@ function LibraryMentionPicker({
 
   const hasChip = (itemId: string): boolean => pickedChips.some((entry) => entry.itemId === itemId);
 
-  const handleSearch = async () => {
+  const handleSearch = async (mediaTypeOverride?: LibraryMediaType | "") => {
     const trimmed = searchQuery.trim();
     if (!trimmed) return;
+    const activeMediaType = mediaTypeOverride !== undefined ? mediaTypeOverride : mediaTypeFilter;
     searchAbortRef.current?.abort();
     const controller = new AbortController();
     searchAbortRef.current = controller;
@@ -1973,9 +1986,9 @@ function LibraryMentionPicker({
         environmentId,
         {
           query: trimmed,
-          mode: "hybrid",
           limit: 12,
           ...(folderFilter ? { folder: folderFilter } : {}),
+          ...(activeMediaType ? { mediaTypes: [activeMediaType] } : {}),
         },
         controller.signal,
       );
@@ -2058,6 +2071,21 @@ function LibraryMentionPicker({
     void navigate({ to: "/library" });
   };
 
+  const renderMediaIcon = (mediaType: LibraryMediaType, className: string) => {
+    switch (mediaType) {
+      case "document":
+        return <FileIcon className={className} aria-hidden="true" />;
+      case "image":
+        return <ImageIcon className={className} aria-hidden="true" />;
+      case "audio":
+        return <MusicIcon className={className} aria-hidden="true" />;
+      case "video":
+        return <FilmIcon className={className} aria-hidden="true" />;
+      case "text":
+        return <FileTextIcon className={className} aria-hidden="true" />;
+    }
+  };
+
   const browseNeedle = browseFilter.trim().toLocaleLowerCase();
   const visibleBrowseFiles = files.filter((file) => {
     if (
@@ -2065,6 +2093,10 @@ function LibraryMentionPicker({
       file.folder !== folderFilter &&
       !file.folder.startsWith(`${folderFilter}/`)
     ) {
+      return false;
+    }
+    const fileMediaType = inferLibraryMediaType(file);
+    if (mediaTypeFilter && fileMediaType !== mediaTypeFilter) {
       return false;
     }
     if (!browseNeedle) return true;
@@ -2160,55 +2192,92 @@ function LibraryMentionPicker({
           </div>
         ) : activeTab === "search" ? (
           <>
-            <div className="flex flex-wrap items-center gap-1.5 border-b border-border px-4 py-2.5">
-              <div className="min-w-44 flex-1">
-                <Input
-                  ref={searchInputRef}
-                  autoFocus
-                  value={searchQuery}
-                  onChange={(event) => {
-                    setSearchQuery(event.target.value);
-                    setSearchError(null);
-                    setIndexReadyToRetry(false);
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      event.preventDefault();
-                      void handleSearch();
-                    }
-                  }}
-                  placeholder="输入问题或关键词回车检索…"
-                  size="sm"
-                />
-              </div>
-              {folders.length > 0 ? (
-                <select
-                  aria-label="筛选合集"
-                  value={folderFilter}
-                  onChange={(event) => setFolderFilter(event.target.value)}
-                  className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30"
+            <div className="space-y-2 border-b border-border px-4 py-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="min-w-44 flex-1">
+                  <Input
+                    ref={searchInputRef}
+                    autoFocus
+                    value={searchQuery}
+                    onChange={(event) => {
+                      setSearchQuery(event.target.value);
+                      setSearchError(null);
+                      setIndexReadyToRetry(false);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void handleSearch();
+                      }
+                    }}
+                    placeholder="输入问题或关键词回车检索…"
+                    size="sm"
+                  />
+                </div>
+                {folders.length > 0 ? (
+                  <select
+                    aria-label="筛选合集"
+                    value={folderFilter}
+                    onChange={(event) => setFolderFilter(event.target.value)}
+                    className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30"
+                  >
+                    <option value="">全部合集</option>
+                    {folders.map((folder) => (
+                      <option key={folder.path} value={folder.path}>
+                        {folder.path}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={searching || !searchQuery.trim() || isSearchEngineUnavailable}
+                  onClick={() => void handleSearch()}
                 >
-                  <option value="">全部合集</option>
-                  {folders.map((folder) => (
-                    <option key={folder.path} value={folder.path}>
-                      {folder.path}
-                    </option>
-                  ))}
-                </select>
-              ) : null}
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={searching || !searchQuery.trim() || isSearchEngineUnavailable}
-                onClick={() => void handleSearch()}
+                  {searching ? (
+                    <Spinner size="xs" aria-hidden="true" />
+                  ) : (
+                    <SearchIcon className="size-3.5" />
+                  )}
+                  检索
+                </Button>
+              </div>
+              <div
+                role="group"
+                aria-label="按媒体类型筛选"
+                className="flex flex-wrap items-center gap-1"
               >
-                {searching ? (
-                  <Spinner size="xs" aria-hidden="true" />
-                ) : (
-                  <SearchIcon className="size-3.5" />
-                )}
-                检索
-              </Button>
+                {(
+                  [
+                    { value: "", label: "全部" },
+                    { value: "text", label: "文本" },
+                    { value: "document", label: "文档" },
+                    { value: "image", label: "图片" },
+                    { value: "audio", label: "音频" },
+                    { value: "video", label: "视频" },
+                  ] as const
+                ).map((option) => (
+                  <button
+                    key={option.value || "all"}
+                    type="button"
+                    aria-pressed={mediaTypeFilter === option.value}
+                    onClick={() => {
+                      setMediaTypeFilter(option.value);
+                      if (hasSearched && searchQuery.trim()) {
+                        void handleSearch(option.value);
+                      }
+                    }}
+                    className={`rounded-full border px-2 py-0.5 text-2xs transition-colors ${
+                      mediaTypeFilter === option.value
+                        ? "border-primary/60 bg-primary/15 font-medium text-primary"
+                        : "border-border bg-background text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="min-h-48 flex-1 overflow-y-auto p-2">
@@ -2298,19 +2367,46 @@ function LibraryMentionPicker({
               ) : (
                 <div className="space-y-1.5">
                   {hits.map((hit) => {
-                    const snippetItemId = encodeLibrarySnippetMentionItemId({
-                      path: hit.path,
-                      startLine: hit.startLine,
-                      endLine: hit.endLine,
-                      heading: hit.heading,
+                    const hitMediaType = inferLibraryMediaType({
+                      name: hit.fileName,
+                      mimeType: hit.mimeType,
+                      mediaType: hit.mediaType,
                     });
+                    const timeRange = formatLibraryTimeRange(hit.startMs, hit.endMs);
+                    const locatorBadge =
+                      hit.page !== null
+                        ? `第 ${hit.page} 页`
+                        : timeRange
+                          ? timeRange
+                          : hitMediaType === "text"
+                            ? `L${hit.startLine}-L${hit.endLine}`
+                            : libraryMediaTypeLabel(hitMediaType);
+                    const snippetItemId =
+                      hit.mentionItemId ??
+                      (hitMediaType === "text"
+                        ? encodeLibrarySnippetMentionItemId({
+                            path: hit.path,
+                            startLine: hit.startLine,
+                            endLine: hit.endLine,
+                            heading: hit.heading,
+                          })
+                        : encodeLibraryPassageMentionItemId({
+                            path: hit.path,
+                            mediaType: hitMediaType,
+                            ...(hit.documentId ? { documentId: hit.documentId } : {}),
+                            passageIndex: hit.passageIndex,
+                            page: hit.page,
+                            startMs: hit.startMs,
+                            endMs: hit.endMs,
+                            snippet: hit.snippet,
+                          }));
                     const fileItemId = encodeLibraryFileMentionItemId(hit.path);
                     const snippetChecked = hasChip(snippetItemId);
                     const fileChecked = hasChip(fileItemId);
                     const snippetChip: WorkbenchMentionChip = {
                       sourceId: "library",
                       itemId: snippetItemId,
-                      label: `${hit.fileName} L${hit.startLine}-L${hit.endLine}`,
+                      label: `${hit.fileName} ${locatorBadge}`,
                       sublabel: hit.heading ?? (hit.folder || hit.path),
                     };
                     const fileChip: WorkbenchMentionChip = {
@@ -2332,7 +2428,7 @@ function LibraryMentionPicker({
                           <button
                             type="button"
                             aria-pressed={snippetChecked}
-                            aria-label={`选择片段 ${hit.fileName} L${hit.startLine}-L${hit.endLine}`}
+                            aria-label={`选择片段 ${hit.fileName} ${locatorBadge}`}
                             onClick={() => toggleChip(snippetChip)}
                             className="flex min-w-0 flex-1 items-start gap-2 text-left"
                           >
@@ -2347,11 +2443,17 @@ function LibraryMentionPicker({
                             </span>
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-1.5">
+                                {renderMediaIcon(hitMediaType, "size-3.5 shrink-0 text-primary")}
                                 <span className="truncate font-medium text-foreground">
                                   {hit.fileName}
                                 </span>
+                                {hitMediaType !== "text" ? (
+                                  <span className="rounded bg-secondary px-1.5 py-0.5 text-2xs text-secondary-foreground">
+                                    {libraryMediaTypeLabel(hitMediaType)}
+                                  </span>
+                                ) : null}
                                 <span className="rounded bg-info/15 px-1.5 py-0.5 text-2xs text-info-foreground">
-                                  L{hit.startLine}-L{hit.endLine}
+                                  {locatorBadge}
                                 </span>
                                 {hit.heading || hit.scope ? (
                                   <span className="truncate rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
@@ -2364,9 +2466,11 @@ function LibraryMentionPicker({
                                   </span>
                                 ) : null}
                               </div>
-                              <div className="mt-1 line-clamp-3 whitespace-pre-wrap break-words font-mono text-2xs text-muted-foreground">
-                                {hit.snippet}
-                              </div>
+                              {hit.snippet ? (
+                                <div className="mt-1 line-clamp-3 whitespace-pre-wrap break-words font-mono text-2xs text-muted-foreground">
+                                  {hit.snippet}
+                                </div>
+                              ) : null}
                             </div>
                           </button>
                           <Button
@@ -2423,6 +2527,7 @@ function LibraryMentionPicker({
                   {visibleBrowseFiles.map((file) => {
                     const itemId = encodeLibraryFileMentionItemId(file.path);
                     const checked = hasChip(itemId);
+                    const fileMediaType = inferLibraryMediaType(file);
                     const chip: WorkbenchMentionChip = {
                       sourceId: "library",
                       itemId,
@@ -2448,9 +2553,18 @@ function LibraryMentionPicker({
                         >
                           {checked ? <CheckIcon className="size-3" /> : null}
                         </span>
-                        <FileTextIcon className="size-3.5 shrink-0 text-primary" />
+                        {renderMediaIcon(fileMediaType, "size-3.5 shrink-0 text-primary")}
                         <div className="min-w-0 flex-1">
-                          <div className="truncate font-medium text-foreground">{file.name}</div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate font-medium text-foreground">
+                              {file.name}
+                            </span>
+                            {fileMediaType !== "text" ? (
+                              <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-2xs text-secondary-foreground">
+                                {libraryMediaTypeLabel(fileMediaType)}
+                              </span>
+                            ) : null}
+                          </div>
                           {file.folder ? (
                             <div className="truncate text-2xs text-muted-foreground">
                               {file.folder}

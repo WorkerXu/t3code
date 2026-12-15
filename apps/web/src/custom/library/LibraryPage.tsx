@@ -3,13 +3,19 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   CheckIcon,
   CopyIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
   EyeIcon,
+  FileIcon,
   FileTextIcon,
+  FilmIcon,
   FolderIcon,
   FolderOpenIcon,
   FolderPlusIcon,
   GlobeIcon,
+  ImageIcon,
   LibraryBigIcon,
+  MusicIcon,
   PanelLeftIcon,
   PaperclipIcon,
   PencilIcon,
@@ -33,6 +39,8 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import {
   WorkbenchApiError,
+  buildLibraryPassageMediaUrl,
+  buildLibraryRawUrl,
   cancelLibraryCrawlJob,
   createLibraryFolder,
   deleteLibraryFile,
@@ -52,8 +60,8 @@ import {
   type LibraryFileEntry,
   type LibraryFolderEntry,
   type LibraryImportAttachmentsResponse,
+  type LibraryMediaType,
   type LibrarySearchHitData,
-  type LibrarySearchMode,
   type LibrarySearchResponse,
   type LibraryStatusData,
   type LibraryTreeResponse,
@@ -71,8 +79,12 @@ import {
 import {
   LIBRARY_UPLOAD_ACCEPT,
   formatLibraryBytes,
+  formatLibraryTimeRange,
   formatLibraryTimestamp,
+  inferLibraryMediaType,
+  isPdfLibraryFile,
   isSupportedLibraryUploadFile,
+  libraryMediaTypeLabel,
   normalizeLibraryFolderPath,
   useFocusLibraryDialogInput,
   useLibraryDialogEscape,
@@ -80,6 +92,104 @@ import {
 
 const POLL_INTERVAL_MS = 1_500;
 const FOLDER_INDENT_CLASSES = ["pl-2.5", "pl-5", "pl-7", "pl-9", "pl-11"] as const;
+const MEDIA_FILTER_OPTIONS: readonly {
+  readonly value: LibraryMediaType | "all";
+  readonly label: string;
+}[] = [
+  { value: "all", label: "全部" },
+  { value: "text", label: "文本" },
+  { value: "document", label: "文档" },
+  { value: "image", label: "图片" },
+  { value: "audio", label: "音频" },
+  { value: "video", label: "视频" },
+];
+
+function LibraryMediaIcon({
+  mediaType,
+  className,
+}: {
+  readonly mediaType: LibraryMediaType;
+  readonly className: string;
+}) {
+  switch (mediaType) {
+    case "document":
+      return <FileIcon className={className} aria-hidden="true" />;
+    case "image":
+      return <ImageIcon className={className} aria-hidden="true" />;
+    case "audio":
+      return <MusicIcon className={className} aria-hidden="true" />;
+    case "video":
+      return <FilmIcon className={className} aria-hidden="true" />;
+    case "text":
+      return <FileTextIcon className={className} aria-hidden="true" />;
+  }
+}
+
+function PassageThumbnail({ src, alt }: { readonly src: string; readonly alt: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return null;
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading="lazy"
+      onError={() => setFailed(true)}
+      className="h-20 w-28 shrink-0 rounded-md border border-border bg-muted/40 object-cover"
+    />
+  );
+}
+
+function MediaSeekPlayer({
+  kind,
+  src,
+  startMs,
+}: {
+  readonly kind: "audio" | "video";
+  readonly src: string;
+  readonly startMs?: number | null | undefined;
+}) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- seeks HTML audio/video player to the matched search hit startMs once metadata loads
+  useEffect(() => {
+    const el = kind === "audio" ? audioRef.current : videoRef.current;
+    if (!el || typeof startMs !== "number" || !Number.isFinite(startMs) || startMs <= 0) return;
+    const targetSeconds = startMs / 1000;
+    const applySeek = () => {
+      try {
+        el.currentTime = targetSeconds;
+      } catch {
+        // Ignore seek failures before media metadata is seekable.
+      }
+    };
+    if (el.readyState >= 1) {
+      applySeek();
+      return;
+    }
+    el.addEventListener("loadedmetadata", applySeek, { once: true });
+    return () => {
+      el.removeEventListener("loadedmetadata", applySeek);
+    };
+  }, [kind, startMs]);
+
+  if (kind === "audio") {
+    return (
+      <div className="flex flex-col items-center justify-center gap-3 py-8">
+        <MusicIcon className="size-10 text-primary/75" aria-hidden="true" />
+        <audio ref={audioRef} controls src={src} className="w-full max-w-xl" />
+      </div>
+    );
+  }
+  return (
+    <video
+      ref={videoRef}
+      controls
+      src={src}
+      className="mx-auto max-h-[65vh] w-full rounded-lg bg-black"
+    />
+  );
+}
 
 function clearClipQueryParams(): void {
   if (typeof window === "undefined") return;
@@ -128,12 +238,6 @@ function folderIndentClass(folderPath: string): string {
   );
 }
 
-function searchModeLabel(mode: LibrarySearchMode): string {
-  if (mode === "vector") return "语义";
-  if (mode === "fts") return "精确";
-  return "混合";
-}
-
 function crawlStateBadge(state: LibraryCrawlJobData["state"]): {
   readonly label: string;
   readonly variant: "info" | "success" | "error" | "secondary";
@@ -170,7 +274,7 @@ function renderIndexStatusPill(status: LibraryStatusData | null) {
   if (!status.available || status.index.state === "unavailable") {
     return (
       <Badge variant="error" size="default" data-library-index-state="unavailable">
-        索引不可用
+        知识库不可用
       </Badge>
     );
   }
@@ -179,7 +283,9 @@ function renderIndexStatusPill(status: LibraryStatusData | null) {
       return (
         <Badge variant="info" size="default" data-library-index-state="indexing">
           <Spinner size="xs" aria-hidden="true" />
-          索引中…
+          {status.index.pendingFiles > 0
+            ? `索引中 · 待处理 ${status.index.pendingFiles}`
+            : "索引中…"}
         </Badge>
       );
     case "ready":
@@ -197,7 +303,7 @@ function renderIndexStatusPill(status: LibraryStatusData | null) {
     case "error":
       return (
         <Badge variant="error" size="default" data-library-index-state="error">
-          索引异常
+          {status.index.failedFiles > 0 ? `索引异常 (${status.index.failedFiles})` : "索引异常"}
         </Badge>
       );
     case "empty":
@@ -211,7 +317,11 @@ function renderIndexStatusPill(status: LibraryStatusData | null) {
 
 interface PreviewModalState {
   readonly path: string;
+  readonly mediaType?: LibraryMediaType | undefined;
   readonly lineRange?: { readonly startLine: number; readonly endLine: number } | undefined;
+  readonly page?: number | null | undefined;
+  readonly startMs?: number | null | undefined;
+  readonly endMs?: number | null | undefined;
   readonly heading?: string | null | undefined;
   readonly loading: boolean;
   readonly error: string | null;
@@ -219,10 +329,12 @@ interface PreviewModalState {
 }
 
 function LibraryFilePreviewModal({
+  envId,
   preview,
   onRetry,
   onClose,
 }: {
+  readonly envId: string | null;
   readonly preview: PreviewModalState | null;
   readonly onRetry: () => void;
   readonly onClose: () => void;
@@ -239,6 +351,27 @@ function LibraryFilePreviewModal({
 
   const copied = copiedPath === preview.path;
   const activePreviewPath = preview.path;
+  const displayName = preview.data?.file.name ?? preview.path.split("/").at(-1) ?? preview.path;
+  const resolvedPath = preview.data?.file.path ?? preview.path;
+  const mediaType =
+    preview.data?.mediaType ??
+    preview.mediaType ??
+    inferLibraryMediaType({
+      name: displayName,
+      extension: preview.data?.file.extension,
+      mimeType: preview.data?.mimeType,
+    });
+  const isTextPreview = preview.data ? preview.data.previewableAsText : mediaType === "text";
+  const isPdf =
+    mediaType === "document" &&
+    isPdfLibraryFile({
+      name: displayName,
+      extension: preview.data?.file.extension,
+      mimeType: preview.data?.mimeType,
+    });
+  const rawUrl = envId ? buildLibraryRawUrl(envId, resolvedPath) : null;
+  const downloadUrl = envId ? buildLibraryRawUrl(envId, resolvedPath, { download: true }) : null;
+  const timeRange = formatLibraryTimeRange(preview.startMs, preview.endMs);
 
   const handleCopy = async () => {
     const text = preview.data?.content;
@@ -284,38 +417,82 @@ function LibraryFilePreviewModal({
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-xs"
     >
-      <div className="flex max-h-full w-full max-w-3xl flex-col rounded-xl border border-border bg-card shadow-xl">
+      <div className="flex max-h-full w-full max-w-4xl flex-col rounded-xl border border-border bg-card shadow-xl">
         <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
-            <FileTextIcon className="size-4 shrink-0 text-primary" aria-hidden="true" />
+            <LibraryMediaIcon mediaType={mediaType} className="size-4 shrink-0 text-primary" />
             <h2 className="min-w-0 truncate text-sm font-semibold text-foreground">
-              {preview.data?.file.name ?? preview.path.split("/").at(-1) ?? preview.path}
+              {displayName}
             </h2>
-            {preview.lineRange ? (
+            {mediaType !== "text" ? (
+              <Badge variant="secondary" size="sm">
+                {libraryMediaTypeLabel(mediaType)}
+              </Badge>
+            ) : null}
+            {preview.lineRange && isTextPreview ? (
               <Badge variant="info" size="sm">
                 L{preview.lineRange.startLine}-L{preview.lineRange.endLine}
               </Badge>
             ) : null}
+            {typeof preview.page === "number" ? (
+              <Badge variant="info" size="sm">
+                第 {preview.page} 页
+              </Badge>
+            ) : null}
+            {timeRange ? (
+              <Badge variant="info" size="sm">
+                {timeRange}
+              </Badge>
+            ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            <Button
-              size="xs"
-              variant="outline"
-              disabled={!preview.data?.content}
-              onClick={() => void handleCopy()}
-            >
-              {copied ? (
-                <>
-                  <CheckIcon className="size-3.5 text-success" />
-                  已复制
-                </>
-              ) : (
-                <>
-                  <CopyIcon className="size-3.5" />
-                  复制内容
-                </>
-              )}
-            </Button>
+            {isTextPreview ? (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={!preview.data?.content}
+                onClick={() => void handleCopy()}
+              >
+                {copied ? (
+                  <>
+                    <CheckIcon className="size-3.5 text-success" />
+                    已复制
+                  </>
+                ) : (
+                  <>
+                    <CopyIcon className="size-3.5" />
+                    复制内容
+                  </>
+                )}
+              </Button>
+            ) : null}
+            {!isTextPreview &&
+            rawUrl &&
+            (mediaType === "image" || isPdf || mediaType === "video") ? (
+              <a
+                href={
+                  isPdf && typeof preview.page === "number"
+                    ? `${rawUrl}#page=${preview.page}`
+                    : rawUrl
+                }
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-input bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+              >
+                <ExternalLinkIcon className="size-3.5" aria-hidden="true" />
+                新标签打开
+              </a>
+            ) : null}
+            {!isTextPreview && downloadUrl ? (
+              <a
+                href={downloadUrl}
+                download={displayName}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-input bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+              >
+                <DownloadIcon className="size-3.5" aria-hidden="true" />
+                下载
+              </a>
+            ) : null}
             <Button
               ref={closeButtonRef}
               size="icon-xs"
@@ -329,13 +506,22 @@ function LibraryFilePreviewModal({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 border-b border-border/70 bg-muted/30 px-4 py-1.5 text-xs text-muted-foreground">
-          <span className="truncate font-mono">{preview.data?.file.path ?? preview.path}</span>
+          <span className="truncate font-mono">{resolvedPath}</span>
           {preview.data ? (
             <>
               <span>·</span>
               <span>{formatLibraryBytes(preview.data.file.sizeBytes)}</span>
-              <span>·</span>
-              <span>{preview.data.totalChars.toLocaleString()} 字</span>
+              {isTextPreview ? (
+                <>
+                  <span>·</span>
+                  <span>{preview.data.totalChars.toLocaleString()} 字</span>
+                </>
+              ) : (
+                <>
+                  <span>·</span>
+                  <span>{preview.data.mimeType}</span>
+                </>
+              )}
             </>
           ) : null}
           {preview.heading ? (
@@ -354,7 +540,7 @@ function LibraryFilePreviewModal({
           {preview.loading ? (
             <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
               <Spinner size="xs" aria-hidden="true" />
-              <span>正在读取文档内容…</span>
+              <span>正在读取资料内容…</span>
             </div>
           ) : preview.error ? (
             <div
@@ -366,10 +552,51 @@ function LibraryFilePreviewModal({
                 重试
               </Button>
             </div>
-          ) : (
+          ) : isTextPreview ? (
             <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-foreground">
               {preview.data?.content || "（空文件）"}
             </pre>
+          ) : mediaType === "image" && rawUrl ? (
+            <div className="flex items-center justify-center py-2">
+              <img
+                src={rawUrl}
+                alt={displayName}
+                className="max-h-[68vh] max-w-full rounded-lg border border-border object-contain"
+              />
+            </div>
+          ) : isPdf && rawUrl ? (
+            // oxlint-disable-next-line react/iframe-missing-sandbox -- Chromium's PDF plugin requires an unsandboxed frame; src is a local library raw-file endpoint.
+            <iframe
+              src={typeof preview.page === "number" ? `${rawUrl}#page=${preview.page}` : rawUrl}
+              title={displayName}
+              className="h-[68vh] w-full rounded-lg border border-border bg-background"
+            />
+          ) : mediaType === "audio" && rawUrl ? (
+            <MediaSeekPlayer key={rawUrl} kind="audio" src={rawUrl} startMs={preview.startMs} />
+          ) : mediaType === "video" && rawUrl ? (
+            <MediaSeekPlayer key={rawUrl} kind="video" src={rawUrl} startMs={preview.startMs} />
+          ) : (
+            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-muted/20 px-6 py-12 text-center">
+              <FileIcon className="size-10 text-primary/75" aria-hidden="true" />
+              <div className="space-y-1">
+                <div className="text-sm font-medium text-foreground">{displayName}</div>
+                <div className="text-xs text-muted-foreground">
+                  {preview.data
+                    ? `${preview.data.file.extension || "文档"} · ${formatLibraryBytes(preview.data.file.sizeBytes)}`
+                    : "Office 文档暂不支持内联渲染，请下载查看"}
+                </div>
+              </div>
+              {downloadUrl ? (
+                <a
+                  href={downloadUrl}
+                  download={displayName}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
+                >
+                  <DownloadIcon className="size-3.5" aria-hidden="true" />
+                  下载原文件
+                </a>
+              ) : null}
+            </div>
           )}
         </div>
       </div>
@@ -428,16 +655,16 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
   const [fileActionBusyPath, setFileActionBusyPath] = useState<string | null>(null);
   const [confirmDeleteFilePath, setConfirmDeleteFilePath] = useState<string | null>(null);
 
-  // Semantic search
+  // Multimodal semantic search
   const [searchQuery, setSearchQuery] = useState("");
-  const [searchMode, setSearchMode] = useState<LibrarySearchMode>("hybrid");
+  const [selectedMediaTypes, setSelectedMediaTypes] = useState<readonly LibraryMediaType[]>([]);
   const [scopeToCurrentFolder, setScopeToCurrentFolder] = useState(true);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchResult, setSearchResult] = useState<LibrarySearchResponse | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
 
-  // Reindex / model switching
+  // Reindex
   const [reindexing, setReindexing] = useState(false);
 
   // Modals
@@ -752,7 +979,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
         stackedThreadToast({
           type: "error",
           title: "不支持的文件格式",
-          description: `已跳过图片、PDF 或二进制文件（${unsupportedNames.slice(0, 3).join("、")}${unsupportedNames.length > 3 ? " 等" : ""}），仅支持 Markdown、纯文本与常见代码文档。`,
+          description: `已跳过不支持的文件（${unsupportedNames.slice(0, 3).join("、")}${unsupportedNames.length > 3 ? " 等" : ""}），支持文本/代码、PDF/Office、图片与音视频。`,
         }),
       );
     }
@@ -838,7 +1065,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
 
   const executeSearch = async (
     queryText: string,
-    modeOverride?: LibrarySearchMode,
+    mediaTypesOverride?: readonly LibraryMediaType[],
     folderOverride?: string,
   ) => {
     if (!envId) return;
@@ -851,7 +1078,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
       return;
     }
 
-    const activeMode = modeOverride ?? searchMode;
+    const activeMediaTypes = mediaTypesOverride ?? selectedMediaTypes;
     const activeFolder =
       folderOverride !== undefined
         ? folderOverride
@@ -870,9 +1097,9 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
         envId,
         {
           query: trimmed,
-          mode: activeMode,
           limit: 20,
           ...(activeFolder ? { folder: activeFolder } : {}),
+          ...(activeMediaTypes.length > 0 ? { mediaTypes: activeMediaTypes } : {}),
         },
         controller.signal,
       );
@@ -910,44 +1137,42 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
     setSearchResult(null);
   };
 
-  const handleReindex = async (embeddingModel?: string) => {
+  const handleToggleMediaTypeFilter = (target: LibraryMediaType | "all") => {
+    const nextTypes: readonly LibraryMediaType[] =
+      target === "all"
+        ? []
+        : selectedMediaTypes.includes(target)
+          ? selectedMediaTypes.filter((item) => item !== target)
+          : [...selectedMediaTypes, target];
+    setSelectedMediaTypes(nextTypes);
+    if (searchQuery.trim() && searchResult !== null) {
+      void executeSearch(searchQuery, nextTypes);
+    }
+  };
+
+  const handleReindex = async () => {
     if (!envId || reindexing) return;
     setReindexing(true);
     try {
       const res = await reindexLibrary(envId, {
         rebuild: true,
-        ...(embeddingModel ? { embeddingModel } : {}),
       });
-      setStatus((prev) =>
-        prev
-          ? {
-              ...prev,
-              embeddingModel: embeddingModel ?? prev.embeddingModel,
-              index: res.index,
-            }
-          : prev,
-      );
-      const modelLabel = embeddingModel
-        ? (status?.availableModels.find((item) => item.id === embeddingModel)?.label ??
-          embeddingModel)
-        : null;
+      setStatus((prev) => (prev ? { ...prev, index: res.index } : prev));
       toastManager.add(
         stackedThreadToast({
           type: res.index.state === "ready" ? "success" : "info",
-          title: modelLabel ? "已切换向量模型并触发重建" : "已开始重建索引",
+          title: "已开始重建索引",
           description:
             res.index.state === "ready"
-              ? `已完成 ${res.index.indexedFiles}/${res.index.totalFiles} 篇文档索引。`
-              : modelLabel
-                ? `正在使用 ${modelLabel} 重建本地向量索引。`
-                : "正在后台重建本地资料库索引。",
+              ? `已完成 ${res.index.indexedFiles}/${res.index.totalFiles} 篇资料索引。`
+              : "正在后台同步并重建 Hindsight 知识库索引。",
         }),
       );
     } catch (err) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: embeddingModel ? "切换模型失败" : "重建索引失败",
+          title: "重建索引失败",
           description: err instanceof WorkbenchApiError ? err.message : "请稍后重试。",
         }),
       );
@@ -958,7 +1183,11 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
   const openFilePreview = async (
     path: string,
     options?: {
+      readonly mediaType?: LibraryMediaType;
       readonly lineRange?: { readonly startLine: number; readonly endLine: number };
+      readonly page?: number | null;
+      readonly startMs?: number | null;
+      readonly endMs?: number | null;
       readonly heading?: string | null;
     },
   ) => {
@@ -969,7 +1198,11 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
 
     setPreviewModal({
       path,
+      mediaType: options?.mediaType,
       lineRange: options?.lineRange,
+      page: options?.page,
+      startMs: options?.startMs,
+      endMs: options?.endMs,
       heading: options?.heading,
       loading: true,
       error: null,
@@ -987,7 +1220,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
           ? {
               ...prev,
               loading: false,
-              error: err instanceof WorkbenchApiError ? err.message : "读取文档失败。",
+              error: err instanceof WorkbenchApiError ? err.message : "读取资料失败。",
             }
           : null,
       );
@@ -1257,27 +1490,6 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                {status && status.availableModels.length > 0 ? (
-                  <select
-                    aria-label="选择向量模型"
-                    value={status.embeddingModel}
-                    disabled={reindexing || !status.available || status.index.state === "indexing"}
-                    onChange={(event) => {
-                      const nextModel = event.target.value;
-                      if (nextModel && nextModel !== status.embeddingModel) {
-                        void handleReindex(nextModel);
-                      }
-                    }}
-                    className="h-7 max-w-72 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30 disabled:opacity-60"
-                  >
-                    {status.availableModels.map((model) => (
-                      <option key={model.id} value={model.id}>
-                        {model.label} ({model.sizeLabel})
-                      </option>
-                    ))}
-                  </select>
-                ) : null}
-
                 <Button
                   size="xs"
                   variant="outline"
@@ -1530,12 +1742,12 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                       松开上传到「{selectedFolder || "根目录"}」
                     </div>
                     <div className="text-xs text-muted-foreground">
-                      支持 Markdown、纯文本与常见代码文档
+                      支持文本、Markdown、代码、PDF/Office、图片与音视频
                     </div>
                   </div>
                 ) : null}
 
-                {/* Semantic Search Bar */}
+                {/* Multimodal Search Bar */}
                 <div className="shrink-0 space-y-2 border-b border-border/80 bg-card/20 px-4 py-3">
                   <form
                     className="flex flex-wrap items-center gap-2"
@@ -1564,7 +1776,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                             handleClearSearch();
                           }
                         }}
-                        placeholder="输入问题做中文语义与关键词混合检索…"
+                        placeholder="输入问题检索文本、PDF、图片与音视频…"
                         className="h-8 w-full min-w-0 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
                       />
                       {searchQuery || searchResult ? (
@@ -1579,33 +1791,6 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                       ) : null}
                     </div>
 
-                    <div
-                      role="group"
-                      aria-label="检索模式"
-                      className="inline-flex items-center rounded-lg border border-border bg-muted/40 p-0.5"
-                    >
-                      {(["hybrid", "vector", "fts"] as const).map((mode) => (
-                        <button
-                          key={mode}
-                          type="button"
-                          aria-pressed={searchMode === mode}
-                          onClick={() => {
-                            setSearchMode(mode);
-                            if (searchQuery.trim() && searchResult !== null) {
-                              void executeSearch(searchQuery, mode);
-                            }
-                          }}
-                          className={`rounded-md px-2 py-1 text-xs transition-colors ${
-                            searchMode === mode
-                              ? "bg-background font-medium text-foreground shadow-xs"
-                              : "text-muted-foreground hover:text-foreground"
-                          }`}
-                        >
-                          {searchModeLabel(mode)}
-                        </button>
-                      ))}
-                    </div>
-
                     {selectedFolder ? (
                       <Button
                         size="xs"
@@ -1616,7 +1801,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                           if (searchQuery.trim() && searchResult !== null) {
                             void executeSearch(
                               searchQuery,
-                              searchMode,
+                              selectedMediaTypes,
                               nextScoped ? selectedFolder : "",
                             );
                           }
@@ -1635,6 +1820,35 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                     </Button>
                   </form>
 
+                  {/* Compact Media Type Filter Capsules */}
+                  <div
+                    role="group"
+                    aria-label="按媒体类型筛选"
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
+                    {MEDIA_FILTER_OPTIONS.map((option) => {
+                      const active =
+                        option.value === "all"
+                          ? selectedMediaTypes.length === 0
+                          : selectedMediaTypes.includes(option.value);
+                      return (
+                        <button
+                          key={option.value}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => handleToggleMediaTypeFilter(option.value)}
+                          className={`rounded-full border px-2.5 py-0.5 text-2xs transition-colors ${
+                            active
+                              ? "border-primary/60 bg-primary/15 font-medium text-primary"
+                              : "border-border bg-background text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
                   {/* Engine unavailable or index error banner */}
                   {status && !status.available ? (
                     <div
@@ -1643,7 +1857,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                     >
                       <span>
                         {status.errorMessage ??
-                          "本机语义检索引擎暂不可用，仍可继续上传、抓取和浏览资料文档。"}
+                          "Hindsight 知识库暂不可用，仍可继续上传、抓取和浏览资料文件。"}
                       </span>
                     </div>
                   ) : status?.index.state === "error" && status.index.lastError ? (
@@ -1754,7 +1968,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                                   ? "索引构建中，暂未执行检索"
                                   : "索引准备中"
                               : searchResult
-                                ? `找到 ${searchResult.hits.length} 条结果 · ${searchModeLabel(searchResult.mode)} · ${searchResult.durationMs}ms`
+                                ? `找到 ${searchResult.hits.length} 条结果 · ${searchResult.durationMs}ms`
                                 : "检索出错"}
                         </span>
                         <Button size="xs" variant="ghost" onClick={handleClearSearch}>
@@ -1772,7 +1986,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                       ) : searching ? (
                         <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
                           <Spinner size="xs" aria-hidden="true" />
-                          <span>正在执行本地语义检索…</span>
+                          <span>正在检索 Hindsight 知识库…</span>
                         </div>
                       ) : searchNoticeText ? (
                         <div
@@ -1805,71 +2019,116 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                         </div>
                       ) : searchResult && searchResult.hits.length === 0 ? (
                         <div className="rounded-xl border border-border bg-card/50 py-10 text-center text-xs text-muted-foreground">
-                          未找到匹配片段，可切换检索模式或尝试其他关键词。
+                          未找到匹配片段，可调整媒体筛选或尝试其他关键词。
                         </div>
                       ) : searchResult ? (
                         <div className="space-y-2.5">
-                          {searchResult.hits.map((hit: LibrarySearchHitData) => (
-                            <div
-                              key={hit.id}
-                              className="rounded-xl border border-border bg-card p-3 transition-colors hover:border-ring/60"
-                            >
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void openFilePreview(hit.path, {
-                                      lineRange: {
-                                        startLine: hit.startLine,
-                                        endLine: hit.endLine,
-                                      },
-                                      heading: hit.heading ?? hit.scope,
-                                    })
+                          {searchResult.hits.map((hit: LibrarySearchHitData) => {
+                            const hitMediaType = inferLibraryMediaType({
+                              name: hit.fileName,
+                              mimeType: hit.mimeType,
+                              mediaType: hit.mediaType,
+                            });
+                            const timeRange = formatLibraryTimeRange(hit.startMs, hit.endMs);
+                            const previewOptions = {
+                              mediaType: hitMediaType,
+                              ...(hitMediaType === "text"
+                                ? {
+                                    lineRange: {
+                                      startLine: hit.startLine,
+                                      endLine: hit.endLine,
+                                    },
                                   }
-                                  className="flex min-w-0 flex-wrap items-center gap-1.5 text-left text-xs font-semibold text-foreground hover:text-primary"
-                                >
-                                  <FileTextIcon className="size-3.5 shrink-0 text-primary" />
-                                  <span className="truncate">{hit.fileName}</span>
-                                  {hit.folder ? (
-                                    <Badge variant="secondary" size="sm">
-                                      {hit.folder}
-                                    </Badge>
-                                  ) : null}
-                                  {hit.heading || hit.scope ? (
-                                    <Badge variant="outline" size="sm">
-                                      {hit.heading ?? hit.scope}
-                                    </Badge>
-                                  ) : null}
-                                </button>
-                                <div className="flex shrink-0 items-center gap-1.5">
-                                  <Badge variant="info" size="sm">
-                                    L{hit.startLine}-L{hit.endLine}
-                                  </Badge>
-                                  <Badge variant="secondary" size="sm">
-                                    {hit.score.toFixed(2)}
-                                  </Badge>
-                                  <Button
-                                    size="xs"
-                                    variant="ghost"
-                                    onClick={() =>
-                                      void openFilePreview(hit.path, {
-                                        lineRange: {
-                                          startLine: hit.startLine,
-                                          endLine: hit.endLine,
-                                        },
-                                        heading: hit.heading ?? hit.scope,
-                                      })
-                                    }
+                                : {}),
+                              page: hit.page,
+                              startMs: hit.startMs,
+                              endMs: hit.endMs,
+                              heading: hit.heading ?? hit.scope,
+                            };
+                            const thumbnailUrl =
+                              envId &&
+                              hit.hasPassageMedia &&
+                              hit.documentId &&
+                              (hitMediaType === "image" || hitMediaType === "document")
+                                ? buildLibraryPassageMediaUrl(
+                                    envId,
+                                    hit.documentId,
+                                    hit.passageIndex,
+                                  )
+                                : null;
+                            return (
+                              <div
+                                key={hit.id}
+                                className="rounded-xl border border-border bg-card p-3 transition-colors hover:border-ring/60"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => void openFilePreview(hit.path, previewOptions)}
+                                    className="flex min-w-0 flex-wrap items-center gap-1.5 text-left text-xs font-semibold text-foreground hover:text-primary"
                                   >
-                                    预览全文
-                                  </Button>
+                                    <LibraryMediaIcon
+                                      mediaType={hitMediaType}
+                                      className="size-3.5 shrink-0 text-primary"
+                                    />
+                                    <span className="truncate">{hit.fileName}</span>
+                                    <Badge variant="secondary" size="sm">
+                                      {libraryMediaTypeLabel(hitMediaType)}
+                                    </Badge>
+                                    {hit.folder ? (
+                                      <Badge variant="outline" size="sm">
+                                        {hit.folder}
+                                      </Badge>
+                                    ) : null}
+                                    {hit.heading || hit.scope ? (
+                                      <Badge variant="outline" size="sm">
+                                        {hit.heading ?? hit.scope}
+                                      </Badge>
+                                    ) : null}
+                                  </button>
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    {typeof hit.page === "number" ? (
+                                      <Badge variant="info" size="sm">
+                                        第 {hit.page} 页
+                                      </Badge>
+                                    ) : timeRange ? (
+                                      <Badge variant="info" size="sm">
+                                        {timeRange}
+                                      </Badge>
+                                    ) : hitMediaType === "text" ? (
+                                      <Badge variant="info" size="sm">
+                                        L{hit.startLine}-L{hit.endLine}
+                                      </Badge>
+                                    ) : null}
+                                    {hit.score !== null && hit.score > 0 ? (
+                                      <Badge variant="secondary" size="sm">
+                                        {hit.score.toFixed(2)}
+                                      </Badge>
+                                    ) : null}
+                                    <Button
+                                      size="xs"
+                                      variant="ghost"
+                                      onClick={() => void openFilePreview(hit.path, previewOptions)}
+                                    >
+                                      {hitMediaType === "text" ? "预览全文" : "打开预览"}
+                                    </Button>
+                                  </div>
                                 </div>
+                                {thumbnailUrl || hit.snippet ? (
+                                  <div className="mt-2 flex items-start gap-3">
+                                    {thumbnailUrl ? (
+                                      <PassageThumbnail src={thumbnailUrl} alt={hit.fileName} />
+                                    ) : null}
+                                    {hit.snippet ? (
+                                      <pre className="min-w-0 flex-1 whitespace-pre-wrap break-words rounded-lg bg-muted/40 px-3 py-2 font-mono text-xs leading-relaxed text-foreground/90">
+                                        {hit.snippet}
+                                      </pre>
+                                    ) : null}
+                                  </div>
+                                ) : null}
                               </div>
-                              <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg bg-muted/40 px-3 py-2 font-mono text-xs leading-relaxed text-foreground/90">
-                                {hit.snippet}
-                              </pre>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       ) : null}
                     </div>
@@ -1883,8 +2142,8 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                         {selectedFolder ? `「${selectedFolder}」暂无文档` : "本地资料库暂无文档"}
                       </h2>
                       <p className="mt-1 max-w-sm text-xs text-muted-foreground">
-                        上传本地 Markdown 与文本文档，或直接抓取网页入库，在对话中用 @ 本地资料库
-                        引用片段。
+                        上传本地文本、PDF/Office、图片或音视频，或抓取网页入库，在对话中用 @
+                        本地资料库 引用。
                       </p>
                       <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                         <Button size="sm" onClick={() => fileInputRef.current?.click()}>
@@ -1972,13 +2231,25 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                                   <>
                                     <button
                                       type="button"
-                                      onClick={() => void openFilePreview(file.path)}
+                                      onClick={() =>
+                                        void openFilePreview(file.path, {
+                                          mediaType: inferLibraryMediaType(file),
+                                        })
+                                      }
                                       className="flex min-w-0 flex-1 items-center gap-2 text-left"
                                     >
-                                      <FileTextIcon className="size-4 shrink-0 text-primary/85" />
+                                      <LibraryMediaIcon
+                                        mediaType={inferLibraryMediaType(file)}
+                                        className="size-4 shrink-0 text-primary/85"
+                                      />
                                       <span className="truncate font-medium text-foreground hover:text-primary">
                                         {file.name}
                                       </span>
+                                      {inferLibraryMediaType(file) !== "text" ? (
+                                        <Badge variant="outline" size="sm">
+                                          {libraryMediaTypeLabel(inferLibraryMediaType(file))}
+                                        </Badge>
+                                      ) : null}
                                       {!selectedFolder && file.folder ? (
                                         <Badge variant="secondary" size="sm">
                                           {file.folder}
@@ -2019,7 +2290,11 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                                             size="icon-xs"
                                             variant="ghost"
                                             aria-label={`预览 ${file.name}`}
-                                            onClick={() => void openFilePreview(file.path)}
+                                            onClick={() =>
+                                              void openFilePreview(file.path, {
+                                                mediaType: inferLibraryMediaType(file),
+                                              })
+                                            }
                                           >
                                             <EyeIcon className="size-3.5" />
                                           </Button>
@@ -2100,11 +2375,16 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
       ) : null}
 
       <LibraryFilePreviewModal
+        envId={envId}
         preview={previewModal}
         onRetry={() => {
           if (previewModal) {
             void openFilePreview(previewModal.path, {
+              ...(previewModal.mediaType ? { mediaType: previewModal.mediaType } : {}),
               ...(previewModal.lineRange ? { lineRange: previewModal.lineRange } : {}),
+              ...(previewModal.page !== undefined ? { page: previewModal.page } : {}),
+              ...(previewModal.startMs !== undefined ? { startMs: previewModal.startMs } : {}),
+              ...(previewModal.endMs !== undefined ? { endMs: previewModal.endMs } : {}),
               ...(previewModal.heading !== undefined ? { heading: previewModal.heading } : {}),
             });
           }
