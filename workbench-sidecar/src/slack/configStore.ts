@@ -142,6 +142,8 @@ function parseConversationKind(raw: unknown): SlackConversationKind {
   if (raw === "im" || raw === "mpim" || raw === "channel") {
     return raw;
   }
+  if (raw === "dm") return "im";
+  if (raw === "public_channel" || raw === "private_channel") return "channel";
   throw new SidecarError("invalid_request", '"kind" 必须是 "im"、"mpim" 或 "channel"。', 400);
 }
 
@@ -150,20 +152,24 @@ export function validatePersonaBinding(raw: unknown): SlackPersonaBinding | null
   if (!isRecord(raw)) {
     throw new SidecarError("invalid_request", "角色绑定配置必须是对象或 null。", 400);
   }
+  if (raw.channelId === null || raw.channelId === "") {
+    return null;
+  }
   const channelId = validateSlackId(raw.channelId, "channelId");
   const channelName =
-    raw.channelName === undefined || raw.channelName === ""
+    raw.channelName === undefined || raw.channelName === null || raw.channelName === ""
       ? channelId
       : sanitizeLabel(raw.channelName, "channelName", 200);
-  const kind = parseConversationKind(raw.kind);
+  const kind = parseConversationKind(raw.kind ?? raw.channelType ?? raw.type);
   const botUserId = parseOptionalNullableString(raw.botUserId, "botUserId", 64, SLACK_ID_PATTERN);
   const botDisplayName = parseOptionalNullableString(raw.botDisplayName, "botDisplayName", 120);
   let autoMention = false;
-  if (raw.autoMention !== undefined) {
-    if (typeof raw.autoMention !== "boolean") {
+  const rawAutoMention = raw.autoMention !== undefined ? raw.autoMention : raw.autoMentionInChannel;
+  if (rawAutoMention !== undefined) {
+    if (typeof rawAutoMention !== "boolean") {
       throw new SidecarError("invalid_request", '"autoMention" 必须是布尔值。', 400);
     }
-    autoMention = raw.autoMention;
+    autoMention = rawAutoMention;
   }
   return {
     channelId,

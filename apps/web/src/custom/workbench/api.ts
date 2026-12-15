@@ -3229,11 +3229,12 @@ function readNullableString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function normalizeSlackConversationType(raw: unknown): SlackConversationType {
+function normalizeSlackConversationType(raw: unknown, isPrivate = false): SlackConversationType {
   if (raw === "im" || raw === "mpim" || raw === "public_channel" || raw === "private_channel") {
     return raw;
   }
   if (raw === "dm") return "im";
+  if (raw === "channel") return isPrivate ? "private_channel" : "public_channel";
   if (raw === "group" || raw === "private") return "private_channel";
   return "public_channel";
 }
@@ -3241,12 +3242,14 @@ function normalizeSlackConversationType(raw: unknown): SlackConversationType {
 function normalizeSlackPersonaBinding(raw: unknown): SlackPersonaBindingData {
   const rec = isRecord(raw) ? raw : {};
   const channelId = readNullableString(rec.channelId ?? rec.conversationId);
-  const rawType = rec.channelType ?? rec.type;
+  const rawType = rec.channelType ?? rec.type ?? rec.kind;
   return {
     channelId,
     channelName: readNullableString(rec.channelName ?? rec.displayName ?? rec.name),
     channelType:
-      rawType !== undefined && rawType !== null ? normalizeSlackConversationType(rawType) : null,
+      rawType !== undefined && rawType !== null
+        ? normalizeSlackConversationType(rawType, rec.isPrivate === true)
+        : null,
     botUserId: readNullableString(rec.botUserId ?? rec.mentionUserId ?? rec.userId),
     botDisplayName: readNullableString(rec.botDisplayName ?? rec.botName ?? rec.mentionUserName),
     autoMentionInChannel:
@@ -3273,7 +3276,7 @@ function normalizeSlackStatus(raw: unknown): SlackStatusData {
       muse: normalizeSlackPersonaBinding(personasRec.muse ?? rec.muse),
       dot: normalizeSlackPersonaBinding(personasRec.dot ?? rec.dot),
     },
-    errorCode: readNullableString(rec.errorCode),
+    errorCode: readNullableString(rec.errorCode ?? rec.error),
   };
 }
 
@@ -3303,19 +3306,38 @@ function normalizeSlackPersonaSummary(key: SlackPersonaKey, raw: unknown): Slack
 function normalizeSlackSummary(raw: unknown): SlackSummaryResponse {
   const rec = isRecord(raw) ? raw : {};
   const personasRec = isRecord(rec.personas) ? rec.personas : {};
-  const muse = normalizeSlackPersonaSummary("muse", rec.muse ?? personasRec.muse);
-  const dot = normalizeSlackPersonaSummary("dot", rec.dot ?? personasRec.dot);
+  const museRaw = rec.muse ?? personasRec.muse;
+  const dotRaw = rec.dot ?? personasRec.dot;
+  const muse = normalizeSlackPersonaSummary(
+    "muse",
+    museRaw !== undefined
+      ? museRaw
+      : typeof rec.museUnread === "number"
+        ? { unreadCount: rec.museUnread, hasUnread: rec.museUnread > 0 }
+        : undefined,
+  );
+  const dot = normalizeSlackPersonaSummary(
+    "dot",
+    dotRaw !== undefined
+      ? dotRaw
+      : typeof rec.dotUnread === "number"
+        ? { unreadCount: rec.dotUnread, hasUnread: rec.dotUnread > 0 }
+        : undefined,
+  );
   const fallbackUnreadCount = muse.unreadCount + dot.unreadCount;
+  const rawTotalUnread = rec.unreadCount ?? rec.totalUnread;
   const unreadCount =
-    typeof rec.unreadCount === "number" && Number.isFinite(rec.unreadCount) && rec.unreadCount >= 0
-      ? Math.floor(rec.unreadCount)
+    typeof rawTotalUnread === "number" && Number.isFinite(rawTotalUnread) && rawTotalUnread >= 0
+      ? Math.floor(rawTotalUnread)
       : fallbackUnreadCount;
   const hasUnread =
     typeof rec.hasUnread === "boolean"
       ? rec.hasUnread
       : typeof rec.unread === "boolean"
         ? rec.unread
-        : muse.hasUnread || dot.hasUnread || unreadCount > 0;
+        : typeof rec.hasNewReply === "boolean"
+          ? rec.hasNewReply || unreadCount > 0
+          : muse.hasUnread || dot.hasUnread || unreadCount > 0;
   return {
     configured: rec.configured === true || rec.authenticated === true,
     hasUnread,
@@ -3331,6 +3353,7 @@ function normalizeSlackConversation(raw: unknown): SlackConversationData {
     typeof rec.id === "string" ? rec.id : typeof rec.channelId === "string" ? rec.channelId : "";
   const type = normalizeSlackConversationType(
     rec.type ??
+      rec.kind ??
       (rec.isIm === true
         ? "im"
         : rec.isMpim === true
@@ -3338,6 +3361,7 @@ function normalizeSlackConversation(raw: unknown): SlackConversationData {
           : rec.isPrivate === true
             ? "private_channel"
             : "public_channel"),
+    rec.isPrivate === true,
   );
   const name =
     typeof rec.name === "string" && rec.name.trim().length > 0
@@ -3359,15 +3383,15 @@ function normalizeSlackConversation(raw: unknown): SlackConversationData {
     isPrivate:
       rec.isPrivate === true || type === "private_channel" || type === "im" || type === "mpim",
     isMember: rec.isMember !== false,
-    userId: readNullableString(rec.userId),
-    isBot: rec.isBot === true,
+    userId: readNullableString(rec.userId ?? rec.peerUserId),
+    isBot: rec.isBot === true || rec.peerIsBot === true,
     topic: readNullableString(rec.topic),
     unreadCount:
       typeof rec.unreadCount === "number" && Number.isFinite(rec.unreadCount) && rec.unreadCount > 0
         ? Math.floor(rec.unreadCount)
         : 0,
     lastReadTs: readNullableString(rec.lastReadTs),
-    latestTs: readNullableString(rec.latestTs),
+    latestTs: readNullableString(rec.latestTs ?? rec.lastMessageTs),
   };
 }
 
@@ -3503,11 +3527,13 @@ export async function fetchSlackManifest(
   const json =
     typeof raw.json === "string"
       ? raw.json
-      : typeof raw.manifestJson === "string"
-        ? raw.manifestJson
-        : isRecord(raw.manifest)
-          ? JSON.stringify(raw.manifest, null, 2)
-          : "";
+      : isRecord(raw.json)
+        ? JSON.stringify(raw.json, null, 2)
+        : typeof raw.manifestJson === "string"
+          ? raw.manifestJson
+          : isRecord(raw.manifest)
+            ? JSON.stringify(raw.manifest, null, 2)
+            : "";
   const appCreateUrl =
     readNullableString(raw.appCreateUrl ?? raw.createUrl) ?? "https://api.slack.com/apps?new_app=1";
   return {
@@ -3551,6 +3577,26 @@ export interface SlackPersonaBindingUpdate {
   readonly autoMentionInChannel?: boolean;
 }
 
+function serializePersonaBindingUpdate(
+  update: SlackPersonaBindingUpdate,
+): Record<string, unknown> | null {
+  if (!update.channelId) {
+    return null;
+  }
+  const kind =
+    update.channelType === "im" ? "im" : update.channelType === "mpim" ? "mpim" : "channel";
+  return {
+    channelId: update.channelId,
+    channelName: update.channelName ?? update.channelId,
+    kind,
+    channelType: update.channelType ?? null,
+    botUserId: update.botUserId ?? null,
+    botDisplayName: update.botDisplayName ?? null,
+    autoMention: update.autoMentionInChannel ?? true,
+    autoMentionInChannel: update.autoMentionInChannel ?? true,
+  };
+}
+
 export async function saveSlackPersonas(
   environmentId: string,
   input: {
@@ -3563,8 +3609,8 @@ export async function saveSlackPersonas(
     method: "POST",
     body: JSON.stringify({
       environmentId,
-      ...(input.muse !== undefined ? { muse: input.muse } : {}),
-      ...(input.dot !== undefined ? { dot: input.dot } : {}),
+      ...(input.muse !== undefined ? { muse: serializePersonaBindingUpdate(input.muse) } : {}),
+      ...(input.dot !== undefined ? { dot: serializePersonaBindingUpdate(input.dot) } : {}),
     }),
     ...(signal ? { signal } : {}),
   });
