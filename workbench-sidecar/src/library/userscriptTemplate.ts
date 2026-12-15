@@ -47,7 +47,7 @@ function validateClipperToken(rawToken: string): string {
 const USERSCRIPT_TEMPLATE = `// ==UserScript==
 // @name         T3 资料库网页剪藏
 // @namespace    __T3_ORIGIN__/
-// @version      1.2.0
+// @version      1.3.0
 // @description  在当前网页原地提取正文并转 Markdown 存入 T3 本地资料库（支持同源 iframe 穿透、可视化选区与虚拟滚动采全）
 // @match        http://*/*
 // @match        https://*/*
@@ -765,6 +765,7 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       activeDoc: activeDoc,
       activeRoot: activeRoot,
       customPicked: false,
+      pickedBlockCount: 0,
       scrollCollected: false,
       scrollBlockCount: 0,
     };
@@ -1195,7 +1196,7 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
     ":host{all:initial;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Segoe UI',sans-serif;color-scheme:light dark;}",
     "*,*::before,*::after{box-sizing:border-box;}",
     ".t3-root{--bg:#ffffff;--bg-muted:#f4f4f5;--border:#e4e4e7;--fg:#18181b;--fg-muted:#71717a;--primary:#2563eb;--primary-fg:#ffffff;--primary-soft:rgba(37,99,235,0.12);--warn-bg:rgba(245,158,11,0.12);--warn-border:rgba(245,158,11,0.45);--err-bg:rgba(239,68,68,0.12);--err-border:rgba(239,68,68,0.45);--err-fg:#b91c1c;--ok-bg:rgba(34,197,94,0.12);--ok-border:rgba(34,197,94,0.45);--ok-fg:#15803d;--shadow:0 12px 32px rgba(0,0,0,0.2);font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Segoe UI',sans-serif;color:var(--fg);font-size:13px;line-height:1.5;}",
-    "@media (prefers-color-scheme: dark){.t3-root{--bg:#18181b;--bg-muted:#27272a;--border:#3f3f46;--fg:#f4f4f5;--fg-muted:#a1a1aa;--primary:#3b82f6;--primary-fg:#ffffff;--primary-soft:rgba(59,130,246,0.18);--warn-bg:rgba(245,158,11,0.16);--warn-border:rgba(245,158,11,0.45);--err-bg:rgba(239,68,68,0.16);--err-border:rgba(239,68,68,0.45);--err-fg:#fca5a5;--ok-bg:rgba(34,197,94,0.16);--ok-border:rgba(34,197,94,0.45);--ok-fg:#86efac;--shadow:0 12px 36px rgba(0,0,0,0.55);}}",
+    "@media (prefers-color-scheme: dark){.t3-root{--bg:#18181b;--bg-muted:#27272a;--border:#3f3f46;--fg:#f4f4f5;--fg-muted:#a1a1aa;--primary:#3b82f6;--primary-fg:#ffffff;--primary-soft:rgba(59,130,246,0.18);--warn-bg:rgba(245,158,11,0.16);--warn-border:rgba(245,158,11,0.45);--err-bg:rgba(239,68,68,0.16);--err-border:rgba(239,68,68,0.45);--err-fg:#fca5a5;--ok-bg:rgba(34,197,94,0.16);--ok-border:rgba(34,197,94,0.45);--ok-fg:#86efac;--shadow:0 12px 36px rgba(0,0,0,0.55);}.t3-picker-selected{border-color:#22c55e;background:rgba(34,197,94,0.18);}}",
     ".t3-fab-wrap{position:fixed;right:16px;bottom:calc(18px + env(safe-area-inset-bottom,0px));z-index:2147483646;display:inline-flex;align-items:center;border-radius:999px;border:1px solid var(--border);background:var(--bg);box-shadow:var(--shadow);overflow:hidden;opacity:0.92;transition:opacity .15s ease,transform .15s ease;}",
     ".t3-fab-wrap:hover{opacity:1;}",
     ".t3-fab-wrap.hidden{display:none;}",
@@ -1230,11 +1231,18 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
     ".t3-tool-btn:disabled{opacity:0.55;cursor:not-allowed;}",
     ".t3-progress-box{border-radius:8px;border:1px solid var(--border);background:var(--bg-muted);padding:16px 14px;display:flex;flex-direction:column;align-items:center;gap:10px;}",
     ".t3-progress-row{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--fg);}",
+    ".t3-picker-selected-layer{position:fixed;inset:0;pointer-events:none;z-index:2147483645;}",
+    ".t3-picker-selected{position:fixed;pointer-events:none;z-index:2147483645;border:2px solid #16a34a;background:rgba(34,197,94,0.14);border-radius:4px;display:none;}",
+    ".t3-picker-selected-badge{position:absolute;top:-1px;left:-1px;pointer-events:auto;cursor:pointer;padding:1px 6px;border-radius:0 0 5px 0;background:#16a34a;color:#ffffff;font:700 11px/1.35 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;box-shadow:0 1px 3px rgba(0,0,0,0.2);white-space:nowrap;}",
     ".t3-picker-highlight{position:fixed;pointer-events:none;z-index:2147483646;border:2px solid var(--primary);background:rgba(37,99,235,0.14);border-radius:4px;display:none;}",
     ".t3-picker-bar{position:fixed;top:calc(12px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);z-index:2147483647;max-width:calc(100vw - 24px);display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px;padding:6px 10px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--fg);box-shadow:var(--shadow);}",
-    ".t3-picker-status{font-size:12px;font-weight:600;color:var(--fg);padding:0 4px;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis;}",
+    ".t3-picker-status{font-size:12px;font-weight:600;color:var(--fg);padding:0 4px;white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis;}",
     ".t3-picker-btn{appearance:none;border:1px solid var(--border);background:var(--bg);color:var(--fg);border-radius:7px;min-height:32px;padding:0 10px;font:inherit;font-size:12px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;}",
     ".t3-picker-btn:hover:not(:disabled){background:var(--bg-muted);}",
+    ".t3-picker-btn.accent{border-color:var(--ok-border);background:var(--ok-bg);color:var(--ok-fg);}",
+    ".t3-picker-btn.accent:hover:not(:disabled){opacity:0.9;}",
+    ".t3-picker-btn.danger{border-color:var(--err-border);background:var(--err-bg);color:var(--err-fg);}",
+    ".t3-picker-btn.danger:hover:not(:disabled){opacity:0.9;}",
     ".t3-picker-btn.primary{border-color:var(--primary);background:var(--primary);color:var(--primary-fg);}",
     ".t3-picker-btn.primary:hover:not(:disabled){opacity:0.92;}",
     ".t3-picker-btn:disabled{opacity:0.45;cursor:not-allowed;}",
@@ -1464,6 +1472,7 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       applyFabVisibility();
 
       clearChildren(pickerMount);
+      var selectedLayerEl = el("div", "t3-picker-selected-layer");
       var highlightEl = el("div", "t3-picker-highlight");
       var barEl = el("div", "t3-picker-bar");
       barEl.setAttribute("role", "toolbar");
@@ -1472,8 +1481,16 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       var statusEl = el("span", "t3-picker-status", "点选内容区");
       var expandBtn = el("button", "t3-picker-btn", "扩大一层");
       expandBtn.type = "button";
+      expandBtn.title = "扩大一层 (↑)";
       var shrinkBtn = el("button", "t3-picker-btn", "缩小一层");
       shrinkBtn.type = "button";
+      shrinkBtn.title = "缩小一层 (↓)";
+      var toggleSelectBtn = el("button", "t3-picker-btn", "加入选区");
+      toggleSelectBtn.type = "button";
+      toggleSelectBtn.title = "加入或移出选区 (Space)";
+      var clearBtn = el("button", "t3-picker-btn", "清空");
+      clearBtn.type = "button";
+      clearBtn.title = "清空已选模块";
       var confirmBtn = el("button", "t3-picker-btn primary", "确认");
       confirmBtn.type = "button";
       var pickerCancelBtn = el("button", "t3-picker-btn", "取消");
@@ -1482,8 +1499,11 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       barEl.appendChild(statusEl);
       barEl.appendChild(expandBtn);
       barEl.appendChild(shrinkBtn);
+      barEl.appendChild(toggleSelectBtn);
+      barEl.appendChild(clearBtn);
       barEl.appendChild(confirmBtn);
       barEl.appendChild(pickerCancelBtn);
+      pickerMount.appendChild(selectedLayerEl);
       pickerMount.appendChild(highlightEl);
       pickerMount.appendChild(barEl);
 
@@ -1492,6 +1512,9 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       var currentDoc = null;
       var currentFrameChain = [];
       var drillStack = [];
+      var selectedItems = [];
+      var selectedBoxPool = [];
+      var statusHint = "";
       var boundListeners = [];
 
       function addBound(target, type, fn, capture) {
@@ -1510,6 +1533,68 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
         return elNode;
       }
 
+      function isSameItem(a, b) {
+        return Boolean(a && b && a.el === b.el && a.doc === b.doc);
+      }
+
+      function isAncestorOfItem(ancestor, descendant) {
+        if (!ancestor || !descendant || ancestor.doc !== descendant.doc) return false;
+        if (!ancestor.el || !descendant.el || ancestor.el === descendant.el) return false;
+        return typeof ancestor.el.contains === "function" && ancestor.el.contains(descendant.el);
+      }
+
+      function findSelectedIndex(targetEl, targetDoc) {
+        if (!targetEl) return -1;
+        for (var i = 0; i < selectedItems.length; i++) {
+          if (selectedItems[i].el === targetEl && selectedItems[i].doc === targetDoc) {
+            return i;
+          }
+        }
+        return -1;
+      }
+
+      function findContainingSelectedIndex(targetEl, targetDoc) {
+        if (!targetEl) return -1;
+        for (var i = 0; i < selectedItems.length; i++) {
+          var item = selectedItems[i];
+          if (
+            item.doc === targetDoc &&
+            item.el !== targetEl &&
+            typeof item.el.contains === "function" &&
+            item.el.contains(targetEl)
+          ) {
+            return i;
+          }
+        }
+        return -1;
+      }
+
+      function dedupeAncestorItems(items) {
+        var result = [];
+        for (var i = 0; i < items.length; i++) {
+          var cur = items[i];
+          if (!cur || !cur.el || !cur.doc) continue;
+          var covered = false;
+          for (var j = 0; j < items.length; j++) {
+            if (i === j) continue;
+            var other = items[j];
+            if (!other || !other.el || !other.doc) continue;
+            if (isAncestorOfItem(other, cur)) {
+              covered = true;
+              break;
+            }
+            if (j < i && isSameItem(other, cur)) {
+              covered = true;
+              break;
+            }
+          }
+          if (!covered) {
+            result.push(cur);
+          }
+        }
+        return result;
+      }
+
       function canExpandCurrent() {
         return Boolean(
           currentEl &&
@@ -1520,31 +1605,121 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
         );
       }
 
-      function syncPickerUi() {
-        if (!currentEl) {
-          highlightEl.style.display = "none";
-          statusEl.textContent = "点选内容区";
-          expandBtn.disabled = true;
-          shrinkBtn.disabled = true;
-          confirmBtn.disabled = true;
-          return;
+      function syncSelectedBoxes() {
+        while (selectedBoxPool.length < selectedItems.length) {
+          (function () {
+            var box = el("div", "t3-picker-selected");
+            var badge = el("span", "t3-picker-selected-badge", "");
+            var rec = { box: box, badge: badge, index: selectedBoxPool.length };
+            badge.addEventListener("click", function (event) {
+              event.preventDefault();
+              event.stopPropagation();
+              var picked = selectedItems[rec.index];
+              if (!picked) return;
+              locked = true;
+              currentEl = picked.el;
+              currentDoc = picked.doc;
+              currentFrameChain = picked.frameChain ? picked.frameChain.slice() : [];
+              drillStack = [];
+              statusHint = "";
+              syncPickerUi();
+            });
+            box.appendChild(badge);
+            selectedLayerEl.appendChild(box);
+            selectedBoxPool.push(rec);
+          })();
         }
-        var rect = getTopViewportRect(currentEl, currentFrameChain);
-        if (rect && (rect.width > 0 || rect.height > 0)) {
-          highlightEl.style.display = "block";
-          highlightEl.style.left = String(Math.round(rect.left)) + "px";
-          highlightEl.style.top = String(Math.round(rect.top)) + "px";
-          highlightEl.style.width = String(Math.max(0, Math.round(rect.width))) + "px";
-          highlightEl.style.height = String(Math.max(0, Math.round(rect.height))) + "px";
+        while (selectedBoxPool.length > selectedItems.length) {
+          var removed = selectedBoxPool.pop();
+          if (removed && removed.box.parentNode) {
+            removed.box.parentNode.removeChild(removed.box);
+          }
+        }
+        for (var i = 0; i < selectedItems.length; i++) {
+          var item = selectedItems[i];
+          var boxRec = selectedBoxPool[i];
+          boxRec.index = i;
+          boxRec.box.setAttribute("data-t3-selected-index", String(i + 1));
+          boxRec.badge.textContent = "#" + String(i + 1);
+          boxRec.badge.title = "点击锁定 #" + String(i + 1) + " 模块";
+          var rect = getTopViewportRect(item.el, item.frameChain);
+          if (rect && (rect.width > 0 || rect.height > 0)) {
+            boxRec.box.style.display = "block";
+            boxRec.box.style.left = String(Math.round(rect.left)) + "px";
+            boxRec.box.style.top = String(Math.round(rect.top)) + "px";
+            boxRec.box.style.width = String(Math.max(0, Math.round(rect.width))) + "px";
+            boxRec.box.style.height = String(Math.max(0, Math.round(rect.height))) + "px";
+          } else {
+            boxRec.box.style.display = "none";
+          }
+        }
+      }
+
+      function syncPickerUi() {
+        syncSelectedBoxes();
+
+        if (currentEl) {
+          var rect = getTopViewportRect(currentEl, currentFrameChain);
+          if (rect && (rect.width > 0 || rect.height > 0)) {
+            highlightEl.style.display = "block";
+            highlightEl.style.left = String(Math.round(rect.left)) + "px";
+            highlightEl.style.top = String(Math.round(rect.top)) + "px";
+            highlightEl.style.width = String(Math.max(0, Math.round(rect.width))) + "px";
+            highlightEl.style.height = String(Math.max(0, Math.round(rect.height))) + "px";
+          } else {
+            highlightEl.style.display = "none";
+          }
         } else {
           highlightEl.style.display = "none";
         }
-        var tag = (currentEl.tagName || "div").toLowerCase();
-        var chars = textLengthOf(currentEl);
-        statusEl.textContent = tag + " · " + formatCount(chars) + " 字";
+
+        if (selectedItems.length > 0) {
+          var countLabel = "已选 " + String(selectedItems.length) + " 块";
+          if (statusHint) {
+            statusEl.textContent = countLabel + " · " + statusHint;
+          } else if (currentEl && locked) {
+            var lockedTag = (currentEl.tagName || "div").toLowerCase();
+            var lockedChars = textLengthOf(currentEl);
+            statusEl.textContent =
+              countLabel + " · " + lockedTag + " · " + formatCount(lockedChars) + " 字";
+          } else {
+            statusEl.textContent = countLabel;
+          }
+        } else if (currentEl) {
+          var tag = (currentEl.tagName || "div").toLowerCase();
+          var chars = textLengthOf(currentEl);
+          statusEl.textContent = tag + " · " + formatCount(chars) + " 字";
+        } else {
+          statusEl.textContent = "点选内容区";
+        }
+
         expandBtn.disabled = !canExpandCurrent();
         shrinkBtn.disabled = drillStack.length === 0;
-        confirmBtn.disabled = false;
+
+        var isCurrentSelected = Boolean(currentEl && findSelectedIndex(currentEl, currentDoc) !== -1);
+        toggleSelectBtn.textContent = isCurrentSelected ? "移出选区" : "加入选区";
+        toggleSelectBtn.disabled = !currentEl;
+        if (isCurrentSelected) {
+          toggleSelectBtn.classList.add("danger");
+          toggleSelectBtn.classList.remove("accent");
+        } else {
+          toggleSelectBtn.classList.remove("danger");
+          if (currentEl) {
+            toggleSelectBtn.classList.add("accent");
+          } else {
+            toggleSelectBtn.classList.remove("accent");
+          }
+        }
+
+        clearBtn.disabled = selectedItems.length === 0;
+
+        if (selectedItems.length > 0) {
+          confirmBtn.textContent = "确认 (" + String(selectedItems.length) + " 块)";
+          confirmBtn.disabled = false;
+        } else {
+          confirmBtn.textContent = "确认";
+          confirmBtn.disabled = !currentEl;
+        }
       }
 
       function stopPicker(restoreModal) {
@@ -1557,6 +1732,8 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
           }
         }
         boundListeners.length = 0;
+        selectedItems = [];
+        selectedBoxPool.length = 0;
         clearChildren(pickerMount);
         pickerActive = false;
         activePickerCleanup = null;
@@ -1569,6 +1746,7 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       function expandLevel() {
         if (!canExpandCurrent()) return;
         locked = true;
+        statusHint = "";
         drillStack.push(currentEl);
         currentEl = currentEl.parentElement;
         syncPickerUi();
@@ -1577,32 +1755,158 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       function shrinkLevel() {
         if (drillStack.length === 0) return;
         locked = true;
+        statusHint = "";
         currentEl = drillStack.pop();
         syncPickerUi();
       }
 
-      function confirmPick() {
+      function toggleCurrentInSelection() {
         if (!currentEl || !currentDoc) return;
-        var pickedEl = currentEl;
-        var pickedDoc = currentDoc;
+        var existingIdx = findSelectedIndex(currentEl, currentDoc);
+        if (existingIdx !== -1) {
+          selectedItems.splice(existingIdx, 1);
+          locked = false;
+          currentEl = null;
+          currentDoc = null;
+          currentFrameChain = [];
+          drillStack = [];
+          statusHint = "";
+          syncPickerUi();
+          return;
+        }
+
+        var ancestorIdx = findContainingSelectedIndex(currentEl, currentDoc);
+        if (ancestorIdx !== -1) {
+          locked = false;
+          currentEl = null;
+          currentDoc = null;
+          currentFrameChain = [];
+          drillStack = [];
+          statusHint = "已包含在 #" + String(ancestorIdx + 1) + " 中";
+          syncPickerUi();
+          return;
+        }
+
+        var newItem = {
+          el: currentEl,
+          doc: currentDoc,
+          frameChain: currentFrameChain ? currentFrameChain.slice() : [],
+        };
+        var nextSelected = [];
+        var inserted = false;
+        for (var i = 0; i < selectedItems.length; i++) {
+          var existing = selectedItems[i];
+          if (isAncestorOfItem(newItem, existing)) {
+            if (!inserted) {
+              nextSelected.push(newItem);
+              inserted = true;
+            }
+            continue;
+          }
+          nextSelected.push(existing);
+        }
+        if (!inserted) {
+          nextSelected.push(newItem);
+        }
+        selectedItems = nextSelected;
+        locked = false;
+        currentEl = null;
+        currentDoc = null;
+        currentFrameChain = [];
+        drillStack = [];
+        statusHint = "";
+        syncPickerUi();
+      }
+
+      function clearSelection() {
+        if (selectedItems.length === 0) return;
+        selectedItems = [];
+        statusHint = "";
+        syncPickerUi();
+      }
+
+      function confirmPick() {
+        var rawItems = [];
+        if (selectedItems.length === 0) {
+          if (!currentEl || !currentDoc) return;
+          rawItems.push({
+            el: currentEl,
+            doc: currentDoc,
+            frameChain: currentFrameChain ? currentFrameChain.slice() : [],
+          });
+        } else {
+          rawItems = selectedItems.slice();
+          if (locked && currentEl && currentDoc) {
+            var candidateItem = {
+              el: currentEl,
+              doc: currentDoc,
+              frameChain: currentFrameChain ? currentFrameChain.slice() : [],
+            };
+            var overlaps = false;
+            for (var si = 0; si < rawItems.length; si++) {
+              if (
+                isSameItem(rawItems[si], candidateItem) ||
+                isAncestorOfItem(rawItems[si], candidateItem) ||
+                isAncestorOfItem(candidateItem, rawItems[si])
+              ) {
+                overlaps = true;
+                break;
+              }
+            }
+            if (!overlaps) {
+              rawItems.push(candidateItem);
+            }
+          }
+        }
+
+        var finalItems = dedupeAncestorItems(rawItems);
+        if (finalItems.length === 0) return;
         stopPicker(true);
 
-        var extracted = extractElementSnapshot(pickedEl, pickedDoc);
+        var mergedHtml = "";
+        var mergedText = "";
+        var activeDoc = finalItems[0].doc;
+        var activeRoot = finalItems[0].el;
+        var fromFullBody = false;
+
+        if (finalItems.length === 1) {
+          var singleExtracted = extractElementSnapshot(activeRoot, activeDoc);
+          mergedHtml = singleExtracted.html;
+          mergedText = singleExtracted.text;
+          fromFullBody = activeRoot === activeDoc.body;
+        } else {
+          var htmlParts = [];
+          var textParts = [];
+          for (var bi = 0; bi < finalItems.length; bi++) {
+            var part = extractElementSnapshot(finalItems[bi].el, finalItems[bi].doc);
+            if (part.html) {
+              htmlParts.push('<section data-t3-picked-block="1">' + part.html + "</section>");
+            }
+            var trimmedPartText = part.text ? part.text.trim() : "";
+            if (trimmedPartText) {
+              textParts.push(trimmedPartText);
+            }
+          }
+          mergedHtml = htmlParts.join("\\n<hr />\\n");
+          mergedText = textParts.join("\\n\\n");
+        }
+
         var fallbackTitle =
           snapshot.title ||
           cleanTitleText(document.title) ||
-          (pickedDoc !== document ? cleanTitleText(pickedDoc.title) : "") ||
+          (activeDoc !== document ? cleanTitleText(activeDoc.title) : "") ||
           "";
         snapshot = {
           url: window.location.href,
           title: fallbackTitle,
-          html: extracted.html,
-          text: extracted.text,
+          html: mergedHtml,
+          text: mergedText,
           selectionOnly: false,
-          fromFullBody: pickedEl === pickedDoc.body,
-          activeDoc: pickedDoc,
-          activeRoot: pickedEl,
+          fromFullBody: fromFullBody,
+          activeDoc: activeDoc,
+          activeRoot: activeRoot,
           customPicked: true,
+          pickedBlockCount: finalItems.length,
           scrollCollected: false,
           scrollBlockCount: 0,
         };
@@ -1617,6 +1921,12 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       shrinkBtn.addEventListener("click", function () {
         shrinkLevel();
       });
+      toggleSelectBtn.addEventListener("click", function () {
+        toggleCurrentInSelection();
+      });
+      clearBtn.addEventListener("click", function () {
+        clearSelection();
+      });
       confirmBtn.addEventListener("click", function () {
         confirmPick();
       });
@@ -1626,7 +1936,7 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
 
       var pickerDocs = collectAccessibleDocuments(document, 3);
       var onViewportChange = function () {
-        if (currentEl) syncPickerUi();
+        if (currentEl || selectedItems.length > 0) syncPickerUi();
       };
       addBound(window, "scroll", onViewportChange, true);
       addBound(window, "resize", onViewportChange, false);
@@ -1642,6 +1952,7 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
               currentDoc = entry.doc;
               currentFrameChain = entry.frameChain;
               drillStack = [];
+              statusHint = "";
               syncPickerUi();
             }
           };
@@ -1660,6 +1971,7 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
             currentDoc = entry.doc;
             currentFrameChain = entry.frameChain;
             drillStack = [];
+            statusHint = "";
             syncPickerUi();
           };
 
@@ -1692,7 +2004,20 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
               shrinkLevel();
               return;
             }
-            if (event.key === "Enter" && !isOwnUiEvent(event) && currentEl) {
+            if ((event.key === " " || event.code === "Space") && !isOwnUiEvent(event) && currentEl) {
+              event.preventDefault();
+              event.stopPropagation();
+              if (typeof event.stopImmediatePropagation === "function") {
+                event.stopImmediatePropagation();
+              }
+              toggleCurrentInSelection();
+              return;
+            }
+            if (
+              event.key === "Enter" &&
+              !isOwnUiEvent(event) &&
+              (selectedItems.length > 0 || currentEl)
+            ) {
               event.preventDefault();
               event.stopPropagation();
               if (typeof event.stopImmediatePropagation === "function") {
@@ -1872,6 +2197,7 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
             activeDoc: targetDoc,
             activeRoot: targetEl,
             customPicked: snapshot.customPicked,
+            pickedBlockCount: snapshot.pickedBlockCount || 0,
             scrollCollected: true,
             scrollBlockCount: blockOrder.length,
           };
@@ -2261,7 +2587,15 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
         badges.appendChild(el("span", "t3-badge info", "仅选区"));
       }
       if (snapshot.customPicked) {
-        badges.appendChild(el("span", "t3-badge info", "已选区域"));
+        badges.appendChild(
+          el(
+            "span",
+            "t3-badge info",
+            snapshot.pickedBlockCount && snapshot.pickedBlockCount > 1
+              ? "已选 " + String(snapshot.pickedBlockCount) + " 个模块"
+              : "已选区域",
+          ),
+        );
       }
       if (snapshot.scrollCollected) {
         badges.appendChild(

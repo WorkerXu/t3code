@@ -915,7 +915,7 @@ describe("Library clip token store, userscript generator, and scoped external ro
     assert.match(script, /^\/\/ ==UserScript==/u);
     assert.match(script, /\/\/ @name\s+T3 资料库网页剪藏/u);
     assert.match(script, /\/\/ @namespace\s+https:\/\/t3\.example\.com\//u);
-    assert.match(script, /\/\/ @version\s+1\.2\.0/u);
+    assert.match(script, /\/\/ @version\s+1\.3\.0/u);
     assert.match(script, /\/\/ @match\s+http:\/\/\*\/\*/u);
     assert.match(script, /\/\/ @match\s+https:\/\/\*\/\*/u);
     assert.match(script, /\/\/ @exclude\s+https:\/\/t3\.example\.com\/\*/u);
@@ -948,7 +948,13 @@ describe("Library clip token store, userscript generator, and scoped external ro
     assert.ok(script.includes("点选内容区"));
     assert.ok(script.includes("扩大一层"));
     assert.ok(script.includes("缩小一层"));
+    assert.ok(script.includes("加入选区"));
+    assert.ok(script.includes("移出选区"));
+    assert.ok(script.includes("清空"));
+    assert.ok(script.includes("t3-picker-selected"));
+    assert.ok(script.includes("data-t3-picked-block"));
     assert.ok(script.includes("已选区域"));
+    assert.ok(script.includes("个模块"));
     assert.ok(script.includes("停止并预览"));
 
     // Syntax check via JS parser
