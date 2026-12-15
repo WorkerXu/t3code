@@ -244,7 +244,7 @@ async function mountSameOriginIframe(
   return iframe;
 }
 
-describe("UserscriptClipper v1.3.0 in Chromium", () => {
+describe("UserscriptClipper v1.3.1 in Chromium", () => {
   it("pierces same-origin iframe, strips title watermarks, resolves relative URLs, and keeps iframe doc on full mode", async () => {
     const baseHref = `${window.location.origin}/frames/nested/`;
 
@@ -366,48 +366,60 @@ describe("UserscriptClipper v1.3.0 in Chromium", () => {
     });
     expect(harness.shadow.querySelector<HTMLElement>(".t3-backdrop")?.style.display).toBe("none");
     expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toBe("点选内容区");
+    expect(harness.queryButtonByText("加入选区")).toBeNull();
+    expect(harness.queryButtonByText("移出选区")).toBeNull();
 
-    // Click inside iframe on trapped link: page handler must NOT fire, picker locks link.
+    // Click inside iframe on trapped link: page handler must NOT fire, picker immediately selects it;
+    // clicking it again immediately deselects it.
     const trappedLink = frameDoc.getElementById("trapped-link")!;
     trappedLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
     expect(iframeLinkClickCount).toBe(0);
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(1);
+    trappedLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(iframeLinkClickCount).toBe(0);
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(0);
 
-    // Click on target paragraph inside iframe to lock it.
+    // Hover and click on target paragraph inside iframe to immediately add it as #1.
     const targetPara = frameDoc.getElementById("target-para")!;
+    targetPara.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    const highlightEl = harness.shadow.querySelector<HTMLElement>(".t3-picker-highlight")!;
+    expect(highlightEl.style.display).toBe("block");
+
     targetPara.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
 
     const statusEl = harness.shadow.querySelector(".t3-picker-status")!;
-    expect(statusEl.textContent).toMatch(/^p · \d+ 字$/u);
+    expect(statusEl.textContent).toMatch(/^已选 1 块 · p · \d+ 字$/u);
+    expect(highlightEl.style.display).toBe("none");
 
-    // Highlight box must map iframe coordinates into top-level viewport coordinates.
-    const highlightEl = harness.shadow.querySelector<HTMLElement>(".t3-picker-highlight")!;
-    expect(highlightEl.style.display).toBe("block");
+    // Selected green box must map iframe coordinates into top-level viewport coordinates.
+    const selectedBox = harness.shadow.querySelector<HTMLElement>(".t3-picker-selected")!;
+    expect(selectedBox.style.display).toBe("block");
     const frameRect = iframeEl!.getBoundingClientRect();
     const paraRect = targetPara.getBoundingClientRect();
     const expectedLeft = Math.round(frameRect.left + 2 + paraRect.left);
     const expectedTop = Math.round(frameRect.top + 2 + paraRect.top);
-    expect(Math.abs(Number.parseFloat(highlightEl.style.left) - expectedLeft)).toBeLessThanOrEqual(
+    expect(Math.abs(Number.parseFloat(selectedBox.style.left) - expectedLeft)).toBeLessThanOrEqual(
       4,
     );
-    expect(Math.abs(Number.parseFloat(highlightEl.style.top) - expectedTop)).toBeLessThanOrEqual(4);
+    expect(Math.abs(Number.parseFloat(selectedBox.style.top) - expectedTop)).toBeLessThanOrEqual(4);
 
-    // Expand up to #inner-box (div), then to #outer-section (section), then shrink back to #inner-box.
+    // Expand #1 in-place up to #inner-box (div), then #outer-section (section), then shrink back to #inner-box.
     const expandBtn = harness.queryButtonByText("扩大一层")!;
     const shrinkBtn = harness.queryButtonByText("缩小一层")!;
     expect(shrinkBtn.disabled).toBe(true);
 
     expandBtn.click();
-    expect(statusEl.textContent).toMatch(/^div · \d+ 字$/u);
+    expect(statusEl.textContent).toMatch(/^已选 1 块 · div · \d+ 字$/u);
     expect(shrinkBtn.disabled).toBe(false);
 
     expandBtn.click();
-    expect(statusEl.textContent).toMatch(/^section · \d+ 字$/u);
+    expect(statusEl.textContent).toMatch(/^已选 1 块 · section · \d+ 字$/u);
 
     shrinkBtn.click();
-    expect(statusEl.textContent).toMatch(/^div · \d+ 字$/u);
+    expect(statusEl.textContent).toMatch(/^已选 1 块 · div · \d+ 字$/u);
 
     // Confirm selection -> re-captures only #inner-box and displays "已选区域" badge.
-    harness.queryButtonByText("确认")!.click();
+    harness.queryButtonByText("确认 (1 块)")!.click();
 
     await vi.waitFor(() => {
       expect(harness.captureRequests.length).toBe(2);
@@ -571,7 +583,7 @@ describe("UserscriptClipper v1.3.0 in Chromium", () => {
     expect(harness.captureRequests[2]!.body.html).toContain("VIRTUAL_BLOCK_9：");
   });
 
-  it("supports multi-module region picking in order with numbered highlight boxes, auto-unlock, scroll sync, and ignores un-locked hover", async () => {
+  it("supports direct click-to-add multi-module region picking in order with numbered boxes, live hover, scroll sync, and ignores unclicked hover", async () => {
     let scrollerEl: HTMLDivElement | null = null;
     let blockA: HTMLElement | null = null;
     let blockB: HTMLElement | null = null;
@@ -618,31 +630,30 @@ describe("UserscriptClipper v1.3.0 in Chromium", () => {
       expect(harness.shadow.querySelector(".t3-picker-bar")).not.toBeNull();
     });
 
-    // Initial disabled states before picking anything
-    expect(harness.queryButtonByText("加入选区")?.disabled).toBe(true);
+    // No redundant "加入选区" / "移出选区" button; initial disabled states before clicking anything
+    expect(harness.queryButtonByText("加入选区")).toBeNull();
+    expect(harness.queryButtonByText("移出选区")).toBeNull();
+    expect(harness.queryButtonByText("扩大一层")?.disabled).toBe(true);
+    expect(harness.queryButtonByText("缩小一层")?.disabled).toBe(true);
     expect(harness.queryButtonByText("清空")?.disabled).toBe(true);
     expect(harness.queryButtonByText("确认")?.disabled).toBe(true);
     expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(0);
 
-    // 1. Click blockA -> click "加入选区" -> #1 highlight box rendered and lock released
+    // 1. Single click blockA -> immediately added as #1 without needing any extra button
     blockA!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toMatch(
-      /^section · \d+ 字$/u,
-    );
-    expect(harness.queryButtonByText("加入选区")?.disabled).toBe(false);
-
-    harness.queryButtonByText("加入选区")!.click();
 
     const selectedBoxes1 = harness.shadow.querySelectorAll<HTMLElement>(".t3-picker-selected");
     expect(selectedBoxes1).toHaveLength(1);
     expect(selectedBoxes1[0]!.querySelector(".t3-picker-selected-badge")?.textContent?.trim()).toBe(
-      "#1",
+      "#1 ×",
     );
-    expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toBe("已选 1 块");
+    expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toMatch(
+      /^已选 1 块 · section · \d+ 字$/u,
+    );
     expect(harness.queryButtonByText("确认 (1 块)")?.disabled).toBe(false);
     expect(harness.queryButtonByText("清空")?.disabled).toBe(false);
 
-    // Verify locked was released after "加入选区": mousemove hovers noiseBlock without clicking
+    // Hover remains live continuously so user can aim at next block immediately
     noiseBlock!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
     const hoverHighlight = harness.shadow.querySelector<HTMLElement>(".t3-picker-highlight")!;
     expect(hoverHighlight.style.display).toBe("block");
@@ -654,12 +665,8 @@ describe("UserscriptClipper v1.3.0 in Chromium", () => {
     const topAfterScroll = Number.parseFloat(selectedBoxes1[0]!.style.top);
     expect(topAfterScroll).toBeLessThan(topBeforeScroll);
 
-    // 2. Click blockC -> click "加入选区" -> #2 highlight box rendered, confirm shows "确认 (2 块)"
+    // 2. Single click blockC -> immediately added as #2, confirm shows "确认 (2 块)"
     blockC!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toMatch(
-      /^已选 1 块 · section · \d+ 字$/u,
-    );
-    harness.queryButtonByText("加入选区")!.click();
 
     const selectedBoxes2 = harness.shadow.querySelectorAll<HTMLElement>(".t3-picker-selected");
     expect(selectedBoxes2).toHaveLength(2);
@@ -667,12 +674,14 @@ describe("UserscriptClipper v1.3.0 in Chromium", () => {
       Array.from(selectedBoxes2).map((box) =>
         box.querySelector(".t3-picker-selected-badge")?.textContent?.trim(),
       ),
-    ).toEqual(["#1", "#2"]);
-    expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toBe("已选 2 块");
+    ).toEqual(["#1 ×", "#2 ×"]);
+    expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toMatch(
+      /^已选 2 块 · #2 section · \d+ 字$/u,
+    );
     const confirmTwoBtn = harness.queryButtonByText("确认 (2 块)");
     expect(confirmTwoBtn).not.toBeNull();
 
-    // Hovering over noiseBlock without locking must NOT be included when confirming
+    // Hovering over noiseBlock without clicking must NOT be included when confirming
     noiseBlock!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
     confirmTwoBtn!.click();
 
@@ -707,7 +716,7 @@ describe("UserscriptClipper v1.3.0 in Chromium", () => {
     expect(blockB!.textContent).toContain("MODULE_B_BODY");
   });
 
-  it("deduplicates parent-child nested selections, supports remove/clear/Space, and preserves single-select direct confirm", async () => {
+  it("deduplicates nested selections on in-place expand, supports click-again toggle, badge remove, clear, and single-block confirm", async () => {
     let parentBox: HTMLElement | null = null;
     let childA: HTMLElement | null = null;
     let childB: HTMLElement | null = null;
@@ -748,39 +757,27 @@ describe("UserscriptClipper v1.3.0 in Chromium", () => {
       expect(harness.queryButtonByText("重选区域")).not.toBeNull();
     });
 
-    // Part 1: Child-first -> expand to parent -> replace child without duplication; then ignore nested child
+    // Part 1: Select childA (#1) and childB (#2), then expand #2 in-place to parentBox -> absorbs childA into 1 block
     harness.queryButtonByText("重选区域")!.click();
     await vi.waitFor(() => {
       expect(harness.shadow.querySelector(".t3-picker-bar")).not.toBeNull();
     });
 
-    // Select childA via Space shortcut
     childA!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    document.dispatchEvent(
-      new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true }),
-    );
-    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(1);
-    expect(harness.queryButtonByText("确认 (1 块)")).not.toBeNull();
-
-    // Click childA again, expand to parentBox, and add parentBox -> replaces childA (still 1 block)
-    childA!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    expect(harness.queryButtonByText("移出选区")).not.toBeNull();
-    harness.queryButtonByText("扩大一层")!.click();
-    expect(harness.queryButtonByText("加入选区")).not.toBeNull();
-    harness.queryButtonByText("加入选区")!.click();
-
-    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(1);
-    expect(harness.queryButtonByText("确认 (1 块)")).not.toBeNull();
-
-    // Attempting to add childB (already inside #1 parentBox) is ignored with a hint
     childB!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    harness.queryButtonByText("加入选区")!.click();
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(2);
+
+    harness.queryButtonByText("扩大一层")!.click();
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(1);
+    expect(harness.queryButtonByText("确认 (1 块)")).not.toBeNull();
+
+    // Clicking childB (now inside #1 parentBox) does not add a duplicate and shows a helpful hint
+    childB!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
     expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(1);
     expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toContain("已包含在 #1");
 
-    // Add independent siblingBox -> 2 blocks
+    // Click independent siblingBox -> immediately adds #2
     siblingBox!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    harness.queryButtonByText("加入选区")!.click();
     expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(2);
 
     harness.queryButtonByText("确认 (2 块)")!.click();
@@ -796,7 +793,7 @@ describe("UserscriptClipper v1.3.0 in Chromium", () => {
       expect(harness.getBadgeTexts()).toContain("已选 2 个模块");
     });
 
-    // Part 2: Re-enter picker -> test "移出选区", "清空", and single-select direct "确认"
+    // Part 2: Re-enter picker -> test badge "#1 ×" removal, click-again toggle off, "清空", and single-block confirm
     await vi.waitFor(() => {
       expect(harness.queryButtonByText("重选区域")).not.toBeNull();
     });
@@ -806,25 +803,30 @@ describe("UserscriptClipper v1.3.0 in Chromium", () => {
     });
 
     parentBox!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    harness.queryButtonByText("加入选区")!.click();
     siblingBox!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    harness.queryButtonByText("加入选区")!.click();
     expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(2);
 
-    // Click already-selected parentBox -> button turns into "移出选区" -> removes #1, #2 renumbers to #1
-    parentBox!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    const removeBtn = harness.queryButtonByText("移出选区");
-    expect(removeBtn).not.toBeNull();
-    removeBtn!.click();
+    // Click "#1 ×" badge directly -> removes parentBox, siblingBox renumbers to "#1 ×"
+    const firstBadge = harness.shadow.querySelector<HTMLElement>(
+      '.t3-picker-selected[data-t3-selected-index="1"] .t3-picker-selected-badge',
+    )!;
+    expect(firstBadge.textContent?.trim()).toBe("#1 ×");
+    firstBadge.click();
 
     const remainingBoxes = harness.shadow.querySelectorAll<HTMLElement>(".t3-picker-selected");
     expect(remainingBoxes).toHaveLength(1);
     expect(remainingBoxes[0]!.querySelector(".t3-picker-selected-badge")?.textContent?.trim()).toBe(
-      "#1",
+      "#1 ×",
     );
     expect(harness.queryButtonByText("确认 (1 块)")).not.toBeNull();
 
-    // Click "清空" -> clears all selected blocks, disables "清空", reverts confirm text to "确认"
+    // Add parentBox again, then click parentBox on the page again to toggle it off in 1 click
+    parentBox!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(2);
+    parentBox!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(1);
+
+    // Click "清空" -> clears all selected blocks, disables "清空" and "确认"
     const clearBtn = harness.queryButtonByText("清空")!;
     expect(clearBtn.disabled).toBe(false);
     clearBtn.click();
@@ -833,12 +835,12 @@ describe("UserscriptClipper v1.3.0 in Chromium", () => {
     expect(harness.queryButtonByText("清空")?.disabled).toBe(true);
     expect(harness.queryButtonByText("确认")?.disabled).toBe(true);
 
-    // Backward-compatible single-select: click siblingBox and directly click "确认"
+    // Single-block selection: click siblingBox once and directly click "确认 (1 块)"
     siblingBox!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    const directConfirmBtn = harness.queryButtonByText("确认");
-    expect(directConfirmBtn).not.toBeNull();
-    expect(directConfirmBtn?.disabled).toBe(false);
-    directConfirmBtn!.click();
+    const singleConfirmBtn = harness.queryButtonByText("确认 (1 块)");
+    expect(singleConfirmBtn).not.toBeNull();
+    expect(singleConfirmBtn?.disabled).toBe(false);
+    singleConfirmBtn!.click();
 
     await vi.waitFor(() => {
       expect(harness.captureRequests.length).toBe(3);
