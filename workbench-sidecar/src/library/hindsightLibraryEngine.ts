@@ -752,7 +752,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
 
         try {
           const ingestRes = await this.#hindsight.ingestKnowledgeText(this.#bankId, batchItems, {
-            async: false,
+            async: true,
             signal,
           });
           const unchangedSet = new Set(ingestRes.unchangedDocumentIds);
@@ -778,7 +778,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
             const item = batchItems[i]!;
             try {
               const singleRes = await this.#hindsight.ingestKnowledgeText(this.#bankId, [item], {
-                async: false,
+                async: true,
                 signal,
               });
               const opId = singleRes.operationIds[0] ?? null;
