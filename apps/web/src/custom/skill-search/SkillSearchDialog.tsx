@@ -1,4 +1,4 @@
-/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom manual-only skill option copy without modifying upstream i18n catalogs */
+/* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom skill-search option copy without modifying upstream i18n catalogs */
 import type { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { DownloadIcon, FileTextIcon, LanguagesIcon } from "lucide-react";
@@ -131,7 +131,7 @@ export function SkillSearchDialog(props: {
     readonly message: string;
   } | null>(null);
   const [targetsRequestSeq, setTargetsRequestSeq] = useState(0);
-  const [useMagpie, setUseMagpie] = useState(false);
+  const [useMagpie, setUseMagpie] = useState(true);
   const [manualOnly, setManualOnly] = useState(false);
   const [selected, setSelected] = useState<WorkbenchSearchItem | null>(null);
   const [preview, setPreview] = useState<WorkbenchPreview | null>(null);
@@ -371,6 +371,15 @@ export function SkillSearchDialog(props: {
   const magpie = targets?.magpie ?? null;
   const canUseMagpie = magpie?.available === true && magpie.sharedMode !== true;
   const targetMode: WorkbenchTargetMode = useMagpie && canUseMagpie ? "magpie" : "agent";
+  const magpieSyncAgents =
+    magpie === null
+      ? []
+      : [
+          ...new Set([
+            ...(magpie.enabledAgents ?? []),
+            ...(magpie.agentId ? [magpie.agentId] : []),
+          ]),
+        ].sort();
   const targetDirectory =
     targetMode === "magpie" && magpie?.libraryDir !== undefined
       ? `${magpie.libraryDir}/skills`
@@ -722,7 +731,9 @@ export function SkillSearchDialog(props: {
                     <span className="text-muted-foreground">
                       {magpie.sharedMode === true
                         ? gt`共享目录模式，暂不支持单独分发`
-                        : gt`仅同步至 ${{ agent: magpie.agentId ?? "unknown" }}`}
+                        : magpieSyncAgents.length > 1
+                          ? `同步至 ${magpieSyncAgents.join("、")}`
+                          : gt`仅同步至 ${{ agent: magpieSyncAgents[0] ?? magpie.agentId ?? "unknown" }}`}
                     </span>
                   </span>
                   <Switch
@@ -730,6 +741,7 @@ export function SkillSearchDialog(props: {
                     disabled={!canUseMagpie}
                     onCheckedChange={(checked) => setUseMagpie(checked)}
                     aria-label={gt`安装到 Magpie Skill 资源库`}
+                    data-skill-search-magpie="true"
                   />
                 </label>
               ) : null}

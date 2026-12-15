@@ -17,6 +17,7 @@ export interface WorkbenchMagpieStatus {
   readonly disabledReason?: string | undefined;
   readonly libraryDir?: string | undefined;
   readonly agentId?: string | undefined;
+  readonly enabledAgents?: ReadonlyArray<string> | undefined;
   readonly routerEnabled?: boolean | undefined;
   readonly sharedMode?: boolean | undefined;
 }

@@ -937,3 +937,230 @@ it("keeps install errors visible above the footer even when preview content over
   expect(alertRect.bottom).toBeLessThanOrEqual(footerRect.top + 1);
   expect(alertRect.bottom).toBeLessThanOrEqual(window.innerHeight);
 });
+
+it("defaults to Magpie library mode when available and shows synced enabled agents", async () => {
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/home/tester/.codex/skills",
+    magpie: {
+      available: true,
+      sharedMode: false,
+      agentId: "codex",
+      enabledAgents: ["agy", "claude", "codex"],
+      libraryDir: "/tmp/magpie-library",
+    },
+  });
+  api.search.mockReset().mockResolvedValue({ query: "pdf", items: [items[0]!] });
+  api.preview.mockReset().mockResolvedValue(previewFor("Alpha", "a".repeat(40)));
+  api.conflict.mockReset().mockResolvedValue({
+    conflict: false,
+    skillName: "alpha",
+    targetPath: "/tmp/magpie-library/skills/alpha",
+    canOverwrite: true,
+  });
+  const onInstalled = vi.fn();
+  api.install.mockReset().mockResolvedValue({
+    status: "installed",
+    skillName: "Alpha",
+    targetPath: "/tmp/magpie-library/skills/Alpha",
+    targetMode: "magpie",
+    commitSha: null,
+  });
+
+  await using _screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={onInstalled}
+    />,
+  );
+
+  await vi.waitFor(() => expect(document.body.textContent).toContain("/tmp/magpie-library/skills"));
+  const magpieSwitch = document.querySelector<HTMLElement>('[data-skill-search-magpie="true"]')!;
+  expect(magpieSwitch).not.toBeNull();
+  expect(magpieSwitch.getAttribute("aria-checked")).toBe("true");
+  expect(document.body.textContent).toContain("同步至 agy、claude、codex");
+
+  await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+  await act(async () => buttonsWithText("Alpha")[0]!.click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Alpha description"));
+
+  const installButton = buttonsWithText("安装").find(
+    (button) => button.textContent?.trim() === "安装",
+  )!;
+  await act(async () => installButton.click());
+  await vi.waitFor(() => expect(api.install).toHaveBeenCalledOnce());
+  expect(api.conflict.mock.calls[0]?.[0]).toMatchObject({ targetMode: "magpie" });
+  expect(api.install.mock.calls[0]?.[0]).toMatchObject({
+    source: "acme/skills",
+    skillId: "alpha",
+    commitSha: "a".repeat(40),
+    targetMode: "magpie",
+  });
+  expect(onInstalled).toHaveBeenCalledOnce();
+});
+
+it("submits targetMode agent when user manually turns off the Magpie switch", async () => {
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/home/tester/.codex/skills",
+    magpie: {
+      available: true,
+      sharedMode: false,
+      agentId: "codex",
+      enabledAgents: ["agy", "claude", "codex"],
+      libraryDir: "/tmp/magpie-library",
+    },
+  });
+  api.search.mockReset().mockResolvedValue({ query: "pdf", items: [items[0]!] });
+  api.preview.mockReset().mockResolvedValue(previewFor("Alpha", "a".repeat(40)));
+  api.conflict.mockReset().mockResolvedValue({
+    conflict: false,
+    skillName: "alpha",
+    targetPath: "/home/tester/.codex/skills/alpha",
+    canOverwrite: true,
+  });
+  const onInstalled = vi.fn();
+  api.install.mockReset().mockResolvedValue({
+    status: "installed",
+    skillName: "Alpha",
+    targetPath: "/home/tester/.codex/skills/Alpha",
+    targetMode: "agent",
+    commitSha: "a".repeat(40),
+  });
+
+  await using _screen = await render(
+    <SkillSearchDialog
+      environmentId={environmentId}
+      instanceId={instanceId}
+      initialQuery="pdf"
+      onClose={() => {}}
+      onInstalled={onInstalled}
+    />,
+  );
+
+  await vi.waitFor(() => expect(document.body.textContent).toContain("/tmp/magpie-library/skills"));
+  const magpieSwitch = document.querySelector<HTMLElement>('[data-skill-search-magpie="true"]')!;
+  expect(magpieSwitch.getAttribute("aria-checked")).toBe("true");
+
+  await act(async () => magpieSwitch.click());
+  expect(magpieSwitch.getAttribute("aria-checked")).toBe("false");
+  expect(document.body.textContent).toContain("/home/tester/.codex/skills");
+
+  await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+  await act(async () => buttonsWithText("Alpha")[0]!.click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Alpha description"));
+
+  const installButton = buttonsWithText("安装").find(
+    (button) => button.textContent?.trim() === "安装",
+  )!;
+  await act(async () => installButton.click());
+  await vi.waitFor(() => expect(api.install).toHaveBeenCalledOnce());
+  expect(api.conflict.mock.calls[0]?.[0]).toMatchObject({ targetMode: "agent" });
+  expect(api.install.mock.calls[0]?.[0]).toMatchObject({ targetMode: "agent" });
+  expect(onInstalled).toHaveBeenCalledOnce();
+});
+
+it("falls back to targetMode agent when Magpie is unavailable or in sharedMode", async () => {
+  api.search.mockReset().mockResolvedValue({ query: "pdf", items: [items[0]!] });
+  api.preview.mockReset().mockResolvedValue(previewFor("Alpha", "a".repeat(40)));
+  api.conflict.mockReset().mockResolvedValue({
+    conflict: false,
+    skillName: "alpha",
+    targetPath: "/home/tester/.codex/skills/alpha",
+    canOverwrite: true,
+  });
+  api.install.mockReset().mockResolvedValue({
+    status: "installed",
+    skillName: "Alpha",
+    targetPath: "/home/tester/.codex/skills/Alpha",
+    targetMode: "agent",
+    commitSha: "a".repeat(40),
+  });
+
+  // 1. Magpie unavailable -> no Magpie switch, submits targetMode: "agent"
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/home/tester/.codex/skills",
+    magpie: { available: false },
+  });
+  {
+    await using _screen = await render(
+      <SkillSearchDialog
+        environmentId={environmentId}
+        instanceId={instanceId}
+        initialQuery="pdf"
+        onClose={() => {}}
+        onInstalled={() => {}}
+      />,
+    );
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("/home/tester/.codex/skills"),
+    );
+    expect(document.querySelector('[data-skill-search-magpie="true"]')).toBeNull();
+    await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+    await act(async () => buttonsWithText("Alpha")[0]!.click());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Alpha description"));
+    const installButton = buttonsWithText("安装").find(
+      (button) => button.textContent?.trim() === "安装",
+    )!;
+    await act(async () => installButton.click());
+    await vi.waitFor(() => expect(api.install).toHaveBeenCalledOnce());
+    expect(api.conflict.mock.calls[0]?.[0]).toMatchObject({ targetMode: "agent" });
+    expect(api.install.mock.calls[0]?.[0]).toMatchObject({ targetMode: "agent" });
+  }
+
+  // 2. Magpie in sharedMode -> switch rendered unchecked & disabled, submits targetMode: "agent"
+  api.conflict.mockClear();
+  api.install.mockClear();
+  api.targets.mockReset().mockResolvedValue({
+    isLocal: true,
+    driver: "codex",
+    agentSkillsDir: "/home/tester/.codex/skills",
+    magpie: {
+      available: true,
+      sharedMode: true,
+      agentId: "codex",
+      enabledAgents: ["agy", "claude", "codex"],
+      libraryDir: "/tmp/magpie-library",
+    },
+  });
+  {
+    await using _screen = await render(
+      <SkillSearchDialog
+        environmentId={environmentId}
+        instanceId={instanceId}
+        initialQuery="pdf"
+        onClose={() => {}}
+        onInstalled={() => {}}
+      />,
+    );
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("共享目录模式，暂不支持单独分发"),
+    );
+    expect(document.body.textContent).toContain("/home/tester/.codex/skills");
+    const magpieSwitch = document.querySelector<HTMLElement>('[data-skill-search-magpie="true"]')!;
+    expect(magpieSwitch).not.toBeNull();
+    expect(magpieSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(
+      magpieSwitch.hasAttribute("disabled") ||
+        magpieSwitch.getAttribute("aria-disabled") === "true" ||
+        magpieSwitch.hasAttribute("data-disabled"),
+    ).toBe(true);
+    await vi.waitFor(() => expect(buttonsWithText("Alpha")).toHaveLength(1));
+    await act(async () => buttonsWithText("Alpha")[0]!.click());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Alpha description"));
+    const installButton = buttonsWithText("安装").find(
+      (button) => button.textContent?.trim() === "安装",
+    )!;
+    await act(async () => installButton.click());
+    await vi.waitFor(() => expect(api.install).toHaveBeenCalledOnce());
+    expect(api.conflict.mock.calls[0]?.[0]).toMatchObject({ targetMode: "agent" });
+    expect(api.install.mock.calls[0]?.[0]).toMatchObject({ targetMode: "agent" });
+  }
+});
