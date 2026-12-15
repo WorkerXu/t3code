@@ -31,7 +31,8 @@ import {
 } from "./types.ts";
 
 export const LIBRARY_SYNC_MANIFEST_FILENAME = ".hindsight-kb-sync.json";
-const TEXT_INGEST_BATCH_SIZE = 25;
+// Ingest text files one at a time to avoid peak memory spikes in local Hindsight embedding workers.
+const TEXT_INGEST_BATCH_SIZE = 1;
 const DEFAULT_SEARCH_LIMIT = 10;
 const MAX_SEARCH_LIMIT = 50;
 const MAX_QUERY_LENGTH = 1_000;
