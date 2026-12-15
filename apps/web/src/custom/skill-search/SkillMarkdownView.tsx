@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
 
+type TableAlignment = "left" | "center" | "right" | null;
+
 interface BlockItem {
   readonly id: string;
   readonly text: string;
@@ -7,11 +9,98 @@ interface BlockItem {
 
 interface Block {
   readonly id: string;
-  readonly kind: "heading" | "paragraph" | "code" | "ul" | "ol" | "quote" | "hr";
+  readonly kind: "heading" | "paragraph" | "code" | "ul" | "ol" | "quote" | "hr" | "table";
   readonly level?: number;
   readonly text?: string;
   readonly language?: string;
   readonly items?: ReadonlyArray<BlockItem>;
+  readonly headers?: ReadonlyArray<string>;
+  readonly alignments?: ReadonlyArray<TableAlignment>;
+  readonly rows?: ReadonlyArray<ReadonlyArray<string>>;
+}
+
+function parseTableRow(line: string): {
+  readonly cells: string[];
+  readonly pipeCount: number;
+} {
+  const trimmed = line.trim();
+  if (!trimmed) return { cells: [], pipeCount: 0 };
+  const rawCells: string[] = [];
+  let current = "";
+  let pipeCount = 0;
+  let firstPipeAtStart = false;
+  let lastPipeAtEnd = false;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      if (i === 0) firstPipeAtStart = true;
+      if (i === trimmed.length - 1) lastPipeAtEnd = true;
+      pipeCount += 1;
+      rawCells.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  rawCells.push(current);
+
+  if (pipeCount === 0) {
+    return { cells: [], pipeCount: 0 };
+  }
+  const startIdx = firstPipeAtStart ? 1 : 0;
+  const endIdx = Math.max(startIdx, lastPipeAtEnd ? rawCells.length - 1 : rawCells.length);
+  return {
+    cells: rawCells.slice(startIdx, endIdx).map((cell) => cell.trim()),
+    pipeCount,
+  };
+}
+
+function parseTableAlignments(line: string, expectedCols: number): TableAlignment[] | null {
+  if (expectedCols <= 0) return null;
+  const parsed = parseTableRow(line);
+  if (parsed.pipeCount === 0 || parsed.cells.length !== expectedCols) return null;
+  const alignments: TableAlignment[] = [];
+  for (const cell of parsed.cells) {
+    if (!/^:?-+:?$/u.test(cell)) return null;
+    const startsColon = cell.startsWith(":");
+    const endsColon = cell.endsWith(":");
+    if (startsColon && endsColon) {
+      alignments.push("center");
+    } else if (endsColon) {
+      alignments.push("right");
+    } else if (startsColon) {
+      alignments.push("left");
+    } else {
+      alignments.push(null);
+    }
+  }
+  return alignments;
+}
+
+function isNonTableBlockStart(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  if (/^```/u.test(line)) return true;
+  if (/^(#{1,6})\s+/u.test(line)) return true;
+  if (/^([-*_])\1{2,}$/u.test(trimmed)) return true;
+  if (/^>/u.test(line)) return true;
+  if (/^\s*[-*+]\s+/u.test(line)) return true;
+  if (/^\s*\d+[.)]\s+/u.test(line)) return true;
+  return false;
+}
+
+function normalizeTableRowCells(cells: readonly string[], columnCount: number): string[] {
+  const normalized: string[] = [];
+  for (let col = 0; col < columnCount; col += 1) {
+    normalized.push(cells[col] ?? "");
+  }
+  return normalized;
 }
 
 function parseInline(text: string): ReactNode[] {
@@ -103,7 +192,8 @@ function parseBlocks(markdown: string): Block[] {
     listItems = [];
   };
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
     if (codeLines !== null) {
       if (/^```/u.test(line.trim())) {
         blocks.push({
@@ -191,6 +281,36 @@ function parseBlocks(markdown: string): Block[] {
       itemSeq += 1;
       listItems.push({ id: `li-${itemSeq}`, text: ordered[1] });
       continue;
+    }
+
+    if (i + 1 < lines.length) {
+      const headerRow = parseTableRow(line);
+      if (headerRow.pipeCount > 0 && headerRow.cells.length > 0) {
+        const alignments = parseTableAlignments(lines[i + 1]!, headerRow.cells.length);
+        if (alignments !== null) {
+          flushParagraph();
+          flushQuote();
+          flushList();
+          const rows: string[][] = [];
+          i += 1;
+          while (i + 1 < lines.length) {
+            const candidateLine = lines[i + 1]!;
+            if (isNonTableBlockStart(candidateLine)) break;
+            const parsedRow = parseTableRow(candidateLine);
+            if (parsedRow.pipeCount === 0) break;
+            rows.push(normalizeTableRowCells(parsedRow.cells, headerRow.cells.length));
+            i += 1;
+          }
+          blocks.push({
+            id: nextBlockId(),
+            kind: "table",
+            headers: headerRow.cells,
+            alignments,
+            rows,
+          });
+          continue;
+        }
+      }
     }
 
     flushQuote();
@@ -291,6 +411,56 @@ export function SkillMarkdownView(props: { readonly markdown: string }) {
             >
               {parseInline(block.text ?? "")}
             </blockquote>
+          );
+        }
+        if (block.kind === "table") {
+          const headers = block.headers ?? [];
+          const alignments = block.alignments ?? [];
+          const rows = block.rows ?? [];
+          const alignClass = (alignment: TableAlignment | undefined): string => {
+            if (alignment === "center") return "text-center";
+            if (alignment === "right") return "text-right";
+            return "text-left";
+          };
+          return (
+            <div
+              key={block.id}
+              className="max-w-full overflow-x-auto rounded-lg border border-border"
+            >
+              <table className="w-full border-collapse text-xs leading-5">
+                <thead className="bg-muted/50">
+                  <tr className="border-b border-border">
+                    {headers.map((header, colIdx) => (
+                      <th
+                        key={`${block.id}-h-${String(colIdx)}`}
+                        className={`border-r border-border/70 px-2.5 py-1.5 font-semibold text-foreground last:border-r-0 ${alignClass(alignments[colIdx])}`}
+                      >
+                        {parseInline(header)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                {rows.length > 0 ? (
+                  <tbody>
+                    {rows.map((row, rowIdx) => (
+                      <tr
+                        key={`${block.id}-r-${String(rowIdx)}`}
+                        className="border-b border-border/70 last:border-b-0 odd:bg-background even:bg-muted/20"
+                      >
+                        {headers.map((_, colIdx) => (
+                          <td
+                            key={`${block.id}-r-${String(rowIdx)}-c-${String(colIdx)}`}
+                            className={`border-r border-border/60 px-2.5 py-1.5 align-top text-foreground/90 last:border-r-0 ${alignClass(alignments[colIdx])}`}
+                          >
+                            {parseInline(row[colIdx] ?? "")}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                ) : null}
+              </table>
+            </div>
           );
         }
         return <hr key={block.id} className="border-border" />;

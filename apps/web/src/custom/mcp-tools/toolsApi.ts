@@ -18,9 +18,18 @@ export interface McpServerMetadataData {
   readonly updatedAt: string | null;
 }
 
+export interface NativeMcpServerData {
+  readonly name: string;
+  readonly transportType: "stdio" | "http";
+  readonly summary: string;
+  readonly sourceLabel: string;
+  readonly managedByT3: boolean;
+}
+
 export interface ToolsMetadataResponseData {
   readonly servers: Readonly<Record<string, McpServerMetadataData>>;
   readonly probingMcpNames: readonly string[];
+  readonly nativeServers?: readonly NativeMcpServerData[];
 }
 
 export interface ToolSearchCandidatePayload {
@@ -105,11 +114,15 @@ async function requestToolsJson<T>(path: string, init: RequestInit = {}): Promis
 export async function fetchToolsMetadata(input: {
   readonly environmentId: string;
   readonly projectId?: string | null;
+  readonly driver?: string | null;
+  readonly cwd?: string | null;
   readonly autoProbe?: boolean;
   readonly signal?: AbortSignal;
 }): Promise<ToolsMetadataResponseData> {
   const params = new URLSearchParams({ environmentId: input.environmentId });
   if (input.projectId) params.set("projectId", input.projectId);
+  if (input.driver) params.set("driver", input.driver);
+  if (input.cwd) params.set("cwd", input.cwd);
   if (input.autoProbe === false) params.set("autoProbe", "0");
   return requestToolsJson<ToolsMetadataResponseData>(`/metadata?${params.toString()}`, {
     method: "GET",
@@ -120,6 +133,8 @@ export async function fetchToolsMetadata(input: {
 export async function syncMcpTools(input: {
   readonly environmentId: string;
   readonly projectId?: string | null;
+  readonly driver?: string | null;
+  readonly cwd?: string | null;
   readonly serverNames?: readonly string[];
   readonly signal?: AbortSignal;
 }): Promise<ToolsMetadataResponseData> {
@@ -128,6 +143,8 @@ export async function syncMcpTools(input: {
     body: JSON.stringify({
       environmentId: input.environmentId,
       ...(input.projectId ? { projectId: input.projectId } : {}),
+      ...(input.driver ? { driver: input.driver } : {}),
+      ...(input.cwd ? { cwd: input.cwd } : {}),
       ...(input.serverNames ? { serverNames: input.serverNames } : {}),
     }),
     ...(input.signal ? { signal: input.signal } : {}),
@@ -154,6 +171,8 @@ export async function saveMcpNote(input: {
 export async function searchWorkbenchTools(input: {
   readonly environmentId: string;
   readonly projectId?: string | null;
+  readonly driver?: string | null;
+  readonly cwd?: string | null;
   readonly query: string;
   readonly kindFilter?: "all" | "mcp" | "skill";
   readonly candidates: readonly ToolSearchCandidatePayload[];
@@ -164,6 +183,8 @@ export async function searchWorkbenchTools(input: {
     body: JSON.stringify({
       environmentId: input.environmentId,
       ...(input.projectId ? { projectId: input.projectId } : {}),
+      ...(input.driver ? { driver: input.driver } : {}),
+      ...(input.cwd ? { cwd: input.cwd } : {}),
       query: input.query,
       ...(input.kindFilter ? { kindFilter: input.kindFilter } : {}),
       candidates: input.candidates,
@@ -243,8 +264,9 @@ export async function fetchLocalSkillDetail(input: {
 
 export async function translateLocalSkillDetail(input: {
   readonly environmentId: string;
+  readonly skillPath?: string;
   readonly contentHash?: string;
-  readonly markdown: string;
+  readonly markdown?: string;
   readonly frontmatter?: readonly LocalSkillFrontmatterEntryData[];
   readonly description?: string;
   readonly signal?: AbortSignal;
@@ -253,8 +275,9 @@ export async function translateLocalSkillDetail(input: {
     method: "POST",
     body: JSON.stringify({
       environmentId: input.environmentId,
+      ...(input.skillPath ? { skillPath: input.skillPath } : {}),
       ...(input.contentHash ? { contentHash: input.contentHash } : {}),
-      markdown: input.markdown,
+      ...(input.markdown !== undefined ? { markdown: input.markdown } : {}),
       ...(input.frontmatter && input.frontmatter.length > 0
         ? { frontmatter: input.frontmatter }
         : {}),

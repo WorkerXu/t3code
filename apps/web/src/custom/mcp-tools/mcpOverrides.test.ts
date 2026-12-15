@@ -19,6 +19,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { makeThreadProjectionFixture } from "../../test-fixtures";
 import {
+  NATIVE_MCP_READONLY_REASON,
   applyProjectMcpOverrideActionToSettings,
   applyProjectSkillOverrideActionToSettings,
   applyThreadToolOverridesDelta,
@@ -28,6 +29,7 @@ import {
   deriveGlobalMcpRows,
   deriveProjectSkillRows,
   deriveProviderSkillRows,
+  deriveThreadMcpRows,
   getThreadMcpEditability,
   isBuiltInSkill,
   isBuiltInToggleableSkill,
@@ -2288,5 +2290,101 @@ describe("skill filtering, overrides, and local lexical search", () => {
         extraAntigravityBuiltInSkills: extraBuiltIns,
       }),
     ).toEqual([]);
+  });
+});
+
+describe("deriveThreadMcpRows", () => {
+  it("merges read-only native MCP servers after T3-managed rows, deduplicating managed & reserved names", () => {
+    const managedRows = deriveGlobalMcpRows({
+      settings: makeSettings(),
+      projectId,
+    });
+
+    const merged = deriveThreadMcpRows({
+      mcpRows: managedRows,
+      nativeServers: [
+        {
+          name: "magpie",
+          transportType: "http",
+          summary: "https://magpie.local/mcp",
+          sourceLabel: "Antigravity 原生",
+          managedByT3: false,
+        },
+        {
+          name: "exa",
+          transportType: "http",
+          summary: "https://mcp.exa.ai/mcp",
+          sourceLabel: "Antigravity 原生",
+          managedByT3: true,
+        },
+        {
+          name: "hindsight",
+          transportType: "stdio",
+          summary: "/usr/local/bin/hindsight-mcp",
+          sourceLabel: "Antigravity 原生",
+          managedByT3: false,
+        },
+        {
+          name: "t3-code",
+          transportType: "stdio",
+          summary: "node",
+          sourceLabel: "Antigravity 原生",
+          managedByT3: false,
+        },
+        {
+          name: "alpha-native",
+          transportType: "stdio",
+          summary: "uvx",
+          sourceLabel: "Antigravity 原生",
+          managedByT3: false,
+        },
+      ],
+    });
+
+    expect(
+      merged.map((row) => ({
+        name: row.name,
+        nativeReadOnly: row.nativeReadOnly,
+        threadEffectiveEnabled: row.threadEffectiveEnabled,
+        sourceLabel: row.sourceLabel,
+        readOnlyReason: row.readOnlyReason,
+      })),
+    ).toEqual([
+      {
+        name: "exa",
+        nativeReadOnly: false,
+        threadEffectiveEnabled: true,
+        sourceLabel: undefined,
+        readOnlyReason: undefined,
+      },
+      {
+        name: "github",
+        nativeReadOnly: false,
+        threadEffectiveEnabled: false,
+        sourceLabel: undefined,
+        readOnlyReason: undefined,
+      },
+      {
+        name: "hindsight",
+        nativeReadOnly: false,
+        threadEffectiveEnabled: true,
+        sourceLabel: undefined,
+        readOnlyReason: undefined,
+      },
+      {
+        name: "alpha-native",
+        nativeReadOnly: true,
+        threadEffectiveEnabled: true,
+        sourceLabel: "Antigravity 原生",
+        readOnlyReason: NATIVE_MCP_READONLY_REASON,
+      },
+      {
+        name: "magpie",
+        nativeReadOnly: true,
+        threadEffectiveEnabled: true,
+        sourceLabel: "Antigravity 原生",
+        readOnlyReason: NATIVE_MCP_READONLY_REASON,
+      },
+    ]);
   });
 });

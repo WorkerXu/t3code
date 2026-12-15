@@ -661,6 +661,81 @@ export function deriveGlobalMcpRows(input: DeriveGlobalMcpRowsInput): ReadonlyAr
   return rows;
 }
 
+export const NATIVE_MCP_READONLY_REASON = "由当前提供商原生配置注入，不支持在 T3 单独关闭";
+
+export interface NativeMcpServerInput {
+  readonly name: string;
+  readonly transportType: "stdio" | "http";
+  readonly summary: string;
+  readonly sourceLabel: string;
+  readonly managedByT3?: boolean | undefined;
+}
+
+export interface EffectiveThreadMcpRow {
+  readonly name: string;
+  readonly transportType: "stdio" | "http";
+  readonly summary: string;
+  readonly sourceLabel?: string | undefined;
+  readonly nativeReadOnly: boolean;
+  readonly readOnlyReason?: string | undefined;
+  readonly projectEffectiveEnabled: boolean;
+  readonly threadEffectiveEnabled: boolean;
+  readonly managedRow?: GlobalMcpRow | undefined;
+}
+
+/**
+ * Merges T3-managed MCP rows with read-only provider-native MCP servers (excluding
+ * reserved names and servers already managed by T3 settings). Native servers are
+ * always read-only and must never be written to `thread.toolOverrides.mcpServers`.
+ */
+export function deriveThreadMcpRows(input: {
+  readonly mcpRows: ReadonlyArray<GlobalMcpRow>;
+  readonly nativeServers?: ReadonlyArray<NativeMcpServerInput> | undefined;
+}): ReadonlyArray<EffectiveThreadMcpRow> {
+  const rows: EffectiveThreadMcpRow[] = [];
+  const seenNames = new Set<string>();
+
+  for (const row of input.mcpRows) {
+    seenNames.add(row.name);
+    rows.push({
+      name: row.name,
+      transportType: row.transportType,
+      summary: row.summary,
+      nativeReadOnly: false,
+      projectEffectiveEnabled: row.projectEffectiveEnabled,
+      threadEffectiveEnabled: row.threadEffectiveEnabled,
+      managedRow: row,
+    });
+  }
+
+  const nativeRows: EffectiveThreadMcpRow[] = [];
+  for (const native of input.nativeServers ?? []) {
+    const name = native.name.trim();
+    if (
+      !name ||
+      RESERVED_MCP_NAMES.has(name) ||
+      native.managedByT3 === true ||
+      seenNames.has(name)
+    ) {
+      continue;
+    }
+    seenNames.add(name);
+    nativeRows.push({
+      name,
+      transportType: native.transportType,
+      summary: native.summary,
+      sourceLabel: native.sourceLabel,
+      nativeReadOnly: true,
+      readOnlyReason: NATIVE_MCP_READONLY_REASON,
+      projectEffectiveEnabled: true,
+      threadEffectiveEnabled: true,
+    });
+  }
+  nativeRows.sort((left, right) => left.name.localeCompare(right.name));
+  rows.push(...nativeRows);
+  return rows;
+}
+
 const CLAUDE_BUNDLED_SKILL_NAMES: ReadonlySet<string> = new Set([
   "artifact-capabilities",
   "artifact-design",

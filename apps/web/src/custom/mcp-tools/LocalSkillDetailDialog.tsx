@@ -158,16 +158,26 @@ export function LocalSkillDetailDialog({
     });
 
     try {
-      const result = await translateLocalSkillDetail({
-        environmentId,
-        ...(detail?.contentHash ? { contentHash: detail.contentHash } : {}),
-        markdown: markdownBody,
-        frontmatter: frontmatterEntries,
-        ...(detail?.description || skill.description
-          ? { description: detail?.description || skill.description || "" }
-          : {}),
-        signal: controller.signal,
-      });
+      const localPath = skill.path?.trim() ?? "";
+      const result = await translateLocalSkillDetail(
+        localPath && detail !== null
+          ? {
+              environmentId,
+              skillPath: localPath,
+              ...(detail.contentHash ? { contentHash: detail.contentHash } : {}),
+              signal: controller.signal,
+            }
+          : {
+              environmentId,
+              ...(detail?.contentHash ? { contentHash: detail.contentHash } : {}),
+              markdown: markdownBody,
+              frontmatter: frontmatterEntries,
+              ...(detail?.description || skill.description
+                ? { description: detail?.description || skill.description || "" }
+                : {}),
+              signal: controller.signal,
+            },
+      );
       if (!controller.signal.aborted) {
         setTranslateState({
           key: skillKey,

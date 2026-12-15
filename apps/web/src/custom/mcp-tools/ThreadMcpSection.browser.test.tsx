@@ -1880,4 +1880,359 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
     await vi.waitFor(() => expect(syncCalls).toHaveLength(1));
     expect(syncCalls[0]?.disabledSkills).toEqual(["hindsight-recall"]);
   });
+
+  it("sends skillPath + contentHash (without markdown body) when translating a local skill file", async () => {
+    const translateBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/metadata")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: { servers: {}, probingMcpNames: [], nativeServers: [] },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/skill-detail")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              name: "large-guide",
+              description: "Long English guide",
+              frontmatter: [
+                { key: "name", value: "large-guide" },
+                { key: "description", value: "Long English guide" },
+              ],
+              markdown: `# Large Guide\n\n${"Paragraph content. ".repeat(300)}`,
+              contentHash: "hash-large-doc-1234",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/skill-translate")) {
+        translateBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              translatedMarkdown: "# 大文档指南\n\n已分段翻译。",
+              translatedFrontmatter: { description: "长篇英文指南" },
+              cached: false,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const codexProvider = makeProvider("codex", [
+      {
+        name: "large-guide",
+        path: "/home/u/.codex/skills/large-guide/SKILL.md",
+        description: "Long English guide",
+        scope: "user",
+      },
+    ]);
+
+    using ctx = setup(makeSettings([]), [codexProvider]);
+    mocks.projectionByThread.set(threadA, makeProjection(threadA));
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <ThreadMcpSection
+            environmentId={envId}
+            threadId={threadA}
+            projectId={projectId}
+            providerInstanceId={ProviderInstanceId.make("codex")}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await userEvent.click(page.getByRole("button", { name: "large-guide" }));
+    await expect
+      .element(page.getByRole("dialog", { name: "Skill 详情：large-guide" }))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "译为中文" }));
+    await expect.element(page.getByText("已分段翻译。")).toBeVisible();
+
+    expect(translateBodies).toHaveLength(1);
+    expect(translateBodies[0]).toEqual({
+      environmentId: envId,
+      skillPath: "/home/u/.codex/skills/large-guide/SKILL.md",
+      contentHash: "hash-large-doc-1234",
+    });
+    expect("markdown" in translateBodies[0]!).toBe(false);
+  });
+
+  it("displays native read-only MCPs, opens MCP detail dialog with tools/search/translate/note/sync, and never writes native MCPs to toolOverrides", async () => {
+    const metadataUrls: string[] = [];
+    const syncPayloads: Array<Record<string, unknown>> = [];
+    const notePayloads: Array<Record<string, unknown>> = [];
+    let syncedExtraTool = false;
+
+    const buildHindsightTools = () => [
+      { name: "hindsight_recall", description: "Recall memories from project bank" },
+      { name: "hindsight_reflect", description: "Deep reasoning over project memory" },
+      { name: "hindsight_search_pages", description: "Search knowledge pages" },
+      { name: "hindsight_read_page", description: "Read one knowledge page" },
+      { name: "hindsight_list_pages", description: "List all knowledge pages" },
+      { name: "hindsight_sync_status", description: "Inspect sync health" },
+      ...(syncedExtraTool
+        ? [{ name: "hindsight_ingest_document", description: "Ingest external note" }]
+        : []),
+    ];
+
+    const buildMetadataPayload = () => ({
+      servers: {
+        exa: {
+          name: "exa",
+          source: "none",
+          tools: [],
+          instructions: null,
+          note: "",
+          probing: false,
+          lastError: "需要 OAuth 登录，无法自动探测",
+          updatedAt: null,
+        },
+        hindsight: {
+          name: "hindsight",
+          source: syncedExtraTool ? "probed" : "antigravity_cache",
+          tools: buildHindsightTools(),
+          instructions: "| Action | Tool |\n|---|---|\n| Recall | `hindsight_recall` |",
+          note: "",
+          probing: false,
+          lastError: null,
+          updatedAt: "2026-12-15T00:00:00.000Z",
+        },
+      },
+      probingMcpNames: [],
+      nativeServers: [
+        {
+          name: "hindsight",
+          transportType: "stdio",
+          summary: "/usr/local/bin/hindsight-mcp",
+          sourceLabel: "Antigravity 原生",
+          managedByT3: false,
+        },
+        {
+          name: "exa",
+          transportType: "http",
+          summary: "https://mcp.exa.ai/mcp",
+          sourceLabel: "Antigravity 原生",
+          managedByT3: true,
+        },
+      ],
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/metadata")) {
+        metadataUrls.push(url);
+        return new Response(JSON.stringify({ ok: true, data: buildMetadataPayload() }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/workbench/tools/antigravity-builtin-skills")) {
+        return new Response(JSON.stringify({ ok: true, data: { skills: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/workbench/tools/mcp-note")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { name: string; note: string };
+        notePayloads.push(body);
+        return new Response(
+          JSON.stringify({ ok: true, data: { name: body.name, note: body.note } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/mcp-sync")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        syncPayloads.push(body);
+        syncedExtraTool = true;
+        return new Response(JSON.stringify({ ok: true, data: buildMetadataPayload() }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/workbench/tools/translate-descriptions")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          items: Array<{ id: string; text: string }>;
+        };
+        const translations = Object.fromEntries(
+          body.items.map((item) => [item.id, `译:${item.text}`]),
+        );
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              translations,
+              degraded: false,
+              cachedCount: 0,
+              translatedCount: body.items.length,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const agyProvider = makeProvider("antigravity", []);
+    using ctx = setup(makeSettings([{ name: "exa", enabled: true }]), [agyProvider]);
+    mocks.projectionByThread.set(threadA, makeProjection(threadA));
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <div className="w-[260px]">
+            <ThreadMcpSection
+              environmentId={envId}
+              threadId={threadA}
+              projectId={projectId}
+              gitCwd="/home/u/workspace"
+              providerInstanceId={ProviderInstanceId.make("antigravity")}
+            />
+          </div>
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // 1. Metadata request forwards driver & cwd; native hindsight appears with 原生 badge & no remove button.
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-thread-mcp-row="hindsight"]')).not.toBeNull(),
+    );
+    expect(metadataUrls.some((u) => u.includes("driver=antigravity"))).toBe(true);
+    expect(metadataUrls.some((u) => u.includes("cwd=%2Fhome%2Fu%2Fworkspace"))).toBe(true);
+
+    const nativeSidebarRow = document.querySelector<HTMLElement>(
+      '[data-thread-mcp-row="hindsight"]',
+    )!;
+    expect(nativeSidebarRow.textContent).toContain("原生");
+    expect(nativeSidebarRow.getAttribute("data-thread-tool-readonly")).toBe("true");
+    expect(document.querySelector('[data-thread-tool-remove="mcp:hindsight"]')).toBeNull();
+    // T3-managed exa is NOT duplicated as native.
+    expect(document.querySelectorAll('[data-thread-mcp-row="exa"]')).toHaveLength(1);
+
+    // 2. Clicking native MCP row in sidebar opens McpServerDetailDialog with 原生 + 只读 + tools + table instructions.
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-thread-tool-detail="mcp:hindsight"]')!,
+    );
+    await expect.element(page.getByRole("dialog", { name: "MCP 详情：hindsight" })).toBeVisible();
+    expect(document.querySelector('[data-mcp-detail-native="true"]')?.textContent).toBe("原生");
+    expect(document.querySelector('[data-mcp-detail-readonly="true"]')?.textContent).toBe("只读");
+    expect(document.querySelector('[data-mcp-detail-tool-count="true"]')?.textContent).toBe(
+      "6 个工具",
+    );
+    // Instructions rendered as GFM table via SkillMarkdownView.
+    expect(document.querySelector('[data-mcp-detail-instructions="true"] table')).not.toBeNull();
+
+    // Search filter (>= 6 tools) filters tools cleanly.
+    const searchInput = document.querySelector<HTMLInputElement>('[data-mcp-detail-search="true"]');
+    expect(searchInput).not.toBeNull();
+    await userEvent.fill(searchInput!, "reflect");
+    expect(document.querySelectorAll("[data-mcp-detail-tool]")).toHaveLength(1);
+    expect(document.querySelector('[data-mcp-detail-tool="hindsight_reflect"]')).not.toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "清空工具筛选" }));
+    expect(document.querySelectorAll("[data-mcp-detail-tool]")).toHaveLength(6);
+
+    // Edit & save usage note inside MCP detail dialog.
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-mcp-detail-edit-note="true"]')!,
+    );
+    await userEvent.fill(page.getByRole("textbox", { name: "hindsight 用途备注" }), "项目记忆库");
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-mcp-detail-save-note="true"]')!,
+    );
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-mcp-detail-note="true"]')?.textContent).toBe(
+        "项目记忆库",
+      ),
+    );
+    expect(notePayloads).toEqual([{ environmentId: envId, name: "hindsight", note: "项目记忆库" }]);
+
+    // Translate tool descriptions & toggle back to original.
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-mcp-detail-translate-btn="true"]')!,
+    );
+    await expect.element(page.getByText("译:Recall memories from project bank")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "查看原文" }));
+    await expect.element(page.getByText("Recall memories from project bank")).toBeVisible();
+
+    // Sync tool definitions forwards driver, cwd, and serverNames and updates list to 7 tools.
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-mcp-detail-sync-btn="true"]')!,
+    );
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-mcp-detail-tool-count="true"]')?.textContent).toBe(
+        "7 个工具",
+      ),
+    );
+    expect(syncPayloads[0]).toEqual({
+      environmentId: envId,
+      projectId,
+      driver: "antigravity",
+      cwd: "/home/u/workspace",
+      serverNames: ["hindsight"],
+    });
+    await userEvent.click(page.getByRole("button", { name: "关闭 MCP 详情" }));
+
+    // 3. Picker shows native hindsight as disabled checked with 原生 + 只读 badges, opens exa OAuth detail,
+    //    and saving a toggle on exa NEVER writes "hindsight" into thread.toolOverrides.mcpServers.
+    await userEvent.click(page.getByRole("button", { name: "添加工具" }));
+    await expect.element(page.getByRole("dialog", { name: "添加工具" })).toBeVisible();
+    const nativeCheckbox = document.querySelector<HTMLButtonElement>(
+      '[data-tools-picker-checkbox="mcp:hindsight"]',
+    )!;
+    expect(nativeCheckbox.disabled).toBe(true);
+    expect(nativeCheckbox.getAttribute("aria-checked")).toBe("true");
+    expect(
+      document.querySelector(
+        '[data-tools-picker-item="mcp:hindsight"] [data-tools-picker-mcp-native="true"]',
+      )?.textContent,
+    ).toBe("原生");
+    expect(
+      document.querySelector(
+        '[data-tools-picker-item="mcp:hindsight"] [data-tools-picker-mcp-readonly="true"]',
+      )?.textContent,
+    ).toBe("只读");
+    expect(document.querySelector('[data-tools-picker-selected-count="true"]')?.textContent).toBe(
+      "已选 1 项 · 1 项只读",
+    );
+
+    // Clicking detail icon on exa in picker opens MCP detail dialog showing OAuth error notice.
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-tools-picker-mcp-detail="exa"]')!,
+    );
+    await expect.element(page.getByRole("dialog", { name: "MCP 详情：exa" })).toBeVisible();
+    expect(document.querySelector('[data-mcp-detail-probe-error="true"]')?.textContent).toContain(
+      "需要 OAuth 登录",
+    );
+    await userEvent.click(page.getByRole("button", { name: "关闭 MCP 详情" }));
+
+    // Toggle T3-managed exa off and save -> toolOverrides.mcpServers only contains exa, never hindsight.
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-tools-picker-checkbox="mcp:exa"]')!,
+    );
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-tools-picker-save="true"]')!,
+    );
+    await vi.waitFor(() => expect(mocks.setToolOverrides).toHaveBeenCalledTimes(1));
+    const savedOverrides = mocks.setToolOverrides.mock.calls[0]![0].input.toolOverrides;
+    expect(savedOverrides).toEqual({ mcpServers: { exa: false } });
+    expect("hindsight" in (savedOverrides.mcpServers ?? {})).toBe(false);
+  });
 });

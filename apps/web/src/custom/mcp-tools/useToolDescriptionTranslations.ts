@@ -31,9 +31,10 @@ export function useToolDescriptionTranslations(input: {
   readonly environmentId: string;
   readonly enabled: boolean;
   readonly items: ReadonlyArray<TranslatableDescriptionItem>;
+  readonly defaultShowTranslated?: boolean;
 }) {
-  const { environmentId, enabled, items } = input;
-  const [showTranslated, setShowTranslated] = useState(true);
+  const { environmentId, enabled, items, defaultShowTranslated = true } = input;
+  const [showTranslated, setShowTranslated] = useState(defaultShowTranslated);
   const [settledKey, setSettledKey] = useState("");
   const [translatedByText, setTranslatedByText] = useState<Readonly<Record<string, string>>>(() =>
     Object.fromEntries(sessionTranslationCache),

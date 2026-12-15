@@ -21,10 +21,12 @@ import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../components/ui/tooltip";
 import { LocalSkillDetailDialog, type LocalSkillDetailTarget } from "./LocalSkillDetailDialog";
+import { McpServerDetailDialog, type McpServerDetailTarget } from "./McpServerDetailDialog";
 import {
+  NATIVE_MCP_READONLY_REASON,
   searchToolsLocalLexical,
   type EffectiveSkillRow,
-  type GlobalMcpRow,
+  type EffectiveThreadMcpRow,
   type LocalToolSearchCandidate,
 } from "./mcpOverrides";
 import {
@@ -32,6 +34,7 @@ import {
   searchWorkbenchTools,
   syncMcpTools,
   type McpServerMetadataData,
+  type NativeMcpServerData,
   type ToolSearchCandidatePayload,
   type ToolSearchResultItemData,
 } from "./toolsApi";
@@ -53,22 +56,30 @@ interface ThreadToolsPickerDialogProps {
   readonly environmentId: string;
   readonly projectId: string | null;
   readonly cwd: string | null;
+  readonly driver?: string | null | undefined;
   readonly providerInstanceId: string | null;
   readonly isLocalWorkbench: boolean;
   readonly skillsScanning: boolean;
-  readonly mcpRows: ReadonlyArray<GlobalMcpRow>;
+  readonly mcpRows: ReadonlyArray<EffectiveThreadMcpRow>;
   readonly skillRows: ReadonlyArray<EffectiveSkillRow>;
   readonly mcpMetadata: Readonly<Record<string, McpServerMetadataData>>;
   readonly initialSelectedMcpNames: ReadonlySet<string>;
   readonly initialSelectedSkillNames: ReadonlySet<string>;
   readonly saving: boolean;
   readonly saveError: string | null;
-  readonly onMetadataUpdated: (servers: Readonly<Record<string, McpServerMetadataData>>) => void;
+  readonly onMetadataUpdated: (update: {
+    readonly servers: Readonly<Record<string, McpServerMetadataData>>;
+    readonly nativeServers?: readonly NativeMcpServerData[] | undefined;
+  }) => void;
+  readonly onNoteSaved: (serverName: string, note: string) => void;
   readonly onClose: () => void;
   readonly onSave: (payload: ThreadToolsPickerSavePayload) => Promise<void>;
 }
 
-function mcpRowSummary(row: GlobalMcpRow, meta: McpServerMetadataData | undefined): string {
+function mcpRowSummary(
+  row: EffectiveThreadMcpRow,
+  meta: McpServerMetadataData | undefined,
+): string {
   if (meta?.note) return meta.note;
   if (meta && meta.tools.length > 0) {
     const first = meta.tools[0]!;
@@ -81,8 +92,12 @@ function mcpRowSummary(row: GlobalMcpRow, meta: McpServerMetadataData | undefine
   return row.transportType === "http" ? "HTTP MCP" : "stdio MCP";
 }
 
-function mcpTooltipBody(row: GlobalMcpRow, meta: McpServerMetadataData | undefined): string {
+function mcpTooltipBody(
+  row: EffectiveThreadMcpRow,
+  meta: McpServerMetadataData | undefined,
+): string {
   const parts: string[] = [];
+  if (row.readOnlyReason) parts.push(row.readOnlyReason);
   if (meta?.note) parts.push(`备注：${meta.note}`);
   if (meta && meta.tools.length > 0) {
     const preview = meta.tools
@@ -114,6 +129,7 @@ export function ThreadToolsPickerDialog({
   environmentId,
   projectId,
   cwd,
+  driver = null,
   providerInstanceId,
   isLocalWorkbench,
   skillsScanning,
@@ -125,6 +141,7 @@ export function ThreadToolsPickerDialog({
   saving,
   saveError,
   onMetadataUpdated,
+  onNoteSaved,
   onClose,
   onSave,
 }: ThreadToolsPickerDialogProps) {
@@ -138,6 +155,7 @@ export function ThreadToolsPickerDialog({
   const [noteDraft, setNoteDraft] = useState("");
   const [savingNote, setSavingNote] = useState(false);
   const [detailSkill, setDetailSkill] = useState<LocalSkillDetailTarget | null>(null);
+  const [detailMcp, setDetailMcp] = useState<McpServerDetailTarget | null>(null);
 
   const [selectedMcpNames, setSelectedMcpNames] = useState<ReadonlySet<string>>(
     () => new Set(initialSelectedMcpNames),
@@ -283,6 +301,8 @@ export function ThreadToolsPickerDialog({
     void searchWorkbenchTools({
       environmentId,
       projectId,
+      ...(driver ? { driver } : {}),
+      ...(cwd ? { cwd } : {}),
       query: activeQuery,
       kindFilter: apiKindFilter,
       candidates,
@@ -318,6 +338,8 @@ export function ThreadToolsPickerDialog({
     remoteCandidatesPayload,
     environmentId,
     projectId,
+    driver,
+    cwd,
     apiKindFilter,
   ]);
 
@@ -334,12 +356,12 @@ export function ThreadToolsPickerDialog({
     }
   };
 
-  const toggleMcp = (name: string) => {
-    if (saving) return;
+  const toggleMcp = (row: EffectiveThreadMcpRow) => {
+    if (saving || row.nativeReadOnly) return;
     setSelectedMcpNames((prev) => {
       const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
+      if (next.has(row.name)) next.delete(row.name);
+      else next.add(row.name);
       return next;
     });
   };
@@ -371,8 +393,16 @@ export function ThreadToolsPickerDialog({
     setSyncingMcp(true);
     setSyncError(null);
     try {
-      const res = await syncMcpTools({ environmentId, projectId });
-      onMetadataUpdated(res.servers);
+      const res = await syncMcpTools({
+        environmentId,
+        projectId,
+        ...(driver ? { driver } : {}),
+        ...(cwd ? { cwd } : {}),
+      });
+      onMetadataUpdated({
+        servers: res.servers,
+        ...(res.nativeServers !== undefined ? { nativeServers: res.nativeServers } : {}),
+      });
       if (activeQuery.length > 0) {
         setSearchNonce((n) => n + 1);
       }
@@ -392,22 +422,7 @@ export function ThreadToolsPickerDialog({
         name: serverName,
         note: noteDraft,
       });
-      const existing = mcpMetadata[serverName];
-      onMetadataUpdated({
-        ...mcpMetadata,
-        [serverName]: existing
-          ? { ...existing, note: saved.note }
-          : {
-              name: serverName,
-              source: "none",
-              tools: [],
-              instructions: null,
-              note: saved.note,
-              probing: false,
-              lastError: null,
-              updatedAt: null,
-            },
-      });
+      onNoteSaved(saved.name, saved.note);
       setEditingNoteServer(null);
       if (activeQuery.length > 0) {
         setSearchNonce((n) => n + 1);
@@ -465,13 +480,19 @@ export function ThreadToolsPickerDialog({
     ? buildLocalSearchResults()
     : (currentRemoteState?.items ?? []);
 
-  const mcpByName = new Map<string, GlobalMcpRow>(visibleMcpGroup.map((row) => [row.name, row]));
+  const mcpByName = new Map<string, EffectiveThreadMcpRow>(
+    visibleMcpGroup.map((row) => [row.name, row]),
+  );
   const skillByLowerName = new Map<string, EffectiveSkillRow>(
     scopedSkillRows.map((row) => [row.name.toLowerCase(), row]),
   );
 
   const renderedSearchEntries: Array<
-    | { readonly kind: "mcp"; readonly row: GlobalMcpRow; readonly hit: ToolSearchResultItemData }
+    | {
+        readonly kind: "mcp";
+        readonly row: EffectiveThreadMcpRow;
+        readonly hit: ToolSearchResultItemData;
+      }
     | {
         readonly kind: "skill";
         readonly row: EffectiveSkillRow;
@@ -527,18 +548,24 @@ export function ThreadToolsPickerDialog({
   };
 
   const totalCandidates = mcpRows.length + skillRows.length;
+  const toggleableMcpCount = mcpRows.filter((row) => !row.nativeReadOnly).length;
   const toggleableSkillCount = skillRows.filter(
     (row) => !row.pluginManaged && !row.readOnly,
   ).length;
-  const hasToggleableTools = mcpRows.length > 0 || toggleableSkillCount > 0;
+  const hasToggleableTools = toggleableMcpCount > 0 || toggleableSkillCount > 0;
+  const readOnlyEnabledMcpCount = mcpRows.filter(
+    (row) => row.nativeReadOnly && row.threadEffectiveEnabled,
+  ).length;
   const readOnlyEnabledSkillCount = skillRows.filter(
     (row) => (row.pluginManaged || row.readOnly) && row.threadEffectiveEnabled,
   ).length;
+  const readOnlyEnabledCount = readOnlyEnabledMcpCount + readOnlyEnabledSkillCount;
   const totalSelected = selectedMcpNames.size + selectedSkillNames.size;
   const anyProbing = Object.values(mcpMetadata).some((meta) => meta.probing);
 
-  const renderMcpRow = (row: GlobalMcpRow, searchHit?: ToolSearchResultItemData) => {
-    const checked = selectedMcpNames.has(row.name);
+  const renderMcpRow = (row: EffectiveThreadMcpRow, searchHit?: ToolSearchResultItemData) => {
+    const isReadOnly = row.nativeReadOnly;
+    const checked = isReadOnly ? row.threadEffectiveEnabled : selectedMcpNames.has(row.name);
     const meta = mcpMetadata[row.name];
     const rawSummary = mcpRowSummary(row, meta);
     const translatedSummary = descTranslations.resolveText(`mcp:${row.name}`, rawSummary);
@@ -549,20 +576,34 @@ export function ThreadToolsPickerDialog({
     const isEditingNote = editingNoteServer === row.name;
 
     return (
-      <div key={`mcp:${row.name}`} data-tools-picker-item={`mcp:${row.name}`}>
+      <div
+        key={`mcp:${row.name}`}
+        data-tools-picker-item={`mcp:${row.name}`}
+        data-tools-picker-item-readonly={isReadOnly ? "true" : undefined}
+      >
         <div className="group/picker-row flex items-center gap-1 rounded-md pr-1.5 transition-colors hover:bg-accent/50">
           <button
             type="button"
             role="checkbox"
             aria-checked={checked}
             data-tools-picker-checkbox={`mcp:${row.name}`}
-            disabled={saving}
-            onClick={() => toggleMcp(row.name)}
+            disabled={saving || isReadOnly}
+            onClick={() => toggleMcp(row)}
             className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2.5 pr-1 text-left disabled:opacity-60"
           >
             <CheckboxMark checked={checked} />
             <PlugIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
             <span className="min-w-0 flex-1 truncate text-sm text-foreground">{row.name}</span>
+            {row.nativeReadOnly ? (
+              <Badge
+                variant="outline"
+                size="sm"
+                data-tools-picker-mcp-native="true"
+                className="shrink-0"
+              >
+                原生
+              </Badge>
+            ) : null}
             {searchHit ? (
               <Badge variant="outline" size="sm" className="shrink-0">
                 <span className="tabular-nums">{matchKindBadge(searchHit)}</span>
@@ -583,6 +624,25 @@ export function ThreadToolsPickerDialog({
               </Tooltip>
             ) : null}
           </button>
+          {row.nativeReadOnly ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Badge
+                    variant="outline"
+                    size="sm"
+                    data-tools-picker-mcp-readonly="true"
+                    className="shrink-0 cursor-default"
+                  >
+                    只读
+                  </Badge>
+                }
+              />
+              <TooltipPopup side="top">
+                {row.readOnlyReason ?? NATIVE_MCP_READONLY_REASON}
+              </TooltipPopup>
+            </Tooltip>
+          ) : null}
           {isLocalWorkbench ? (
             <span className="inline-flex shrink-0 opacity-40 transition-opacity group-hover/picker-row:opacity-100 group-focus-within/picker-row:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100">
               <Tooltip>
@@ -612,6 +672,35 @@ export function ThreadToolsPickerDialog({
               </Tooltip>
             </span>
           ) : null}
+          <span className="inline-flex shrink-0 opacity-40 transition-opacity group-hover/picker-row:opacity-100 group-focus-within/picker-row:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={`查看 ${row.name} 详情`}
+                    data-tools-picker-mcp-detail={row.name}
+                    disabled={saving}
+                    onClick={() =>
+                      setDetailMcp({
+                        name: row.name,
+                        transportType: row.transportType,
+                        summary: row.summary,
+                        sourceLabel: row.sourceLabel,
+                        nativeReadOnly: row.nativeReadOnly,
+                        readOnlyReason: row.readOnlyReason,
+                      })
+                    }
+                  >
+                    <FileTextIcon className="size-3 text-muted-foreground" aria-hidden />
+                  </Button>
+                }
+              />
+              <TooltipPopup side="top">查看工具清单与备注</TooltipPopup>
+            </Tooltip>
+          </span>
         </div>
         {isEditingNote ? (
           <div className="mx-2.5 mb-1.5 flex items-center gap-1.5 rounded-md border border-border bg-background/80 px-2 py-1.5">
@@ -834,7 +923,12 @@ export function ThreadToolsPickerDialog({
       data-thread-tools-picker-dialog="true"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !saving && detailSkill === null) {
+        if (
+          event.target === event.currentTarget &&
+          !saving &&
+          detailSkill === null &&
+          detailMcp === null
+        ) {
           onClose();
         }
       }}
@@ -843,7 +937,8 @@ export function ThreadToolsPickerDialog({
           event.key === "Escape" &&
           !saving &&
           editingNoteServer === null &&
-          detailSkill === null
+          detailSkill === null &&
+          detailMcp === null
         ) {
           event.preventDefault();
           onClose();
@@ -1124,11 +1219,11 @@ export function ThreadToolsPickerDialog({
             className="text-xs tabular-nums text-muted-foreground"
           >
             {hasToggleableTools
-              ? readOnlyEnabledSkillCount > 0
-                ? `已选 ${String(totalSelected)} 项 · ${String(readOnlyEnabledSkillCount)} 项只读`
+              ? readOnlyEnabledCount > 0
+                ? `已选 ${String(totalSelected)} 项 · ${String(readOnlyEnabledCount)} 项只读`
                 : `已选 ${String(totalSelected)} 项`
-              : readOnlyEnabledSkillCount > 0
-                ? `仅只读 · ${String(readOnlyEnabledSkillCount)} 项生效`
+              : readOnlyEnabledCount > 0
+                ? `仅只读 · ${String(readOnlyEnabledCount)} 项生效`
                 : "已选 0 项"}
           </span>
           <div className="flex items-center gap-2">
@@ -1154,6 +1249,26 @@ export function ThreadToolsPickerDialog({
           isLocalWorkbench={isLocalWorkbench}
           skill={detailSkill}
           onClose={() => setDetailSkill(null)}
+        />
+      ) : null}
+      {detailMcp ? (
+        <McpServerDetailDialog
+          key={detailMcp.name}
+          environmentId={environmentId}
+          projectId={projectId}
+          driver={driver}
+          cwd={cwd}
+          isLocalWorkbench={isLocalWorkbench}
+          server={detailMcp}
+          metadata={mcpMetadata[detailMcp.name]}
+          onMetadataUpdated={onMetadataUpdated}
+          onNoteSaved={(serverName, note) => {
+            onNoteSaved(serverName, note);
+            if (activeQuery.length > 0) {
+              setSearchNonce((n) => n + 1);
+            }
+          }}
+          onClose={() => setDetailMcp(null)}
         />
       ) : null}
     </div>,

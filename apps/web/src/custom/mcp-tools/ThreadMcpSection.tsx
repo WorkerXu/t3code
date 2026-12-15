@@ -34,12 +34,14 @@ import {
   applyThreadToolOverridesDelta,
   deriveGlobalMcpRows,
   deriveProviderSkillRows,
+  deriveThreadMcpRows,
   getThreadMcpEditability,
   resolveEffectiveProviderSkillsForCwd,
   type EffectiveSkillRow,
-  type GlobalMcpRow,
+  type EffectiveThreadMcpRow,
   type ThreadToolOverridesDelta,
 } from "./mcpOverrides";
+import { McpServerDetailDialog, type McpServerDetailTarget } from "./McpServerDetailDialog";
 import {
   ThreadToolsPickerDialog,
   type ThreadToolsPickerSavePayload,
@@ -51,6 +53,7 @@ import {
   syncAntigravityProjectSkills,
   type AntigravityBuiltInSkillData,
   type McpServerMetadataData,
+  type NativeMcpServerData,
 } from "./toolsApi";
 import { useLocalSkillPolicies } from "./useLocalSkillPolicies";
 
@@ -77,7 +80,7 @@ type EnabledSidebarToolRow =
       readonly tooltip: string;
       readonly removable: boolean;
       readonly badge: string | null;
-      readonly mcpRow: GlobalMcpRow;
+      readonly mcpRow: EffectiveThreadMcpRow;
     }
   | {
       readonly kind: "skill";
@@ -101,7 +104,10 @@ interface ThreadMcpSectionProps {
   readonly providerInstanceId?: ProviderInstanceId | null | undefined;
 }
 
-function mcpSidebarTooltip(row: GlobalMcpRow, meta: McpServerMetadataData | undefined): string {
+function mcpSidebarTooltip(
+  row: EffectiveThreadMcpRow,
+  meta: McpServerMetadataData | undefined,
+): string {
   const lines: string[] = [];
   if (meta?.note) lines.push(meta.note);
   if (meta && meta.tools.length > 0) {
@@ -183,11 +189,16 @@ export function ThreadMcpSection({
     readonly contextKey: string;
     readonly skill: LocalSkillDetailTarget;
   } | null>(null);
+  const [detailMcpState, setDetailMcpState] = useState<{
+    readonly contextKey: string;
+    readonly server: McpServerDetailTarget;
+  } | null>(null);
   const [savingPicker, setSavingPicker] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [metadataState, setMetadataState] = useState<{
     readonly key: string;
     readonly servers: Readonly<Record<string, McpServerMetadataData>>;
+    readonly nativeServers: readonly NativeMcpServerData[];
   } | null>(null);
   const [antigravityBuiltInState, setAntigravityBuiltInState] = useState<{
     readonly environmentId: string;
@@ -208,7 +219,14 @@ export function ThreadMcpSection({
     detailSkillState !== null && detailSkillState.contextKey === contextKey
       ? detailSkillState.skill
       : null;
-  const metadataKey = isLocalWorkbench ? `${environmentId}\0${projectId}` : null;
+  const detailMcp =
+    detailMcpState !== null && detailMcpState.contextKey === contextKey
+      ? detailMcpState.server
+      : null;
+  const activeDriver = activeProvider?.driver ?? null;
+  const metadataKey = isLocalWorkbench
+    ? `${environmentId}\0${projectId}\0${activeDriver ?? ""}\0${effectiveCwd ?? ""}`
+    : null;
   const shouldLoadAntigravityBuiltIns = isLocalWorkbench && isAntigravityDriver;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads Antigravity built-in skills from Sidecar because upstream server does not scan antigravity-acp/builtin/skills
@@ -283,12 +301,18 @@ export function ThreadMcpSection({
     void fetchToolsMetadata({
       environmentId,
       projectId,
+      ...(activeDriver ? { driver: activeDriver } : {}),
+      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
       autoProbe: true,
       signal: controller.signal,
     })
       .then((res) => {
         if (controller.signal.aborted) return;
-        setMetadataState({ key: metadataKey, servers: res.servers });
+        setMetadataState({
+          key: metadataKey,
+          servers: res.servers ?? {},
+          nativeServers: Array.isArray(res.nativeServers) ? res.nativeServers : [],
+        });
       })
       .catch(() => {
         // Non-blocking: tool list works without Sidecar metadata.
@@ -296,7 +320,15 @@ export function ThreadMcpSection({
     return () => {
       controller.abort();
     };
-  }, [metadataKey, environmentId, projectId, pickerOpen, metadataState?.key]);
+  }, [
+    metadataKey,
+    environmentId,
+    projectId,
+    activeDriver,
+    effectiveCwd,
+    pickerOpen,
+    metadataState?.key,
+  ]);
 
   if (settings === null) {
     return null;
@@ -329,10 +361,19 @@ export function ThreadMcpSection({
       confirmedOverrides,
     );
 
+  const mcpMetadata: Readonly<Record<string, McpServerMetadataData>> =
+    metadataKey && metadataState?.key === metadataKey ? metadataState.servers : {};
+  const nativeMcpServers: readonly NativeMcpServerData[] =
+    metadataKey && metadataState?.key === metadataKey ? metadataState.nativeServers : [];
+
   const mcpRows = deriveGlobalMcpRows({
     settings,
     projectId,
     threadToolOverrides: effectiveOverrides,
+  });
+  const threadMcpRows = deriveThreadMcpRows({
+    mcpRows,
+    nativeServers: nativeMcpServers,
   });
   const extraAntigravityBuiltInSkills =
     shouldLoadAntigravityBuiltIns && antigravityBuiltInState?.environmentId === environmentId
@@ -354,17 +395,14 @@ export function ThreadMcpSection({
     extraAntigravityBuiltInSkills,
   });
 
-  const hasAnyTools = mcpRows.length > 0 || skillRows.length > 0 || snapshotRefresh.scanning;
+  const hasAnyTools = threadMcpRows.length > 0 || skillRows.length > 0 || snapshotRefresh.scanning;
   if (!hasAnyTools) {
     return null;
   }
 
-  const mcpMetadata: Readonly<Record<string, McpServerMetadataData>> =
-    metadataKey && metadataState?.key === metadataKey ? metadataState.servers : {};
-
-  // Build enabled-only sidebar rows: MCPs first, then regular Skills, then built-in Skills.
+  // Build enabled-only sidebar rows: MCPs first (T3-managed then native), then regular Skills, then built-in Skills.
   const enabledRows: EnabledSidebarToolRow[] = [];
-  for (const row of mcpRows) {
+  for (const row of threadMcpRows) {
     if (!row.threadEffectiveEnabled) continue;
     enabledRows.push({
       kind: "mcp",
@@ -372,8 +410,8 @@ export function ThreadMcpSection({
       name: row.name,
       displayName: row.name,
       tooltip: mcpSidebarTooltip(row, mcpMetadata[row.name]),
-      removable: editability.editable,
-      badge: null,
+      removable: editability.editable && !row.nativeReadOnly,
+      badge: row.nativeReadOnly ? "原生" : null,
       mcpRow: row,
     });
   }
@@ -535,6 +573,7 @@ export function ThreadMcpSection({
   const handleQuickRemove = async (row: EnabledSidebarToolRow) => {
     if (!row.removable) return;
     if (row.kind === "mcp") {
+      if (row.mcpRow.nativeReadOnly) return;
       const targetValue: boolean | null =
         row.mcpRow.projectEffectiveEnabled === false ? null : false;
       const err = await commitNativeDelta({ mcpServers: { [row.name]: targetValue } });
@@ -599,6 +638,51 @@ export function ThreadMcpSection({
     window.setTimeout(() => {
       openerButtonRef.current?.focus();
     }, 0);
+  };
+
+  const handleMetadataUpdated = (update: {
+    readonly servers: Readonly<Record<string, McpServerMetadataData>>;
+    readonly nativeServers?: readonly NativeMcpServerData[] | undefined;
+  }) => {
+    if (!metadataKey) return;
+    setMetadataState((prev) => ({
+      key: metadataKey,
+      servers: update.servers,
+      nativeServers:
+        update.nativeServers !== undefined
+          ? update.nativeServers
+          : prev?.key === metadataKey
+            ? prev.nativeServers
+            : [],
+    }));
+  };
+
+  const handleNoteSaved = (serverName: string, note: string) => {
+    if (!metadataKey) return;
+    setMetadataState((prev) => {
+      const prevServers = prev?.key === metadataKey ? prev.servers : {};
+      const prevNative = prev?.key === metadataKey ? prev.nativeServers : [];
+      const existing = prevServers[serverName];
+      return {
+        key: metadataKey,
+        nativeServers: prevNative,
+        servers: {
+          ...prevServers,
+          [serverName]: existing
+            ? { ...existing, note }
+            : {
+                name: serverName,
+                source: "none",
+                tools: [],
+                instructions: null,
+                note,
+                probing: false,
+                lastError: null,
+                updatedAt: null,
+              },
+        },
+      };
+    });
   };
 
   return (
@@ -680,9 +764,14 @@ export function ThreadMcpSection({
                   data-thread-tool-kind={row.kind}
                   data-thread-tool-name={row.name}
                   data-thread-tool-readonly={
-                    row.kind === "skill" && (row.skillRow.readOnly || row.skillRow.pluginManaged)
+                    (row.kind === "skill" &&
+                      (row.skillRow.readOnly || row.skillRow.pluginManaged)) ||
+                    (row.kind === "mcp" && row.mcpRow.nativeReadOnly)
                       ? "true"
                       : undefined
+                  }
+                  data-thread-mcp-native={
+                    row.kind === "mcp" && row.mcpRow.nativeReadOnly ? "true" : undefined
                   }
                   data-thread-mcp-row={row.kind === "mcp" ? row.name : undefined}
                   className="group/tool flex min-h-8 items-center gap-1.5 rounded-lg px-2 py-1 transition-colors hover:bg-black/[0.035] dark:hover:bg-white/[0.08]"
@@ -733,7 +822,24 @@ export function ThreadMcpSection({
                             ) : null}
                           </button>
                         ) : (
-                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-thread-tool-detail={row.key}
+                            onClick={() =>
+                              setDetailMcpState({
+                                contextKey,
+                                server: {
+                                  name: row.mcpRow.name,
+                                  transportType: row.mcpRow.transportType,
+                                  summary: row.mcpRow.summary,
+                                  sourceLabel: row.mcpRow.sourceLabel,
+                                  nativeReadOnly: row.mcpRow.nativeReadOnly,
+                                  readOnlyReason: row.mcpRow.readOnlyReason,
+                                },
+                              })
+                            }
+                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left outline-none focus-visible:underline"
+                          >
                             <PlugIcon
                               className="size-3.5 shrink-0 text-muted-foreground"
                               aria-hidden
@@ -746,7 +852,7 @@ export function ThreadMcpSection({
                                 {row.badge}
                               </Badge>
                             ) : null}
-                          </div>
+                          </button>
                         )
                       }
                     />
@@ -754,6 +860,11 @@ export function ThreadMcpSection({
                       <span className="block font-medium">
                         {row.kind === "mcp" ? `MCP · ${row.name}` : `Skill · ${row.name}`}
                       </span>
+                      {row.kind === "mcp" && row.mcpRow.readOnlyReason ? (
+                        <span className="block text-muted-foreground">
+                          {row.mcpRow.readOnlyReason}
+                        </span>
+                      ) : null}
                       {row.kind === "skill" && row.skillRow.userInvocationOnly ? (
                         <span className="block text-muted-foreground">
                           仅手动调用，不自动注入模型上下文
@@ -828,21 +939,19 @@ export function ThreadMcpSection({
           environmentId={environmentId}
           projectId={projectId}
           cwd={effectiveCwd}
+          driver={activeDriver}
           providerInstanceId={resolvedProviderInstanceId}
           isLocalWorkbench={isLocalWorkbench}
           skillsScanning={snapshotRefresh.scanning}
-          mcpRows={mcpRows}
+          mcpRows={threadMcpRows}
           skillRows={skillRows}
           mcpMetadata={mcpMetadata}
           initialSelectedMcpNames={initialSelectedMcpNames}
           initialSelectedSkillNames={initialSelectedSkillNames}
           saving={savingPicker}
           saveError={saveError}
-          onMetadataUpdated={(servers) => {
-            if (metadataKey) {
-              setMetadataState({ key: metadataKey, servers });
-            }
-          }}
+          onMetadataUpdated={handleMetadataUpdated}
+          onNoteSaved={handleNoteSaved}
           onClose={() => {
             setPickerContextKey(null);
             window.setTimeout(() => {
@@ -860,6 +969,22 @@ export function ThreadMcpSection({
           isLocalWorkbench={isLocalWorkbench}
           skill={detailSkill}
           onClose={() => setDetailSkillState(null)}
+        />
+      ) : null}
+
+      {detailMcp ? (
+        <McpServerDetailDialog
+          key={`${contextKey}\0${detailMcp.name}`}
+          environmentId={environmentId}
+          projectId={projectId}
+          driver={activeDriver}
+          cwd={effectiveCwd}
+          isLocalWorkbench={isLocalWorkbench}
+          server={detailMcp}
+          metadata={mcpMetadata[detailMcp.name]}
+          onMetadataUpdated={handleMetadataUpdated}
+          onNoteSaved={handleNoteSaved}
+          onClose={() => setDetailMcpState(null)}
         />
       ) : null}
     </div>
