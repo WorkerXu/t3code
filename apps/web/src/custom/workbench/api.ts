@@ -196,6 +196,19 @@ export function describeWorkbenchError(code: string, fallback?: string): string 
       return fallback ?? "GitHub 仓库已创建，但本地克隆失败，可前往「我的仓库」重新克隆。";
     case "destination_exists":
       return fallback ?? "目标目录已存在，请更换路径。";
+    case "slack_not_configured":
+    case "slack_unauthenticated":
+      return fallback ?? "尚未配置 Slack 令牌，请先粘贴 xoxp- User OAuth Token。";
+    case "slack_invalid_token":
+      return (
+        fallback ?? "Slack Token 无效或缺少权限，请确认粘贴的是已安装的 xoxp- User OAuth Token。"
+      );
+    case "slack_rate_limited":
+      return fallback ?? "Slack 接口请求过于频繁，请稍后再试。";
+    case "slack_channel_not_found":
+      return fallback ?? "未找到该 Slack 频道或私聊，请刷新频道列表。";
+    case "slack_api_error":
+      return fallback ?? "Slack 接口调用失败，请稍后重试。";
     default:
       return fallback ?? `请求失败（${code}）。`;
   }
@@ -1430,13 +1443,13 @@ export async function scrapeWorkbenchWebpage(
 }
 
 export interface WorkbenchMentionExpandItem {
-  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "library";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "library" | "slack";
   readonly itemId: string;
   readonly label?: string;
 }
 
 export interface ExpandedMentionBlockData {
-  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "library";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "library" | "slack";
   readonly delivery?: "inline" | "attachment";
   readonly filename: string;
   readonly text: string;
@@ -3060,4 +3073,726 @@ export function libraryClipperUserscriptUrl(
     params.set("download", "1");
   }
   return `${WORKBENCH_BASE}/library/clipper.user.js?${params.toString()}`;
+}
+
+export type SlackPersonaKey = "muse" | "dot";
+
+export type SlackConversationType = "im" | "mpim" | "public_channel" | "private_channel";
+
+export interface SlackPersonaBindingData {
+  readonly channelId: string | null;
+  readonly channelName: string | null;
+  readonly channelType: SlackConversationType | null;
+  readonly botUserId: string | null;
+  readonly botDisplayName: string | null;
+  readonly autoMentionInChannel: boolean;
+}
+
+export interface SlackStatusData {
+  readonly configured: boolean;
+  readonly maskedToken: string | null;
+  readonly teamId: string | null;
+  readonly teamName: string | null;
+  readonly userId: string | null;
+  readonly userName: string | null;
+  readonly personas: {
+    readonly muse: SlackPersonaBindingData;
+    readonly dot: SlackPersonaBindingData;
+  };
+  readonly errorCode: string | null;
+}
+
+export interface SlackManifestData {
+  readonly yaml: string;
+  readonly json: string;
+  readonly appCreateUrl: string;
+}
+
+export interface SlackPersonaSummaryItem {
+  readonly key: SlackPersonaKey;
+  readonly bound: boolean;
+  readonly channelId: string | null;
+  readonly channelName: string | null;
+  readonly hasUnread: boolean;
+  readonly unreadCount: number;
+  readonly latestTs: string | null;
+  readonly latestText: string | null;
+  readonly latestSenderName: string | null;
+}
+
+export interface SlackSummaryResponse {
+  readonly configured: boolean;
+  readonly hasUnread: boolean;
+  readonly unreadCount: number;
+  readonly muse: SlackPersonaSummaryItem;
+  readonly dot: SlackPersonaSummaryItem;
+}
+
+export interface SlackConversationData {
+  readonly id: string;
+  readonly name: string;
+  readonly displayName: string;
+  readonly type: SlackConversationType;
+  readonly isPrivate: boolean;
+  readonly isMember: boolean;
+  readonly userId: string | null;
+  readonly isBot: boolean;
+  readonly topic: string | null;
+  readonly unreadCount: number;
+  readonly lastReadTs: string | null;
+  readonly latestTs: string | null;
+}
+
+export interface SlackUserData {
+  readonly id: string;
+  readonly name: string;
+  readonly displayName: string;
+  readonly realName: string | null;
+  readonly isBot: boolean;
+  readonly isAppUser: boolean;
+  readonly avatarUrl: string | null;
+}
+
+export interface SlackConversationsResponse {
+  readonly configured: boolean;
+  readonly conversations: readonly SlackConversationData[];
+  readonly users: readonly SlackUserData[];
+  readonly personas?: SlackStatusData["personas"];
+}
+
+export interface SlackFileAttachmentData {
+  readonly id: string;
+  readonly name: string;
+  readonly title: string | null;
+  readonly mimeType: string;
+  readonly fileType: string | null;
+  readonly sizeBytes: number;
+  readonly isImage: boolean;
+  readonly previewText: string | null;
+}
+
+export interface SlackMessageData {
+  readonly ts: string;
+  readonly threadTs: string | null;
+  readonly channelId: string;
+  readonly userId: string | null;
+  readonly botId: string | null;
+  readonly senderName: string;
+  readonly senderAvatarUrl: string | null;
+  readonly isBot: boolean;
+  readonly isMine: boolean;
+  readonly text: string;
+  readonly rawText: string;
+  readonly createdAtMs: number;
+  readonly replyCount: number;
+  readonly replyUsersCount: number;
+  readonly latestReplyTs: string | null;
+  readonly editedTs: string | null;
+  readonly files: readonly SlackFileAttachmentData[];
+}
+
+export interface SlackMessagesResponse {
+  readonly channelId: string;
+  readonly channelName: string | null;
+  readonly messages: readonly SlackMessageData[];
+  readonly hasMore: boolean;
+  readonly nextCursor: string | null;
+}
+
+export interface SlackThreadResponse {
+  readonly channelId: string;
+  readonly threadTs: string;
+  readonly parent: SlackMessageData | null;
+  readonly messages: readonly SlackMessageData[];
+  readonly hasMore: boolean;
+  readonly nextCursor: string | null;
+}
+
+export interface SlackSendResultData {
+  readonly ok: boolean;
+  readonly channelId: string;
+  readonly ts: string | null;
+  readonly threadTs: string | null;
+  readonly message: SlackMessageData | null;
+}
+
+export interface SlackSaveToLibraryResultData {
+  readonly ok: true;
+  readonly path: string;
+  readonly title: string;
+  readonly indexTriggered: boolean;
+}
+
+function readNullableString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeSlackConversationType(raw: unknown): SlackConversationType {
+  if (raw === "im" || raw === "mpim" || raw === "public_channel" || raw === "private_channel") {
+    return raw;
+  }
+  if (raw === "dm") return "im";
+  if (raw === "group" || raw === "private") return "private_channel";
+  return "public_channel";
+}
+
+function normalizeSlackPersonaBinding(raw: unknown): SlackPersonaBindingData {
+  const rec = isRecord(raw) ? raw : {};
+  const channelId = readNullableString(rec.channelId ?? rec.conversationId);
+  const rawType = rec.channelType ?? rec.type;
+  return {
+    channelId,
+    channelName: readNullableString(rec.channelName ?? rec.displayName ?? rec.name),
+    channelType:
+      rawType !== undefined && rawType !== null ? normalizeSlackConversationType(rawType) : null,
+    botUserId: readNullableString(rec.botUserId ?? rec.mentionUserId ?? rec.userId),
+    botDisplayName: readNullableString(rec.botDisplayName ?? rec.botName ?? rec.mentionUserName),
+    autoMentionInChannel:
+      typeof rec.autoMentionInChannel === "boolean"
+        ? rec.autoMentionInChannel
+        : typeof rec.autoMention === "boolean"
+          ? rec.autoMention
+          : true,
+  };
+}
+
+function normalizeSlackStatus(raw: unknown): SlackStatusData {
+  const outer = isRecord(raw) ? raw : {};
+  const rec = isRecord(outer.status) ? outer.status : outer;
+  const personasRec = isRecord(rec.personas) ? rec.personas : {};
+  return {
+    configured: rec.configured === true || rec.authenticated === true,
+    maskedToken: readNullableString(rec.maskedToken ?? rec.masked),
+    teamId: readNullableString(rec.teamId ?? rec.workspaceId),
+    teamName: readNullableString(rec.teamName ?? rec.workspaceName ?? rec.team),
+    userId: readNullableString(rec.userId ?? rec.authedUserId),
+    userName: readNullableString(rec.userName ?? rec.authedUserName ?? rec.user),
+    personas: {
+      muse: normalizeSlackPersonaBinding(personasRec.muse ?? rec.muse),
+      dot: normalizeSlackPersonaBinding(personasRec.dot ?? rec.dot),
+    },
+    errorCode: readNullableString(rec.errorCode),
+  };
+}
+
+function normalizeSlackPersonaSummary(key: SlackPersonaKey, raw: unknown): SlackPersonaSummaryItem {
+  const rec = isRecord(raw) ? raw : {};
+  const channelId = readNullableString(rec.channelId ?? rec.conversationId);
+  const unreadCount =
+    typeof rec.unreadCount === "number" && Number.isFinite(rec.unreadCount) && rec.unreadCount > 0
+      ? Math.floor(rec.unreadCount)
+      : rec.hasUnread === true || rec.unread === true
+        ? 1
+        : 0;
+  const hasUnread = rec.hasUnread === true || rec.unread === true || unreadCount > 0;
+  return {
+    key,
+    bound: typeof rec.bound === "boolean" ? rec.bound : channelId !== null,
+    channelId,
+    channelName: readNullableString(rec.channelName ?? rec.displayName ?? rec.name),
+    hasUnread,
+    unreadCount,
+    latestTs: readNullableString(rec.latestTs),
+    latestText: readNullableString(rec.latestText ?? rec.preview),
+    latestSenderName: readNullableString(rec.latestSenderName),
+  };
+}
+
+function normalizeSlackSummary(raw: unknown): SlackSummaryResponse {
+  const rec = isRecord(raw) ? raw : {};
+  const personasRec = isRecord(rec.personas) ? rec.personas : {};
+  const muse = normalizeSlackPersonaSummary("muse", rec.muse ?? personasRec.muse);
+  const dot = normalizeSlackPersonaSummary("dot", rec.dot ?? personasRec.dot);
+  const fallbackUnreadCount = muse.unreadCount + dot.unreadCount;
+  const unreadCount =
+    typeof rec.unreadCount === "number" && Number.isFinite(rec.unreadCount) && rec.unreadCount >= 0
+      ? Math.floor(rec.unreadCount)
+      : fallbackUnreadCount;
+  const hasUnread =
+    typeof rec.hasUnread === "boolean"
+      ? rec.hasUnread
+      : typeof rec.unread === "boolean"
+        ? rec.unread
+        : muse.hasUnread || dot.hasUnread || unreadCount > 0;
+  return {
+    configured: rec.configured === true || rec.authenticated === true,
+    hasUnread,
+    unreadCount,
+    muse,
+    dot,
+  };
+}
+
+function normalizeSlackConversation(raw: unknown): SlackConversationData {
+  const rec = isRecord(raw) ? raw : {};
+  const id =
+    typeof rec.id === "string" ? rec.id : typeof rec.channelId === "string" ? rec.channelId : "";
+  const type = normalizeSlackConversationType(
+    rec.type ??
+      (rec.isIm === true
+        ? "im"
+        : rec.isMpim === true
+          ? "mpim"
+          : rec.isPrivate === true
+            ? "private_channel"
+            : "public_channel"),
+  );
+  const name =
+    typeof rec.name === "string" && rec.name.trim().length > 0
+      ? rec.name.trim()
+      : typeof rec.displayName === "string" && rec.displayName.trim().length > 0
+        ? rec.displayName.trim()
+        : id;
+  const displayName =
+    typeof rec.displayName === "string" && rec.displayName.trim().length > 0
+      ? rec.displayName.trim()
+      : typeof rec.title === "string" && rec.title.trim().length > 0
+        ? rec.title.trim()
+        : name;
+  return {
+    id,
+    name,
+    displayName,
+    type,
+    isPrivate:
+      rec.isPrivate === true || type === "private_channel" || type === "im" || type === "mpim",
+    isMember: rec.isMember !== false,
+    userId: readNullableString(rec.userId),
+    isBot: rec.isBot === true,
+    topic: readNullableString(rec.topic),
+    unreadCount:
+      typeof rec.unreadCount === "number" && Number.isFinite(rec.unreadCount) && rec.unreadCount > 0
+        ? Math.floor(rec.unreadCount)
+        : 0,
+    lastReadTs: readNullableString(rec.lastReadTs),
+    latestTs: readNullableString(rec.latestTs),
+  };
+}
+
+function normalizeSlackUser(raw: unknown): SlackUserData {
+  const rec = isRecord(raw) ? raw : {};
+  const id = typeof rec.id === "string" ? rec.id : typeof rec.userId === "string" ? rec.userId : "";
+  const name = typeof rec.name === "string" ? rec.name : id;
+  const displayName = readNullableString(rec.displayName ?? rec.realName ?? rec.name) ?? id;
+  return {
+    id,
+    name,
+    displayName,
+    realName: readNullableString(rec.realName),
+    isBot: rec.isBot === true || rec.is_bot === true,
+    isAppUser: rec.isAppUser === true || rec.is_app_user === true,
+    avatarUrl: readNullableString(rec.avatarUrl),
+  };
+}
+
+function normalizeSlackFile(raw: unknown): SlackFileAttachmentData {
+  const rec = isRecord(raw) ? raw : {};
+  const id = typeof rec.id === "string" ? rec.id : typeof rec.fileId === "string" ? rec.fileId : "";
+  const name = readNullableString(rec.name ?? rec.title) ?? (id ? `file-${id}` : "attachment");
+  const mimeType = readNullableString(rec.mimeType ?? rec.mimetype) ?? "application/octet-stream";
+  const isImage = rec.isImage === true || mimeType.startsWith("image/");
+  return {
+    id,
+    name,
+    title: readNullableString(rec.title),
+    mimeType,
+    fileType: readNullableString(rec.fileType ?? rec.filetype),
+    sizeBytes:
+      typeof rec.sizeBytes === "number" && Number.isFinite(rec.sizeBytes)
+        ? Math.max(0, Math.floor(rec.sizeBytes))
+        : typeof rec.size === "number" && Number.isFinite(rec.size)
+          ? Math.max(0, Math.floor(rec.size))
+          : 0,
+    isImage,
+    previewText: readNullableString(rec.previewText ?? rec.preview),
+  };
+}
+
+function parseSlackTsToMs(ts: string): number {
+  const parsed = Number.parseFloat(ts);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return Math.floor(parsed * 1000);
+}
+
+function normalizeSlackMessage(raw: unknown, fallbackChannelId = ""): SlackMessageData {
+  const rec = isRecord(raw) ? raw : {};
+  const ts = typeof rec.ts === "string" ? rec.ts : "";
+  const channelId =
+    typeof rec.channelId === "string" && rec.channelId.length > 0
+      ? rec.channelId
+      : fallbackChannelId;
+  const threadTs = readNullableString(rec.threadTs ?? rec.thread_ts);
+  const text = typeof rec.text === "string" ? rec.text : "";
+  const rawText = typeof rec.rawText === "string" ? rec.rawText : text;
+  const createdAtMs =
+    typeof rec.createdAtMs === "number" && Number.isFinite(rec.createdAtMs)
+      ? rec.createdAtMs
+      : typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt)
+        ? rec.createdAt
+        : parseSlackTsToMs(ts);
+  const replyCountRaw = rec.replyCount ?? rec.reply_count;
+  const replyCount =
+    typeof replyCountRaw === "number" && Number.isFinite(replyCountRaw) && replyCountRaw > 0
+      ? Math.floor(replyCountRaw)
+      : 0;
+  const replyUsersRaw = rec.replyUsersCount ?? rec.reply_users_count;
+  const replyUsersCount =
+    typeof replyUsersRaw === "number" && Number.isFinite(replyUsersRaw) && replyUsersRaw > 0
+      ? Math.floor(replyUsersRaw)
+      : 0;
+  const files = Array.isArray(rec.files)
+    ? rec.files.map(normalizeSlackFile).filter((f) => f.id.length > 0)
+    : [];
+  const botId = readNullableString(rec.botId ?? rec.bot_id);
+  const isBot = rec.isBot === true || rec.bot === true || botId !== null;
+  const senderName =
+    readNullableString(rec.senderName ?? rec.userName ?? rec.authorName ?? rec.username) ??
+    (isBot ? "Bot" : "Slack 用户");
+  return {
+    ts,
+    threadTs,
+    channelId,
+    userId: readNullableString(rec.userId ?? rec.user),
+    botId,
+    senderName,
+    senderAvatarUrl: readNullableString(rec.senderAvatarUrl ?? rec.avatarUrl),
+    isBot,
+    isMine: rec.isMine === true || rec.mine === true,
+    text,
+    rawText,
+    createdAtMs,
+    replyCount,
+    replyUsersCount,
+    latestReplyTs: readNullableString(rec.latestReplyTs ?? rec.latest_reply),
+    editedTs: readNullableString(rec.editedTs),
+    files,
+  };
+}
+
+export async function fetchSlackStatus(
+  environmentId: string,
+  signal?: AbortSignal,
+): Promise<SlackStatusData> {
+  const params = new URLSearchParams({ environmentId });
+  const raw = await requestJson<unknown>(`/slack/status?${params.toString()}`, {
+    method: "GET",
+    ...(signal ? { signal } : {}),
+  });
+  return normalizeSlackStatus(raw);
+}
+
+export async function fetchSlackManifest(
+  environmentId: string,
+  signal?: AbortSignal,
+): Promise<SlackManifestData> {
+  const params = new URLSearchParams({ environmentId });
+  const raw = await requestJson<Record<string, unknown>>(`/slack/manifest?${params.toString()}`, {
+    method: "GET",
+    ...(signal ? { signal } : {}),
+  });
+  const yaml =
+    typeof raw.yaml === "string"
+      ? raw.yaml
+      : typeof raw.manifestYaml === "string"
+        ? raw.manifestYaml
+        : typeof raw.manifest === "string"
+          ? raw.manifest
+          : "";
+  const json =
+    typeof raw.json === "string"
+      ? raw.json
+      : typeof raw.manifestJson === "string"
+        ? raw.manifestJson
+        : isRecord(raw.manifest)
+          ? JSON.stringify(raw.manifest, null, 2)
+          : "";
+  const appCreateUrl =
+    readNullableString(raw.appCreateUrl ?? raw.createUrl) ?? "https://api.slack.com/apps?new_app=1";
+  return {
+    yaml: yaml || json,
+    json,
+    appCreateUrl,
+  };
+}
+
+export async function saveSlackToken(
+  environmentId: string,
+  userToken: string,
+  signal?: AbortSignal,
+): Promise<SlackStatusData> {
+  const raw = await requestJson<unknown>("/slack/token", {
+    method: "POST",
+    body: JSON.stringify({ environmentId, userToken }),
+    ...(signal ? { signal } : {}),
+  });
+  return normalizeSlackStatus(raw);
+}
+
+export async function deleteSlackToken(
+  environmentId: string,
+  signal?: AbortSignal,
+): Promise<SlackStatusData> {
+  const params = new URLSearchParams({ environmentId });
+  const raw = await requestJson<unknown>(`/slack/token?${params.toString()}`, {
+    method: "DELETE",
+    ...(signal ? { signal } : {}),
+  });
+  return normalizeSlackStatus(raw);
+}
+
+export interface SlackPersonaBindingUpdate {
+  readonly channelId?: string | null;
+  readonly channelName?: string | null;
+  readonly channelType?: SlackConversationType | null;
+  readonly botUserId?: string | null;
+  readonly botDisplayName?: string | null;
+  readonly autoMentionInChannel?: boolean;
+}
+
+export async function saveSlackPersonas(
+  environmentId: string,
+  input: {
+    readonly muse?: SlackPersonaBindingUpdate;
+    readonly dot?: SlackPersonaBindingUpdate;
+  },
+  signal?: AbortSignal,
+): Promise<SlackStatusData> {
+  const raw = await requestJson<unknown>("/slack/personas", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      ...(input.muse !== undefined ? { muse: input.muse } : {}),
+      ...(input.dot !== undefined ? { dot: input.dot } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  return normalizeSlackStatus(raw);
+}
+
+export async function fetchSlackSummary(
+  environmentId: string,
+  signal?: AbortSignal,
+): Promise<SlackSummaryResponse> {
+  const params = new URLSearchParams({ environmentId });
+  const raw = await requestJson<unknown>(`/slack/summary?${params.toString()}`, {
+    method: "GET",
+    ...(signal ? { signal } : {}),
+  });
+  return normalizeSlackSummary(raw);
+}
+
+export async function fetchSlackConversations(
+  environmentId: string,
+  options: {
+    readonly refresh?: boolean;
+    readonly signal?: AbortSignal;
+  } = {},
+): Promise<SlackConversationsResponse> {
+  const params = new URLSearchParams({
+    environmentId,
+    refresh: options.refresh ? "1" : "0",
+  });
+  const raw = await requestJson<Record<string, unknown>>(
+    `/slack/conversations?${params.toString()}`,
+    {
+      method: "GET",
+      ...(options.signal ? { signal: options.signal } : {}),
+    },
+  );
+  const convList = Array.isArray(raw.conversations)
+    ? raw.conversations
+    : Array.isArray(raw.channels)
+      ? raw.channels
+      : [];
+  const userList = Array.isArray(raw.users)
+    ? raw.users
+    : Array.isArray(raw.members)
+      ? raw.members
+      : [];
+  const conversations = convList
+    .map(normalizeSlackConversation)
+    .filter((entry) => entry.id.length > 0);
+  const users = userList.map(normalizeSlackUser).filter((entry) => entry.id.length > 0);
+  const personasRec = isRecord(raw.personas) ? raw.personas : null;
+  return {
+    configured: raw.configured !== false,
+    conversations,
+    users,
+    ...(personasRec
+      ? {
+          personas: {
+            muse: normalizeSlackPersonaBinding(personasRec.muse),
+            dot: normalizeSlackPersonaBinding(personasRec.dot),
+          },
+        }
+      : {}),
+  };
+}
+
+export async function fetchSlackMessages(
+  environmentId: string,
+  channelId: string,
+  options: {
+    readonly limit?: number;
+    readonly cursor?: string;
+    readonly signal?: AbortSignal;
+  } = {},
+): Promise<SlackMessagesResponse> {
+  const params = new URLSearchParams({
+    environmentId,
+    channelId,
+    ...(options.limit !== undefined ? { limit: String(options.limit) } : {}),
+    ...(options.cursor ? { cursor: options.cursor } : {}),
+  });
+  const raw = await requestJson<Record<string, unknown>>(`/slack/messages?${params.toString()}`, {
+    method: "GET",
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const list = Array.isArray(raw.messages) ? raw.messages : [];
+  return {
+    channelId: typeof raw.channelId === "string" && raw.channelId ? raw.channelId : channelId,
+    channelName: readNullableString(raw.channelName),
+    messages: list
+      .map((item) => normalizeSlackMessage(item, channelId))
+      .filter((item) => item.ts.length > 0),
+    hasMore: raw.hasMore === true,
+    nextCursor: readNullableString(raw.nextCursor),
+  };
+}
+
+export async function fetchSlackThread(
+  environmentId: string,
+  channelId: string,
+  threadTs: string,
+  options: {
+    readonly limit?: number;
+    readonly signal?: AbortSignal;
+  } = {},
+): Promise<SlackThreadResponse> {
+  const params = new URLSearchParams({
+    environmentId,
+    channelId,
+    threadTs,
+    ...(options.limit !== undefined ? { limit: String(options.limit) } : {}),
+  });
+  const raw = await requestJson<Record<string, unknown>>(`/slack/thread?${params.toString()}`, {
+    method: "GET",
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const list = Array.isArray(raw.messages)
+    ? raw.messages
+    : Array.isArray(raw.replies)
+      ? raw.replies
+      : [];
+  const messages = list
+    .map((item) => normalizeSlackMessage(item, channelId))
+    .filter((item) => item.ts.length > 0);
+  const parent = isRecord(raw.parent)
+    ? normalizeSlackMessage(raw.parent, channelId)
+    : (messages.find((item) => item.ts === threadTs) ?? messages[0] ?? null);
+  return {
+    channelId: typeof raw.channelId === "string" && raw.channelId ? raw.channelId : channelId,
+    threadTs: typeof raw.threadTs === "string" && raw.threadTs ? raw.threadTs : threadTs,
+    parent,
+    messages,
+    hasMore: raw.hasMore === true,
+    nextCursor: readNullableString(raw.nextCursor),
+  };
+}
+
+export async function sendSlackMessage(
+  environmentId: string,
+  input: {
+    readonly channelId: string;
+    readonly text: string;
+    readonly threadTs?: string;
+    readonly personaKey?: SlackPersonaKey;
+  },
+  signal?: AbortSignal,
+): Promise<SlackSendResultData> {
+  const raw = await requestJson<Record<string, unknown>>("/slack/send", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      channelId: input.channelId,
+      text: input.text,
+      ...(input.threadTs ? { threadTs: input.threadTs } : {}),
+      ...(input.personaKey ? { personaKey: input.personaKey } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  const message = isRecord(raw.message)
+    ? normalizeSlackMessage(raw.message, input.channelId)
+    : null;
+  return {
+    ok: raw.ok !== false,
+    channelId: typeof raw.channelId === "string" && raw.channelId ? raw.channelId : input.channelId,
+    ts: readNullableString(raw.ts ?? message?.ts),
+    threadTs: readNullableString(raw.threadTs ?? message?.threadTs ?? input.threadTs),
+    message,
+  };
+}
+
+export async function markSlackRead(
+  environmentId: string,
+  input: {
+    readonly channelId: string;
+    readonly ts: string;
+  },
+  signal?: AbortSignal,
+): Promise<{ readonly ok: boolean }> {
+  const raw = await requestJson<Record<string, unknown>>("/slack/mark-read", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      channelId: input.channelId,
+      ts: input.ts,
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  return { ok: raw.ok !== false };
+}
+
+export function buildSlackFileRawUrl(environmentId: string, fileId: string): string {
+  const params = new URLSearchParams({ environmentId, fileId });
+  return `${WORKBENCH_BASE}/slack/file-raw?${params.toString()}`;
+}
+
+export async function saveSlackToLibrary(
+  environmentId: string,
+  input: {
+    readonly channelId: string;
+    readonly threadTs?: string;
+    readonly messageTs?: string;
+    readonly title?: string;
+    readonly folder?: string;
+  },
+  signal?: AbortSignal,
+): Promise<SlackSaveToLibraryResultData> {
+  const raw = await requestJson<Record<string, unknown>>("/slack/save-to-library", {
+    method: "POST",
+    body: JSON.stringify({
+      environmentId,
+      channelId: input.channelId,
+      ...(input.threadTs ? { threadTs: input.threadTs } : {}),
+      ...(input.messageTs ? { messageTs: input.messageTs } : {}),
+      ...(input.title ? { title: input.title } : {}),
+      ...(input.folder ? { folder: input.folder } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  const entry = isRecord(raw.entry) ? raw.entry : isRecord(raw.file) ? raw.file : null;
+  const path =
+    readNullableString(raw.path ?? entry?.path) ??
+    readNullableString(raw.fileName ?? entry?.name) ??
+    "slack-note.md";
+  const title = readNullableString(raw.title ?? entry?.name ?? input.title) ?? path;
+  return {
+    ok: true,
+    path,
+    title,
+    indexTriggered: raw.indexTriggered === true,
+  };
 }

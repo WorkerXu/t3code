@@ -1,0 +1,776 @@
+import { EnvironmentId } from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import "~/index.css";
+import { act, render } from "../../../test/render";
+import { SharedTooltipProvider } from "../../components/ui/shared-tooltip";
+import { SidebarMenu, SidebarProvider } from "../../components/ui/sidebar";
+import { ToastProvider } from "../../components/ui/toast";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import { resetDingTalkAtMeBadgeStoreForTests } from "../dingtalk/useDingTalkAtMeBadge";
+import { resetWorkbenchHealthCache } from "../skill-search/api";
+import { SidebarWorkbenchLauncher } from "../workbench/SidebarWorkbenchLauncher";
+import { useWorkbenchMentionStore } from "../workbench-mentions/workbenchMentionStore";
+import { SlackCompanionDock } from "./SlackCompanionDock";
+import { resetSlackCompanionStoreForTests, useSlackCompanionStore } from "./slackCompanionStore";
+
+const LOCAL_ENV_ID = EnvironmentId.make("env-local");
+
+vi.mock("@effect/atom-react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@effect/atom-react")>();
+  return {
+    ...actual,
+    useAtomValue: (atom: unknown) =>
+      atom === localEnvironmentIdAtom
+        ? (LOCAL_ENV_ID as never)
+        : actual.useAtomValue(atom as never),
+  };
+});
+
+class FakeEventSource {
+  readonly url: string;
+  constructor(url: string | URL) {
+    this.url = typeof url === "string" ? url : url.toString();
+  }
+  addEventListener() {}
+  removeEventListener() {}
+  close() {}
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function decodeSlackItemId(itemId: string): Record<string, unknown> {
+  expect(itemId.startsWith("sl:")).toBe(true);
+  const encoded = itemId.slice(3).replace(/-/gu, "+").replace(/_/gu, "/");
+  const padded = `${encoded}${"=".repeat((4 - (encoded.length % 4)) % 4)}`;
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+}
+
+function setupSlackTestEnv(fetchImpl: typeof fetch) {
+  resetWorkbenchHealthCache();
+  resetDingTalkAtMeBadgeStoreForTests();
+  resetSlackCompanionStoreForTests();
+  useWorkbenchMentionStore.setState({ byDraftKey: {} });
+  const fetchMock = vi.fn<typeof fetch>(fetchImpl);
+  vi.stubGlobal("EventSource", FakeEventSource);
+  vi.stubGlobal("fetch", fetchMock);
+  return {
+    fetchMock,
+    [Symbol.dispose]() {
+      resetWorkbenchHealthCache();
+      resetDingTalkAtMeBadgeStoreForTests();
+      resetSlackCompanionStoreForTests();
+      useWorkbenchMentionStore.setState({ byDraftKey: {} });
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    },
+  };
+}
+
+describe("SlackCompanionDock browser workflow", () => {
+  it("guides unconfigured setup: copies Manifest, validates xoxp- token, and binds Muse/Dot", async () => {
+    await page.viewport(1280, 800);
+    let configured = false;
+    let savedToken = "";
+    const savedPersonaPayloads: Array<Record<string, unknown>> = [];
+    const copiedTexts: string[] = [];
+
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copiedTexts.push(text);
+        },
+      },
+    });
+
+    using _env = setupSlackTestEnv(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({
+          ok: true,
+          pid: 100,
+          uptimeMs: 100,
+          localEnvironmentId: "env-local",
+        });
+      }
+      if (url.includes("/api/workbench/slack/manifest")) {
+        return jsonResponse({
+          yaml: "display_information:\n  name: T3 Slack Companion\n",
+          json: "{}",
+          appCreateUrl: "https://api.slack.com/apps?new_app=1",
+        });
+      }
+      if (url.includes("/api/workbench/slack/token") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { userToken: string };
+        savedToken = body.userToken;
+        configured = true;
+        return jsonResponse({
+          configured: true,
+          maskedToken: "xoxp-****-9999",
+          teamId: "T01",
+          teamName: "Acme Workspace",
+          userId: "U_ME",
+          userName: "alice",
+          personas: {
+            muse: {
+              channelId: null,
+              channelName: null,
+              channelType: null,
+              botUserId: null,
+              botDisplayName: null,
+              autoMentionInChannel: true,
+            },
+            dot: {
+              channelId: null,
+              channelName: null,
+              channelType: null,
+              botUserId: null,
+              botDisplayName: null,
+              autoMentionInChannel: true,
+            },
+          },
+          errorCode: null,
+        });
+      }
+      if (url.includes("/api/workbench/slack/personas") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        savedPersonaPayloads.push(body);
+        return jsonResponse({
+          configured: true,
+          maskedToken: "xoxp-****-9999",
+          teamId: "T01",
+          teamName: "Acme Workspace",
+          userId: "U_ME",
+          userName: "alice",
+          personas: {
+            muse: {
+              channelId: "D_MUSE",
+              channelName: "Muse",
+              channelType: "im",
+              botUserId: null,
+              botDisplayName: null,
+              autoMentionInChannel: true,
+            },
+            dot: {
+              channelId: "C_ENG",
+              channelName: "eng-ai",
+              channelType: "public_channel",
+              botUserId: "U_DOT_BOT",
+              botDisplayName: "Dot",
+              autoMentionInChannel: true,
+            },
+          },
+          errorCode: null,
+        });
+      }
+      if (url.includes("/api/workbench/slack/status")) {
+        return jsonResponse({
+          configured,
+          maskedToken: configured ? "xoxp-****-9999" : null,
+          teamId: configured ? "T01" : null,
+          teamName: configured ? "Acme Workspace" : null,
+          userId: configured ? "U_ME" : null,
+          userName: configured ? "alice" : null,
+          personas: {
+            muse: {
+              channelId: null,
+              channelName: null,
+              channelType: null,
+              botUserId: null,
+              botDisplayName: null,
+              autoMentionInChannel: true,
+            },
+            dot: {
+              channelId: null,
+              channelName: null,
+              channelType: null,
+              botUserId: null,
+              botDisplayName: null,
+              autoMentionInChannel: true,
+            },
+          },
+          errorCode: null,
+        });
+      }
+      if (url.includes("/api/workbench/slack/conversations")) {
+        return jsonResponse({
+          configured,
+          conversations: [
+            {
+              id: "D_MUSE",
+              name: "muse-dm",
+              displayName: "Muse",
+              type: "im",
+              isPrivate: true,
+              isMember: true,
+              isBot: true,
+            },
+            {
+              id: "C_ENG",
+              name: "eng-ai",
+              displayName: "eng-ai",
+              type: "public_channel",
+              isPrivate: false,
+              isMember: true,
+              isBot: false,
+            },
+          ],
+          users: [
+            {
+              id: "U_DOT_BOT",
+              name: "dot",
+              displayName: "Dot",
+              realName: "Dot Assistant",
+              isBot: true,
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/workbench/slack/summary")) {
+        return jsonResponse({
+          configured,
+          hasUnread: false,
+          unreadCount: 0,
+          muse: { key: "muse", bound: false, channelId: null, hasUnread: false, unreadCount: 0 },
+          dot: { key: "dot", bound: false, channelId: null, hasUnread: false, unreadCount: 0 },
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    const leftClicked = vi.fn();
+    await using _screen = await render(
+      <ToastProvider>
+        <SharedTooltipProvider>
+          <SidebarProvider>
+            <div className="flex h-dvh w-full">
+              <div className="flex-1 p-4">
+                <button type="button" onClick={leftClicked}>
+                  左侧 T3 对话操作
+                </button>
+                <SidebarMenu className="flex-row">
+                  <SidebarWorkbenchLauncher environmentId="env-local" />
+                </SidebarMenu>
+              </div>
+              <SlackCompanionDock environmentId={LOCAL_ENV_ID} />
+            </div>
+          </SidebarProvider>
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    const slackTrigger = document.querySelector<HTMLButtonElement>(
+      "button[data-slack-companion-trigger]",
+    )!;
+    await userEvent.click(slackTrigger);
+
+    // Float mode opens with zero backdrop so left T3 chat stays directly clickable
+    await expect.element(page.getByText("30 秒极简接入 Slack")).toBeVisible();
+    const dockEl = document.querySelector<HTMLElement>("[data-slack-companion-dock]");
+    expect(dockEl?.getAttribute("data-slack-mode")).toBe("float");
+    await userEvent.click(page.getByRole("button", { name: "左侧 T3 对话操作" }));
+    expect(leftClicked).toHaveBeenCalledTimes(1);
+
+    // Copy manifest
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-copy-manifest]")!,
+    );
+    await vi.waitFor(() => expect(copiedTexts).toHaveLength(1));
+    expect(copiedTexts[0]).toContain("T3 Slack Companion");
+
+    // Paste token and save
+    const tokenInput = document.querySelector<HTMLInputElement>("input[data-slack-token-input]")!;
+    await userEvent.type(tokenInput, "xoxp-test-token-123456");
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-save-token]")!,
+    );
+
+    await expect.element(page.getByText("Acme Workspace")).toBeVisible();
+    expect(savedToken).toBe("xoxp-test-token-123456");
+
+    // Bind Muse to DM and Dot to #eng-ai with Dot bot auto-mention
+    await vi.waitFor(() => {
+      const museSelect = document.querySelector<HTMLSelectElement>(
+        'select[aria-label="Muse 绑定会话"]',
+      );
+      expect(museSelect?.options.length).toBeGreaterThan(1);
+    });
+    const museSelect = document.querySelector<HTMLSelectElement>(
+      'select[aria-label="Muse 绑定会话"]',
+    )!;
+    await userEvent.selectOptions(museSelect, "D_MUSE");
+
+    const dotSelect = document.querySelector<HTMLSelectElement>(
+      'select[aria-label="Dot 绑定会话"]',
+    )!;
+    await userEvent.selectOptions(dotSelect, "C_ENG");
+
+    const dotBotSelect = document.querySelector<HTMLSelectElement>(
+      'select[aria-label="Dot 机器人成员"]',
+    )!;
+    await userEvent.selectOptions(dotBotSelect, "U_DOT_BOT");
+
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-save-personas]")!,
+    );
+    await vi.waitFor(() => expect(savedPersonaPayloads).toHaveLength(1));
+    expect(savedPersonaPayloads[0]).toMatchObject({
+      environmentId: "env-local",
+      muse: { channelId: "D_MUSE" },
+      dot: { channelId: "C_ENG", botUserId: "U_DOT_BOT", autoMentionInChannel: true },
+    });
+  });
+
+  it("supports Muse/Dot switching, channel dropdown search, messaging, Thread drawer, float/dock toggle, draft preservation, background unread dot, cite-to-T3, and save-to-library", async () => {
+    await page.viewport(1280, 800);
+    const sentMessages: Array<Record<string, unknown>> = [];
+    const saveLibraryPayloads: Array<Record<string, unknown>> = [];
+    const markedReadPayloads: Array<Record<string, unknown>> = [];
+    let summaryUnread = true;
+
+    const messagesByChannel: Record<string, Array<Record<string, unknown>>> = {
+      D_MUSE: [
+        {
+          ts: "1760000100.000100",
+          channelId: "D_MUSE",
+          senderName: "Muse",
+          isBot: true,
+          isMine: false,
+          text: "这是关于方案二的分析结论",
+          createdAtMs: 1760000100000,
+          replyCount: 2,
+          files: [],
+        },
+      ],
+      C_DOT: [
+        {
+          ts: "1760000200.000100",
+          channelId: "C_DOT",
+          senderName: "Dot",
+          isBot: true,
+          isMine: false,
+          text: "已完成灰度检查",
+          createdAtMs: 1760000200000,
+          replyCount: 0,
+          files: [],
+        },
+      ],
+      C_OPS: [
+        {
+          ts: "1760000300.000100",
+          channelId: "C_OPS",
+          senderName: "运维小王",
+          isBot: false,
+          isMine: false,
+          text: "生产集群延迟正常",
+          createdAtMs: 1760000300000,
+          replyCount: 0,
+          files: [],
+        },
+      ],
+    };
+
+    const threadReplies: Array<Record<string, unknown>> = [
+      messagesByChannel.D_MUSE![0]!,
+      {
+        ts: "1760000110.000200",
+        threadTs: "1760000100.000100",
+        channelId: "D_MUSE",
+        senderName: "Muse",
+        isBot: true,
+        isMine: false,
+        text: "补充一条性能基准数据",
+        createdAtMs: 1760000110000,
+        replyCount: 0,
+        files: [],
+      },
+    ];
+
+    using _env = setupSlackTestEnv(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({
+          ok: true,
+          pid: 100,
+          uptimeMs: 100,
+          localEnvironmentId: "env-local",
+        });
+      }
+      if (url.includes("/api/workbench/slack/summary")) {
+        return jsonResponse({
+          configured: true,
+          hasUnread: summaryUnread,
+          unreadCount: summaryUnread ? 1 : 0,
+          muse: {
+            key: "muse",
+            bound: true,
+            channelId: "D_MUSE",
+            channelName: "Muse",
+            hasUnread: summaryUnread,
+            unreadCount: summaryUnread ? 1 : 0,
+          },
+          dot: {
+            key: "dot",
+            bound: true,
+            channelId: "C_DOT",
+            channelName: "dot-room",
+            hasUnread: false,
+            unreadCount: 0,
+          },
+        });
+      }
+      if (url.includes("/api/workbench/slack/status")) {
+        return jsonResponse({
+          configured: true,
+          maskedToken: "xoxp-****-1234",
+          teamId: "T01",
+          teamName: "Acme",
+          userId: "U_ME",
+          userName: "alice",
+          personas: {
+            muse: {
+              channelId: "D_MUSE",
+              channelName: "Muse",
+              channelType: "im",
+              botUserId: null,
+              botDisplayName: null,
+              autoMentionInChannel: true,
+            },
+            dot: {
+              channelId: "C_DOT",
+              channelName: "dot-room",
+              channelType: "public_channel",
+              botUserId: "U_DOT",
+              botDisplayName: "Dot",
+              autoMentionInChannel: true,
+            },
+          },
+          errorCode: null,
+        });
+      }
+      if (url.includes("/api/workbench/slack/conversations")) {
+        return jsonResponse({
+          configured: true,
+          conversations: [
+            {
+              id: "D_MUSE",
+              name: "muse",
+              displayName: "Muse",
+              type: "im",
+              isPrivate: true,
+              isMember: true,
+              isBot: true,
+            },
+            {
+              id: "C_DOT",
+              name: "dot-room",
+              displayName: "dot-room",
+              type: "public_channel",
+              isPrivate: false,
+              isMember: true,
+              isBot: false,
+            },
+            {
+              id: "C_OPS",
+              name: "ops-alerts",
+              displayName: "ops-alerts",
+              type: "public_channel",
+              isPrivate: false,
+              isMember: true,
+              isBot: false,
+            },
+          ],
+          users: [],
+        });
+      }
+      if (url.includes("/api/workbench/slack/messages")) {
+        const parsed = new URL(url, window.location.origin);
+        const channelId = parsed.searchParams.get("channelId") ?? "D_MUSE";
+        return jsonResponse({
+          channelId,
+          channelName: channelId,
+          messages: messagesByChannel[channelId] ?? [],
+          hasMore: false,
+          nextCursor: null,
+        });
+      }
+      if (url.includes("/api/workbench/slack/thread")) {
+        return jsonResponse({
+          channelId: "D_MUSE",
+          threadTs: "1760000100.000100",
+          parent: threadReplies[0],
+          messages: threadReplies,
+          hasMore: false,
+          nextCursor: null,
+        });
+      }
+      if (url.includes("/api/workbench/slack/send") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        sentMessages.push(body);
+        const created = {
+          ts: `1760000999.${String(sentMessages.length).padStart(6, "0")}`,
+          threadTs: (body.threadTs as string | undefined) ?? null,
+          channelId: String(body.channelId),
+          senderName: "alice",
+          isBot: false,
+          isMine: true,
+          text: String(body.text),
+          createdAtMs: 1760000999000,
+          replyCount: 0,
+          files: [],
+        };
+        if (body.threadTs) {
+          threadReplies.push(created);
+        } else {
+          messagesByChannel[String(body.channelId)]?.push(created);
+        }
+        return jsonResponse({
+          ok: true,
+          channelId: body.channelId,
+          ts: created.ts,
+          threadTs: created.threadTs,
+          message: created,
+        });
+      }
+      if (url.includes("/api/workbench/slack/mark-read") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        markedReadPayloads.push(body);
+        summaryUnread = false;
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes("/api/workbench/slack/save-to-library") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        saveLibraryPayloads.push(body);
+        return jsonResponse({
+          ok: true,
+          path: "slack/muse-thread.md",
+          title: "Muse Thread",
+          indexTriggered: true,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    // Register an active T3 composer draft target
+    useSlackCompanionStore.getState().setActiveComposerTarget({
+      environmentId: "env-local",
+      draftKey: "thread:env-local:t-1",
+    });
+
+    await using screen = await render(
+      <ToastProvider>
+        <SharedTooltipProvider>
+          <SidebarProvider>
+            <div className="flex h-dvh w-full">
+              <div className="flex-1 p-4">
+                <SidebarMenu className="flex-row">
+                  <SidebarWorkbenchLauncher environmentId="env-local" />
+                </SidebarMenu>
+              </div>
+              <SlackCompanionDock environmentId={LOCAL_ENV_ID} />
+            </div>
+          </SidebarProvider>
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    // 1. Collapsed state polls /summary and renders unread pulsing dot on Slack footer trigger
+    await vi.waitFor(() => {
+      expect(document.querySelector("[data-slack-unread-dot]")).not.toBeNull();
+    });
+
+    // 2. Clicking Slack footer icon opens float dock WITHOUT changing route and loads Muse
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-companion-trigger]")!,
+    );
+    expect(screen.router?.state.location.pathname).toBe("/");
+    await expect.element(page.getByText("这是关于方案二的分析结论")).toBeVisible();
+    await vi.waitFor(() => {
+      expect(markedReadPayloads).toHaveLength(1);
+      expect(document.querySelector("[data-slack-unread-dot]")).toBeNull();
+    });
+
+    // 3. Cite single message to active T3 draft -> injects sourceId:"slack" chip and shows toast
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>(
+        'button[data-slack-cite-message="1760000100.000100"]',
+      )!,
+    );
+    await expect.element(page.getByText("已引用到当前 T3 对话")).toBeVisible();
+    await act(async () => {
+      for (const closeBtn of document.querySelectorAll<HTMLButtonElement>(
+        'button[data-slot="toast-close"]',
+      )) {
+        closeBtn.click();
+      }
+    });
+    const afterMsgCite = useWorkbenchMentionStore.getState().getMentions("thread:env-local:t-1");
+    expect(afterMsgCite).toHaveLength(1);
+    expect(afterMsgCite[0]?.sourceId).toBe("slack");
+    expect(decodeSlackItemId(afterMsgCite[0]!.itemId)).toMatchObject({
+      kind: "message",
+      channelId: "D_MUSE",
+      messageTs: "1760000100.000100",
+    });
+
+    // 4. Open Thread drawer, cite entire Thread, save Thread to library, and reply in Thread
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>(
+        'button[data-slack-open-thread="1760000100.000100"]',
+      )!,
+    );
+    await expect.element(page.getByText("补充一条性能基准数据")).toBeVisible();
+
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>(
+        'button[data-slack-cite-thread="1760000100.000100"]',
+      )!,
+    );
+    const afterThreadCite = useWorkbenchMentionStore.getState().getMentions("thread:env-local:t-1");
+    expect(afterThreadCite).toHaveLength(2);
+    expect(decodeSlackItemId(afterThreadCite[1]!.itemId)).toMatchObject({
+      kind: "thread",
+      channelId: "D_MUSE",
+      threadTs: "1760000100.000100",
+    });
+
+    // Dismiss top-right toast so the adjacent Thread header button is unobstructed
+    await act(async () => {
+      for (const closeBtn of document.querySelectorAll<HTMLButtonElement>(
+        'button[data-slot="toast-close"]',
+      )) {
+        closeBtn.click();
+      }
+    });
+    await vi.waitFor(() =>
+      expect(document.querySelectorAll('button[data-slot="toast-close"]').length).toBe(0),
+    );
+
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-save-thread-library]")!,
+    );
+    await vi.waitFor(() => expect(saveLibraryPayloads).toHaveLength(1));
+    await expect.element(page.getByText("slack/muse-thread.md")).toBeVisible();
+    await act(async () => {
+      for (const closeBtn of document.querySelectorAll<HTMLButtonElement>(
+        'button[data-slot="toast-close"]',
+      )) {
+        closeBtn.click();
+      }
+    });
+    await vi.waitFor(() =>
+      expect(document.querySelectorAll('button[data-slot="toast-close"]').length).toBe(0),
+    );
+    expect(saveLibraryPayloads[0]).toMatchObject({
+      environmentId: "env-local",
+      channelId: "D_MUSE",
+      threadTs: "1760000100.000100",
+    });
+
+    const threadInput = document.querySelector<HTMLTextAreaElement>(
+      "textarea[data-slack-composer-input]",
+    )!;
+    await userEvent.type(threadInput, "收到，继续验证{Enter}");
+    await vi.waitFor(() => expect(sentMessages).toHaveLength(1));
+    expect(sentMessages[0]).toMatchObject({
+      channelId: "D_MUSE",
+      text: "收到，继续验证",
+      threadTs: "1760000100.000100",
+      personaKey: "muse",
+    });
+
+    // Return to main view
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-thread-back]")!,
+    );
+
+    // 5. Switch to Dot capsule -> shows auto-@Dot hint in channel & sends with personaKey:"dot"
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('button[data-slack-tab="dot"]')!,
+    );
+    await expect.element(page.getByText("已完成灰度检查")).toBeVisible();
+    await expect.element(page.getByText("将自动 @Dot 发送")).toBeVisible();
+
+    // Type an unsent draft in Dot, toggle dock split-screen mode, collapse via button, reopen -> draft & mode preserved!
+    const dotInput = document.querySelector<HTMLTextAreaElement>(
+      "textarea[data-slack-composer-input]",
+    )!;
+    await userEvent.type(dotInput, "未发送的草稿内容");
+
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-mode-toggle]")!,
+    );
+    expect(
+      document
+        .querySelector<HTMLElement>("[data-slack-companion-dock]")
+        ?.getAttribute("data-slack-mode"),
+    ).toBe("dock");
+
+    // Drag left-edge resize handle to widen dock and verify clamped width update
+    const resizeHandle = document.querySelector<HTMLElement>("[data-slack-resize-handle]")!;
+    await act(async () => {
+      resizeHandle.dispatchEvent(
+        new MouseEvent("mousedown", { bubbles: true, cancelable: true, clientX: 860 }),
+      );
+      window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 760 }));
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    expect(useSlackCompanionStore.getState().width).toBe(520);
+
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-close-button]")!,
+    );
+    expect(document.querySelector("[data-slack-companion-dock]")).toBeNull();
+
+    // Reopen via Alt+Shift+S shortcut -> restores Dot conversation, dock mode, and unsent draft
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "S",
+          code: "KeyS",
+          altKey: true,
+          shiftKey: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await expect.element(page.getByText("已完成灰度检查")).toBeVisible();
+    expect(
+      document
+        .querySelector<HTMLElement>("[data-slack-companion-dock]")
+        ?.getAttribute("data-slack-mode"),
+    ).toBe("dock");
+    expect(
+      document.querySelector<HTMLTextAreaElement>("textarea[data-slack-composer-input]")?.value,
+    ).toBe("未发送的草稿内容");
+
+    // 6. Switch via channel dropdown search to #ops-alerts
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-channel-dropdown-trigger]")!,
+    );
+    const channelSearch = document.querySelector<HTMLInputElement>(
+      "input[data-slack-channel-search]",
+    )!;
+    await userEvent.type(channelSearch, "ops");
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('button[data-slack-channel-option="C_OPS"]')!,
+    );
+    await expect.element(page.getByText("生产集群延迟正常")).toBeVisible();
+  });
+});

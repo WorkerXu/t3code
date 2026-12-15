@@ -293,33 +293,36 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             label={gt`Settings`}
             onClick={handleSettingsClick}
           />
-          {pullRequestsSupported && !hiddenEntries.includes("pullRequests") ? (
-            <SidebarUtilityItem
-              icon={<PullRequestGlyph.pullRequest />}
-              label={gt`Pull requests`}
-              onClick={handlePullRequestsClick}
-            />
-          ) : null}
-          {issuesSupported && !hiddenEntries.includes("issues") ? (
-            <SidebarUtilityItem
-              icon={<IssueGlyph.issue />}
-              label={gt({ context: "sidebar link to the list of issues" })`Issues`}
-              onClick={handleIssuesClick}
-            />
-          ) : null}
-          {!hiddenEntries.includes("usage") ? (
-            <SidebarUtilityItem
-              icon={<ChartNoAxesColumnIcon />}
-              label={gt`Usage`}
-              onClick={handleUsageClick}
-            />
-          ) : null}
           {localEnvironmentId !== null && isLocalWorkbenchReachable ? (
             <SidebarWorkbenchLauncher
               environmentId={localEnvironmentId}
               onNavigate={closeMobileSidebar}
             />
-          ) : null}
+          ) : (
+            <>
+              {pullRequestsSupported && !hiddenEntries.includes("pullRequests") ? (
+                <SidebarUtilityItem
+                  icon={<PullRequestGlyph.pullRequest />}
+                  label={gt`Pull requests`}
+                  onClick={handlePullRequestsClick}
+                />
+              ) : null}
+              {issuesSupported && !hiddenEntries.includes("issues") ? (
+                <SidebarUtilityItem
+                  icon={<IssueGlyph.issue />}
+                  label={gt({ context: "sidebar link to the list of issues" })`Issues`}
+                  onClick={handleIssuesClick}
+                />
+              ) : null}
+              {!hiddenEntries.includes("usage") ? (
+                <SidebarUtilityItem
+                  icon={<ChartNoAxesColumnIcon />}
+                  label={gt`Usage`}
+                  onClick={handleUsageClick}
+                />
+              ) : null}
+            </>
+          )}
         </>
       )}
       <SidebarThreadUndoNotice />

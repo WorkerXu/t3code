@@ -9,6 +9,9 @@ import {
   encodeLibraryPassageMentionItemId,
   encodeLibrarySnippetMentionItemId,
   encodeMcpToolMentionItemId,
+  encodeSlackChannelMentionItemId,
+  encodeSlackMessageMentionItemId,
+  encodeSlackThreadMentionItemId,
   matchWorkbenchMentionMenuItems,
   resolveMcpToolInitialQuery,
 } from "./mentionItems";
@@ -56,6 +59,25 @@ describe("workbench mention items & store", () => {
       toolName: "hindsight_recall",
     });
 
+    const slackThreadId = encodeSlackThreadMentionItemId({
+      channelId: "C01",
+      threadTs: "1760000100.000100",
+      title: "#eng Thread",
+    });
+    expect(slackThreadId.startsWith("sl:")).toBe(true);
+    const slackMessageId = encodeSlackMessageMentionItemId({
+      channelId: "D02",
+      messageTs: "1760000200.000200",
+      title: "Muse",
+    });
+    expect(slackMessageId.startsWith("sl:")).toBe(true);
+    const slackChannelId = encodeSlackChannelMentionItemId({
+      channelId: "C03",
+      title: "#ops",
+      limit: 25,
+    });
+    expect(slackChannelId.startsWith("sl:")).toBe(true);
+
     const unicodeMcpToolId = encodeMcpToolMentionItemId("本地MCP", "检索_知识");
     expect(decodeMcpToolMentionItemId(unicodeMcpToolId)).toEqual({
       serverName: "本地MCP",
@@ -72,6 +94,7 @@ describe("workbench mention items & store", () => {
     expect(defaultItems.map((i) => i.source)).toEqual([
       "memory",
       "dingtalk",
+      "slack",
       "jarvis",
       "library",
       "mcp-tool",
@@ -79,6 +102,11 @@ describe("workbench mention items & store", () => {
     expect(defaultItems.some((i) => i.label.includes("抓取网页内容"))).toBe(false);
     expect(matchWorkbenchMentionMenuItems("记忆").map((i) => i.source)).toEqual(["memory"]);
     expect(matchWorkbenchMentionMenuItems("钉钉").map((i) => i.source)).toEqual(["dingtalk"]);
+    expect(matchWorkbenchMentionMenuItems("slack").map((i) => i.source)).toEqual(["slack"]);
+    expect(matchWorkbenchMentionMenuItems("muse").map((i) => i.source)).toEqual(["slack"]);
+    expect(matchWorkbenchMentionMenuItems("dot").map((i) => i.source)).toEqual(["slack"]);
+    expect(matchWorkbenchMentionMenuItems("线程").map((i) => i.source)).toEqual(["slack"]);
+    expect(matchWorkbenchMentionMenuItems("频道").map((i) => i.source)).toEqual(["slack"]);
     expect(matchWorkbenchMentionMenuItems("jarvis").map((i) => i.source)).toEqual(["jarvis"]);
     expect(matchWorkbenchMentionMenuItems("网页")).toEqual([]);
     expect(matchWorkbenchMentionMenuItems("抓取网页内容")).toEqual([]);

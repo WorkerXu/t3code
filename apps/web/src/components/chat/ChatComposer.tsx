@@ -288,6 +288,7 @@ import {
 import { MacFilePickerDialog } from "../../custom/mac-picker/MacFilePickerDialog";
 import { usePromptAutocomplete } from "../../custom/prompt-autocomplete/usePromptAutocomplete";
 import { SkillSearchDialog } from "../../custom/skill-search/SkillSearchDialog";
+import { useSlackCompanionStore } from "../../custom/slack/slackCompanionStore";
 import { WorkbenchMentionChips } from "../../custom/workbench-mentions/WorkbenchMentionChips";
 import { WorkbenchMentionPicker } from "../../custom/workbench-mentions/WorkbenchMentionPicker";
 import { resolveMcpToolInitialQuery } from "../../custom/workbench-mentions/mentionItems";
@@ -1220,11 +1221,30 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     readonly query: string;
   } | null>(null);
   const [workbenchMentionPicker, setWorkbenchMentionPicker] = useState<{
-    readonly source: "dingtalk" | "jarvis" | "library" | "mcp-tool";
+    readonly source: "dingtalk" | "jarvis" | "library" | "mcp-tool" | "slack";
     readonly initialQuery?: string;
   } | null>(null);
   const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);
   const isLocalWorkbenchEnv = useWorkbenchLocalEnvironment(environmentId);
+  const canReceiveSlackCompanionCitation =
+    isLocalWorkbenchEnv &&
+    !isLiteralPendingAnswer &&
+    environmentUnavailable === null &&
+    !isEditingQueuedMessage;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs the active local composer target into the Slack companion store so messages and threads can be cited into the current T3 draft
+  useEffect(() => {
+    if (!canReceiveSlackCompanionCitation) {
+      useSlackCompanionStore.getState().clearActiveComposerTargetIfMatches(composerDraftTargetKey);
+      return;
+    }
+    useSlackCompanionStore.getState().setActiveComposerTarget({
+      environmentId,
+      draftKey: composerDraftTargetKey,
+    });
+    return () => {
+      useSlackCompanionStore.getState().clearActiveComposerTargetIfMatches(composerDraftTargetKey);
+    };
+  }, [canReceiveSlackCompanionCitation, composerDraftTargetKey, environmentId]);
   useConsumeTurnReflectOpen({
     environmentId,
     activeThreadId,

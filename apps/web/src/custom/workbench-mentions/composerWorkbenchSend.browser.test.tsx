@@ -26,7 +26,11 @@ import { environmentPresentations } from "../../state/presentation";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { threadEnvironment } from "../../state/threads";
 import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
-import { encodeLibrarySnippetMentionItemId, encodeMcpToolMentionItemId } from "./mentionItems";
+import {
+  encodeLibrarySnippetMentionItemId,
+  encodeMcpToolMentionItemId,
+  encodeSlackThreadMentionItemId,
+} from "./mentionItems";
 import { useWorkbenchMentionStore } from "./workbenchMentionStore";
 
 const ENV_ID = EnvironmentId.make("env-local");
@@ -1446,6 +1450,193 @@ describe("composer workbench send integration (Items 4 & 8)", () => {
         label: "exa · web_search_exa",
       }),
     ]);
+    expect(useWorkbenchMentionStore.getState().getMentions(draftKey)).toEqual([]);
+  });
+
+  it("uploads slack thread mentions as slack-*.md file attachments during composer send and clears the chip", async () => {
+    using _cleanup = createHarnessCleanup();
+    harnessMocks.uploadedAttachments.length = 0;
+    const presentationsAtom = environmentPresentations.presentationsAtom;
+    const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) => {
+      if (atom === localEnvironmentIdAtom) return ENV_ID as never;
+      if (atom === presentationsAtom) {
+        return new Map([
+          [ENV_ID, { serverConfig: { environment: { capabilities: {} } } }],
+        ]) as never;
+      }
+      return originalGet(atom as never);
+    });
+
+    const expandPayloads: Array<{ mentions?: Array<{ sourceId: string; itemId: string }> }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/mentions/expand")) {
+        expandPayloads.push(
+          JSON.parse(String(init?.body ?? "{}")) as {
+            mentions?: Array<{ sourceId: string; itemId: string }>;
+          },
+        );
+        return new Response(
+          JSON.stringify({
+            blocks: [
+              {
+                sourceId: "slack",
+                filename: "muse-thread.md",
+                title: "Muse 架构讨论",
+                text: "# Muse 架构讨论\n\nMuse: 优先采用右侧伴随滑舱。",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/hindsight/thread/pinned-pages/prepare-send")) {
+        return new Response(JSON.stringify({ shouldInject: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const promptRef = { current: "结合 Muse 的讨论继续实现" };
+    const currentRouteThreadKeyRef = { current: ROUTE_KEY };
+    const stub = makeStubHarnessProps({
+      promptRef,
+      showPlanFollowUpPrompt: false,
+    });
+    const draftKey = composerTargetKey(stub.draftTarget);
+    useComposerDraftStore.getState().setPrompt(stub.draftTarget, promptRef.current);
+    useWorkbenchMentionStore.getState().setMentions(draftKey, [
+      {
+        sourceId: "slack",
+        itemId: encodeSlackThreadMentionItemId({
+          channelId: "D_MUSE",
+          threadTs: "1760000100.000100",
+          title: "Muse 架构讨论",
+        }),
+        label: "Slack 线程：Muse",
+      },
+    ]);
+
+    let sendFn!: ReturnType<typeof useComposerSend>["onSend"];
+    function Harness() {
+      const { onSend } = useComposerSend({
+        environmentId: ENV_ID,
+        workspaceMissing: false,
+        routeThreadKey: ROUTE_KEY,
+        currentRouteThreadKeyRef,
+        draftId: null,
+        draftThread: null,
+        activeThread: stub.activeThread,
+        activeThreadKey: ROUTE_KEY,
+        activeThreadBranch: null,
+        activeProject: stub.activeProject,
+        workspaceRoot: "/work/demo",
+        latestCompactionId: null,
+        activeProjectIsScratch: false,
+        activeProjectDefaultModelSelection: null,
+        activeProposedPlan: null,
+        activeMessageCount: 2,
+        isServerThread: true,
+        isLocalDraftThread: false,
+        isGitRepo: false,
+        knownIsGitRepo: false,
+        phase: "ready",
+        runtimeMode: "full-access",
+        sendEnvMode: "local",
+        worktreeRepositories: undefined,
+        startFromOrigin: false,
+        localCheckoutBranchMismatch: null,
+        logicalProjectEnvironments: [],
+        providerInstanceEntries: [],
+        composerRef: stub.composerRef,
+        composerDraftTarget: stub.draftTarget,
+        promptRef,
+        composerImagesRef: { current: [] },
+        composerFilesRef: { current: [] },
+        composerTerminalContextsRef: { current: [] },
+        feedbackUploadsInFlightRef: { current: new Set() },
+        queuedRunEdit: { isEditing: false, saveEdit: async () => undefined } as never,
+        isRevertingCheckpoint: false,
+        threadDetailLoading: false,
+        activeEnvironmentUnavailable: false,
+        isSendBusy: false,
+        sendQueuesBehindSetup: false,
+        isDraftHeroState: false,
+        panelAnimationsActive: false,
+        panelAnimationDurationMs: 0,
+        keepFullHistory: false,
+        freshSessionAvailable: false,
+        resumeCompactionTokens: null,
+        showPlanFollowUpPrompt: false,
+        usageLimitsKey: ROUTE_KEY,
+        usageLimitsOffered: false,
+        openUsageLimits: () => false,
+        clearUsageLimitsFor: () => undefined,
+        needsLoadBalancing: false,
+        loadBalancing: {
+          refresh: () => undefined,
+          refreshSelection: async () => null,
+          pending: false,
+          environmentId: null,
+          failed: false,
+        },
+        refreshBeforeSend: () => null,
+        readPendingEnvironmentChange: () => null,
+        pendingApprovals: [],
+        respondingRequestIds: [],
+        activePendingUserInput: null,
+        onAdvanceActivePendingUserInput: () => undefined,
+        onRespondToApproval: async () => undefined,
+        beginLocalDispatch: () => undefined,
+        resetLocalDispatch: () => undefined,
+        beginWorktreeSetup: () => undefined,
+        captureDraftHeroComposerRect: () => undefined,
+        setDockedDraftHeroThreadKey: () => undefined,
+        setSetupQueueSendThreadKey: () => undefined,
+        setOptimisticUserMessages: () => undefined,
+        optimisticBlobPreviews: { track: () => undefined, release: () => undefined },
+        setFeedbackSubmissionsByThreadKey: () => undefined,
+        setThreadError: (threadId, error) => {
+          harnessMocks.threadErrors.push({ threadId, error });
+        },
+        setKeepFullHistory: () => undefined,
+        anchorNewTurn: () => undefined,
+        acknowledgeActiveThreadWoke: () => undefined,
+        handleInteractionModeChange: () => undefined,
+        onSideChat: undefined,
+        sideChatDisabledReason: null,
+        handleNewThreadInActiveProject: () => undefined,
+        persistThreadSettingsForNextTurn: async () => AsyncResult.success(undefined),
+        linkCheckoutPullRequest: () => undefined,
+      });
+      sendFn = onSend;
+      return null;
+    }
+
+    await using _screen = await render(<Harness />);
+    await act(async () => {
+      await sendFn();
+    });
+
+    expect(expandPayloads).toHaveLength(1);
+    expect(expandPayloads[0]?.mentions?.map((item) => item.sourceId)).toEqual(["slack"]);
+    expect(harnessMocks.startTurnCalls).toHaveLength(1);
+    const sentInput = (
+      harnessMocks.startTurnCalls[0] as {
+        input?: {
+          message?: {
+            attachments?: Array<{ name?: string; mimeType?: string }>;
+          };
+        };
+      }
+    ).input;
+    expect(sentInput?.message?.attachments?.map((item) => item.name)).toEqual([
+      "slack-Muse-架构讨论.md",
+    ]);
+    expect(sentInput?.message?.attachments?.[0]?.mimeType).toBe("text/markdown");
     expect(useWorkbenchMentionStore.getState().getMentions(draftKey)).toEqual([]);
   });
 });

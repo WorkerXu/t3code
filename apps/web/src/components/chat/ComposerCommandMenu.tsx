@@ -20,6 +20,7 @@ import {
   BrainIcon,
   BugIcon,
   FolderIcon,
+  HashIcon,
   LibraryBigIcon,
   MessageSquareDotIcon,
   MessagesSquareIcon,
@@ -86,7 +87,7 @@ export type ComposerCommandItem =
   | {
       id: string;
       type: "workbench-mention";
-      source: "dingtalk" | "jarvis" | "memory" | "library" | "mcp-tool";
+      source: "dingtalk" | "jarvis" | "memory" | "library" | "mcp-tool" | "slack";
       label: string;
       description: string;
     }
@@ -386,6 +387,8 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
             aria-hidden="true"
             className="size-4 shrink-0 text-secondary-label"
           />
+        ) : props.item.source === "slack" ? (
+          <HashIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
         ) : props.item.source === "memory" ? (
           <BrainIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
         ) : props.item.source === "library" ? (

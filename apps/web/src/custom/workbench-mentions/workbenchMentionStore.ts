@@ -10,7 +10,7 @@ interface InlineMcpToolPayload {
 }
 
 export interface WorkbenchMentionChip {
-  readonly sourceId: "dingtalk" | "jarvis" | "library" | "mcp-tool";
+  readonly sourceId: "dingtalk" | "jarvis" | "library" | "mcp-tool" | "slack";
   readonly itemId: string;
   readonly label: string;
   readonly sublabel?: string;

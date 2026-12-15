@@ -9,6 +9,7 @@ import {
   encodeLibraryFileMentionItemId,
   encodeLibrarySnippetMentionItemId,
   encodeMcpToolMentionItemId,
+  encodeSlackThreadMentionItemId,
 } from "./mentionItems";
 import { parseMcpToolContextRecord, stripMcpToolTagForDisplay } from "./mcpToolContextRecords";
 import { useWorkbenchMentionStore, type WorkbenchMentionChip } from "./workbenchMentionStore";
@@ -857,5 +858,101 @@ describe("workbenchSendContext", () => {
         .getMentions(draftKey)
         .map((c) => c.sourceId),
     ).toEqual(["dingtalk", "mcp-tool"]);
+  });
+
+  it("uploads slack mentions as deduplicated slack-*.md attachments and fails closed without attachment uploads", async () => {
+    const draftKey = "draft:slack-attachment";
+    const threadChipA: WorkbenchMentionChip = {
+      sourceId: "slack",
+      itemId: encodeSlackThreadMentionItemId({
+        channelId: "D_MUSE",
+        threadTs: "1760000100.000100",
+        title: "Muse Thread",
+      }),
+      label: "Slack 线程：Muse",
+    };
+    const threadChipB: WorkbenchMentionChip = {
+      sourceId: "slack",
+      itemId: encodeSlackThreadMentionItemId({
+        channelId: "D_MUSE",
+        threadTs: "1760000200.000200",
+        title: "Muse Thread",
+      }),
+      label: "Slack 线程：Muse 2",
+    };
+    useWorkbenchMentionStore.getState().setMentions(draftKey, [threadChipA, threadChipB]);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+      atom === localEnvironmentIdAtom ? ENV_ID : undefined,
+    );
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/mentions/expand")) {
+        return new Response(
+          JSON.stringify({
+            blocks: [
+              {
+                sourceId: "slack",
+                filename: "muse-thread.md",
+                title: "Muse Thread",
+                text: "# Slack Thread\n\nMuse: 推荐先走方案二。",
+              },
+              {
+                sourceId: "slack",
+                filename: "muse-thread.md",
+                title: "Muse Thread",
+                text: "# Slack Thread\n\nMuse: 第二段补充结论。",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const snapshot = snapshotWorkbenchExtras(draftKey, ENV_ID);
+    const rejected = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-slack",
+      draftKey,
+      promptText: "结合 Slack 讨论输出方案",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: false,
+      extrasSnapshot: snapshot,
+    });
+    expect(rejected).toEqual({
+      ok: false,
+      message: "当前连接不支持文件附件上传，无法发送工作台引用上下文。",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const prepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-slack",
+      draftKey,
+      promptText: "结合 Slack 讨论输出方案",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: true,
+      extrasSnapshot: snapshot,
+    });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    expect(prepared.contextRecords).toEqual([]);
+    expect(prepared.attachments.map((item) => item.name)).toEqual([
+      "slack-Muse-Thread.md",
+      "slack-Muse-Thread-2.md",
+    ]);
+    expect(prepared.attachments.every((item) => item.mimeType === "text/markdown")).toBe(true);
+    expect(await prepared.attachments[0]?.file?.text()).toContain("推荐先走方案二");
+    expect(uploadMocks.started).toHaveLength(2);
   });
 });

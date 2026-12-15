@@ -133,6 +133,8 @@ describe("workbench health probe and direct-T3 graceful degradation", () => {
     );
     await vi.waitFor(() => {
       expect(document.querySelector('[data-testid="workbench-launcher-item"]')).toBeNull();
+      // Fallback keeps standalone Usage entry accessible when Sidecar is unreachable
+      expect(document.querySelector('button[aria-label="Usage"]')).not.toBeNull();
     });
     await sidebarDirect.unmount();
 
@@ -157,6 +159,7 @@ describe("workbench health probe and direct-T3 graceful degradation", () => {
       { router: "/" },
     );
     await expect.element(page.getByTestId("workbench-launcher-item")).toBeVisible();
+    expect(document.querySelector('button[aria-label="Usage"]')).toBeNull();
     await sidebarProxy.unmount();
   });
 });

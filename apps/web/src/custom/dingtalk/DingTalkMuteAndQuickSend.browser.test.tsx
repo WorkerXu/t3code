@@ -8,6 +8,7 @@ import { SidebarMenu, SidebarProvider } from "../../components/ui/sidebar";
 import { ToastProvider } from "../../components/ui/toast";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { resetWorkbenchHealthCache } from "../skill-search/api";
+import { resetSlackCompanionStoreForTests } from "../slack/slackCompanionStore";
 import { SidebarWorkbenchLauncher } from "../workbench/SidebarWorkbenchLauncher";
 import { DingTalkPage } from "./DingTalkPage";
 import { resetDingTalkAtMeBadgeStoreForTests } from "./useDingTalkAtMeBadge";
@@ -78,6 +79,7 @@ function setupHarness(localEnvId: string | null) {
   mockLocalEnvironmentId = localEnvId;
   resetWorkbenchHealthCache();
   resetDingTalkAtMeBadgeStoreForTests();
+  resetSlackCompanionStoreForTests();
   const fetchMock = vi.fn<typeof fetch>();
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal("fetch", fetchMock);
@@ -86,6 +88,7 @@ function setupHarness(localEnvId: string | null) {
     [Symbol.dispose]() {
       resetWorkbenchHealthCache();
       resetDingTalkAtMeBadgeStoreForTests();
+      resetSlackCompanionStoreForTests();
       vi.unstubAllGlobals();
     },
   };
@@ -102,6 +105,15 @@ describe("DingTalk native mute collapse, recents, and quick-send", () => {
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes("/api/workbench/health")) {
         return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/slack/summary")) {
+        return jsonResponse({
+          configured: false,
+          hasUnread: false,
+          unreadCount: 0,
+          muse: { key: "muse", bound: false, channelId: null, hasUnread: false, unreadCount: 0 },
+          dot: { key: "dot", bound: false, channelId: null, hasUnread: false, unreadCount: 0 },
+        });
       }
       if (url.includes("/api/workbench/dingtalk/status")) {
         return jsonResponse(authenticatedStatus());
@@ -291,6 +303,15 @@ describe("DingTalk native mute collapse, recents, and quick-send", () => {
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes("/api/workbench/health")) {
         return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/slack/summary")) {
+        return jsonResponse({
+          configured: false,
+          hasUnread: false,
+          unreadCount: 0,
+          muse: { key: "muse", bound: false, channelId: null, hasUnread: false, unreadCount: 0 },
+          dot: { key: "dot", bound: false, channelId: null, hasUnread: false, unreadCount: 0 },
+        });
       }
       if (url.includes("/api/workbench/dingtalk/status")) {
         return jsonResponse(authenticatedStatus());

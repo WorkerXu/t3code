@@ -1551,4 +1551,153 @@ describe("WorkbenchMentionPicker", () => {
       serverSettingsMocks.threadToolOverridesByKey.delete(`env-local:${threadId}`);
     }
   });
+
+  it("pins Muse and Dot in @slack picker and supports picking recent channel, single messages, and whole Threads", async () => {
+    using env = stubFetch();
+    env.fetchMock.mockImplementation(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/slack/status")) {
+        return jsonResponse({
+          configured: true,
+          maskedToken: "xoxp-****-1234",
+          teamId: "T01",
+          teamName: "Acme",
+          userId: "U_ME",
+          userName: "alice",
+          personas: {
+            muse: {
+              channelId: "D_MUSE",
+              channelName: "Muse",
+              channelType: "im",
+              botUserId: null,
+              botDisplayName: null,
+              autoMentionInChannel: true,
+            },
+            dot: {
+              channelId: "C_DOT",
+              channelName: "dot-room",
+              channelType: "public_channel",
+              botUserId: "U_DOT",
+              botDisplayName: "Dot",
+              autoMentionInChannel: true,
+            },
+          },
+          errorCode: null,
+        });
+      }
+      if (url.includes("/api/workbench/slack/conversations")) {
+        return jsonResponse({
+          configured: true,
+          conversations: [
+            {
+              id: "C_GENERAL",
+              name: "general",
+              displayName: "general",
+              type: "public_channel",
+              isPrivate: false,
+              isMember: true,
+              isBot: false,
+            },
+            {
+              id: "C_DOT",
+              name: "dot-room",
+              displayName: "dot-room",
+              type: "public_channel",
+              isPrivate: false,
+              isMember: true,
+              isBot: false,
+            },
+            {
+              id: "D_MUSE",
+              name: "muse",
+              displayName: "Muse",
+              type: "im",
+              isPrivate: true,
+              isMember: true,
+              isBot: true,
+            },
+          ],
+          users: [],
+        });
+      }
+      if (url.includes("/api/workbench/slack/messages")) {
+        return jsonResponse({
+          channelId: "D_MUSE",
+          channelName: "Muse",
+          messages: [
+            {
+              ts: "1760000100.000100",
+              channelId: "D_MUSE",
+              senderName: "Muse",
+              isBot: true,
+              isMine: false,
+              text: "关于缓存架构的完整讨论",
+              createdAtMs: 1760000100000,
+              replyCount: 3,
+              files: [],
+            },
+          ],
+          hasMore: false,
+          nextCursor: null,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    const selected: WorkbenchMentionChip[] = [];
+    const onClose = vi.fn();
+    await using _screen = await render(
+      <WorkbenchMentionPicker
+        source="slack"
+        environmentId="env-local"
+        onSelect={(chips) => selected.push(...chips)}
+        onClose={onClose}
+      />,
+    );
+
+    const dialog = document.body.querySelector<HTMLDivElement>(
+      'div[role="dialog"][aria-modal="true"][aria-label="引用 Slack 线程或频道"]',
+    );
+    expect(dialog).not.toBeNull();
+
+    // Muse and Dot are pinned above #general
+    await vi.waitFor(() => expect(dialog!.textContent).toContain("Muse"));
+    const convRows = [...dialog!.querySelectorAll<HTMLElement>("[data-slack-picker-conv]")].map(
+      (el) => el.getAttribute("data-slack-picker-conv"),
+    );
+    expect(convRows).toEqual(["D_MUSE", "C_DOT", "C_GENERAL"]);
+    expect(dialog!.querySelector('[data-slack-pinned-badge="muse"]')).not.toBeNull();
+    expect(dialog!.querySelector('[data-slack-pinned-badge="dot"]')).not.toBeNull();
+
+    // Drill into Muse and pick both the single message and the full Thread
+    const museBtn = dialog!.querySelector<HTMLButtonElement>(
+      '[data-slack-picker-conv="D_MUSE"] button',
+    )!;
+    await act(async () => {
+      museBtn.click();
+    });
+    await vi.waitFor(() => expect(dialog!.textContent).toContain("关于缓存架构的完整讨论"));
+
+    await act(async () => {
+      dialog!
+        .querySelector<HTMLButtonElement>('button[data-slack-pick-message="1760000100.000100"]')!
+        .click();
+      dialog!
+        .querySelector<HTMLButtonElement>('button[data-slack-pick-thread="1760000100.000100"]')!
+        .click();
+    });
+
+    const insertBtn = [...dialog!.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "插入引用",
+    )!;
+    await act(async () => {
+      insertBtn.click();
+    });
+
+    expect(selected).toHaveLength(2);
+    expect(selected.every((chip) => chip.sourceId === "slack")).toBe(true);
+    expect(selected.every((chip) => chip.itemId.startsWith("sl:"))).toBe(true);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

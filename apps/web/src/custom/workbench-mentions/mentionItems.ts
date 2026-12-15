@@ -96,6 +96,65 @@ export function encodeMcpToolMentionItemId(serverName: string, toolName: string)
   return `mcp:${toBase64Url(JSON.stringify({ serverName, toolName }))}`;
 }
 
+export function encodeSlackThreadMentionItemId(input: {
+  readonly channelId: string;
+  readonly threadTs: string;
+  readonly title?: string | null;
+}): string {
+  const title =
+    typeof input.title === "string" && input.title.trim().length > 0
+      ? input.title.trim()
+      : undefined;
+  return `sl:${toBase64Url(
+    JSON.stringify({
+      kind: "thread",
+      channelId: input.channelId,
+      threadTs: input.threadTs,
+      ...(title ? { title } : {}),
+    }),
+  )}`;
+}
+
+export function encodeSlackMessageMentionItemId(input: {
+  readonly channelId: string;
+  readonly messageTs: string;
+  readonly title?: string | null;
+}): string {
+  const title =
+    typeof input.title === "string" && input.title.trim().length > 0
+      ? input.title.trim()
+      : undefined;
+  return `sl:${toBase64Url(
+    JSON.stringify({
+      kind: "message",
+      channelId: input.channelId,
+      messageTs: input.messageTs,
+      ...(title ? { title } : {}),
+    }),
+  )}`;
+}
+
+export function encodeSlackChannelMentionItemId(input: {
+  readonly channelId: string;
+  readonly title?: string | null;
+  readonly limit?: number;
+}): string {
+  const title =
+    typeof input.title === "string" && input.title.trim().length > 0
+      ? input.title.trim()
+      : undefined;
+  return `sl:${toBase64Url(
+    JSON.stringify({
+      kind: "channel",
+      channelId: input.channelId,
+      ...(title ? { title } : {}),
+      ...(typeof input.limit === "number" && Number.isFinite(input.limit)
+        ? { limit: Math.floor(input.limit) }
+        : {}),
+    }),
+  )}`;
+}
+
 export function decodeMcpToolMentionItemId(
   itemId: string,
 ): { readonly serverName: string; readonly toolName: string } | null {
@@ -122,6 +181,7 @@ export type WorkbenchMentionCommandItem = Extract<
 >;
 
 const DINGTALK_KEYWORDS = ["钉钉", "dingtalk", "dt", "群", "消息"];
+const SLACK_KEYWORDS = ["slack", "muse", "dot", "线程", "频道"];
 const JARVIS_KEYWORDS = ["jarvis", "bug", "jv", "缺陷", "问题"];
 const MEMORY_KEYWORDS = ["记忆", "memory", "hindsight", "hs", "reflect", "反思", "做法", "经验"];
 const LIBRARY_KEYWORDS = ["资料", "本地资料", "资料库", "library", "docs", "文档", "pdf", "多模态"];
@@ -196,6 +256,18 @@ export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionC
       source: "dingtalk",
       label: "钉钉会话或消息",
       description: "从钉钉会话或具体消息中选取上下文",
+    });
+  }
+  if (
+    needle.length === 0 ||
+    SLACK_KEYWORDS.some((kw) => kw.includes(needle) || needle.includes(kw))
+  ) {
+    items.push({
+      id: "workbench-mention:slack",
+      type: "workbench-mention",
+      source: "slack",
+      label: "Slack 线程或频道",
+      description: "从 Muse / Dot 或 Slack 频道选取只读消息与线程上下文",
     });
   }
   if (

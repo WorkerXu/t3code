@@ -57,7 +57,8 @@ function deduplicateMarkdownFilename(
   return candidate;
 }
 
-function buildLibraryAttachmentFilename(
+function buildPrefixedMarkdownAttachmentFilename(
+  prefix: "library" | "slack",
   block: {
     readonly filename: string;
     readonly title?: string | undefined;
@@ -78,16 +79,18 @@ function buildLibraryAttachmentFilename(
     .replace(/\.(?:md|txt)$/iu, "")
     .replace(/^\.+|\.+$/gu, "")
     .trim();
+  const prefixTag = `${prefix}-`;
+  const defaultStem = `${prefix}-context`;
   const baseStem = compact
-    ? compact.toLowerCase().startsWith("library-")
+    ? compact.toLowerCase().startsWith(prefixTag)
       ? compact
-      : `library-${compact}`
+      : `${prefixTag}${compact}`
     : fallbackStem
-      ? fallbackStem.toLowerCase().startsWith("library-")
+      ? fallbackStem.toLowerCase().startsWith(prefixTag)
         ? fallbackStem
-        : `library-${fallbackStem}`
-      : "library-context";
-  return deduplicateMarkdownFilename(baseStem, usedNames, "library-context");
+        : `${prefixTag}${fallbackStem}`
+      : defaultStem;
+  return deduplicateMarkdownFilename(baseStem, usedNames, defaultStem);
 }
 
 export async function expandWorkbenchMentionsForSend(input: {
@@ -103,7 +106,10 @@ export async function expandWorkbenchMentionsForSend(input: {
   const needsFileAttachments =
     input.mentions.some(
       (chip) =>
-        chip.sourceId === "dingtalk" || chip.sourceId === "jarvis" || chip.sourceId === "library",
+        chip.sourceId === "dingtalk" ||
+        chip.sourceId === "jarvis" ||
+        chip.sourceId === "library" ||
+        chip.sourceId === "slack",
     ) || memoryItems.some((item) => item.ref.kind !== "page");
   if (needsFileAttachments && !input.usesAttachmentUploads) {
     return {
@@ -200,9 +206,13 @@ export async function expandWorkbenchMentionsForSend(input: {
       );
       continue;
     }
-    if (block.sourceId === "library") {
+    if (block.sourceId === "library" || block.sourceId === "slack") {
       if (block.text.trim().length === 0) continue;
-      const filename = buildLibraryAttachmentFilename(block, usedAttachmentNames);
+      const filename = buildPrefixedMarkdownAttachmentFilename(
+        block.sourceId,
+        block,
+        usedAttachmentNames,
+      );
       const file = new File([block.text], filename, { type: "text/markdown;charset=utf-8" });
       attachments.push({
         type: "file",

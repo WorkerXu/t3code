@@ -65,10 +65,11 @@ import {
   encodeLibrarySnippetMentionItemId,
 } from "./mentionItems";
 import { McpToolMentionPicker } from "./McpToolMentionPicker";
+import { SlackMentionPicker } from "../slack/SlackMentionPicker";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
 export interface WorkbenchMentionPickerProps {
-  readonly source: "dingtalk" | "jarvis" | "library" | "mcp-tool";
+  readonly source: "dingtalk" | "jarvis" | "library" | "mcp-tool" | "slack";
   readonly environmentId: string;
   readonly projectId?: string | null | undefined;
   readonly threadId?: string | null | undefined;
@@ -163,6 +164,13 @@ export function WorkbenchMentionPicker({
         driver={driver}
         cwd={cwd}
         initialQuery={initialQuery}
+        onSelect={onSelect}
+        onClose={onClose}
+      />
+    ) : source === "slack" ? (
+      <SlackMentionPicker
+        key={environmentId}
+        environmentId={environmentId}
         onSelect={onSelect}
         onClose={onClose}
       />
