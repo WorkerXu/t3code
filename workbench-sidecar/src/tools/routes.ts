@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 
 import { SidecarError } from "../errors.ts";
 import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
@@ -27,6 +28,32 @@ const MAX_SEARCH_CANDIDATES = 256;
 const MAX_SKILL_POLICY_PATHS = 256;
 const MAX_DISABLED_SKILLS = 512;
 const MAX_QUERY_CHARS = 256;
+const SKILL_TRANSLATE_MAX_BODY_BYTES = 512 * 1024;
+const TRANSLATE_DESCRIPTIONS_MAX_BODY_BYTES = 256 * 1024;
+
+function parseOptionalDriver(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 64 || !/^[a-zA-Z0-9._-]+$/u.test(trimmed)) {
+    throw new SidecarError("invalid_request", '"driver" is invalid.', 400);
+  }
+  return trimmed;
+}
+
+function parseOptionalCwd(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (
+    trimmed.length > 1024 ||
+    /[\u0000-\u001f\u007f]/u.test(trimmed) ||
+    !path.isAbsolute(trimmed)
+  ) {
+    throw new SidecarError("invalid_request", '"cwd" must be an absolute path.', 400);
+  }
+  return trimmed;
+}
 
 function parseSearchCandidates(raw: unknown): ToolSearchCandidate[] {
   if (!Array.isArray(raw)) {
@@ -120,8 +147,10 @@ export async function handleToolsRoute(
     }
     await helpers.requireLocalEnv(environmentId);
     const projectId = url.searchParams.get("projectId")?.trim() || null;
+    const driver = parseOptionalDriver(url.searchParams.get("driver"));
+    const cwd = parseOptionalCwd(url.searchParams.get("cwd"));
     const autoProbe = url.searchParams.get("autoProbe") !== "0";
-    const data = deps.mcpSchemas.getMetadata({ projectId, autoProbe });
+    const data = deps.mcpSchemas.getMetadata({ projectId, driver, cwd, autoProbe });
     sendJson(response, 200, { ok: true, data });
     return;
   }
@@ -139,6 +168,8 @@ export async function handleToolsRoute(
     }
     await helpers.requireLocalEnv(environmentId);
     const projectId = readString(body, "projectId");
+    const driver = parseOptionalDriver(readString(body, "driver"));
+    const cwd = parseOptionalCwd(readString(body, "cwd"));
     const serverNames = Array.isArray(body.serverNames)
       ? body.serverNames.filter((item): item is string => typeof item === "string")
       : undefined;
@@ -146,6 +177,8 @@ export async function handleToolsRoute(
     try {
       const data = await deps.mcpSchemas.syncServers({
         projectId,
+        driver,
+        cwd,
         ...(serverNames ? { serverNames } : {}),
         signal: disconnect.signal,
       });
@@ -194,6 +227,8 @@ export async function handleToolsRoute(
     await helpers.requireLocalEnv(environmentId);
     const query = typeof body.query === "string" ? body.query.slice(0, MAX_QUERY_CHARS) : "";
     const projectId = readString(body, "projectId");
+    const driver = parseOptionalDriver(readString(body, "driver"));
+    const cwd = parseOptionalCwd(readString(body, "cwd"));
     const kindFilter: "all" | ToolKind =
       body.kindFilter === "mcp" || body.kindFilter === "skill" ? body.kindFilter : "all";
     const candidates = parseSearchCandidates(body.candidates);
@@ -202,6 +237,8 @@ export async function handleToolsRoute(
       const data = await deps.search.search({
         query,
         projectId,
+        driver,
+        cwd,
         kindFilter,
         candidates,
         signal: disconnect.signal,
@@ -304,12 +341,13 @@ export async function handleToolsRoute(
     if (!deps.skillDetails) {
       throw new SidecarError("unavailable", "Skill translation service is not configured.", 503);
     }
-    const body = await readJsonBody(request);
+    const body = await readJsonBody(request, SKILL_TRANSLATE_MAX_BODY_BYTES);
     const environmentId = readString(body, "environmentId") ?? "";
     if (!environmentId) {
       throw new SidecarError("invalid_request", '"environmentId" is required.', 400);
     }
     await helpers.requireLocalEnv(environmentId);
+    const skillPath = readString(body, "skillPath") ?? undefined;
     const contentHash = readString(body, "contentHash") ?? undefined;
     const markdown = typeof body.markdown === "string" ? body.markdown : "";
     const description = readString(body, "description") ?? undefined;
@@ -317,6 +355,7 @@ export async function handleToolsRoute(
     const disconnect = watchDisconnect(response);
     try {
       const data = await deps.skillDetails.translateDetail({
+        ...(skillPath ? { skillPath } : {}),
         ...(contentHash ? { contentHash } : {}),
         markdown,
         frontmatter,
@@ -341,7 +380,7 @@ export async function handleToolsRoute(
     if (!deps.skillDetails) {
       throw new SidecarError("unavailable", "Skill translation service is not configured.", 503);
     }
-    const body = await readJsonBody(request);
+    const body = await readJsonBody(request, TRANSLATE_DESCRIPTIONS_MAX_BODY_BYTES);
     const environmentId = readString(body, "environmentId") ?? "";
     if (!environmentId) {
       throw new SidecarError("invalid_request", '"environmentId" is required.', 400);

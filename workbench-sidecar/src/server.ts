@@ -678,6 +678,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
     dependencies.tools ??
     (() => {
       const mcpSchemas = new McpSchemaService({
+        homeDir: config.homeDir,
         t3StateDir: config.t3StateDir,
         workbenchDataDir: config.workbenchDataDir,
         now,

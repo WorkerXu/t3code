@@ -26,7 +26,8 @@ import type {
 
 const MAX_LOCAL_SKILL_BYTES = 128 * 1024;
 const MAX_SKILL_POLICY_PATHS = 256;
-const MAX_TRANSLATE_MARKDOWN_CHARS = 64 * 1024;
+const MAX_TRANSLATE_MARKDOWN_CHARS = 128 * 1024;
+const TRANSLATE_MARKDOWN_CHUNK_CHARS = 12_000;
 const MAX_FRONTMATTER_ENTRIES = 24;
 const MAX_FRONTMATTER_VALUE_CHARS = 2048;
 const MAX_BATCH_DESCRIPTION_ITEMS = 128;
@@ -156,6 +157,180 @@ export function isPredominantlyChinese(text: string): boolean {
   if (latinWordCount === 0) return true;
   if (cjkCount >= 4 && cjkCount >= latinWordCount * 2) return true;
   return false;
+}
+
+interface MarkdownAtomicBlock {
+  readonly text: string;
+  readonly fenced: boolean;
+}
+
+function splitSectionIntoAtomicBlocks(section: string): MarkdownAtomicBlock[] {
+  const lines = section.split("\n");
+  const blocks: MarkdownAtomicBlock[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+  let buffer: string[] = [];
+
+  const flushNonFence = () => {
+    const text = buffer.join("\n").trim();
+    if (text) {
+      blocks.push({ text, fenced: false });
+    }
+    buffer = [];
+  };
+
+  for (const line of lines) {
+    if (fenceChar !== null) {
+      buffer.push(line);
+      const closePattern = new RegExp(`^\\s{0,3}${fenceChar}{${String(fenceLen)},}\\s*$`, "u");
+      if (closePattern.test(line)) {
+        const text = buffer.join("\n").trim();
+        if (text) {
+          blocks.push({ text, fenced: true });
+        }
+        buffer = [];
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const openMatch = /^\s{0,3}(`{3,}|~{3,})/u.exec(line);
+    if (openMatch?.[1]) {
+      flushNonFence();
+      fenceChar = openMatch[1][0] as "`" | "~";
+      fenceLen = openMatch[1].length;
+      buffer.push(line);
+      continue;
+    }
+
+    if (!line.trim()) {
+      flushNonFence();
+      continue;
+    }
+
+    buffer.push(line);
+  }
+
+  if (buffer.length > 0) {
+    const text = buffer.join("\n").trim();
+    if (text) {
+      blocks.push({ text, fenced: fenceChar !== null });
+    }
+  }
+
+  return blocks;
+}
+
+function splitOversizedNonFenceBlock(block: string, maxChunkChars: number): string[] {
+  if (block.length <= maxChunkChars) return [block];
+  const lines = block.split("\n");
+  const out: string[] = [];
+  let current = "";
+  for (const line of lines) {
+    if (!current) {
+      current = line;
+      continue;
+    }
+    if (current.length + 1 + line.length > maxChunkChars) {
+      out.push(current);
+      current = line;
+    } else {
+      current = `${current}\n${line}`;
+    }
+  }
+  if (current) out.push(current);
+  return out;
+}
+
+/**
+ * Splits long Markdown documents into translation chunks of at most `maxChunkChars`
+ * along Markdown headings and blank-line paragraph boundaries, never splitting
+ * inside fenced code blocks (``` or ~~~).
+ */
+export function splitMarkdownForTranslation(
+  markdown: string,
+  maxChunkChars = TRANSLATE_MARKDOWN_CHUNK_CHARS,
+): string[] {
+  const normalized = markdown.replace(/\r\n?/gu, "\n").trim();
+  if (!normalized) return [];
+  const limit = Math.max(1000, maxChunkChars);
+  if (normalized.length <= limit) return [normalized];
+
+  // Phase 1: split on Markdown headings outside fenced code blocks.
+  const lines = normalized.split("\n");
+  const sections: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+  let currentLines: string[] = [];
+
+  for (const line of lines) {
+    if (fenceChar !== null) {
+      currentLines.push(line);
+      const closePattern = new RegExp(`^\\s{0,3}${fenceChar}{${String(fenceLen)},}\\s*$`, "u");
+      if (closePattern.test(line)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const openMatch = /^\s{0,3}(`{3,}|~{3,})/u.exec(line);
+    if (openMatch?.[1]) {
+      fenceChar = openMatch[1][0] as "`" | "~";
+      fenceLen = openMatch[1].length;
+      currentLines.push(line);
+      continue;
+    }
+
+    if (/^\s{0,3}#{1,6}\s+\S/u.test(line) && currentLines.length > 0) {
+      const sectionText = currentLines.join("\n").trim();
+      if (sectionText) sections.push(sectionText);
+      currentLines = [line];
+      continue;
+    }
+
+    currentLines.push(line);
+  }
+  if (currentLines.length > 0) {
+    const sectionText = currentLines.join("\n").trim();
+    if (sectionText) sections.push(sectionText);
+  }
+
+  // Phase 2: expand oversized sections on blank-line boundaries while keeping fences atomic.
+  const units: string[] = [];
+  for (const section of sections) {
+    if (section.length <= limit) {
+      units.push(section);
+      continue;
+    }
+    const blocks = splitSectionIntoAtomicBlocks(section);
+    for (const block of blocks) {
+      if (block.fenced || block.text.length <= limit) {
+        units.push(block.text);
+      } else {
+        units.push(...splitOversizedNonFenceBlock(block.text, limit));
+      }
+    }
+  }
+
+  // Phase 3: greedily pack consecutive units into chunks up to `limit`.
+  const chunks: string[] = [];
+  let current = "";
+  for (const unit of units) {
+    if (!current) {
+      current = unit;
+      continue;
+    }
+    if (current.length + 2 + unit.length > limit) {
+      chunks.push(current);
+      current = unit;
+    } else {
+      current = `${current}\n\n${unit}`;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
 }
 
 export function sanitizeFrontmatterEntries(raw: unknown): SkillFrontmatterEntry[] {
@@ -722,21 +897,35 @@ export class LocalSkillDetailService {
   }
 
   async translateDetail(input: {
+    readonly skillPath?: string;
     readonly contentHash?: string;
-    readonly markdown: string;
+    readonly markdown?: string;
     readonly frontmatter?: ReadonlyArray<SkillFrontmatterEntry>;
     readonly description?: string;
     readonly signal?: AbortSignal;
   }): Promise<LocalSkillTranslateResponse> {
-    const markdown = input.markdown.replace(/\r\n/gu, "\n").trim();
-    const frontmatter = sanitizeFrontmatterEntries(input.frontmatter ?? []);
+    const rawSkillPath = input.skillPath?.trim() ?? "";
+    const providedMarkdown =
+      typeof input.markdown === "string" ? input.markdown.replace(/\r\n/gu, "\n").trim() : "";
+
+    let localDetail: LocalSkillDetailResponse | null = null;
+    if (rawSkillPath && !providedMarkdown) {
+      localDetail = this.readDetail({ skillPath: rawSkillPath });
+    }
+
+    const markdown = localDetail
+      ? localDetail.markdown.replace(/\r\n/gu, "\n").trim()
+      : providedMarkdown;
+    const passedFrontmatter = sanitizeFrontmatterEntries(input.frontmatter ?? []);
     const description = input.description?.trim() ?? "";
     const effectiveFrontmatter: SkillFrontmatterEntry[] =
-      frontmatter.length > 0
-        ? frontmatter
-        : description
-          ? [{ key: "description", value: description }]
-          : [];
+      passedFrontmatter.length > 0
+        ? passedFrontmatter
+        : localDetail
+          ? sanitizeFrontmatterEntries(localDetail.frontmatter)
+          : description
+            ? [{ key: "description", value: description }]
+            : [];
 
     if (markdown.length > MAX_TRANSLATE_MARKDOWN_CHARS) {
       throw new SidecarError(
@@ -750,6 +939,7 @@ export class LocalSkillDetailService {
     }
 
     const cacheKey =
+      localDetail?.contentHash ||
       input.contentHash?.trim() ||
       sha256Short(`${JSON.stringify(effectiveFrontmatter)}\n---\n${markdown}`);
 
@@ -778,29 +968,36 @@ export class LocalSkillDetailService {
     }
     const modelService = this.#modelService;
 
+    const translateMarkdownBody = async (): Promise<string> => {
+      const chunks = splitMarkdownForTranslation(markdown);
+      const translatedChunks: string[] = [];
+      for (const chunk of chunks) {
+        if (input.signal?.aborted) {
+          throw new SidecarError("aborted", "Translation request was aborted.", 504);
+        }
+        if (isPredominantlyChinese(chunk)) {
+          translatedChunks.push(chunk);
+          continue;
+        }
+        const raw = await modelService.generateContent({
+          systemInstruction: SKILL_MARKDOWN_TRANSLATION_SYSTEM_PROMPT,
+          prompt: chunk,
+          temperature: 0.1,
+          maxOutputTokens: 8192,
+          timeoutMs: 45_000,
+          ...(input.signal ? { signal: input.signal } : {}),
+        });
+        const translated = extractGeminiText(raw)?.trim();
+        if (!translated) {
+          throw new SidecarError("provider_failed", "Gemini returned an empty translation.", 502);
+        }
+        translatedChunks.push(translated);
+      }
+      return translatedChunks.join("\n\n");
+    };
+
     const [bodyResult, fmResult] = await Promise.all([
-      needsBody
-        ? modelService
-            .generateContent({
-              systemInstruction: SKILL_MARKDOWN_TRANSLATION_SYSTEM_PROMPT,
-              prompt: markdown,
-              temperature: 0.1,
-              maxOutputTokens: 8192,
-              timeoutMs: 45_000,
-              ...(input.signal ? { signal: input.signal } : {}),
-            })
-            .then((raw) => {
-              const translated = extractGeminiText(raw);
-              if (!translated) {
-                throw new SidecarError(
-                  "provider_failed",
-                  "Gemini returned an empty translation.",
-                  502,
-                );
-              }
-              return translated;
-            })
-        : Promise.resolve(markdown),
+      needsBody ? translateMarkdownBody() : Promise.resolve(markdown),
       translatableFm.length > 0
         ? translateFrontmatterEntries(modelService, translatableFm, input.signal).catch((error) => {
             if (!needsBody) throw error;

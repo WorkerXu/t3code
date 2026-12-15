@@ -1486,3 +1486,253 @@ test("POST /api/workbench/skills/translate enforces requireLocalEnvironment befo
     assert.equal(generateCalls, 1);
   });
 });
+
+test("POST /api/workbench/tools/skill-translate and translate-descriptions accept >64KB payloads and skillPath", async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-server-skill-translate-"));
+  const dataDir = path.join(stateDir, "workbench-data");
+  const skillDir = path.join(stateDir, ".codex", "skills", "big-doc");
+  await fs.mkdir(skillDir, { recursive: true });
+  const skillPath = path.join(skillDir, "SKILL.md");
+  const bigMarkdown = `# Big Guide\n\n${"English documentation sentence for testing large payloads. ".repeat(1400)}`;
+  assert.ok(Buffer.byteLength(bigMarkdown, "utf8") > 70 * 1024);
+  await fs.writeFile(
+    skillPath,
+    `---\nname: big-doc\ndescription: Large local skill guide\n---\n\n${bigMarkdown}\n`,
+    "utf8",
+  );
+
+  let modelCalls = 0;
+  const fakeModelService = {
+    generateContent: async (req: {
+      readonly prompt: string;
+      readonly responseSchema?: Readonly<Record<string, unknown>>;
+    }) => {
+      modelCalls += 1;
+      if (req.responseSchema) {
+        const parsed = JSON.parse(req.prompt) as {
+          items: Array<{ key?: string; value?: string; hash?: string; text?: string }>;
+        };
+        if (parsed.items[0]?.key) {
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        items: parsed.items.map((item) => ({
+                          key: item.key,
+                          value: `中文:${item.value ?? ""}`,
+                        })),
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        }
+        return {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      items: parsed.items.map((item) => ({
+                        hash: item.hash,
+                        translated: "中文简介",
+                      })),
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        candidates: [{ content: { parts: [{ text: "# 大文档指南\n\n翻译分段正文。" }] } }],
+      };
+    },
+  } as unknown as ModelService;
+
+  await withServer(
+    {
+      stateDir,
+      homeDir: stateDir,
+      modelService: fakeModelService,
+      config: { workbenchDataDir: dataDir },
+    },
+    async (baseUrl) => {
+      // 1. skillPath mode without markdown payload.
+      const pathRes = await fetch(
+        `${baseUrl}/api/workbench/tools/skill-translate`,
+        withCookie({
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ environmentId: "env-local", skillPath }),
+        }),
+      );
+      assert.equal(pathRes.status, 200);
+      const pathBody = (await pathRes.json()) as {
+        ok: boolean;
+        data: { translatedMarkdown: string; translatedFrontmatter: Record<string, string> };
+      };
+      assert.equal(pathBody.ok, true);
+      assert.ok(pathBody.data.translatedMarkdown.includes("大文档指南"));
+      assert.equal(pathBody.data.translatedFrontmatter.description, "中文:Large local skill guide");
+      assert.ok(modelCalls >= 2);
+
+      // 2. Direct large markdown payload (> 64 KB) does NOT return 413.
+      const largeBodyRes = await fetch(
+        `${baseUrl}/api/workbench/tools/skill-translate`,
+        withCookie({
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            environmentId: "env-local",
+            markdown: bigMarkdown,
+          }),
+        }),
+      );
+      assert.equal(largeBodyRes.status, 200);
+
+      // 3. Forbidden skillPath returns 403.
+      const forbiddenRes = await fetch(
+        `${baseUrl}/api/workbench/tools/skill-translate`,
+        withCookie({
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ environmentId: "env-local", skillPath: "/etc/passwd" }),
+        }),
+      );
+      assert.equal(forbiddenRes.status, 403);
+
+      // 4. Large translate-descriptions payload (> 64 KB, < 256 KB) succeeds.
+      const bigDescItems = Array.from({ length: 100 }, (_, idx) => ({
+        id: `tool:${String(idx)}`,
+        text: `English tool description ${String(idx)} ${"detail ".repeat(110)}`,
+      }));
+      const descPayload = JSON.stringify({ environmentId: "env-local", items: bigDescItems });
+      assert.ok(Buffer.byteLength(descPayload, "utf8") > 70 * 1024);
+      const descRes = await fetch(
+        `${baseUrl}/api/workbench/tools/translate-descriptions`,
+        withCookie({
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: descPayload,
+        }),
+      );
+      assert.equal(descRes.status, 200);
+    },
+  );
+});
+
+test("GET /api/workbench/tools/metadata and POST /api/workbench/tools/mcp-sync validate driver/cwd and expose native MCPs", async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-server-native-mcp-"));
+  const dataDir = path.join(stateDir, "workbench-data");
+  const cwd = path.join(stateDir, "proj");
+  await fs.mkdir(cwd, { recursive: true });
+
+  const agyProfileDir = path.join(stateDir, "providers", "antigravity", "p1");
+  await fs.mkdir(path.join(agyProfileDir, "config"), { recursive: true });
+  await fs.mkdir(path.join(agyProfileDir, "antigravity-acp", "mcp", "hindsight"), {
+    recursive: true,
+  });
+  await fs.writeFile(
+    path.join(agyProfileDir, "config", "mcp_config.json"),
+    JSON.stringify({
+      mcpServers: {
+        hindsight: {
+          serverUrl: "https://user:pass@hindsight.local/mcp?token=SECRET_TOKEN",
+          headers: { Authorization: "Bearer TOP_SECRET" },
+        },
+      },
+    }),
+    "utf8",
+  );
+  await fs.writeFile(
+    path.join(agyProfileDir, "antigravity-acp", "mcp", "hindsight", "recall.json"),
+    JSON.stringify({ name: "hindsight_recall", description: "Recall memories" }),
+    "utf8",
+  );
+
+  await withServer(
+    {
+      stateDir,
+      homeDir: stateDir,
+      permissions: ["orchestration:read", "orchestration:operate"],
+      config: { workbenchDataDir: dataDir },
+    },
+    async (baseUrl) => {
+      // Without driver: backward compatible nativeServers: [].
+      const noDriverRes = await fetch(
+        `${baseUrl}/api/workbench/tools/metadata?environmentId=env-local&autoProbe=0`,
+        withCookie({ method: "GET" }),
+      );
+      assert.equal(noDriverRes.status, 200);
+      const noDriverBody = (await noDriverRes.json()) as {
+        ok: boolean;
+        data: { nativeServers: unknown[]; servers: Record<string, unknown> };
+      };
+      assert.deepEqual(noDriverBody.data.nativeServers, []);
+
+      // With driver=antigravity: exposes hindsight native server + passive cache, no secrets.
+      const agyRes = await fetch(
+        `${baseUrl}/api/workbench/tools/metadata?environmentId=env-local&driver=antigravity&cwd=${encodeURIComponent(cwd)}&autoProbe=0`,
+        withCookie({ method: "GET" }),
+      );
+      assert.equal(agyRes.status, 200);
+      const rawAgyText = await agyRes.text();
+      assert.equal(rawAgyText.includes("SECRET_TOKEN"), false);
+      assert.equal(rawAgyText.includes("TOP_SECRET"), false);
+      assert.equal(rawAgyText.includes("user:pass"), false);
+      const agyBody = JSON.parse(rawAgyText) as {
+        ok: boolean;
+        data: {
+          nativeServers: Array<{ name: string; summary: string; sourceLabel: string }>;
+          servers: Record<string, { source: string; tools: Array<{ name: string }> }>;
+        };
+      };
+      assert.equal(agyBody.data.nativeServers.length, 1);
+      assert.equal(agyBody.data.nativeServers[0]?.name, "hindsight");
+      assert.equal(agyBody.data.nativeServers[0]?.summary, "https://hindsight.local/mcp");
+      assert.equal(agyBody.data.servers.hindsight?.source, "antigravity_cache");
+      assert.equal(agyBody.data.servers.hindsight?.tools[0]?.name, "hindsight_recall");
+
+      // Invalid driver or relative cwd -> 400 on both metadata and mcp-sync.
+      const badDriverRes = await fetch(
+        `${baseUrl}/api/workbench/tools/metadata?environmentId=env-local&driver=../bad`,
+        withCookie({ method: "GET" }),
+      );
+      assert.equal(badDriverRes.status, 400);
+
+      const badCwdRes = await fetch(
+        `${baseUrl}/api/workbench/tools/metadata?environmentId=env-local&driver=claudeAgent&cwd=relative/path`,
+        withCookie({ method: "GET" }),
+      );
+      assert.equal(badCwdRes.status, 400);
+
+      const badSyncDriverRes = await fetch(
+        `${baseUrl}/api/workbench/tools/mcp-sync`,
+        withCookie({
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ environmentId: "env-local", driver: "bad/driver" }),
+        }),
+      );
+      assert.equal(badSyncDriverRes.status, 400);
+
+      const badSyncCwdRes = await fetch(
+        `${baseUrl}/api/workbench/tools/mcp-sync`,
+        withCookie({
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ environmentId: "env-local", driver: "claudeAgent", cwd: "rel" }),
+        }),
+      );
+      assert.equal(badSyncCwdRes.status, 400);
+    },
+  );
+});

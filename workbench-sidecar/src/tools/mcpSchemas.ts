@@ -8,24 +8,34 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { SidecarError } from "../errors.ts";
 import type { Logger } from "../shared/logger.ts";
 import { isRecord } from "../util.ts";
-import type { McpMetadataSource, McpServerMetadata, McpToolDefinition } from "./types.ts";
+import type {
+  McpMetadataSource,
+  McpServerMetadata,
+  McpToolDefinition,
+  NativeMcpDriver,
+  NativeMcpServerEntry,
+  ToolsMetadataResponse,
+} from "./types.ts";
 
 const CACHE_FILENAME = "mcp-tool-defs-cache.json";
 const NOTES_FILENAME = "mcp-notes.json";
-const RESERVED_SERVER_NAMES: ReadonlySet<string> = new Set([
-  "t3-code",
-  "t3-code-direct",
-  "magpie",
-  "hindsight",
-]);
+const RESERVED_SERVER_NAMES: ReadonlySet<string> = new Set(["t3-code", "t3-code-direct"]);
+const MAX_NATIVE_CONFIG_BYTES = 512 * 1024;
+const NATIVE_SOURCE_LABELS: Readonly<Record<NativeMcpDriver, string>> = {
+  antigravity: "Antigravity 原生",
+  codex: "Codex 原生",
+  claudeAgent: "Claude 原生",
+};
 const MAX_SCHEMA_FILE_BYTES = 128 * 1024;
 const MAX_INSTRUCTIONS_BYTES = 32 * 1024;
 const MAX_TOOLS_PER_SERVER = 128;
@@ -102,6 +112,7 @@ export type McpProbeRunner = (
 }>;
 
 export interface McpSchemaServiceOptions {
+  readonly homeDir?: string;
   readonly t3StateDir: string;
   readonly workbenchDataDir: string;
   readonly logger?: Logger;
@@ -285,6 +296,779 @@ export function readConfiguredMcpServers(
   }
 
   return result;
+}
+
+export interface ReadNativeProviderMcpServersOptions {
+  readonly homeDir?: string;
+  readonly t3StateDir: string;
+  readonly driver: string | null | undefined;
+  readonly cwd?: string | null;
+  readonly managedServerNames?: ReadonlySet<string>;
+}
+
+interface DiscoveredNativeMcpResult {
+  readonly entries: readonly NativeMcpServerEntry[];
+  readonly servers: Map<string, ConfiguredMcpServer>;
+}
+
+export function normalizeNativeMcpDriver(raw: unknown): NativeMcpDriver | null {
+  if (raw === "antigravity" || raw === "codex" || raw === "claudeAgent") return raw;
+  return null;
+}
+
+function isValidMcpServerName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length > 128) return false;
+  if (hasControlChars(trimmed)) return false;
+  if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..")) return false;
+  if (RESERVED_SERVER_NAMES.has(trimmed)) return false;
+  return true;
+}
+
+function sanitizeUrlSummary(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "HTTP MCP";
+    const pathname = parsed.pathname === "/" ? "" : parsed.pathname;
+    return `${parsed.protocol}//${parsed.host}${pathname}`;
+  } catch {
+    return "HTTP MCP";
+  }
+}
+
+function redactUrlsInMessage(message: string): string {
+  return message.replace(/https?:\/\/[^\s'"]+/giu, (match) => sanitizeUrlSummary(match));
+}
+
+function summarizeNativeTransport(transport: ParsedTransport): string {
+  if (transport.type === "stdio") {
+    return sanitizeSingleLine(transport.command, 160);
+  }
+  return sanitizeUrlSummary(transport.url);
+}
+
+function readBoundedFileUtf8(filePath: string, maxBytes = MAX_NATIVE_CONFIG_BYTES): string | null {
+  try {
+    const stat = statSync(filePath);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes) return null;
+    return readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function readBoundedJsonRecord(filePath: string): Readonly<Record<string, unknown>> | null {
+  const raw = readBoundedFileUtf8(filePath);
+  if (raw === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasTemplateSecretPlaceholder(value: string): boolean {
+  return /\$\{[^}]+\}/u.test(value);
+}
+
+function parseNativeVariableMapOrList(raw: unknown): {
+  readonly items: readonly {
+    readonly name: string;
+    readonly value: string;
+    readonly redacted: boolean;
+  }[];
+  readonly hasRedactedSecrets: boolean;
+} {
+  if (Array.isArray(raw)) {
+    return parseVariableList(raw);
+  }
+  if (!isRecord(raw)) {
+    return { items: [], hasRedactedSecrets: false };
+  }
+  const items: { readonly name: string; readonly value: string; readonly redacted: boolean }[] = [];
+  let hasRedactedSecrets = false;
+  for (const [rawKey, rawVal] of Object.entries(raw)) {
+    const name = rawKey.trim();
+    if (!name) continue;
+    const value = typeof rawVal === "string" ? rawVal : "";
+    const redacted = typeof rawVal !== "string" || hasTemplateSecretPlaceholder(value);
+    if (redacted) hasRedactedSecrets = true;
+    items.push({ name, value: redacted ? "" : value, redacted });
+  }
+  return { items, hasRedactedSecrets };
+}
+
+function parseNativeJsonTransport(
+  entry: Readonly<Record<string, unknown>>,
+): ParsedTransport | null {
+  const typeHint = typeof entry.type === "string" ? entry.type.trim().toLowerCase() : "";
+  const command = typeof entry.command === "string" ? entry.command.trim() : "";
+  const rawUrl =
+    typeof entry.serverUrl === "string" && entry.serverUrl.trim()
+      ? entry.serverUrl.trim()
+      : typeof entry.url === "string" && entry.url.trim()
+        ? entry.url.trim()
+        : "";
+
+  const wantsHttp = typeHint === "http" || typeHint === "sse" || typeHint === "streamable-http";
+  if (command && !wantsHttp) {
+    const args = Array.isArray(entry.args)
+      ? entry.args.filter((item): item is string => typeof item === "string")
+      : [];
+    const parsedEnv = parseNativeVariableMapOrList(entry.env);
+    const hasEnvPlaceholderInArgs = args.some((arg) => hasTemplateSecretPlaceholder(arg));
+    return {
+      type: "stdio",
+      command,
+      args,
+      env: parsedEnv.items,
+      hasRedactedSecrets: parsedEnv.hasRedactedSecrets || hasEnvPlaceholderInArgs,
+    };
+  }
+
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    } catch {
+      return null;
+    }
+    const parsedHeaders = parseNativeVariableMapOrList(entry.headers);
+    const hasOAuth =
+      isRecord(entry.oauth) ||
+      entry.oauth === true ||
+      (typeof entry.authType === "string" && entry.authType.trim().toLowerCase() === "oauth");
+    return {
+      type: "http",
+      url: rawUrl,
+      headers: parsedHeaders.items,
+      hasOAuth,
+      hasRedactedSecrets: parsedHeaders.hasRedactedSecrets || hasTemplateSecretPlaceholder(rawUrl),
+    };
+  }
+
+  return null;
+}
+
+function applyNativeJsonServers(
+  target: Map<string, ConfiguredMcpServer>,
+  rawMcpServers: unknown,
+  disabledNames?: ReadonlySet<string>,
+): void {
+  if (!isRecord(rawMcpServers)) return;
+  for (const [rawName, entry] of Object.entries(rawMcpServers)) {
+    const name = rawName.trim();
+    if (!isValidMcpServerName(name)) continue;
+    if (disabledNames?.has(name)) {
+      target.delete(name);
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+    if (entry.disabled === true || entry.enabled === false) {
+      target.delete(name);
+      continue;
+    }
+    const transport = parseNativeJsonTransport(entry);
+    if (!transport) continue;
+    target.set(name, {
+      name,
+      transport,
+      configHash: hashTransport(name, transport),
+    });
+  }
+}
+
+function stripTomlComment(line: string): string {
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (inDouble) {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === "#") {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function decodeTomlBasicString(inner: string): string {
+  let out = "";
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch !== "\\" || i + 1 >= inner.length) {
+      out += ch;
+      continue;
+    }
+    i += 1;
+    const esc = inner[i]!;
+    switch (esc) {
+      case '"':
+        out += '"';
+        break;
+      case "\\":
+        out += "\\";
+        break;
+      case "n":
+        out += "\n";
+        break;
+      case "r":
+        out += "\r";
+        break;
+      case "t":
+        out += "\t";
+        break;
+      case "b":
+        out += "\b";
+        break;
+      case "f":
+        out += "\f";
+        break;
+      case "u": {
+        const hex = inner.slice(i + 1, i + 5);
+        if (/^[0-9a-fA-F]{4}$/u.test(hex)) {
+          out += String.fromCodePoint(Number.parseInt(hex, 16));
+          i += 4;
+        }
+        break;
+      }
+      case "U": {
+        const hex = inner.slice(i + 1, i + 9);
+        if (/^[0-9a-fA-F]{8}$/u.test(hex)) {
+          const cp = Number.parseInt(hex, 16);
+          if (cp <= 0x10ffff) out += String.fromCodePoint(cp);
+          i += 8;
+        }
+        break;
+      }
+      default:
+        out += esc;
+        break;
+    }
+  }
+  return out;
+}
+
+function parseTomlString(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2) return null;
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return decodeTomlBasicString(trimmed.slice(1, -1));
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1);
+  }
+  return null;
+}
+
+function parseTomlKeyPath(raw: string): string[] | null {
+  const segments: string[] = [];
+  let i = 0;
+  const len = raw.length;
+  while (i < len) {
+    while (i < len && /\s/u.test(raw[i]!)) i += 1;
+    if (i >= len) break;
+    const ch = raw[i]!;
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let end = i + 1;
+      let closed = false;
+      while (end < len) {
+        const cur = raw[end]!;
+        if (quote === '"' && cur === "\\") {
+          end += 2;
+          continue;
+        }
+        if (cur === quote) {
+          closed = true;
+          break;
+        }
+        end += 1;
+      }
+      if (!closed) return null;
+      const parsed = parseTomlString(raw.slice(i, end + 1));
+      if (parsed === null) return null;
+      segments.push(parsed);
+      i = end + 1;
+    } else {
+      const start = i;
+      while (i < len && /[A-Za-z0-9_-]/u.test(raw[i]!)) i += 1;
+      if (i === start) return null;
+      segments.push(raw.slice(start, i));
+    }
+    while (i < len && /\s/u.test(raw[i]!)) i += 1;
+    if (i < len) {
+      if (raw[i] !== ".") return null;
+      i += 1;
+    }
+  }
+  return segments.length > 0 ? segments : null;
+}
+
+function findEqualsOutsideQuotes(line: string): number {
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (inDouble) {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === "=") return i;
+  }
+  return -1;
+}
+
+function bracketBalanceDelta(text: string): number {
+  let inDouble = false;
+  let inSingle = false;
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inDouble) {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === "[" || ch === "{") depth += 1;
+    else if (ch === "]" || ch === "}") depth -= 1;
+  }
+  return depth;
+}
+
+function splitTopLevelCommas(text: string): string[] {
+  const parts: string[] = [];
+  let inDouble = false;
+  let inSingle = false;
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inDouble) {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === "[" || ch === "{") depth += 1;
+    else if (ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function parseTomlStringArray(raw: string): string[] | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null;
+  const inner = trimmed.slice(1, -1).trim();
+  if (!inner) return [];
+  const items: string[] = [];
+  for (const part of splitTopLevelCommas(inner)) {
+    const item = part.trim();
+    if (!item) continue;
+    const str = parseTomlString(item);
+    if (str !== null) items.push(str);
+  }
+  return items;
+}
+
+function parseTomlInlineStringMap(raw: string): Record<string, string> | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+  const inner = trimmed.slice(1, -1).trim();
+  const out: Record<string, string> = {};
+  if (!inner) return out;
+  for (const part of splitTopLevelCommas(inner)) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const eq = findEqualsOutsideQuotes(entry);
+    if (eq <= 0) continue;
+    const keyPath = parseTomlKeyPath(entry.slice(0, eq).trim());
+    const val = parseTomlString(entry.slice(eq + 1).trim());
+    if (keyPath && keyPath.length === 1 && val !== null) {
+      out[keyPath[0]!] = val;
+    }
+  }
+  return out;
+}
+
+interface CodexTomlServerDraft {
+  command?: string;
+  args: string[];
+  url?: string;
+  enabled?: boolean;
+  disabled?: boolean;
+  hasOAuth: boolean;
+  hasRedactedSecrets: boolean;
+  env: Record<string, string>;
+  headers: Record<string, string>;
+}
+
+function parseCodexConfigTomlServers(tomlText: string): Map<string, ConfiguredMcpServer> {
+  const drafts = new Map<string, CodexTomlServerDraft>();
+  const ensureDraft = (name: string): CodexTomlServerDraft => {
+    let draft = drafts.get(name);
+    if (!draft) {
+      draft = {
+        args: [],
+        hasOAuth: false,
+        hasRedactedSecrets: false,
+        env: {},
+        headers: {},
+      };
+      drafts.set(name, draft);
+    }
+    return draft;
+  };
+
+  const lines = tomlText.replace(/\r\n?/gu, "\n").split("\n");
+  let current: { readonly serverName: string; readonly subTable: string | null } | null = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const cleaned = stripTomlComment(lines[i]!).trim();
+    if (!cleaned) continue;
+
+    if (cleaned.startsWith("[")) {
+      if (cleaned.startsWith("[[") || !cleaned.endsWith("]")) {
+        current = null;
+        continue;
+      }
+      const headerInner = cleaned.slice(1, -1).trim();
+      const segments = parseTomlKeyPath(headerInner);
+      if (segments && segments[0] === "mcp_servers" && segments.length >= 2) {
+        const serverName = segments[1]!.trim();
+        if (isValidMcpServerName(serverName)) {
+          const subTable = segments.length === 2 ? null : segments.slice(2).join(".");
+          current = { serverName, subTable };
+          const draft = ensureDraft(serverName);
+          if (subTable === "env_http_headers") {
+            draft.hasRedactedSecrets = true;
+          } else if (subTable === "oauth") {
+            draft.hasOAuth = true;
+          }
+          continue;
+        }
+      }
+      current = null;
+      continue;
+    }
+
+    if (!current) continue;
+    const eq = findEqualsOutsideQuotes(cleaned);
+    if (eq <= 0) continue;
+    const keyPath = parseTomlKeyPath(cleaned.slice(0, eq).trim());
+    if (!keyPath || keyPath.length === 0) continue;
+
+    let rawValue = cleaned.slice(eq + 1).trim();
+    let balance = bracketBalanceDelta(rawValue);
+    while (balance > 0 && i + 1 < lines.length) {
+      i += 1;
+      const nextPart = stripTomlComment(lines[i]!).trim();
+      if (!nextPart) continue;
+      rawValue = `${rawValue} ${nextPart}`;
+      balance = bracketBalanceDelta(rawValue);
+    }
+
+    const draft = ensureDraft(current.serverName);
+    const fullKey = current.subTable
+      ? `${current.subTable}.${keyPath.join(".")}`
+      : keyPath.join(".");
+
+    if (current.subTable === "env" && keyPath.length === 1) {
+      const val = parseTomlString(rawValue);
+      if (val !== null) draft.env[keyPath[0]!] = val;
+      continue;
+    }
+    if (
+      (current.subTable === "http_headers" || current.subTable === "headers") &&
+      keyPath.length === 1
+    ) {
+      const val = parseTomlString(rawValue);
+      if (val !== null) draft.headers[keyPath[0]!] = val;
+      continue;
+    }
+    if (current.subTable === "env_http_headers") {
+      draft.hasRedactedSecrets = true;
+      continue;
+    }
+
+    if (fullKey === "command") {
+      const val = parseTomlString(rawValue);
+      if (val !== null) draft.command = val.trim();
+    } else if (fullKey === "args") {
+      const arr = parseTomlStringArray(rawValue);
+      if (arr !== null) draft.args = arr;
+    } else if (fullKey === "url" || fullKey === "server_url" || fullKey === "serverUrl") {
+      const val = parseTomlString(rawValue);
+      if (val !== null) draft.url = val.trim();
+    } else if (fullKey === "enabled") {
+      if (rawValue === "true") draft.enabled = true;
+      else if (rawValue === "false") draft.enabled = false;
+    } else if (fullKey === "disabled") {
+      if (rawValue === "true") draft.disabled = true;
+      else if (rawValue === "false") draft.disabled = false;
+    } else if (fullKey === "bearer_token_env_var") {
+      const val = parseTomlString(rawValue);
+      if (val && val.trim().length > 0) draft.hasRedactedSecrets = true;
+    } else if (fullKey === "env_vars" || fullKey === "env_http_headers") {
+      draft.hasRedactedSecrets = true;
+    } else if (fullKey === "env") {
+      const map = parseTomlInlineStringMap(rawValue);
+      if (map) Object.assign(draft.env, map);
+    } else if (fullKey.startsWith("env.") && keyPath.length === 2) {
+      const val = parseTomlString(rawValue);
+      if (val !== null) draft.env[keyPath[1]!] = val;
+    } else if (fullKey === "http_headers" || fullKey === "headers") {
+      const map = parseTomlInlineStringMap(rawValue);
+      if (map) Object.assign(draft.headers, map);
+    } else if (
+      (fullKey.startsWith("http_headers.") || fullKey.startsWith("headers.")) &&
+      keyPath.length === 2
+    ) {
+      const val = parseTomlString(rawValue);
+      if (val !== null) draft.headers[keyPath[1]!] = val;
+    } else if (fullKey === "oauth" || fullKey.startsWith("oauth.")) {
+      draft.hasOAuth = true;
+    }
+  }
+
+  const out = new Map<string, ConfiguredMcpServer>();
+  for (const [name, draft] of drafts.entries()) {
+    if (!isValidMcpServerName(name)) continue;
+    if (draft.enabled === false || draft.disabled === true) continue;
+
+    let transport: ParsedTransport | null = null;
+    if (draft.command) {
+      const parsedEnv = parseNativeVariableMapOrList(draft.env);
+      transport = {
+        type: "stdio",
+        command: draft.command,
+        args: draft.args,
+        env: parsedEnv.items,
+        hasRedactedSecrets: draft.hasRedactedSecrets || parsedEnv.hasRedactedSecrets,
+      };
+    } else if (draft.url) {
+      try {
+        const parsedUrl = new URL(draft.url);
+        if (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") {
+          const parsedHeaders = parseNativeVariableMapOrList(draft.headers);
+          transport = {
+            type: "http",
+            url: draft.url,
+            headers: parsedHeaders.items,
+            hasOAuth: draft.hasOAuth,
+            hasRedactedSecrets:
+              draft.hasRedactedSecrets ||
+              parsedHeaders.hasRedactedSecrets ||
+              hasTemplateSecretPlaceholder(draft.url),
+          };
+        }
+      } catch {
+        transport = null;
+      }
+    }
+
+    if (!transport) continue;
+    out.set(name, {
+      name,
+      transport,
+      configHash: hashTransport(name, transport),
+    });
+  }
+  return out;
+}
+
+function discoverAntigravityNativeServers(
+  homeDir: string,
+  t3StateDir: string,
+): Map<string, ConfiguredMcpServer> {
+  const servers = new Map<string, ConfiguredMcpServer>();
+
+  // Fallback ~/.gemini/config/mcp_config.json (lower precedence than T3 Antigravity profiles).
+  const geminiConfig = readBoundedJsonRecord(
+    path.join(homeDir, ".gemini", "config", "mcp_config.json"),
+  );
+  if (geminiConfig) {
+    applyNativeJsonServers(servers, geminiConfig.mcpServers);
+  }
+
+  // Profile configs under ${t3StateDir}/providers/antigravity/*/config/mcp_config.json.
+  const agyRoot = path.join(t3StateDir, "providers", "antigravity");
+  let profileDirs: string[] = [];
+  try {
+    profileDirs = readdirSync(agyRoot).sort((left, right) => left.localeCompare(right));
+  } catch {
+    profileDirs = [];
+  }
+
+  const profileConfigs: Array<{ readonly filePath: string; readonly mtimeMs: number }> = [];
+  for (const profile of profileDirs) {
+    if (!profile || profile.startsWith(".")) continue;
+    const profileDir = path.join(agyRoot, profile);
+    try {
+      const pStat = lstatSync(profileDir);
+      if (!pStat.isDirectory() || pStat.isSymbolicLink()) continue;
+      const cfgPath = path.join(profileDir, "config", "mcp_config.json");
+      const fStat = statSync(cfgPath);
+      if (!fStat.isFile() || fStat.size <= 0 || fStat.size > MAX_NATIVE_CONFIG_BYTES) continue;
+      profileConfigs.push({ filePath: cfgPath, mtimeMs: fStat.mtimeMs });
+    } catch {
+      continue;
+    }
+  }
+  profileConfigs.sort((a, b) => a.mtimeMs - b.mtimeMs || a.filePath.localeCompare(b.filePath));
+  for (const item of profileConfigs) {
+    const parsed = readBoundedJsonRecord(item.filePath);
+    if (parsed) {
+      applyNativeJsonServers(servers, parsed.mcpServers);
+    }
+  }
+
+  return servers;
+}
+
+function discoverCodexNativeServers(homeDir: string): Map<string, ConfiguredMcpServer> {
+  const raw = readBoundedFileUtf8(path.join(homeDir, ".codex", "config.toml"));
+  if (raw === null) return new Map();
+  return parseCodexConfigTomlServers(raw);
+}
+
+function findClaudeProjectEntry(
+  projects: Readonly<Record<string, unknown>>,
+  cwd: string,
+): Readonly<Record<string, unknown>> | null {
+  const normalizedCwd = path.resolve(cwd);
+  const candidates = [
+    cwd,
+    normalizedCwd,
+    cwd.replace(/\/+$/u, ""),
+    normalizedCwd.replace(/\/+$/u, ""),
+  ];
+  for (const key of candidates) {
+    if (!key) continue;
+    const value = projects[key];
+    if (isRecord(value)) return value;
+  }
+  return null;
+}
+
+function discoverClaudeNativeServers(
+  homeDir: string,
+  cwd: string | null | undefined,
+): Map<string, ConfiguredMcpServer> {
+  const servers = new Map<string, ConfiguredMcpServer>();
+  const trimmedCwd = cwd?.trim() ?? "";
+  const validCwd =
+    trimmedCwd.length > 0 && !hasControlChars(trimmedCwd) && path.isAbsolute(trimmedCwd)
+      ? trimmedCwd
+      : null;
+
+  let disabledMcpjsonServers: ReadonlySet<string> | undefined;
+  const claudeJson = readBoundedJsonRecord(path.join(homeDir, ".claude.json"));
+  if (claudeJson) {
+    applyNativeJsonServers(servers, claudeJson.mcpServers);
+    if (validCwd && isRecord(claudeJson.projects)) {
+      const projectEntry = findClaudeProjectEntry(claudeJson.projects, validCwd);
+      if (projectEntry) {
+        applyNativeJsonServers(servers, projectEntry.mcpServers);
+        if (Array.isArray(projectEntry.disabledMcpjsonServers)) {
+          disabledMcpjsonServers = new Set(
+            projectEntry.disabledMcpjsonServers.filter(
+              (item): item is string => typeof item === "string" && item.trim().length > 0,
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  if (validCwd) {
+    const projectMcpJson = readBoundedJsonRecord(path.join(validCwd, ".mcp.json"));
+    if (projectMcpJson) {
+      applyNativeJsonServers(servers, projectMcpJson.mcpServers, disabledMcpjsonServers);
+    }
+  }
+
+  return servers;
+}
+
+function discoverNativeProviderMcpServers(
+  options: ReadNativeProviderMcpServersOptions,
+): DiscoveredNativeMcpResult {
+  const driver = normalizeNativeMcpDriver(options.driver);
+  if (!driver) {
+    return { entries: [], servers: new Map() };
+  }
+  const homeDir = options.homeDir ?? os.homedir();
+  const managedSet =
+    options.managedServerNames ?? new Set(readConfiguredMcpServers(options.t3StateDir).keys());
+
+  const servers =
+    driver === "antigravity"
+      ? discoverAntigravityNativeServers(homeDir, options.t3StateDir)
+      : driver === "codex"
+        ? discoverCodexNativeServers(homeDir)
+        : discoverClaudeNativeServers(homeDir, options.cwd);
+
+  const sourceLabel = NATIVE_SOURCE_LABELS[driver];
+  const entries: NativeMcpServerEntry[] = [...servers.values()]
+    .map((server): NativeMcpServerEntry => ({
+      name: server.name,
+      transportType: server.transport.type,
+      summary: summarizeNativeTransport(server.transport),
+      sourceLabel,
+      managedByT3: managedSet.has(server.name),
+    }))
+    .sort((left, right) => left.name.localeCompare(right.name));
+
+  return { entries, servers };
+}
+
+/**
+ * Read-only discovery of MCP servers configured natively by the active provider
+ * (Antigravity, Codex, or Claude). Never returns env/headers secrets or raw query credentials.
+ */
+export function readNativeProviderMcpServers(
+  options: ReadNativeProviderMcpServersOptions,
+): readonly NativeMcpServerEntry[] {
+  return discoverNativeProviderMcpServers(options).entries;
 }
 
 interface PassiveSchemaEntry {
@@ -796,6 +1580,7 @@ async function probeStdioMcp(
 }
 
 export class McpSchemaService {
+  readonly #homeDir: string;
   readonly #t3StateDir: string;
   readonly #cachePath: string;
   readonly #notesPath: string;
@@ -812,6 +1597,7 @@ export class McpSchemaService {
   #activeAutoProbes = 0;
 
   constructor(options: McpSchemaServiceOptions) {
+    this.#homeDir = options.homeDir ?? os.homedir();
     this.#t3StateDir = options.t3StateDir;
     this.#cachePath = path.join(options.workbenchDataDir, CACHE_FILENAME);
     this.#notesPath = path.join(options.workbenchDataDir, NOTES_FILENAME);
@@ -982,7 +1768,7 @@ export class McpSchemaService {
         });
       } catch (error) {
         const message = sanitizeSingleLine(
-          error instanceof Error ? error.message : String(error),
+          redactUrlsInMessage(error instanceof Error ? error.message : String(error)),
           120,
         );
         this.#failures.set(server.name, {
@@ -1010,42 +1796,80 @@ export class McpSchemaService {
   getMetadata(
     options: {
       readonly projectId?: string | null;
+      readonly driver?: string | null;
+      readonly cwd?: string | null;
       readonly autoProbe?: boolean;
     } = {},
-  ): {
-    readonly servers: Record<string, McpServerMetadata>;
-    readonly probingMcpNames: string[];
-  } {
+  ): ToolsMetadataResponse {
     this.#ensureLoaded();
     const configured = readConfiguredMcpServers(this.#t3StateDir, options.projectId);
-    const allowedNames = new Set(configured.keys());
+    const managedNames = new Set(configured.keys());
+    const nativeDiscovered = options.driver
+      ? discoverNativeProviderMcpServers({
+          homeDir: this.#homeDir,
+          t3StateDir: this.#t3StateDir,
+          driver: options.driver,
+          cwd: options.cwd ?? null,
+          managedServerNames: managedNames,
+        })
+      : {
+          entries: [] as readonly NativeMcpServerEntry[],
+          servers: new Map<string, ConfiguredMcpServer>(),
+        };
+
+    const effectiveServers = new Map<string, ConfiguredMcpServer>(configured);
+    for (const [name, nativeConfig] of nativeDiscovered.servers.entries()) {
+      if (!effectiveServers.has(name)) {
+        effectiveServers.set(name, nativeConfig);
+      }
+    }
+
+    const allowedNames = new Set(effectiveServers.keys());
     const passiveSchemas = readAntigravityMcpSchemas(this.#t3StateDir, allowedNames);
 
     const servers: Record<string, McpServerMetadata> = {};
     const probingMcpNames: string[] = [];
 
-    for (const [name, config] of configured.entries()) {
+    for (const [name, config] of effectiveServers.entries()) {
+      const isNativeOnly = !managedNames.has(name);
       const note = this.#notes[name] ?? "";
       const probed = this.#probedCache[name];
       const hasFreshProbed = probed !== undefined && probed.configHash === config.configHash;
       const passive = passiveSchemas.get(name);
+      const passiveHasData = Boolean(passive && (passive.tools.length > 0 || passive.instructions));
+      const probedHasData = Boolean(
+        hasFreshProbed && (probed.tools.length > 0 || probed.instructions),
+      );
+      const preferPassiveOverProbed =
+        isNativeOnly &&
+        passiveHasData &&
+        passive !== undefined &&
+        (!probedHasData ||
+          (passive.updatedAt !== null &&
+            probed?.updatedAt !== undefined &&
+            passive.updatedAt > probed.updatedAt));
 
       let source: McpMetadataSource = "none";
       let tools: readonly McpToolDefinition[] = [];
       let instructions: string | null = null;
       let updatedAt: string | null = null;
 
-      if (hasFreshProbed && (probed.tools.length > 0 || probed.instructions)) {
-        source = "probed";
-        tools = probed.tools;
-        instructions = probed.instructions;
-        updatedAt = probed.updatedAt;
-      } else if (passive && (passive.tools.length > 0 || passive.instructions)) {
+      if (preferPassiveOverProbed && passive) {
         source = "antigravity_cache";
         tools = passive.tools;
         instructions = passive.instructions;
         updatedAt = passive.updatedAt;
-      } else if (hasFreshProbed) {
+      } else if (probedHasData && probed) {
+        source = "probed";
+        tools = probed.tools;
+        instructions = probed.instructions;
+        updatedAt = probed.updatedAt;
+      } else if (passiveHasData && passive) {
+        source = "antigravity_cache";
+        tools = passive.tools;
+        instructions = passive.instructions;
+        updatedAt = passive.updatedAt;
+      } else if (hasFreshProbed && probed) {
         source = "probed";
         tools = probed.tools;
         instructions = probed.instructions;
@@ -1084,28 +1908,44 @@ export class McpSchemaService {
       };
     }
 
-    return { servers, probingMcpNames };
+    return { servers, probingMcpNames, nativeServers: nativeDiscovered.entries };
   }
 
   async syncServers(
     options: {
       readonly projectId?: string | null;
+      readonly driver?: string | null;
+      readonly cwd?: string | null;
       readonly serverNames?: readonly string[];
       readonly signal?: AbortSignal;
     } = {},
-  ): Promise<{
-    readonly servers: Record<string, McpServerMetadata>;
-    readonly probingMcpNames: string[];
-  }> {
+  ): Promise<ToolsMetadataResponse> {
     this.#ensureLoaded();
     const configured = readConfiguredMcpServers(this.#t3StateDir, options.projectId);
+    const managedNames = new Set(configured.keys());
+    const effectiveServers = new Map<string, ConfiguredMcpServer>(configured);
+    if (options.driver) {
+      const nativeDiscovered = discoverNativeProviderMcpServers({
+        homeDir: this.#homeDir,
+        t3StateDir: this.#t3StateDir,
+        driver: options.driver,
+        cwd: options.cwd ?? null,
+        managedServerNames: managedNames,
+      });
+      for (const [name, nativeConfig] of nativeDiscovered.servers.entries()) {
+        if (!effectiveServers.has(name)) {
+          effectiveServers.set(name, nativeConfig);
+        }
+      }
+    }
+
     const filterSet =
       options.serverNames && options.serverNames.length > 0
         ? new Set(options.serverNames.map((n) => n.trim()).filter(Boolean))
         : null;
 
     const targets: ConfiguredMcpServer[] = [];
-    for (const [name, config] of configured.entries()) {
+    for (const [name, config] of effectiveServers.entries()) {
       if (filterSet && !filterSet.has(name)) continue;
       const eligibility = this.#canAutoProbe(config, true);
       if (!eligibility.ok) {
@@ -1134,6 +1974,11 @@ export class McpSchemaService {
     const workerCount = Math.min(MAX_CONCURRENT_AUTO_PROBES, targets.length);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
-    return this.getMetadata({ projectId: options.projectId, autoProbe: false });
+    return this.getMetadata({
+      projectId: options.projectId,
+      driver: options.driver,
+      cwd: options.cwd,
+      autoProbe: false,
+    });
   }
 }

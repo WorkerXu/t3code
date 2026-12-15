@@ -1536,6 +1536,8 @@ export class ToolSearchService {
   async search(input: {
     readonly query: string;
     readonly projectId?: string | null;
+    readonly driver?: string | null;
+    readonly cwd?: string | null;
     readonly kindFilter?: "all" | ToolKind;
     readonly candidates: readonly ToolSearchCandidate[];
     readonly signal?: AbortSignal;
@@ -1549,6 +1551,8 @@ export class ToolSearchService {
 
     const metadata = this.#mcpSchemas.getMetadata({
       projectId: input.projectId,
+      driver: input.driver,
+      cwd: input.cwd,
       autoProbe: true,
     });
     const mcpMetaMap = new Map<string, McpServerMetadata>(Object.entries(metadata.servers));

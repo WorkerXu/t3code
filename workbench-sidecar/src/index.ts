@@ -343,6 +343,7 @@ const promptPredictService = new PromptPredictService({
   logger,
 });
 const mcpSchemaService = new McpSchemaService({
+  homeDir: config.homeDir,
   t3StateDir: config.t3StateDir,
   workbenchDataDir: config.workbenchDataDir,
   logger,

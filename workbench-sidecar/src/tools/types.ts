@@ -16,9 +16,20 @@ export interface McpServerMetadata {
   readonly updatedAt: string | null;
 }
 
+export type NativeMcpDriver = "antigravity" | "codex" | "claudeAgent";
+
+export interface NativeMcpServerEntry {
+  readonly name: string;
+  readonly transportType: "stdio" | "http";
+  readonly summary: string;
+  readonly sourceLabel: string;
+  readonly managedByT3: boolean;
+}
+
 export interface ToolsMetadataResponse {
   readonly servers: Readonly<Record<string, McpServerMetadata>>;
   readonly probingMcpNames: readonly string[];
+  readonly nativeServers: readonly NativeMcpServerEntry[];
 }
 
 export type ToolKind = "mcp" | "skill";

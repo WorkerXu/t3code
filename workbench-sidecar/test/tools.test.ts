@@ -13,6 +13,7 @@ import {
   McpSchemaService,
   readAntigravityMcpSchemas,
   readConfiguredMcpServers,
+  readNativeProviderMcpServers,
 } from "../src/tools/mcpSchemas.ts";
 import {
   scoreToolsLexical,
@@ -30,6 +31,7 @@ import {
   isPredominantlyChinese,
   LocalSkillDetailService,
   selectTranslatableFrontmatter,
+  splitMarkdownForTranslation,
 } from "../src/tools/skillDetails.ts";
 import type { ToolSearchCandidate } from "../src/tools/types.ts";
 
@@ -1352,6 +1354,472 @@ describe("LocalSkillDetailService (safe SKILL.md read + detail & batch descripti
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("splits long markdown safely along heading/paragraph boundaries without breaking fenced code blocks", () => {
+    const codeBlock = [
+      "```ts",
+      "// # Heading inside fence must NOT split",
+      "export function demo() {",
+      "",
+      "  return 'blank line inside fence must NOT split';",
+      "}",
+      "```",
+    ].join("\n");
+    const longParaA = `This is section one prose. ${"word ".repeat(1100).trim()}`;
+    const longParaB = `This is section two prose. ${"alpha ".repeat(1100).trim()}`;
+    const longParaC = `This is section three prose. ${"beta ".repeat(1100).trim()}`;
+    const doc = [
+      "# Section One",
+      "",
+      longParaA,
+      "",
+      codeBlock,
+      "",
+      "## Section Two",
+      "",
+      longParaB,
+      "",
+      "## Section Three",
+      "",
+      longParaC,
+    ].join("\n");
+
+    assert.ok(doc.length > 15_000);
+    const chunks = splitMarkdownForTranslation(doc, 7_000);
+    assert.ok(chunks.length >= 3);
+    // Every chunk must have balanced ``` fence markers (even count of ``` lines).
+    for (const chunk of chunks) {
+      const fenceCount = chunk.split("\n").filter((line) => /^```/u.test(line.trim())).length;
+      assert.equal(fenceCount % 2, 0, `Unbalanced fence in chunk:\n${chunk.slice(0, 200)}`);
+    }
+    const rejoined = chunks.join("\n\n");
+    assert.ok(rejoined.includes(codeBlock));
+  });
+
+  it("translates local SKILL.md via skillPath and chunks documents over 12,000 chars up to 128 KB", async () => {
+    const root = makeTempDir("workbench-skill-long-translate-");
+    try {
+      const homeDir = path.join(root, "home");
+      const t3StateDir = path.join(homeDir, ".t3", "userdata");
+      const dataDir = path.join(root, "data");
+      const skillDir = path.join(homeDir, ".codex", "skills", "long-guide");
+      mkdirSync(skillDir, { recursive: true });
+
+      const sectionBody = (idx: number) =>
+        `## Part ${String(idx)}\n\n${`Detailed English documentation paragraph ${String(idx)}. `.repeat(200).trim()}\n\n\`\`\`bash\necho "keep-code-${String(idx)}"\n\`\`\``;
+      const body = [sectionBody(1), sectionBody(2), sectionBody(3)].join("\n\n");
+      assert.ok(body.length > 24_000);
+      assert.ok(body.length < 128 * 1024);
+
+      const skillPath = path.join(skillDir, "SKILL.md");
+      writeFileSync(
+        skillPath,
+        `---\nname: long-guide\ndescription: Very detailed automation guide\n---\n\n${body}\n`,
+      );
+
+      const receivedPrompts: string[] = [];
+      const fakeModelService = {
+        generateContent: async (req: {
+          readonly prompt: string;
+          readonly responseSchema?: Readonly<Record<string, unknown>>;
+        }) => {
+          if (req.responseSchema) {
+            return {
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          items: [{ key: "description", value: "非常详细的自动化指南" }],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            };
+          }
+          receivedPrompts.push(req.prompt);
+          const partMatch = /## Part (\d+)/u.exec(req.prompt);
+          const label = partMatch ? `第${partMatch[1]}节` : `片段${String(receivedPrompts.length)}`;
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: `## ${label}\n\n已翻译段落。` }],
+                },
+              },
+            ],
+          };
+        },
+      } as unknown as import("../src/shared/modelService.ts").ModelService;
+
+      const service = new LocalSkillDetailService({
+        homeDir,
+        t3StateDir,
+        workbenchDataDir: dataDir,
+        modelService: fakeModelService,
+      });
+
+      // Translate via skillPath ONLY (no markdown sent in payload).
+      const res1 = await service.translateDetail({ skillPath });
+      assert.equal(res1.cached, false);
+      assert.ok(
+        receivedPrompts.length >= 2,
+        `Expected chunked translation, got ${String(receivedPrompts.length)} calls`,
+      );
+      for (const p of receivedPrompts) {
+        assert.ok(p.length <= 12_000);
+        const fenceCount = p.split("\n").filter((line) => /^```/u.test(line.trim())).length;
+        assert.equal(fenceCount % 2, 0);
+      }
+      assert.ok(res1.translatedMarkdown.includes("第1节"));
+      assert.ok(res1.translatedMarkdown.includes("第2节"));
+      assert.ok(res1.translatedMarkdown.includes("第3节"));
+      assert.equal(res1.translatedFrontmatter.description, "非常详细的自动化指南");
+
+      // Second call hits cache with zero extra model calls.
+      const prevCalls = receivedPrompts.length;
+      const res2 = await service.translateDetail({ skillPath });
+      assert.equal(res2.cached, true);
+      assert.equal(receivedPrompts.length, prevCalls);
+      assert.equal(res2.translatedMarkdown, res1.translatedMarkdown);
+
+      // Forbidden skillPath is blocked.
+      await assert.rejects(
+        () => service.translateDetail({ skillPath: "/etc/passwd" }),
+        /forbidden_path|recognized skill directories/u,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Native provider MCP discovery, hindsight/magpie passive cache, and secret redaction", () => {
+  it("discovers Antigravity (profile + fallback, serverUrl), Codex (TOML), and Claude (.claude.json + .mcp.json) without leaking secrets", () => {
+    const root = makeTempDir("t3-native-mcp-");
+    try {
+      const homeDir = path.join(root, "home");
+      const t3StateDir = path.join(homeDir, ".t3", "userdata");
+      const dataDir = path.join(root, "wb");
+      const cwd = path.join(root, "workspace", "app");
+      mkdirSync(t3StateDir, { recursive: true });
+      mkdirSync(cwd, { recursive: true });
+
+      // T3 settings.json manages "shared-exa".
+      writeFileSync(
+        path.join(t3StateDir, "settings.json"),
+        JSON.stringify({
+          mcpServers: {
+            "shared-exa": {
+              enabled: true,
+              transport: { type: "http", url: "https://mcp.exa.ai/mcp" },
+            },
+          },
+        }),
+      );
+
+      // 1) Antigravity fallback + profile mcp_config.json + hindsight/magpie passive caches.
+      const geminiCfgDir = path.join(homeDir, ".gemini", "config");
+      const agyProfileDir = path.join(t3StateDir, "providers", "antigravity", "profile-1");
+      mkdirSync(geminiCfgDir, { recursive: true });
+      mkdirSync(path.join(agyProfileDir, "config"), { recursive: true });
+      writeFileSync(
+        path.join(geminiCfgDir, "mcp_config.json"),
+        JSON.stringify({
+          mcpServers: {
+            "fallback-only": {
+              serverUrl: "https://user:secretpass@fallback.example.com/sse?api_key=FALLBACK_SECRET",
+              headers: { Authorization: "Bearer FALLBACK_HEADER_SECRET" },
+            },
+            "disabled-in-profile": {
+              command: "npx",
+              args: ["-y", "demo"],
+            },
+          },
+        }),
+      );
+      writeFileSync(
+        path.join(agyProfileDir, "config", "mcp_config.json"),
+        JSON.stringify({
+          mcpServers: {
+            hindsight: {
+              command: "/usr/local/bin/hindsight-mcp",
+              args: ["--token", "SUPER_SECRET_ARG"],
+              env: { HINDSIGHT_API_TOKEN: "SUPER_SECRET_ENV" },
+            },
+            magpie: {
+              serverUrl: "https://admin:pw@magpie.local:3430/mcp?key=MAGPIE_QUERY_SECRET",
+              headers: { "x-api-key": "MAGPIE_HEADER_SECRET" },
+            },
+            "shared-exa": {
+              url: "https://mcp.exa.ai/mcp",
+            },
+            "disabled-in-profile": {
+              command: "npx",
+              args: ["-y", "demo"],
+              disabled: true,
+            },
+            "t3-code": {
+              command: "node",
+              args: ["internal.js"],
+            },
+            "t3-code-direct": {
+              url: "http://127.0.0.1:9999/mcp",
+            },
+          },
+        }),
+      );
+
+      // Passive Antigravity tool schemas for hindsight & magpie.
+      const agyMcpCache = path.join(agyProfileDir, "antigravity-acp", "mcp");
+      mkdirSync(path.join(agyMcpCache, "hindsight"), { recursive: true });
+      mkdirSync(path.join(agyMcpCache, "magpie"), { recursive: true });
+      writeFileSync(
+        path.join(agyMcpCache, "hindsight", "hindsight_recall.json"),
+        JSON.stringify({ name: "hindsight_recall", description: "Recall project memory" }),
+      );
+      writeFileSync(
+        path.join(agyMcpCache, "hindsight", "instructions.md"),
+        "Use hindsight_recall before editing code.",
+      );
+      writeFileSync(
+        path.join(agyMcpCache, "magpie", "magpie_search.json"),
+        JSON.stringify({ name: "magpie_search", description: "Search Magpie library" }),
+      );
+
+      const agyEntries = readNativeProviderMcpServers({
+        homeDir,
+        t3StateDir,
+        driver: "antigravity",
+      });
+      assert.deepEqual(
+        agyEntries.map((e) => ({
+          name: e.name,
+          transportType: e.transportType,
+          summary: e.summary,
+          sourceLabel: e.sourceLabel,
+          managedByT3: e.managedByT3,
+        })),
+        [
+          {
+            name: "fallback-only",
+            transportType: "http",
+            summary: "https://fallback.example.com/sse",
+            sourceLabel: "Antigravity 原生",
+            managedByT3: false,
+          },
+          {
+            name: "hindsight",
+            transportType: "stdio",
+            summary: "/usr/local/bin/hindsight-mcp",
+            sourceLabel: "Antigravity 原生",
+            managedByT3: false,
+          },
+          {
+            name: "magpie",
+            transportType: "http",
+            summary: "https://magpie.local:3430/mcp",
+            sourceLabel: "Antigravity 原生",
+            managedByT3: false,
+          },
+          {
+            name: "shared-exa",
+            transportType: "http",
+            summary: "https://mcp.exa.ai/mcp",
+            sourceLabel: "Antigravity 原生",
+            managedByT3: true,
+          },
+        ],
+      );
+      const serializedAgy = JSON.stringify(agyEntries);
+      assert.equal(serializedAgy.includes("SECRET"), false);
+      assert.equal(serializedAgy.includes("secretpass"), false);
+      assert.equal(serializedAgy.includes("admin:pw"), false);
+
+      // 2) Codex config.toml discovery.
+      const codexDir = path.join(homeDir, ".codex");
+      mkdirSync(codexDir, { recursive: true });
+      writeFileSync(
+        path.join(codexDir, "config.toml"),
+        [
+          'model = "gpt-5.4"',
+          "",
+          "[mcp_servers.hindsight]",
+          'command = "/opt/bin/hindsight-mcp"',
+          "args = [",
+          '  "--api-key",',
+          '  "CODEX_ARG_SECRET", # inline comment',
+          "]",
+          "",
+          "[mcp_servers.hindsight.env]",
+          'HINDSIGHT_TOKEN = "CODEX_ENV_SECRET"',
+          "",
+          '[mcp_servers."quoted.remote"]',
+          'url = "https://u:p@codex.example.com/mcp?token=CODEX_QUERY_SECRET"',
+          'bearer_token_env_var = "CODEX_BEARER_VAR"',
+          "",
+          "[mcp_servers.disabled_srv]",
+          'command = "npx"',
+          "enabled = false",
+          "",
+          "[mcp_servers.t3-code]",
+          'command = "node"',
+          "",
+          '[projects."/tmp/demo"]',
+          'trust_level = "trusted"',
+        ].join("\n"),
+      );
+
+      const codexEntries = readNativeProviderMcpServers({
+        homeDir,
+        t3StateDir,
+        driver: "codex",
+      });
+      assert.deepEqual(codexEntries, [
+        {
+          name: "hindsight",
+          transportType: "stdio",
+          summary: "/opt/bin/hindsight-mcp",
+          sourceLabel: "Codex 原生",
+          managedByT3: false,
+        },
+        {
+          name: "quoted.remote",
+          transportType: "http",
+          summary: "https://codex.example.com/mcp",
+          sourceLabel: "Codex 原生",
+          managedByT3: false,
+        },
+      ]);
+      assert.equal(JSON.stringify(codexEntries).includes("SECRET"), false);
+
+      // 3) Claude .claude.json (top-level + projects[cwd]) + cwd/.mcp.json discovery.
+      writeFileSync(
+        path.join(homeDir, ".claude.json"),
+        JSON.stringify({
+          mcpServers: {
+            "claude-global": {
+              command: "uvx",
+              args: ["mcp-server-git", "--secret=CLAUDE_GLOBAL_SECRET"],
+              env: { API_KEY: "CLAUDE_ENV_SECRET" },
+            },
+            "t3-code": { command: "node", args: ["x.js"] },
+          },
+          projects: {
+            [cwd]: {
+              mcpServers: {
+                "claude-project": {
+                  url: "https://tok:pwd@proj.claude.example/mcp?key=CLAUDE_PROJ_SECRET",
+                  headers: { Authorization: "Bearer ${CLAUDE_TOKEN}" },
+                },
+              },
+              disabledMcpjsonServers: ["ignored-mcpjson"],
+            },
+          },
+        }),
+      );
+      writeFileSync(
+        path.join(cwd, ".mcp.json"),
+        JSON.stringify({
+          mcpServers: {
+            "repo-mcp": {
+              type: "http",
+              url: "https://repo.example.com/mcp?secret=REPO_SECRET",
+            },
+            "ignored-mcpjson": {
+              command: "node",
+              args: ["ignored.js"],
+            },
+            "t3-code-direct": {
+              url: "http://127.0.0.1:1234/mcp",
+            },
+          },
+        }),
+      );
+
+      const claudeEntries = readNativeProviderMcpServers({
+        homeDir,
+        t3StateDir,
+        driver: "claudeAgent",
+        cwd,
+      });
+      assert.deepEqual(claudeEntries, [
+        {
+          name: "claude-global",
+          transportType: "stdio",
+          summary: "uvx",
+          sourceLabel: "Claude 原生",
+          managedByT3: false,
+        },
+        {
+          name: "claude-project",
+          transportType: "http",
+          summary: "https://proj.claude.example/mcp",
+          sourceLabel: "Claude 原生",
+          managedByT3: false,
+        },
+        {
+          name: "repo-mcp",
+          transportType: "http",
+          summary: "https://repo.example.com/mcp",
+          sourceLabel: "Claude 原生",
+          managedByT3: false,
+        },
+      ]);
+      assert.equal(JSON.stringify(claudeEntries).includes("SECRET"), false);
+
+      // 4) McpSchemaService: backward compatibility without driver, passive cache priority for
+      //    hindsight/magpie, and no auto-probe for passive-cached or redacted-secret native servers.
+      const probed: string[] = [];
+      const service = new McpSchemaService({
+        homeDir,
+        t3StateDir,
+        workbenchDataDir: dataDir,
+        probeRunner: async (server) => {
+          probed.push(server.name);
+          return {
+            tools: [{ name: `${server.name}_ping`, description: `Ping ${server.name}` }],
+            instructions: null,
+          };
+        },
+      });
+
+      const legacyMeta = service.getMetadata({ autoProbe: false });
+      assert.deepEqual(legacyMeta.nativeServers, []);
+      assert.deepEqual(Object.keys(legacyMeta.servers), ["shared-exa"]);
+
+      const agyMeta = service.getMetadata({ driver: "antigravity", autoProbe: true });
+      assert.equal(agyMeta.nativeServers.length, 4);
+      assert.equal(agyMeta.servers.hindsight?.source, "antigravity_cache");
+      assert.equal(agyMeta.servers.hindsight?.tools[0]?.name, "hindsight_recall");
+      assert.equal(
+        agyMeta.servers.hindsight?.instructions,
+        "Use hindsight_recall before editing code.",
+      );
+      assert.equal(agyMeta.servers.magpie?.source, "antigravity_cache");
+      assert.equal(agyMeta.servers.magpie?.tools[0]?.name, "magpie_search");
+      // Passive-cached hindsight & magpie must NOT be auto-probed.
+      assert.equal(probed.includes("hindsight"), false);
+      assert.equal(probed.includes("magpie"), false);
+
+      // Setting a note on hindsight & magpie is allowed (no longer reserved).
+      service.setNote("hindsight", "项目长期记忆与知识页");
+      assert.equal(service.getNote("hindsight"), "项目长期记忆与知识页");
+
+      // Codex server with bearer_token_env_var is skipped from auto-probe (redacted secret).
+      probed.length = 0;
+      const codexMeta = service.getMetadata({ driver: "codex", autoProbe: true });
+      assert.equal(codexMeta.servers.hindsight?.source, "antigravity_cache");
+      assert.equal(codexMeta.servers["quoted.remote"]?.source, "none");
+      assert.ok(codexMeta.servers["quoted.remote"]?.lastError?.includes("脱敏密钥"));
+      assert.equal(probed.includes("quoted.remote"), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
