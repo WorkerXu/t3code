@@ -103,9 +103,13 @@ export interface LibrarySearchHit {
   readonly mentionItemId: string;
 }
 
+export const LIBRARY_SEARCH_BUDGETS = ["low", "mid", "high"] as const;
+export type LibrarySearchBudget = (typeof LIBRARY_SEARCH_BUDGETS)[number];
+
 export interface LibrarySearchResponse {
   readonly query: string;
   readonly folder: string;
+  readonly budget: LibrarySearchBudget;
   readonly mediaTypes: readonly LibraryMediaCategory[];
   readonly hits: readonly LibrarySearchHit[];
   readonly totalHits: number;

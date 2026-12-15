@@ -23,11 +23,13 @@ import type { LibraryMentionService } from "./mentions.ts";
 import { type LibraryStorage, getLibraryMediaCategory, getLibraryMimeType } from "./storage.ts";
 import {
   LIBRARY_MEDIA_CATEGORIES,
+  LIBRARY_SEARCH_BUDGETS,
   type LibraryCrawlJob,
   type LibraryCrawlMode,
   type LibraryEntry,
   type LibraryFilePreview,
   type LibraryMediaCategory,
+  type LibrarySearchBudget,
   type LibraryStatusResponse,
 } from "./types.ts";
 import { buildLibraryClipperUserscript } from "./userscriptTemplate.ts";
@@ -340,6 +342,14 @@ function parseMediaTypesOption(raw: unknown): readonly LibraryMediaCategory[] | 
     }
   }
   return result;
+}
+
+function parseSearchBudgetOption(raw: unknown): LibrarySearchBudget | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string" || !(LIBRARY_SEARCH_BUDGETS as readonly string[]).includes(raw)) {
+    throw new SidecarError("invalid_request", '"budget" must be one of low, mid, high.', 400);
+  }
+  return raw as LibrarySearchBudget;
 }
 
 function parseSingleByteRange(
@@ -707,12 +717,14 @@ export async function handleLibraryRoute(
       const query = requireBodyString(body, "query", 1_000);
       const folder = optionalBodyString(body, "folder", 512);
       const limit = optionalBodyNumber(body, "limit");
+      const budget = parseSearchBudgetOption(body.budget);
       const mediaTypes = parseMediaTypesOption(body.mediaTypes);
       if (controller.signal.aborted) return;
       const result = await deps.runner.search({
         query,
         ...(folder !== undefined ? { folder } : {}),
         ...(limit !== undefined ? { limit } : {}),
+        ...(budget !== undefined ? { budget } : {}),
         ...(mediaTypes !== undefined ? { mediaTypes } : {}),
         signal: controller.signal,
       });
@@ -720,6 +732,7 @@ export async function handleLibraryRoute(
         sendJson(response, 200, {
           query: result.query,
           folder: result.folder,
+          budget: result.budget,
           mediaTypes: result.mediaTypes,
           durationMs: result.durationMs,
           ...(result.indexState ? { indexState: result.indexState } : {}),

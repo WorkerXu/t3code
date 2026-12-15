@@ -1957,6 +1957,7 @@ describe("End-to-end HTTP routes via createServer (Hindsight KB + multimodal)", 
       });
       assert.equal(searchRes.status, 200);
       const searchBody = (await searchRes.json()) as {
+        budget: string;
         hits: Array<{
           path: string;
           mediaType: string;
@@ -1967,12 +1968,41 @@ describe("End-to-end HTTP routes via createServer (Hindsight KB + multimodal)", 
           mentionItemId: string;
         }>;
       };
+      assert.equal(searchBody.budget, "mid");
       assert.equal(searchBody.hits.length, 2);
       const textHit = searchBody.hits.find((h) => h.path === "docs/deploy.md")!;
       const pdfHit = searchBody.hits.find((h) => h.path === "docs/manual.pdf")!;
       assert.equal(pdfHit.mediaType, "document");
       assert.equal(pdfHit.page, 3);
       assert.equal(pdfHit.hasPassageMedia, true);
+
+      // 8a. Search with explicit budget ("high") and reject invalid budget
+      const highBudgetRes = await fetch(`${baseUrl}/api/workbench/library/search`, {
+        method: "POST",
+        headers: { ...cookieHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          query: "前端发布",
+          budget: "high",
+          limit: 5,
+        }),
+      });
+      assert.equal(highBudgetRes.status, 200);
+      const highBudgetBody = (await highBudgetRes.json()) as { budget: string };
+      assert.equal(highBudgetBody.budget, "high");
+      const lastSearchCall = mockKb.searchCalls.at(-1);
+      assert.equal(lastSearchCall?.body.budget, "high");
+
+      const invalidBudgetRes = await fetch(`${baseUrl}/api/workbench/library/search`, {
+        method: "POST",
+        headers: { ...cookieHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          environmentId: "env-local",
+          query: "前端发布",
+          budget: "extreme",
+        }),
+      });
+      assert.equal(invalidBudgetRes.status, 400);
 
       // 8b. GET /passage-media proxies binary passage media + Content-Type
       const passageMediaRes = await fetch(

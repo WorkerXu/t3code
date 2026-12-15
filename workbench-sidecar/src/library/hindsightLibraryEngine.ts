@@ -22,9 +22,11 @@ import {
 } from "./storage.ts";
 import {
   LIBRARY_MEDIA_CATEGORIES,
+  LIBRARY_SEARCH_BUDGETS,
   type LibraryDocumentsByMediaType,
   type LibraryIndexState,
   type LibraryMediaCategory,
+  type LibrarySearchBudget,
   type LibrarySearchHit,
   type LibrarySearchResponse,
   type LibraryStatusResponse,
@@ -48,6 +50,7 @@ export interface LibrarySearchInput {
   readonly query: string;
   readonly folder?: string;
   readonly limit?: number;
+  readonly budget?: LibrarySearchBudget;
   readonly mediaTypes?: readonly LibraryMediaCategory[];
   readonly signal?: AbortSignal;
 }
@@ -1046,6 +1049,13 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
         ? Math.min(MAX_SEARCH_LIMIT, Math.max(1, Math.floor(input.limit)))
         : DEFAULT_SEARCH_LIMIT;
     const folder = validateLibraryRelativePath(input.folder ?? "", { allowEmpty: true });
+    let budget: LibrarySearchBudget = "mid";
+    if (input.budget !== undefined) {
+      if (!(LIBRARY_SEARCH_BUDGETS as readonly string[]).includes(input.budget)) {
+        throw new SidecarError("invalid_request", `不支持的检索预算：${String(input.budget)}`, 400);
+      }
+      budget = input.budget;
+    }
     const mediaTypes: LibraryMediaCategory[] = [];
     if (input.mediaTypes) {
       const seen = new Set<LibraryMediaCategory>();
@@ -1070,6 +1080,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
       return {
         query,
         folder,
+        budget,
         mediaTypes,
         hits: [],
         totalHits: 0,
@@ -1097,7 +1108,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
         this.#bankId,
         {
           query,
-          budget: "mid",
+          budget,
           maxTokens: 4096,
           ...(folder ? { tags: [`folder:${folder}`], tagsMatch: "all_strict" as const } : {}),
           ...(mediaTypes.length > 0 ? { mediaTypes } : {}),
@@ -1111,6 +1122,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
         return {
           query,
           folder,
+          budget,
           mediaTypes,
           hits: [],
           totalHits: 0,
@@ -1228,6 +1240,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
       return {
         query,
         folder,
+        budget,
         mediaTypes,
         hits: [],
         totalHits: 0,
@@ -1240,6 +1253,7 @@ export class HindsightLibraryEngine implements LibraryIndexEngine {
     return {
       query,
       folder,
+      budget,
       mediaTypes,
       hits,
       totalHits: hits.length,

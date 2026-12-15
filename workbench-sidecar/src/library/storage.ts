@@ -1423,7 +1423,9 @@ export class LibraryStorage {
     return { path: relPath };
   }
 
-  async listHistoricalAttachments(): Promise<readonly HistoricalAttachmentItem[]> {
+  async listHistoricalAttachments(
+    options: { readonly maxItems?: number } = {},
+  ): Promise<readonly HistoricalAttachmentItem[]> {
     if (!this.#t3StateDir) return [];
     const attachmentsDir = path.join(this.#t3StateDir, "attachments");
     let realAttachmentsDir: string;
@@ -1471,7 +1473,13 @@ export class LibraryStorage {
       const extFromDisk = path.extname(dirent.name);
       const idFromDisk = extFromDisk ? dirent.name.slice(0, -extFromDisk.length) : dirent.name;
       const meta = dbMeta.byDiskName.get(dirent.name) ?? dbMeta.byId.get(idFromDisk) ?? null;
-      const displayName = meta?.name ?? dirent.name;
+      const rawDisplayName = meta?.name?.trim() || dirent.name;
+      const displayName =
+        getLibraryMediaCategory(rawDisplayName) !== null
+          ? rawDisplayName
+          : extFromDisk && getLibraryMediaCategory(dirent.name) !== null
+            ? `${rawDisplayName}${extFromDisk}`
+            : rawDisplayName;
 
       const mediaType = getLibraryMediaCategory(displayName);
       if (!mediaType) continue;
@@ -1498,7 +1506,8 @@ export class LibraryStorage {
     }
 
     items.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    return items.slice(0, MAX_HISTORICAL_ATTACHMENTS);
+    const maxItems = options.maxItems ?? MAX_HISTORICAL_ATTACHMENTS;
+    return Number.isFinite(maxItems) ? items.slice(0, maxItems) : items;
   }
 
   async importHistoricalAttachments(input: {
@@ -1517,7 +1526,7 @@ export class LibraryStorage {
       );
     }
 
-    const available = await this.listHistoricalAttachments();
+    const available = await this.listHistoricalAttachments({ maxItems: Number.POSITIVE_INFINITY });
     const byId = new Map<string, HistoricalAttachmentItem>();
     const byDiskName = new Map<string, HistoricalAttachmentItem>();
     const byDiskStem = new Map<string, HistoricalAttachmentItem>();
@@ -1565,7 +1574,13 @@ export class LibraryStorage {
       }
 
       const overrideName = input.nameOverrides?.[requestedId]?.trim();
-      const targetDisplayName = overrideName || match.name;
+      const rawTargetName = overrideName || match.name;
+      const targetDisplayName =
+        getLibraryMediaCategory(rawTargetName) !== null
+          ? rawTargetName
+          : match.ext && getLibraryMediaCategory(`${rawTargetName}${match.ext}`) !== null
+            ? `${rawTargetName}${match.ext}`
+            : rawTargetName;
 
       let safeName: string;
       try {
