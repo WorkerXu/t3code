@@ -160,6 +160,10 @@ import {
   isCrawlablePublicWebUrl,
   notifyLibraryCrawlJobStarted,
 } from "../custom/library/ChatWebLinkLibraryActions";
+import {
+  ArchifyMessageCards,
+  collectArchifyHtmlPaths,
+} from "../custom/archify/ArchifyMessageCards";
 import { LibraryCrawlDialog } from "../custom/library/LibraryCrawlDialog";
 import { cn } from "../lib/utils";
 import { resolveRemoteOpenState, useRemoteOpenResolution } from "../remoteOpen";
@@ -302,6 +306,7 @@ export interface ChatMarkdownContextReference {
 }
 
 const EMPTY_MARKDOWN_SKILLS: ReadonlyArray<ServerProviderSkill> = [];
+const EMPTY_ARCHIFY_HTML_PATHS: ReadonlyArray<string> = [];
 const NO_EXTENSIONS: MarkdownExtensions = {};
 const shownStreamingIds = new Set<string>();
 
@@ -865,6 +870,10 @@ function useChatMarkdownState(
   const fileLinksKey = `${fileLinkSourcesKey(text, cwd, imageBaseDir, isStreaming ? (streamingBlocks ?? splitMarkdownBlocks(text) ?? [text]) : null)}`;
   const { markdownFileLinkMetaByHref, inlineCodeFileLinkMetaByText, fileLinkParentSuffixByPath } =
     resolveFileLinkSources(fileLinksKey, cwd, imageBaseDir);
+  const archifyHtmlPaths =
+    !inline && !isStreaming && threadRef !== undefined && canSaveToLibrary
+      ? collectArchifyHtmlPaths(markdownFileLinkMetaByHref, inlineCodeFileLinkMetaByText, text)
+      : EMPTY_ARCHIFY_HTML_PATHS;
   const resolveThreadPullRequest = (
     href: string,
   ): (ThreadPullRequestKey & { readonly url: string }) | null => {
@@ -1213,6 +1222,7 @@ function useChatMarkdownState(
     libraryCrawlTarget,
     closeLibraryCrawlDialog,
     localLibraryEnvironmentId,
+    archifyHtmlPaths,
   };
 }
 
@@ -2326,6 +2336,7 @@ function ChatMarkdown({
     libraryCrawlTarget,
     closeLibraryCrawlDialog,
     localLibraryEnvironmentId,
+    archifyHtmlPaths,
   } = useChatMarkdownState({ text, inline, ...props }, streamingBlocks);
   const Root = inline ? "span" : "div";
   const bindMarkdownRef = (node: HTMLElement | null) => {
@@ -2340,48 +2351,59 @@ function ChatMarkdown({
   const blocks = streamingBlocks ?? [text];
 
   return (
-    <Root
-      ref={bindMarkdownRef}
-      className={cn(
-        "chat-markdown w-full min-w-0 [overflow-wrap:anywhere] [word-break:break-word]",
-        !inline &&
-          "text-sm leading-relaxed text-foreground/[calc(90%+var(--appearance-contrast-boost)/10)]",
-        className,
-      )}
-      data-streaming={
-        componentState.isStreaming && (!remounted || text !== textAtMount) ? "" : undefined
-      }
-      onCopy={handleCopy}
-    >
-      <ChatMarkdownRendererContext value={componentState}>
-        {blocks.map((source, index) => (
-          <MarkdownSource
-            // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
-            key={index}
-            text={source}
-            markdown={markdown}
-            // Every block before the last is finished, so its parse can be reused.
-            cache={!props.isStreaming || index < blocks.length - 1}
+    <>
+      <Root
+        ref={bindMarkdownRef}
+        className={cn(
+          "chat-markdown w-full min-w-0 [overflow-wrap:anywhere] [word-break:break-word]",
+          !inline &&
+            "text-sm leading-relaxed text-foreground/[calc(90%+var(--appearance-contrast-boost)/10)]",
+          className,
+        )}
+        data-streaming={
+          componentState.isStreaming && (!remounted || text !== textAtMount) ? "" : undefined
+        }
+        onCopy={handleCopy}
+      >
+        <ChatMarkdownRendererContext value={componentState}>
+          {blocks.map((source, index) => (
+            <MarkdownSource
+              // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
+              key={index}
+              text={source}
+              markdown={markdown}
+              // Every block before the last is finished, so its parse can be reused.
+              cache={!props.isStreaming || index < blocks.length - 1}
+            />
+          ))}
+        </ChatMarkdownRendererContext>
+        {localMediaPreview ? (
+          <ExpandedImageDialog preview={localMediaPreview} onClose={closeLocalMediaPreview} />
+        ) : null}
+        {libraryCrawlTarget && localLibraryEnvironmentId !== null ? (
+          <LibraryCrawlDialog
+            open
+            environmentId={localLibraryEnvironmentId}
+            defaultFolder={CHAT_WEB_CRAWL_DEFAULT_FOLDER}
+            initialUrl={libraryCrawlTarget.url}
+            initialMode={libraryCrawlTarget.mode}
+            onStarted={(job) => {
+              notifyLibraryCrawlJobStarted(localLibraryEnvironmentId, job);
+            }}
+            onClose={closeLibraryCrawlDialog}
           />
-        ))}
-      </ChatMarkdownRendererContext>
-      {localMediaPreview ? (
-        <ExpandedImageDialog preview={localMediaPreview} onClose={closeLocalMediaPreview} />
-      ) : null}
-      {libraryCrawlTarget && localLibraryEnvironmentId !== null ? (
-        <LibraryCrawlDialog
-          open
-          environmentId={localLibraryEnvironmentId}
-          defaultFolder={CHAT_WEB_CRAWL_DEFAULT_FOLDER}
-          initialUrl={libraryCrawlTarget.url}
-          initialMode={libraryCrawlTarget.mode}
-          onStarted={(job) => {
-            notifyLibraryCrawlJobStarted(localLibraryEnvironmentId, job);
-          }}
-          onClose={closeLibraryCrawlDialog}
+        ) : null}
+      </Root>
+      {!inline && !props.isStreaming && props.threadRef && archifyHtmlPaths.length > 0 ? (
+        <ArchifyMessageCards
+          environmentId={props.threadRef.environmentId}
+          threadRef={props.threadRef}
+          cwd={props.cwd}
+          paths={archifyHtmlPaths}
+          workspaceMutationId={props.workspaceMutationId}
         />
       ) : null}
-    </Root>
+    </>
   );
 }
 
