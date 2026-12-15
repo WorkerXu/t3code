@@ -61,6 +61,7 @@ import {
   type LibraryFolderEntry,
   type LibraryImportAttachmentsResponse,
   type LibraryMediaType,
+  type LibrarySearchBudget,
   type LibrarySearchHitData,
   type LibrarySearchResponse,
   type LibraryStatusData,
@@ -102,6 +103,14 @@ const MEDIA_FILTER_OPTIONS: readonly {
   { value: "image", label: "图片" },
   { value: "audio", label: "音频" },
   { value: "video", label: "视频" },
+];
+const SEARCH_BUDGET_OPTIONS: readonly {
+  readonly value: LibrarySearchBudget;
+  readonly label: string;
+}[] = [
+  { value: "low", label: "低" },
+  { value: "mid", label: "中" },
+  { value: "high", label: "高" },
 ];
 
 function LibraryMediaIcon({
@@ -658,6 +667,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
   // Multimodal semantic search
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedMediaTypes, setSelectedMediaTypes] = useState<readonly LibraryMediaType[]>([]);
+  const [searchBudget, setSearchBudget] = useState<LibrarySearchBudget>("mid");
   const [scopeToCurrentFolder, setScopeToCurrentFolder] = useState(true);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -1067,6 +1077,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
     queryText: string,
     mediaTypesOverride?: readonly LibraryMediaType[],
     folderOverride?: string,
+    budgetOverride?: LibrarySearchBudget,
   ) => {
     if (!envId) return;
     const trimmed = queryText.trim();
@@ -1079,6 +1090,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
     }
 
     const activeMediaTypes = mediaTypesOverride ?? selectedMediaTypes;
+    const activeBudget = budgetOverride ?? searchBudget;
     const activeFolder =
       folderOverride !== undefined
         ? folderOverride
@@ -1098,6 +1110,7 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
         {
           query: trimmed,
           limit: 20,
+          budget: activeBudget,
           ...(activeFolder ? { folder: activeFolder } : {}),
           ...(activeMediaTypes.length > 0 ? { mediaTypes: activeMediaTypes } : {}),
         },
@@ -1147,6 +1160,14 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
     setSelectedMediaTypes(nextTypes);
     if (searchQuery.trim() && searchResult !== null) {
       void executeSearch(searchQuery, nextTypes);
+    }
+  };
+
+  const handleSelectSearchBudget = (nextBudget: LibrarySearchBudget) => {
+    if (nextBudget === searchBudget) return;
+    setSearchBudget(nextBudget);
+    if (searchQuery.trim() && searchResult !== null) {
+      void executeSearch(searchQuery, selectedMediaTypes, undefined, nextBudget);
     }
   };
 
@@ -1820,33 +1841,63 @@ function LibraryPageInner({ localEnvironmentId }: { readonly localEnvironmentId:
                     </Button>
                   </form>
 
-                  {/* Compact Media Type Filter Capsules */}
-                  <div
-                    role="group"
-                    aria-label="按媒体类型筛选"
-                    className="flex flex-wrap items-center gap-1.5"
-                  >
-                    {MEDIA_FILTER_OPTIONS.map((option) => {
-                      const active =
-                        option.value === "all"
-                          ? selectedMediaTypes.length === 0
-                          : selectedMediaTypes.includes(option.value);
-                      return (
-                        <button
-                          key={option.value}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => handleToggleMediaTypeFilter(option.value)}
-                          className={`rounded-full border px-2.5 py-0.5 text-2xs transition-colors ${
-                            active
-                              ? "border-primary/60 bg-primary/15 font-medium text-primary"
-                              : "border-border bg-background text-muted-foreground hover:text-foreground"
-                          }`}
-                        >
-                          {option.label}
-                        </button>
-                      );
-                    })}
+                  {/* Compact Media Type Filter Capsules + Search Budget Toggle */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      role="group"
+                      aria-label="按媒体类型筛选"
+                      className="flex flex-wrap items-center gap-1.5"
+                    >
+                      {MEDIA_FILTER_OPTIONS.map((option) => {
+                        const active =
+                          option.value === "all"
+                            ? selectedMediaTypes.length === 0
+                            : selectedMediaTypes.includes(option.value);
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => handleToggleMediaTypeFilter(option.value)}
+                            className={`rounded-full border px-2.5 py-0.5 text-2xs transition-colors ${
+                              active
+                                ? "border-primary/60 bg-primary/15 font-medium text-primary"
+                                : "border-border bg-background text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            {option.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-2xs text-muted-foreground">预算</span>
+                      <div
+                        role="group"
+                        aria-label="搜索预算"
+                        className="inline-flex items-center rounded-md border border-border bg-muted/30 p-0.5"
+                      >
+                        {SEARCH_BUDGET_OPTIONS.map((option) => {
+                          const active = searchBudget === option.value;
+                          return (
+                            <button
+                              key={option.value}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => handleSelectSearchBudget(option.value)}
+                              className={`rounded px-2 py-0.5 text-2xs transition-colors ${
+                                active
+                                  ? "bg-background font-medium text-foreground shadow-2xs"
+                                  : "text-muted-foreground hover:text-foreground"
+                              }`}
+                            >
+                              {option.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
 
                   {/* Engine unavailable or index error banner */}

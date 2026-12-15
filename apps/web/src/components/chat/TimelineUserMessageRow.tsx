@@ -261,12 +261,29 @@ function UserVideoAttachment({
       actionsSource={asset ? { kind: "video", name: file.name, src, asset } : undefined}
     />
   );
+  const saveOverlay = (
+    <SaveAttachmentToLibraryButton
+      environmentId={ctx.activeThreadEnvironmentId}
+      file={file}
+      appearance="floating"
+    />
+  );
   return standalone ? (
-    <div className={cn(MEDIA_EDGE_CLASS_NAME, "overflow-hidden rounded-2xl", cornerClassName)}>
+    <div
+      className={cn(
+        "group/media relative overflow-hidden rounded-2xl",
+        MEDIA_EDGE_CLASS_NAME,
+        cornerClassName,
+      )}
+    >
       {player}
+      {saveOverlay}
     </div>
   ) : (
-    player
+    <div className="group/media relative">
+      {player}
+      {saveOverlay}
+    </div>
   );
 }
 
@@ -818,7 +835,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           <div
             key={image.id}
             className={cn(
-              "bg-background/70",
+              "group/media relative bg-background/70",
               image.source?.kind === "snap-shot" && image.previewUrl
                 ? cn(
                     "col-span-2",
@@ -892,6 +909,11 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                 onCopySnapshot={() => copySnapshot(image.id)}
               />
             ) : null}
+            <SaveAttachmentToLibraryButton
+              environmentId={ctx.activeThreadEnvironmentId}
+              file={image}
+              appearance="floating"
+            />
           </div>
         ))}
         {userVideos.map((file) => (

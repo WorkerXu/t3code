@@ -7,6 +7,7 @@ import { Button } from "../../components/ui/button";
 import { SharedTooltipTrigger } from "../../components/ui/shared-tooltip";
 import { Spinner } from "../../components/ui/spinner";
 import { stackedThreadToast, toastManager } from "../../components/ui/toast";
+import { cn } from "../../lib/utils";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import type { ChatFileAttachment, ChatImageAttachment } from "../../types";
 import { useWorkbenchLocalEnvironment } from "../skill-search/useSkillSearchInstall";
@@ -18,9 +19,13 @@ const CHAT_IMPORT_FOLDER = "对话导入";
 export function SaveAttachmentToLibraryButton({
   environmentId,
   file,
+  appearance = "inline",
+  className,
 }: {
   readonly environmentId: string;
   readonly file: ChatFileAttachment | ChatImageAttachment;
+  readonly appearance?: "inline" | "floating";
+  readonly className?: string;
 }) {
   const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const isLocalWorkbenchReachable = useWorkbenchLocalEnvironment(localEnvironmentId);
@@ -79,16 +84,22 @@ export function SaveAttachmentToLibraryButton({
 
   const tooltipText =
     status === "saved" ? "已存入本地资料库" : status === "saving" ? "正在存入…" : "存入本地资料库";
+  const floating = appearance === "floating";
 
-  return (
+  const button = (
     <SharedTooltipTrigger
       render={
         <Button
           size="icon-xs"
-          variant="ghost-muted"
+          variant={floating ? "media-close" : "ghost-muted"}
           aria-label={tooltipText}
           disabled={status === "saving"}
-          onClick={() => void handleSave()}
+          onClick={(event) => {
+            if (floating) {
+              event.stopPropagation();
+            }
+            void handleSave();
+          }}
         />
       }
       label={tooltipText}
@@ -96,10 +107,28 @@ export function SaveAttachmentToLibraryButton({
       {status === "saving" ? (
         <Spinner className="size-3.5" />
       ) : status === "saved" ? (
-        <CheckIcon className="text-primary" />
+        <CheckIcon className={floating ? "text-success" : "text-primary"} />
       ) : (
         <LibraryBigIcon />
       )}
     </SharedTooltipTrigger>
+  );
+
+  if (!floating) {
+    return button;
+  }
+
+  return (
+    <span
+      className={cn(
+        "absolute top-1.5 right-1.5 z-20 transition-opacity",
+        status === "idle"
+          ? "opacity-0 group-hover/media:opacity-100 group-focus-within/media:opacity-100 [@media(hover:none)]:opacity-85"
+          : "opacity-100",
+        className,
+      )}
+    >
+      {button}
+    </span>
   );
 }

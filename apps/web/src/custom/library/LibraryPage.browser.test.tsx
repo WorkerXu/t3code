@@ -1071,6 +1071,7 @@ describe("LibraryPage", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     try {
+      const onParentPreviewClick = vi.fn();
       await using _screen = await render(
         <ToastProvider>
           <div>
@@ -1104,16 +1105,32 @@ describe("LibraryPage", () => {
                 sizeBytes: 4096,
               }}
             />
-            <SaveAttachmentToLibraryButton
-              environmentId="env-local"
-              file={{
-                type: "image",
-                id: "att-img-1",
-                name: "diagram.png",
-                mimeType: "image/png",
-                sizeBytes: 2048,
-              }}
-            />
+            <div className="group/media relative" onClick={onParentPreviewClick}>
+              <SaveAttachmentToLibraryButton
+                environmentId="env-local"
+                appearance="floating"
+                file={{
+                  type: "image",
+                  id: "att-img-1",
+                  name: "diagram.png",
+                  mimeType: "image/png",
+                  sizeBytes: 2048,
+                }}
+              />
+            </div>
+            <div className="group/media relative">
+              <SaveAttachmentToLibraryButton
+                environmentId="env-local"
+                appearance="floating"
+                file={{
+                  type: "file",
+                  id: "att-vid-1",
+                  name: "demo.mp4",
+                  mimeType: "video/mp4",
+                  sizeBytes: 4096,
+                }}
+              />
+            </div>
             <SaveAttachmentToLibraryButton
               environmentId="env-local"
               file={{
@@ -1130,14 +1147,14 @@ describe("LibraryPage", () => {
 
       await vi.waitFor(() => {
         const btns = document.querySelectorAll('button[aria-label="存入本地资料库"]');
-        expect(btns).toHaveLength(3);
+        expect(btns).toHaveLength(4);
       });
 
-      const saveBtn = document.querySelector<HTMLButtonElement>(
-        'button[aria-label="存入本地资料库"]',
-      )!;
+      const saveBtns = [
+        ...document.querySelectorAll<HTMLButtonElement>('button[aria-label="存入本地资料库"]'),
+      ];
       await act(async () => {
-        saveBtn.click();
+        saveBtns[0]!.click();
       });
 
       await vi.waitFor(() => expect(importPayloads).toHaveLength(1));
@@ -1147,8 +1164,26 @@ describe("LibraryPage", () => {
         folder: "对话导入",
         nameOverrides: { "att-md-1": "spec.md" },
       });
+
+      // Clicking floating image corner button saves the image without bubbling to the preview wrapper
+      const floatingImgBtn = saveBtns[2]!;
+      expect(floatingImgBtn.parentElement?.className).toContain("absolute");
+      await act(async () => {
+        floatingImgBtn.click();
+      });
+      await vi.waitFor(() => expect(importPayloads).toHaveLength(2));
+      expect(importPayloads[1]).toMatchObject({
+        environmentId: "env-local",
+        attachmentIds: ["att-img-1"],
+        folder: "对话导入",
+        nameOverrides: { "att-img-1": "diagram.png" },
+      });
+      expect(onParentPreviewClick).not.toHaveBeenCalled();
+
       await vi.waitFor(() =>
-        expect(document.querySelector('button[aria-label="已存入本地资料库"]')).not.toBeNull(),
+        expect(
+          document.querySelectorAll('button[aria-label="已存入本地资料库"]').length,
+        ).toBeGreaterThanOrEqual(2),
       );
       expect(document.body.textContent).toContain("已存入本地资料库（对话导入）");
     } finally {
@@ -2704,6 +2739,7 @@ describe("LibraryPage", () => {
     });
 
     // 7. Click media type filter capsule「文档」-> re-runs search with mediaTypes: ["document"]
+    expect(searchPayloads[0]).toMatchObject({ query: "季度总结", budget: "mid" });
     const filterGroup = document.querySelector('[role="group"][aria-label="按媒体类型筛选"]');
     expect(filterGroup).not.toBeNull();
     const docFilterBtn = [...filterGroup!.querySelectorAll("button")].find(
@@ -2716,8 +2752,39 @@ describe("LibraryPage", () => {
     await vi.waitFor(() => expect(searchPayloads).toHaveLength(2));
     expect(searchPayloads[1]).toMatchObject({
       query: "季度总结",
+      budget: "mid",
       mediaTypes: ["document"],
     });
     await vi.waitFor(() => expect(document.body.textContent).not.toContain("demo.mp4"));
+
+    // 8. Switch search budget「低 / 中 / 高」-> re-runs search with chosen budget
+    const budgetGroup = document.querySelector('[role="group"][aria-label="搜索预算"]');
+    expect(budgetGroup).not.toBeNull();
+    const highBudgetBtn = [...budgetGroup!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "高",
+    );
+    const lowBudgetBtn = [...budgetGroup!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "低",
+    );
+    expect(highBudgetBtn).toBeDefined();
+    expect(lowBudgetBtn).toBeDefined();
+    await act(async () => {
+      highBudgetBtn!.click();
+    });
+    await vi.waitFor(() => expect(searchPayloads).toHaveLength(3));
+    expect(searchPayloads[2]).toMatchObject({
+      query: "季度总结",
+      budget: "high",
+      mediaTypes: ["document"],
+    });
+    await act(async () => {
+      lowBudgetBtn!.click();
+    });
+    await vi.waitFor(() => expect(searchPayloads).toHaveLength(4));
+    expect(searchPayloads[3]).toMatchObject({
+      query: "季度总结",
+      budget: "low",
+      mediaTypes: ["document"],
+    });
   });
 });

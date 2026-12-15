@@ -1819,8 +1819,11 @@ export type LibraryIndexState =
   | "error"
   | "unavailable";
 
+export type LibrarySearchBudget = "low" | "mid" | "high";
+
 export interface LibrarySearchResponse {
   readonly query: string;
+  readonly budget?: LibrarySearchBudget;
   readonly mediaTypes: readonly LibraryMediaType[];
   readonly durationMs: number;
   readonly hits: readonly LibrarySearchHitData[];
@@ -2219,8 +2222,11 @@ function normalizeLibrarySearchResponse(raw: unknown): LibrarySearchResponse {
     : [];
   const indexState = parseOptionalLibraryIndexState(rec.indexState);
   const notice = readNonEmptyString(rec.notice);
+  const budget: LibrarySearchBudget | undefined =
+    rec.budget === "low" || rec.budget === "mid" || rec.budget === "high" ? rec.budget : undefined;
   return {
     query: typeof rec.query === "string" ? rec.query : "",
+    ...(budget !== undefined ? { budget } : {}),
     mediaTypes,
     durationMs: typeof rec.durationMs === "number" ? rec.durationMs : 0,
     hits,
@@ -2528,6 +2534,7 @@ export async function searchLibrary(
     readonly query: string;
     readonly folder?: string;
     readonly limit?: number;
+    readonly budget?: LibrarySearchBudget;
     readonly mediaTypes?: readonly LibraryMediaType[];
   },
   signal?: AbortSignal,
@@ -2539,6 +2546,7 @@ export async function searchLibrary(
       query: input.query,
       ...(input.folder ? { folder: input.folder } : {}),
       ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      ...(input.budget ? { budget: input.budget } : {}),
       ...(input.mediaTypes && input.mediaTypes.length > 0
         ? { mediaTypes: [...input.mediaTypes] }
         : {}),
