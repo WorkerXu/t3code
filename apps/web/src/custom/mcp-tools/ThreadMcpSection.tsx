@@ -6,6 +6,7 @@ import {
   type EnvironmentId,
   type ProjectId,
   type ProviderInstanceId,
+  type ServerProviderSkill,
   type ThreadId,
   type ThreadToolOverrides,
 } from "@t3tools/contracts";
@@ -45,8 +46,10 @@ import {
 } from "./ThreadToolsPickerDialog";
 import { LocalSkillDetailDialog, type LocalSkillDetailTarget } from "./LocalSkillDetailDialog";
 import {
+  fetchAntigravityBuiltInSkills,
   fetchToolsMetadata,
   syncAntigravityProjectSkills,
+  type AntigravityBuiltInSkillData,
   type McpServerMetadataData,
 } from "./toolsApi";
 import { useLocalSkillPolicies } from "./useLocalSkillPolicies";
@@ -186,6 +189,10 @@ export function ThreadMcpSection({
     readonly key: string;
     readonly servers: Readonly<Record<string, McpServerMetadataData>>;
   } | null>(null);
+  const [antigravityBuiltInState, setAntigravityBuiltInState] = useState<{
+    readonly environmentId: string;
+    readonly skills: ReadonlyArray<ServerProviderSkill>;
+  } | null>(null);
   const [pendingDeltas, setPendingDeltas] = useState<ReadonlyArray<PendingNativeDelta>>([]);
   const [acknowledgedState, setAcknowledgedState] = useState<AcknowledgedThreadOverrides | null>(
     null,
@@ -202,6 +209,44 @@ export function ThreadMcpSection({
       ? detailSkillState.skill
       : null;
   const metadataKey = isLocalWorkbench ? `${environmentId}\0${projectId}` : null;
+  const shouldLoadAntigravityBuiltIns = isLocalWorkbench && isAntigravityDriver;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads Antigravity built-in skills from Sidecar because upstream server does not scan antigravity-acp/builtin/skills
+  useEffect(() => {
+    if (!shouldLoadAntigravityBuiltIns) return;
+    const controller = new AbortController();
+    void fetchAntigravityBuiltInSkills({
+      environmentId,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const rawList = Array.isArray(res?.skills) ? res.skills : [];
+        const mapped: ServerProviderSkill[] = rawList
+          .filter(
+            (item): item is AntigravityBuiltInSkillData =>
+              typeof item?.name === "string" &&
+              item.name.trim().length > 0 &&
+              typeof item.path === "string" &&
+              item.path.trim().length > 0,
+          )
+          .map((item) => ({
+            name: item.name.trim(),
+            path: item.path.trim(),
+            enabled: true,
+            scope: "system",
+            ...(item.description?.trim() ? { description: item.description.trim() } : {}),
+            ...(item.userInvocationOnly ? { userInvocationOnly: true } : {}),
+          }));
+        setAntigravityBuiltInState({ environmentId, skills: mapped });
+      })
+      .catch(() => {
+        // Non-blocking: tool panel degrades cleanly if Sidecar built-in skill discovery fails.
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [shouldLoadAntigravityBuiltIns, environmentId]);
 
   const localPolicyMode: "codex" | "antigravity" = isAntigravityDriver ? "antigravity" : "codex";
   const localPolicySkillPaths =
@@ -289,6 +334,11 @@ export function ThreadMcpSection({
     projectId,
     threadToolOverrides: effectiveOverrides,
   });
+  const extraAntigravityBuiltInSkills =
+    shouldLoadAntigravityBuiltIns && antigravityBuiltInState?.environmentId === environmentId
+      ? antigravityBuiltInState.skills
+      : undefined;
+
   const skillRows = deriveProviderSkillRows({
     provider: activeProvider,
     providers: providers ?? undefined,
@@ -301,6 +351,7 @@ export function ThreadMcpSection({
       localPolicyMode === "antigravity" ? localManualOnlyPaths : undefined,
     includeAntigravitySkills: isLocalAntigravityWorktree,
     includeAntigravityReadOnlySkills: isAntigravityDriver && !isLocalAntigravityWorktree,
+    extraAntigravityBuiltInSkills,
   });
 
   const hasAnyTools = mcpRows.length > 0 || skillRows.length > 0 || snapshotRefresh.scanning;

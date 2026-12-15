@@ -1704,4 +1704,180 @@ describe("ThreadMcpSection (Unified Tools Panel + Picker Dialog)", () => {
     await expect.element(page.getByRole("button", { name: "保存", exact: true })).toBeDisabled();
     expect(syncCalls).toHaveLength(1);
   });
+
+  it("loads Antigravity built-in skills from Sidecar when upstream provider.skills has none", async () => {
+    const recallPath = "/home/u/.gemini/config/skills/hindsight-recall/SKILL.md";
+    const swarmPath =
+      "/home/u/.t3/userdata/providers/antigravity/h/antigravity-acp/builtin/skills/native_swarm/SKILL.md";
+    const workflowPath =
+      "/home/u/.t3/userdata/providers/antigravity/h/antigravity-acp/builtin/skills/run-workflow/SKILL.md";
+    const syncCalls: Array<{ readonly disabledSkills?: readonly string[] }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/tools/antigravity-builtin-skills")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              skills: [
+                {
+                  name: "run-workflow",
+                  description: "Orchestrate multi-agent workflows",
+                  path: workflowPath,
+                  userInvocationOnly: false,
+                },
+                {
+                  name: "swarm",
+                  description: "Run a parallel multi-agent swarm",
+                  path: swarmPath,
+                  userInvocationOnly: true,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/skill-policies")) {
+        return new Response(JSON.stringify({ ok: true, data: { policiesByPath: {} } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/workbench/tools/metadata")) {
+        return new Response(
+          JSON.stringify({ ok: true, data: { servers: {}, probingMcpNames: [] } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/translate-descriptions")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: { translations: {}, degraded: false, cachedCount: 0, translatedCount: 0 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/skill-detail")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              name: "swarm",
+              description: "Run a parallel multi-agent swarm",
+              frontmatter: [
+                { key: "name", value: "swarm" },
+                { key: "disable-model-invocation", value: "true" },
+              ],
+              markdown: "# Swarm\n\nCollaborate on a shared message board.",
+              contentHash: "swarmbuiltin123",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/workbench/tools/antigravity-skills-sync")) {
+        const payload = JSON.parse(String(init?.body ?? "{}")) as {
+          disabledSkills?: string[];
+        };
+        syncCalls.push(payload);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              projectId,
+              excludedSkills: payload.disabledSkills ?? [],
+              syncedDirectories: ["/wt/agent/t3-wt1"],
+              unchangedDirectories: [],
+              skippedTracked: [],
+              failedDirectories: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    // Upstream server only reports the user skill (matching live AntigravitySkills.ts behavior).
+    const agyProvider = makeProvider("antigravity", [
+      {
+        name: "hindsight-recall",
+        path: recallPath,
+        description: "回顾历史对话",
+        scope: "user",
+      },
+    ]);
+
+    using ctx = setup(
+      makeSettings([], {
+        disabledSkills: ["swarm"],
+      }),
+      [agyProvider],
+    );
+    mocks.projectionByThread.set(
+      threadA,
+      makeProjection(threadA, { worktreePath: "/wt/agent/t3-wt1" }),
+    );
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={ctx.registry}>
+        <ToastProvider timeout={0}>
+          <div className="w-[260px]">
+            <ThreadMcpSection
+              environmentId={envId}
+              threadId={threadA}
+              projectId={projectId}
+              gitCwd="/wt/agent/t3-wt1"
+              workspaceRoot="/repo"
+              providerInstanceId={ProviderInstanceId.make("antigravity")}
+            />
+          </div>
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // Sidecar-discovered built-in skills appear read-only in sidebar with 内置 + 仅手动 badges.
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-thread-tool-name="swarm"]')).not.toBeNull(),
+    );
+    const swarmRow = document.querySelector<HTMLElement>('[data-thread-tool-name="swarm"]')!;
+    expect(swarmRow.textContent).toContain("内置");
+    expect(swarmRow.textContent).toContain("仅手动");
+    expect(document.querySelector('[data-thread-tool-remove="skill:swarm"]')).toBeNull();
+    expect(document.querySelector('[data-thread-tool-name="run-workflow"]')).not.toBeNull();
+
+    // Picker exposes the 内置 tab with both Sidecar built-ins and opens detail dialog.
+    await userEvent.click(page.getByRole("button", { name: "添加工具" }));
+    await expect.element(page.getByRole("dialog", { name: "添加工具" })).toBeVisible();
+    const builtInTab = document.querySelector<HTMLButtonElement>(
+      '[data-tools-picker-filter="builtin"]',
+    );
+    expect(builtInTab?.textContent).toBe("内置");
+    await userEvent.click(builtInTab!);
+    expect(document.querySelector('[data-tools-picker-item="skill:swarm"]')).not.toBeNull();
+    expect(document.querySelector('[data-tools-picker-item="skill:run-workflow"]')).not.toBeNull();
+
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-tools-picker-skill-detail="swarm"]')!,
+    );
+    await expect.element(page.getByRole("dialog", { name: "Skill 详情：swarm" })).toBeVisible();
+    await expect.element(page.getByText("Collaborate on a shared message board.")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "关闭 Skill 详情" }));
+    await userEvent.click(page.getByRole("button", { name: "取消" }));
+
+    // Toggling off the user skill still excludes Sidecar built-ins from antigravity-skills-sync.
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>(
+        '[data-thread-tool-remove="skill:hindsight-recall"]',
+      )!,
+    );
+    await vi.waitFor(() => expect(syncCalls).toHaveLength(1));
+    expect(syncCalls[0]?.disabledSkills).toEqual(["hindsight-recall"]);
+  });
 });

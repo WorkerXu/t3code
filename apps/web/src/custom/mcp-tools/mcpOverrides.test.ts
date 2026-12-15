@@ -2171,4 +2171,122 @@ describe("skill filtering, overrides, and local lexical search", () => {
       },
     ]);
   });
+
+  it("merges Sidecar extraAntigravityBuiltInSkills even when provider.skills is empty, dedupes overlaps, and ignores non-Antigravity drivers", () => {
+    const emptyAgy = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: "antigravity",
+      displayName: "Antigravity",
+      enabled: true,
+      skills: [],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+
+    const extraBuiltIns = [
+      {
+        name: "run-workflow",
+        path: "/home/u/.t3/userdata/providers/antigravity/h/antigravity-acp/builtin/skills/run-workflow/SKILL.md",
+        description: "Orchestrate workflows",
+        scope: "system",
+        enabled: true,
+      },
+      {
+        name: "swarm",
+        path: "/home/u/.t3/userdata/providers/antigravity/h/antigravity-acp/builtin/skills/native_swarm/SKILL.md",
+        description: "Multi-agent swarm",
+        scope: "system",
+        enabled: true,
+        userInvocationOnly: true,
+      },
+      {
+        // Non-builtin entry passed via extraAntigravityBuiltInSkills must be ignored.
+        name: "spoofed-user-skill",
+        path: "/home/u/.gemini/config/skills/spoofed/SKILL.md",
+        description: "Not a builtin",
+        scope: "user",
+        enabled: true,
+      },
+    ];
+
+    const rows = deriveProviderSkillRows({
+      provider: emptyAgy,
+      cwd: "/repo",
+      settings: makeSettings(),
+      projectId,
+      includeAntigravityReadOnlySkills: true,
+      extraAntigravityBuiltInSkills: extraBuiltIns,
+    });
+
+    expect(
+      rows.map((row) => ({
+        name: row.name,
+        builtIn: row.builtIn,
+        readOnly: row.readOnly,
+        sourceLabel: row.sourceLabel,
+        userInvocationOnly: row.userInvocationOnly,
+      })),
+    ).toEqual([
+      {
+        name: "run-workflow",
+        builtIn: true,
+        readOnly: true,
+        sourceLabel: "内置",
+        userInvocationOnly: false,
+      },
+      {
+        name: "swarm",
+        builtIn: true,
+        readOnly: true,
+        sourceLabel: "内置",
+        userInvocationOnly: true,
+      },
+    ]);
+
+    // Upstream skill takes precedence when both upstream and Sidecar report the same built-in name.
+    const agyWithOverlap = {
+      ...emptyAgy,
+      skills: [
+        {
+          name: "run-workflow",
+          path: "/home/u/.t3/userdata/providers/antigravity/h/antigravity-acp/builtin/skills/run-workflow/SKILL.md",
+          description: "Upstream description",
+          scope: "system",
+          enabled: true,
+        },
+      ],
+    } as unknown as ServerProvider;
+    const deduped = deriveProviderSkillRows({
+      provider: agyWithOverlap,
+      cwd: "/repo",
+      settings: makeSettings(),
+      projectId,
+      includeAntigravitySkills: true,
+      extraAntigravityBuiltInSkills: extraBuiltIns,
+    });
+    expect(deduped.map((row) => row.name)).toEqual(["run-workflow", "swarm"]);
+    expect(deduped.find((row) => row.name === "run-workflow")?.description).toBe(
+      "Upstream description",
+    );
+
+    // Non-Antigravity drivers ignore extraAntigravityBuiltInSkills completely.
+    const codex = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: "codex",
+      displayName: "Codex",
+      enabled: true,
+      skills: [],
+      models: [],
+      slashCommands: [],
+    } as unknown as ServerProvider;
+    expect(
+      deriveProviderSkillRows({
+        provider: codex,
+        cwd: "/repo",
+        settings: makeSettings(),
+        projectId,
+        extraAntigravityBuiltInSkills: extraBuiltIns,
+      }),
+    ).toEqual([]);
+  });
 });

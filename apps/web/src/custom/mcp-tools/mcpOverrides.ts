@@ -906,6 +906,7 @@ export function deriveProviderSkillRows(input: {
   readonly antigravityManualOnlyPaths?: ReadonlySet<string> | undefined;
   readonly includeAntigravitySkills?: boolean | undefined;
   readonly includeAntigravityReadOnlySkills?: boolean | undefined;
+  readonly extraAntigravityBuiltInSkills?: ReadonlyArray<ServerProviderSkill> | undefined;
 }): ReadonlyArray<EffectiveSkillRow> {
   if (!input.provider) return [];
   const driver = input.provider.driver;
@@ -916,7 +917,12 @@ export function deriveProviderSkillRows(input: {
     input.includeAntigravityReadOnlySkills === true &&
     driver === "antigravity";
   if (!isNativeSkillDriver && !isAntigravityEditable && !isAntigravityReadOnly) return [];
-  const rawSkills = resolveEffectiveProviderSkillsForCwd(input.provider, input.cwd);
+  const baseRawSkills = resolveEffectiveProviderSkillsForCwd(input.provider, input.cwd);
+  const extraBuiltIns =
+    driver === "antigravity" && input.extraAntigravityBuiltInSkills !== undefined
+      ? input.extraAntigravityBuiltInSkills.filter((skill) => isBuiltInSkill(skill, driver))
+      : [];
+  const rawSkills = extraBuiltIns.length > 0 ? [...baseRawSkills, ...extraBuiltIns] : baseRawSkills;
   if (rawSkills.length === 0) return [];
 
   const projectResolved = resolveProjectSettings(input.settings, input.projectId).settings;

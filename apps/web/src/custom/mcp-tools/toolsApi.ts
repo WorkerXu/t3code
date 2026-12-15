@@ -279,6 +279,31 @@ export async function translateToolDescriptions(input: {
   });
 }
 
+export interface AntigravityBuiltInSkillData {
+  readonly name: string;
+  readonly description: string;
+  readonly path: string;
+  readonly userInvocationOnly: boolean;
+}
+
+export interface AntigravityBuiltInSkillsResponseData {
+  readonly skills: readonly AntigravityBuiltInSkillData[];
+}
+
+export async function fetchAntigravityBuiltInSkills(input: {
+  readonly environmentId: string;
+  readonly signal?: AbortSignal;
+}): Promise<AntigravityBuiltInSkillsResponseData> {
+  const params = new URLSearchParams({ environmentId: input.environmentId });
+  return requestToolsJson<AntigravityBuiltInSkillsResponseData>(
+    `/antigravity-builtin-skills?${params.toString()}`,
+    {
+      method: "GET",
+      ...(input.signal ? { signal: input.signal } : {}),
+    },
+  );
+}
+
 export interface AntigravitySkillsSyncFailureData {
   readonly directory: string;
   readonly error: string;
