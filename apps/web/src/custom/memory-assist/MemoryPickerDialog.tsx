@@ -31,6 +31,7 @@ import {
   type MemoryDetailRecord,
 } from "./MemoryDetailDialog";
 import { SearchableMultiSelect, type SearchableMultiSelectOption } from "./SearchableMultiSelect";
+import { buildGroupedMemoryTagOptions } from "./memoryTagGroups";
 import {
   HINDSIGHT_BUDGET_LABELS,
   HINDSIGHT_FACT_TYPE_LABELS,
@@ -181,11 +182,9 @@ export function MemoryPickerDialog({
     optionsOpen,
   );
 
-  const tagSelectOptions: SearchableMultiSelectOption[] = (bankOptions?.tags ?? []).map((item) => ({
-    value: item.tag,
-    label: item.tag,
-    count: item.count,
-  }));
+  const tagSelectOptions: SearchableMultiSelectOption[] = buildGroupedMemoryTagOptions(
+    bankOptions?.tags ?? [],
+  );
 
   const mentalModelSelectOptions: SearchableMultiSelectOption[] = (
     bankOptions?.mentalModels ?? []

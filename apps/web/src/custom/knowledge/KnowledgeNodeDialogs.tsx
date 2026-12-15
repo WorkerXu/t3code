@@ -21,6 +21,7 @@ import {
   SearchableMultiSelect,
   type SearchableMultiSelectOption,
 } from "../memory-assist/SearchableMultiSelect";
+import { buildGroupedMemoryTagOptions } from "../memory-assist/memoryTagGroups";
 import { useMemoryBankOptions } from "../memory-assist/useMemoryBankOptions";
 import type { HindsightBudget, HindsightFactType, HindsightTagsMatch } from "../workbench/api";
 import {
@@ -832,12 +833,8 @@ export function KnowledgePageDialog({
     }
   };
 
-  const tagSelectOptions: SearchableMultiSelectOption[] = (bankOptions.data?.tags ?? []).map(
-    (item) => ({
-      value: item.tag,
-      label: item.tag,
-      ...(item.count > 0 ? { count: item.count } : { badge: "已配置" }),
-    }),
+  const tagSelectOptions: SearchableMultiSelectOption[] = buildGroupedMemoryTagOptions(
+    bankOptions.data?.tags ?? [],
   );
 
   return (

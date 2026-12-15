@@ -1202,6 +1202,264 @@ describe("KnowledgePage", () => {
     expect(updatePageBodies[0]?.tags).toEqual(["repo:t3code", "repo:fresh-sync", "ops-manual"]);
   });
 
+  it("groups knowledge tag selector, filters via repo/knowledge pills, hides gitlog cursors by default, and reveals cursors via toggle or search", async () => {
+    using _cleanup = createTestCleanup();
+    await page.viewport(1280, 820);
+
+    const bankId = "coding-agent::workbench";
+    const createPageBodies: Array<Record<string, unknown>> = [];
+    const customPages: MockCustomPage[] = [
+      {
+        id: "kp-base",
+        mentalModelId: "mm-base",
+        name: "基础知识页",
+        parentId: null,
+        folderPath: "",
+        sourceQuery: "基础查询",
+        consultScenario: "",
+        globalConsult: false,
+        tags: [],
+        maxTokens: 4096,
+        body: "# 基础知识页\n\n测试正文。",
+        isStale: false,
+      },
+    ];
+
+    const groupedTags = [
+      { tag: "gitlog-head:deadbeef12345678", memoryCount: 1, mentalModelCount: 0, count: 1 },
+      { tag: "survey-state:sync-1", memoryCount: 1, mentalModelCount: 0, count: 1 },
+      { tag: "source:git", memoryCount: 8, mentalModelCount: 0, count: 8 },
+      { tag: "ops-runbook", memoryCount: 6, mentalModelCount: 0, count: 6 },
+      { tag: "knowledge:component", memoryCount: 4, mentalModelCount: 0, count: 4 },
+      { tag: "knowledge:convention", memoryCount: 0, mentalModelCount: 0, count: 0 },
+      { tag: "repo:t3code", memoryCount: 15, mentalModelCount: 0, count: 15 },
+      { tag: "repo:agent", memoryCount: 1, mentalModelCount: 0, count: 1 },
+      { tag: "repo:product-hub", memoryCount: 0, mentalModelCount: 0, count: 0 },
+    ];
+
+    const toSummary = (p: MockCustomPage) => ({
+      id: p.id,
+      mentalModelId: p.mentalModelId,
+      name: p.name,
+      parentId: p.parentId,
+      folderPath: p.folderPath,
+      sourceQuery: p.sourceQuery,
+      consultScenario: p.consultScenario,
+      globalConsult: p.globalConsult,
+      tags: p.tags,
+      isStale: p.isStale,
+      lastRefreshedAt: "2026-12-13T10:00:00Z",
+      lastRefreshFailedAt: null,
+      refreshCron: "15 * * * *",
+      trigger: {
+        mode: "delta",
+        refreshAfterConsolidation: false,
+        refreshCron: "15 * * * *",
+        fullRefreshCron: "0 3 * * 0",
+        factTypes: ["world", "experience", "observation"],
+        tagsMatch: "all",
+      },
+      documentTokens: 600,
+      maxTokens: p.maxTokens,
+      capacityRatio: 600 / p.maxTokens,
+      capacityLevel: "normal",
+      deltaOperationsSkippedCount: 0,
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl, "http://127.0.0.1");
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+
+      if (url.pathname === "/api/workbench/memory/banks") {
+        return makeJsonResponse({
+          banks: [
+            {
+              bankId,
+              name: "Workbench",
+              factCount: 120,
+              lastWriteAt: "2026-12-13T10:00:00Z",
+              updatedAt: "2026-12-13T10:00:00Z",
+            },
+          ],
+          suggestedBankId: bankId,
+        });
+      }
+
+      if (url.pathname === "/api/workbench/memory/bank-options") {
+        return makeJsonResponse({
+          bankId,
+          tags: groupedTags,
+          mentalModels: [],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project") {
+        return makeJsonResponse({
+          workspaceRoot: "/home/ubuntu/work/task-1",
+          isScratch: false,
+          bound: true,
+          bankId,
+          defaultBankId: bankId,
+          worktreePath: null,
+          worktreeMapped: false,
+          retainTags: [],
+          hasExternalFolders: false,
+          externalFolderPaths: [],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/pages") {
+        if (method === "GET") {
+          return makeJsonResponse({
+            bankId,
+            tree: customPages.map((p) => ({ kind: "page" as const, ...toSummary(p) })),
+            pages: customPages.map(toSummary),
+            systemPages: [],
+          });
+        }
+        if (method === "POST") {
+          createPageBodies.push(body);
+          const created: MockCustomPage = {
+            id: "kp-grouped-created",
+            mentalModelId: "mm-grouped-created",
+            name: String(body.name),
+            parentId: null,
+            folderPath: "",
+            sourceQuery: String(body.sourceQuery),
+            consultScenario: "",
+            globalConsult: false,
+            tags: Array.isArray(body.tags) ? (body.tags as string[]) : [],
+            maxTokens: 4096,
+            body: "# 分组标签页\n\n生成正文。",
+            isStale: false,
+          };
+          customPages.push(created);
+          return makeJsonResponse({ page: toSummary(created), operationId: "op-grouped-tags" });
+        }
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/page") {
+        const pageId = url.searchParams.get("pageId") ?? "";
+        const target = customPages.find((p) => p.id === pageId);
+        if (target) {
+          return makeJsonResponse({
+            ...toSummary(target),
+            bankId,
+            body: target.body,
+            markdown: target.body,
+            createdAt: "2026-12-10T00:00:00Z",
+            lastFullRefreshedAt: null,
+            isSystem: false,
+            systemKind: null,
+          });
+        }
+        return makeJsonResponse({ error: "not found" }, 404);
+      }
+
+      if (url.pathname === "/api/workbench/instruction-files/inspect") {
+        return makeJsonResponse({
+          scope: url.searchParams.get("scope") ?? "global",
+          dir: url.searchParams.get("dir"),
+          resolvedDir: url.searchParams.get("dir"),
+          files: [],
+        });
+      }
+
+      return makeJsonResponse({ error: `unhandled ${url.pathname}` }, 404);
+    });
+
+    await using _screen = await renderPage({
+      cwd: "/home/ubuntu/work/task-1",
+      returnTo: "/env-local/thread-1",
+    });
+
+    await expect.element(page.getByText("测试正文。")).toBeVisible();
+
+    await userEvent.click(document.querySelector('[data-knowledge-new-page-btn="true"]')!);
+    await userEvent.fill(page.getByLabelText("页面标题"), "语义分组标签页");
+    await userEvent.fill(page.getByLabelText("源查询"), "测试分组标签筛选与游标隐藏");
+    await userEvent.click(document.querySelector('[data-knowledge-advanced-toggle="true"]')!);
+
+    const tagCombobox = page.getByLabelText("标签");
+    await userEvent.click(tagCombobox);
+
+    await expect.element(page.getByRole("option", { name: /repo:agent/ })).toBeVisible();
+    const portalEl = document.querySelector<HTMLElement>(
+      '[data-multi-select-portal="knowledge-page-tags"]',
+    );
+    expect(portalEl).not.toBeNull();
+
+    // Default state hides gitlog-head and survey-state tags
+    expect(
+      portalEl?.querySelector('[data-multi-select-option="gitlog-head:deadbeef12345678"]'),
+    ).toBeNull();
+    expect(portalEl?.querySelector('[data-multi-select-option="survey-state:sync-1"]')).toBeNull();
+
+    // Filter via 仓库 pill -> only repo:* shown
+    await userEvent.click(portalEl!.querySelector('[data-multi-select-group-tab="repo"]')!);
+    expect(
+      [...(portalEl?.querySelectorAll("[data-multi-select-option]") ?? [])].map((el) =>
+        el.getAttribute("data-multi-select-option"),
+      ),
+    ).toEqual(["repo:agent", "repo:t3code", "repo:product-hub"]);
+
+    // Filter via 知识分类 pill -> only knowledge:* shown
+    await userEvent.click(portalEl!.querySelector('[data-multi-select-group-tab="knowledge"]')!);
+    expect(
+      [...(portalEl?.querySelectorAll("[data-multi-select-option]") ?? [])].map((el) =>
+        el.getAttribute("data-multi-select-option"),
+      ),
+    ).toEqual(["knowledge:component", "knowledge:convention"]);
+
+    // Switch back to 全部
+    await userEvent.click(portalEl!.querySelector('[data-multi-select-group-tab="all"]')!);
+    expect(portalEl?.querySelector('[data-multi-select-option="ops-runbook"]')).not.toBeNull();
+
+    // Toggle 显示系统游标 (2) -> reveals cursor tags, click again -> hides them
+    const toggleHiddenBtn = portalEl!.querySelector<HTMLButtonElement>(
+      '[data-multi-select-toggle-hidden="true"]',
+    );
+    expect(toggleHiddenBtn?.textContent).toContain("显示系统游标 (2)");
+    await userEvent.click(toggleHiddenBtn!);
+    await expect
+      .element(page.getByRole("option", { name: /gitlog-head:deadbeef12345678/ }))
+      .toBeVisible();
+    await userEvent.click(toggleHiddenBtn!);
+    expect(
+      portalEl?.querySelector('[data-multi-select-option="gitlog-head:deadbeef12345678"]'),
+    ).toBeNull();
+
+    // Direct search for "gitlog" surfaces hidden cursor tag; select it + Chinese knowledge match + repo tag
+    await userEvent.fill(tagCombobox, "gitlog");
+    await expect
+      .element(page.getByRole("option", { name: /gitlog-head:deadbeef12345678/ }))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /gitlog-head:deadbeef12345678/ }));
+
+    await userEvent.fill(tagCombobox, "组件地图");
+    await expect.element(page.getByRole("option", { name: /knowledge:component/ })).toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /knowledge:component/ }));
+
+    await userEvent.fill(tagCombobox, "t3code");
+    await userEvent.click(page.getByRole("option", { name: /repo:t3code/ }));
+
+    // Escape closes ONLY dropdown, keeping Dialog open
+    await userEvent.keyboard("{Escape}");
+    expect(document.querySelector('[data-multi-select-portal="knowledge-page-tags"]')).toBeNull();
+    expect(document.querySelector('[data-knowledge-page-dialog="true"]')).not.toBeNull();
+
+    await userEvent.click(document.querySelector('[data-knowledge-page-submit="true"]')!);
+    await vi.waitFor(() => expect(createPageBodies).toHaveLength(1));
+    expect(createPageBodies[0]?.tags).toEqual([
+      "gitlog-head:deadbeef12345678",
+      "knowledge:component",
+      "repo:t3code",
+    ]);
+  });
+
   it("supports health overview filters, batch refresh stale/folder, dual-mode semantic search, folder quick actions, dry-run preview, export/copy, TOC, and advanced trigger validation", async () => {
     using _cleanup = createTestCleanup();
     await page.viewport(1440, 900);

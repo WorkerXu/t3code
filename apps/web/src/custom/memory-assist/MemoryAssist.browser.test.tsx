@@ -928,4 +928,160 @@ describe("Hindsight Memory Reflect UI", () => {
     await vi.waitFor(() => expect(bankBFetchCount).toBe(2));
     expect(document.querySelector('[data-probe-tags="true"]')?.textContent).toBe("repo:t3code");
   });
+
+  it("groups reflect tag selector by semantics, hides gitlog-head cursors by default, filters via group pills, reveals cursors via toggle or search, and submits raw tag values", async () => {
+    using env = stubEnvironment();
+    const reflectRequests: Array<Record<string, unknown>> = [];
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/memory/banks")) {
+        return jsonResponse({ banks: SAMPLE_BANKS, suggestedBankId: "主工作区" });
+      }
+      if (url.includes("/api/workbench/memory/bank-options")) {
+        return jsonResponse({
+          bankId: "主工作区",
+          tags: [
+            { tag: "gitlog-head:abcdef1234567890", count: 1 },
+            { tag: "survey-state:main", count: 1 },
+            { tag: "source:git", count: 15 },
+            { tag: "deploy", count: 9 },
+            { tag: "knowledge:convention", count: 5 },
+            { tag: "knowledge:decision", count: 0 },
+            { tag: "repo:t3code", count: 12 },
+            { tag: "repo:agent", count: 2 },
+            { tag: "repo:product-hub", count: 0 },
+          ],
+          mentalModels: [{ id: "mm-guide-1", name: "T3 工作台开发与上线约定", isPage: true }],
+        });
+      }
+      if (url.includes("/api/workbench/memory/reflect")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        reflectRequests.push(body);
+        return jsonResponse({
+          reflectId: "ref-grouped-1",
+          bankId: String(body.bankId),
+          query: String(body.query),
+          text: "已按标签分组过滤完成反思。",
+          basedOn: { memories: [], mentalModels: [], directives: [] },
+          usage: null,
+          trace: null,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: "not found" } }, 404);
+    });
+
+    await using _screen = await render(<ComposerHarness initialPrompt="" />);
+    await userEvent.click(page.getByRole("button", { name: "记忆反思" }));
+    await vi.waitFor(() =>
+      expect(page.getByRole("combobox", { name: "选择记忆库" }).element()).toHaveValue("主工作区"),
+    );
+
+    await userEvent.click(page.getByRole("button", { name: /选项/ }));
+    const tagInput = page.getByLabelText("反思标签");
+    await userEvent.click(tagInput);
+
+    // Wait for grouped options to render; internal gitlog/survey cursors MUST be hidden by default
+    await expect.element(page.getByRole("option", { name: /repo:agent/ })).toBeVisible();
+    const portalEl = document.querySelector<HTMLElement>(
+      '[data-multi-select-portal="reflect-tags"]',
+    );
+    expect(portalEl).not.toBeNull();
+    expect(
+      portalEl?.querySelector('[data-multi-select-option="gitlog-head:abcdef1234567890"]'),
+    ).toBeNull();
+    expect(portalEl?.querySelector('[data-multi-select-option="survey-state:main"]')).toBeNull();
+
+    // Group headers appear in priority order and repo:agent is pinned first with Chinese sublabel
+    const groupHeaders = [
+      ...(portalEl?.querySelectorAll("[data-multi-select-group-header]") ?? []),
+    ].map((el) => el.getAttribute("data-multi-select-group-header"));
+    expect(groupHeaders).toEqual(["repo", "knowledge", "custom", "source"]);
+    const renderedOptionValues = [
+      ...(portalEl?.querySelectorAll("[data-multi-select-option]") ?? []),
+    ].map((el) => el.getAttribute("data-multi-select-option"));
+    expect(renderedOptionValues[0]).toBe("repo:agent");
+    expect(
+      portalEl?.querySelector('[data-multi-select-option="repo:agent"]')?.textContent,
+    ).toContain("全局 / 工作区根");
+
+    // Top group filter pills narrow options immediately and switch back to 全部
+    await userEvent.click(portalEl!.querySelector('[data-multi-select-group-tab="repo"]')!);
+    expect(
+      [...(portalEl?.querySelectorAll("[data-multi-select-option]") ?? [])].map((el) =>
+        el.getAttribute("data-multi-select-option"),
+      ),
+    ).toEqual(["repo:agent", "repo:t3code", "repo:product-hub"]);
+    expect(
+      portalEl?.querySelector('[data-multi-select-option="repo:product-hub"]')?.textContent,
+    ).toContain("已配置");
+
+    await userEvent.click(portalEl!.querySelector('[data-multi-select-group-tab="knowledge"]')!);
+    expect(
+      [...(portalEl?.querySelectorAll("[data-multi-select-option]") ?? [])].map((el) =>
+        el.getAttribute("data-multi-select-option"),
+      ),
+    ).toEqual(["knowledge:convention", "knowledge:decision"]);
+    expect(
+      portalEl?.querySelector('[data-multi-select-option="knowledge:convention"]')?.textContent,
+    ).toContain("开发约定");
+
+    await userEvent.click(portalEl!.querySelector('[data-multi-select-group-tab="all"]')!);
+    expect(portalEl?.querySelector('[data-multi-select-option="deploy"]')).not.toBeNull();
+
+    // Keyboard navigation skips sticky group headers across repo -> knowledge boundary
+    await userEvent.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{ArrowDown}{Enter}");
+    expect(document.querySelector('[data-multi-select-chip="knowledge:decision"]')).not.toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "移除 knowledge:decision" }));
+    expect(document.querySelector('[data-multi-select-chip="knowledge:decision"]')).toBeNull();
+
+    // Footer toggle reveals internal cursor tags and collapses them back
+    const toggleHiddenBtn = portalEl!.querySelector<HTMLButtonElement>(
+      '[data-multi-select-toggle-hidden="true"]',
+    );
+    expect(toggleHiddenBtn?.textContent).toContain("显示系统游标 (2)");
+    await userEvent.click(toggleHiddenBtn!);
+    await expect
+      .element(page.getByRole("option", { name: /gitlog-head:abcdef1234567890/ }))
+      .toBeVisible();
+    expect(toggleHiddenBtn?.textContent).toContain("收起系统游标 (2)");
+    await userEvent.click(toggleHiddenBtn!);
+    expect(
+      portalEl?.querySelector('[data-multi-select-option="gitlog-head:abcdef1234567890"]'),
+    ).toBeNull();
+
+    // Typing "gitlog" automatically reveals matching hidden cursor tag and allows selecting it
+    await userEvent.fill(tagInput, "gitlog");
+    await expect
+      .element(page.getByRole("option", { name: /gitlog-head:abcdef1234567890/ }))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /gitlog-head:abcdef1234567890/ }));
+
+    // Typing Chinese sublabel matches knowledge tag and selects its original raw value
+    await userEvent.fill(tagInput, "开发约定");
+    await expect.element(page.getByRole("option", { name: /knowledge:convention/ })).toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /knowledge:convention/ }));
+
+    // Select a repo tag and verify ungrouped mental model selector stays flat (no group tabs)
+    await userEvent.fill(tagInput, "t3code");
+    await userEvent.click(page.getByRole("option", { name: /repo:t3code/ }));
+    await userEvent.keyboard("{Escape}");
+    expect(document.querySelector('[data-multi-select-portal="reflect-tags"]')).toBeNull();
+
+    await userEvent.click(page.getByLabelText("排除的心智模型"));
+    const mmPortal = document.querySelector('[data-multi-select-portal="reflect-exclude-models"]');
+    expect(mmPortal).not.toBeNull();
+    expect(mmPortal?.querySelector('[data-multi-select-group-tabs="true"]')).toBeNull();
+    await userEvent.keyboard("{Escape}");
+
+    // Submit reflect and verify exact original tag values are sent
+    await userEvent.fill(page.getByPlaceholder("输入问题…"), "验证分组标签提交");
+    await userEvent.click(page.getByRole("button", { name: "反思", exact: true }));
+    await vi.waitFor(() => expect(reflectRequests).toHaveLength(1));
+    expect(reflectRequests[0]?.tags).toEqual([
+      "gitlog-head:abcdef1234567890",
+      "knowledge:convention",
+      "repo:t3code",
+    ]);
+  });
 });

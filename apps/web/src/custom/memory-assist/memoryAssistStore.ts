@@ -16,6 +16,7 @@ import {
   type HindsightSelectedItemRefData,
   type HindsightTagsMatch,
 } from "../workbench/api";
+import { isTechnicalMemoryTag } from "./memoryTagGroups";
 import type { TurnReflectSnapshot } from "./turnContextExtractor";
 
 export const MEMORY_PREFS_STORAGE_KEY = "t3code:workbench:hindsight-memory-prefs-v1";
@@ -203,8 +204,6 @@ const TRAILING_META_SEGMENT_RE =
   /\s*\|\s*((?:When|Involving|Context|Source|Occurred|Mentioned|Date|Entities)\s*:.*)$/iu;
 const BOILERPLATE_CONTEXT_RE =
   /conversation between the user and you|coding agent|git commit-message history for/iu;
-const TECHNICAL_TAG_RE =
-  /^(?:gitlog-head:|source:|session:|harness:|originator:|commit:|[0-9a-f]{16,}$)/iu;
 
 export function parseMemoryText(rawText: string): ParsedMemoryText {
   let working = rawText.trim();
@@ -254,7 +253,7 @@ export function splitMemoryTags(tags: readonly string[]): {
   const displayTags: string[] = [];
   const technicalTags: string[] = [];
   for (const tag of tags) {
-    if (TECHNICAL_TAG_RE.test(tag)) technicalTags.push(tag);
+    if (isTechnicalMemoryTag(tag)) technicalTags.push(tag);
     else displayTags.push(tag);
   }
   return { displayTags, technicalTags };
