@@ -2086,4 +2086,341 @@ describe("KnowledgePage", () => {
       },
     });
   });
+
+  it("collapses sibling folders in accordion mode across root folders, nested subfolders, and semantic hit navigation", async () => {
+    using _cleanup = createTestCleanup();
+    await page.viewport(1280, 820);
+
+    const bankId = "coding-agent::accordion-bank";
+    const folders: MockFolder[] = [
+      {
+        id: "kf-repo-a",
+        name: "核心仓库",
+        parentId: null,
+        folderPath: "核心仓库",
+        consultScenario: "",
+        globalConsult: false,
+      },
+      {
+        id: "kf-sub-a1",
+        name: "前端模块",
+        parentId: "kf-repo-a",
+        folderPath: "核心仓库/前端模块",
+        consultScenario: "",
+        globalConsult: false,
+      },
+      {
+        id: "kf-sub-a2",
+        name: "后端模块",
+        parentId: "kf-repo-a",
+        folderPath: "核心仓库/后端模块",
+        consultScenario: "",
+        globalConsult: false,
+      },
+      {
+        id: "kf-repo-b",
+        name: "运维仓库",
+        parentId: null,
+        folderPath: "运维仓库",
+        consultScenario: "",
+        globalConsult: false,
+      },
+    ];
+
+    const customPages: MockCustomPage[] = [
+      {
+        id: "kp-a1",
+        mentalModelId: "mm-a1",
+        name: "组件规范",
+        parentId: "kf-sub-a1",
+        folderPath: "核心仓库/前端模块",
+        sourceQuery: "整理前端组件规范",
+        consultScenario: "",
+        globalConsult: false,
+        tags: ["repo:t3code"],
+        maxTokens: 4096,
+        body: "# 组件规范\n\n前端页面正文。",
+        isStale: false,
+      },
+      {
+        id: "kp-a2",
+        mentalModelId: "mm-a2",
+        name: "接口规范",
+        parentId: "kf-sub-a2",
+        folderPath: "核心仓库/后端模块",
+        sourceQuery: "整理后端接口规范",
+        consultScenario: "",
+        globalConsult: false,
+        tags: ["repo:t3code"],
+        maxTokens: 4096,
+        body: "# 接口规范\n\n后端接口正文。",
+        isStale: false,
+      },
+      {
+        id: "kp-b1",
+        mentalModelId: "mm-b1",
+        name: "发布脚本",
+        parentId: "kf-repo-b",
+        folderPath: "运维仓库",
+        sourceQuery: "整理发布脚本流程",
+        consultScenario: "",
+        globalConsult: false,
+        tags: ["deploy"],
+        maxTokens: 4096,
+        body: "# 发布脚本\n\n运维脚本正文。",
+        isStale: false,
+      },
+    ];
+
+    const toSummary = (p: MockCustomPage) => ({
+      id: p.id,
+      mentalModelId: p.mentalModelId,
+      name: p.name,
+      parentId: p.parentId,
+      folderPath: p.folderPath,
+      sourceQuery: p.sourceQuery,
+      consultScenario: p.consultScenario,
+      globalConsult: p.globalConsult,
+      tags: p.tags,
+      isStale: p.isStale,
+      lastRefreshedAt: "2026-12-13T10:00:00Z",
+      lastRefreshFailedAt: null,
+      refreshCron: "15 * * * *",
+      trigger: null,
+      documentTokens: 600,
+      maxTokens: p.maxTokens,
+      capacityRatio: 600 / p.maxTokens,
+      capacityLevel: "normal",
+      deltaOperationsSkippedCount: 0,
+    });
+
+    const buildFolderTree = (parentId: string | null): unknown[] => {
+      const childFolders = folders
+        .filter((f) => f.parentId === parentId)
+        .map((f) => ({
+          kind: "folder" as const,
+          ...f,
+          timestamp: "2026-12-13T09:00:00Z",
+          children: buildFolderTree(f.id),
+        }));
+      const childPages = customPages
+        .filter((p) => p.parentId === parentId)
+        .map((p) => ({ kind: "page" as const, ...toSummary(p) }));
+      return [...childFolders, ...childPages];
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const rawUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl, "http://127.0.0.1");
+
+      if (url.pathname === "/api/workbench/memory/banks") {
+        return makeJsonResponse({
+          banks: [
+            {
+              bankId,
+              name: "Accordion Bank",
+              factCount: 50,
+              lastWriteAt: "2026-12-13T10:00:00Z",
+              updatedAt: "2026-12-13T10:00:00Z",
+            },
+          ],
+          suggestedBankId: bankId,
+        });
+      }
+
+      if (url.pathname === "/api/workbench/memory/bank-options") {
+        return makeJsonResponse({ bankId, tags: [], mentalModels: [] });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project") {
+        return makeJsonResponse({
+          workspaceRoot: "/home/ubuntu/work/task-accordion",
+          isScratch: false,
+          bound: true,
+          bankId,
+          defaultBankId: bankId,
+          worktreePath: null,
+          worktreeMapped: false,
+          retainTags: [],
+          hasExternalFolders: false,
+          externalFolderPaths: [],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/pages") {
+        return makeJsonResponse({
+          bankId,
+          tree: buildFolderTree(null),
+          pages: customPages.map(toSummary),
+          systemPages: [],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/page") {
+        const pageId = url.searchParams.get("pageId") ?? "";
+        const found = customPages.find((p) => p.id === pageId);
+        if (found) {
+          return makeJsonResponse({
+            ...toSummary(found),
+            bankId,
+            body: found.body,
+            markdown: found.body,
+            createdAt: "2026-12-10T00:00:00Z",
+            lastFullRefreshedAt: "2026-12-13T03:00:00Z",
+            isSystem: false,
+            systemKind: null,
+          });
+        }
+        return makeJsonResponse({ error: "not found" }, 404);
+      }
+
+      if (url.pathname === "/api/workbench/hindsight/project/pages/search") {
+        return makeJsonResponse({
+          bankId,
+          query: url.searchParams.get("q") ?? "",
+          hits: [
+            {
+              pageId: "kp-b1",
+              name: "发布脚本",
+              folderPath: "运维仓库",
+              isSystem: false,
+              systemKind: null,
+              score: 0.91,
+              rank: 1,
+              snippet: "命中发布流程摘要。",
+              updatedAt: "2026-12-13T10:00:00Z",
+            },
+          ],
+        });
+      }
+
+      if (url.pathname === "/api/workbench/instruction-files/inspect") {
+        return makeJsonResponse({
+          scope: url.searchParams.get("scope") ?? "global",
+          dir: url.searchParams.get("dir"),
+          resolvedDir: url.searchParams.get("dir"),
+          files: [],
+        });
+      }
+
+      return makeJsonResponse({ error: `unhandled ${url.pathname}` }, 404);
+    });
+
+    await using _screen = await renderPage({ cwd: "/home/ubuntu/work/task-accordion" });
+    await expect.element(page.getByText("前端页面正文。")).toBeVisible();
+
+    // Multi-root bank with no saved preference opens only the active page's ancestor chain
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-repo-a"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-sub-a1"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-sub-a2"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("false");
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-repo-b"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("false");
+    expect(document.querySelector('[data-knowledge-page-item="kp-a1"]')).not.toBeNull();
+    expect(document.querySelector('[data-knowledge-page-item="kp-a2"]')).toBeNull();
+    expect(document.querySelector('[data-knowledge-page-item="kp-b1"]')).toBeNull();
+
+    // Opening sibling root folder kf-repo-b collapses kf-repo-a even though selectedPageId is kp-a1
+    await userEvent.click(document.querySelector('[data-knowledge-folder-toggle="kf-repo-b"]')!);
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-repo-b"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-repo-a"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("false");
+    expect(document.querySelector('[data-knowledge-page-item="kp-b1"]')).not.toBeNull();
+    expect(document.querySelector('[data-knowledge-page-item="kp-a1"]')).toBeNull();
+
+    // Opening kf-repo-a collapses kf-repo-b; switching nested subfolders keeps ancestor open and collapses sibling subfolder
+    await userEvent.click(document.querySelector('[data-knowledge-folder-toggle="kf-repo-a"]')!);
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-repo-a"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-repo-b"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("false");
+
+    await userEvent.click(document.querySelector('[data-knowledge-folder-toggle="kf-sub-a2"]')!);
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-repo-a"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-sub-a2"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(document.querySelector('[data-knowledge-page-item="kp-a2"]')).not.toBeNull();
+
+    await userEvent.click(document.querySelector('[data-knowledge-folder-toggle="kf-sub-a1"]')!);
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-repo-a"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-sub-a1"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-sub-a2"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("false");
+    expect(document.querySelector('[data-knowledge-page-item="kp-a1"]')).not.toBeNull();
+    expect(document.querySelector('[data-knowledge-page-item="kp-a2"]')).toBeNull();
+
+    // Clicking an already-open folder collapses itself
+    await userEvent.click(document.querySelector('[data-knowledge-folder-toggle="kf-repo-a"]')!);
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-repo-a"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("false");
+
+    // Clicking a semantic hit inside a collapsed folder reveals its ancestor chain
+    await userEvent.click(document.querySelector('[data-knowledge-search-mode="semantic"]')!);
+    await userEvent.fill(page.getByLabelText("测试命中查询"), "发布脚本");
+    await userEvent.click(document.querySelector('[data-knowledge-semantic-submit="true"]')!);
+    await expect.element(page.getByText("#1")).toBeVisible();
+    await userEvent.click(document.querySelector('[data-knowledge-semantic-hit="kp-b1"]')!);
+    await expect.element(page.getByText("运维脚本正文。")).toBeVisible();
+    await userEvent.click(document.querySelector('[data-knowledge-search-mode="filter"]')!);
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-repo-b"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      document
+        .querySelector('[data-knowledge-folder-toggle="kf-repo-a"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("false");
+    expect(document.querySelector('[data-knowledge-page-item="kp-b1"]')).not.toBeNull();
+  });
 });
