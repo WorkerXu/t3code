@@ -27,7 +27,7 @@ import type {
 const MAX_LOCAL_SKILL_BYTES = 128 * 1024;
 const MAX_SKILL_POLICY_PATHS = 256;
 const MAX_TRANSLATE_MARKDOWN_CHARS = 128 * 1024;
-const TRANSLATE_MARKDOWN_CHUNK_CHARS = 12_000;
+const TRANSLATE_MARKDOWN_CHUNK_CHARS = 8_000;
 const MAX_FRONTMATTER_ENTRIES = 24;
 const MAX_FRONTMATTER_VALUE_CHARS = 2048;
 const MAX_BATCH_DESCRIPTION_ITEMS = 128;
@@ -143,19 +143,43 @@ function stripNonProseForLangCheck(text: string): string {
     .replace(/https?:\/\/\S+/gu, " ");
 }
 
+function countProseChars(text: string): {
+  readonly cjkCount: number;
+  readonly latinWordCount: number;
+} {
+  const cleaned = stripNonProseForLangCheck(text).trim();
+  if (!cleaned) return { cjkCount: 0, latinWordCount: 0 };
+  const cjkMatches = cleaned.match(/[\u4e00-\u9fff]/gu);
+  const latinWords = cleaned.match(/[A-Za-z]{3,}/gu);
+  return {
+    cjkCount: cjkMatches ? cjkMatches.length : 0,
+    latinWordCount: latinWords ? latinWords.length : 0,
+  };
+}
+
 /**
  * Returns true when text already reads primarily in Chinese or contains no
  * meaningful English prose worth sending to an LLM for translation.
  */
 export function isPredominantlyChinese(text: string): boolean {
-  const cleaned = stripNonProseForLangCheck(text).trim();
-  if (!cleaned) return true;
-  const cjkMatches = cleaned.match(/[\u4e00-\u9fff]/gu);
-  const cjkCount = cjkMatches ? cjkMatches.length : 0;
-  const latinWords = cleaned.match(/[A-Za-z]{3,}/gu);
-  const latinWordCount = latinWords ? latinWords.length : 0;
+  const { cjkCount, latinWordCount } = countProseChars(text);
   if (latinWordCount === 0) return true;
   if (cjkCount >= 4 && cjkCount >= latinWordCount * 2) return true;
+  return false;
+}
+
+function isLikelyUntranslatedEcho(sourceChunk: string, translatedChunk: string): boolean {
+  const sourceStats = countProseChars(sourceChunk);
+  if (sourceStats.latinWordCount < 8) return false;
+  if (isPredominantlyChinese(translatedChunk)) return false;
+  const outStats = countProseChars(translatedChunk);
+  if (outStats.cjkCount < 4) return true;
+  if (
+    outStats.latinWordCount >= Math.ceil(sourceStats.latinWordCount * 0.65) &&
+    outStats.cjkCount < outStats.latinWordCount * 0.4
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -968,9 +992,13 @@ export class LocalSkillDetailService {
     }
     const modelService = this.#modelService;
 
-    const translateMarkdownBody = async (): Promise<string> => {
+    const translateMarkdownBody = async (): Promise<{
+      readonly markdown: string;
+      readonly complete: boolean;
+    }> => {
       const chunks = splitMarkdownForTranslation(markdown);
       const translatedChunks: string[] = [];
+      let complete = true;
       for (const chunk of chunks) {
         if (input.signal?.aborted) {
           throw new SidecarError("aborted", "Translation request was aborted.", 504);
@@ -979,25 +1007,48 @@ export class LocalSkillDetailService {
           translatedChunks.push(chunk);
           continue;
         }
-        const raw = await modelService.generateContent({
-          systemInstruction: SKILL_MARKDOWN_TRANSLATION_SYSTEM_PROMPT,
-          prompt: chunk,
-          temperature: 0.1,
-          maxOutputTokens: 8192,
-          timeoutMs: 45_000,
-          ...(input.signal ? { signal: input.signal } : {}),
-        });
-        const translated = extractGeminiText(raw)?.trim();
-        if (!translated) {
-          throw new SidecarError("provider_failed", "Gemini returned an empty translation.", 502);
+        const requestChunkTranslation = async (retry: boolean): Promise<string> => {
+          const prefix = retry
+            ? "注意：请务必将下方每一段英文标题和正文说明完整翻译为简体中文，禁止原样返回英文（仅保留代码块、CLI 命令和标识符原文），只输出翻译后的 Markdown：\n\n"
+            : "请将以下 Markdown 技术文档完整翻译为简体中文（严禁原样返回英文，保留 Markdown 结构、代码块与命令/标识符原文）：\n\n";
+          const raw = await modelService.generateContent({
+            systemInstruction: SKILL_MARKDOWN_TRANSLATION_SYSTEM_PROMPT,
+            prompt: `${prefix}${chunk}`,
+            temperature: 0.1,
+            maxOutputTokens: 8192,
+            timeoutMs: 45_000,
+            ...(input.signal ? { signal: input.signal } : {}),
+          });
+          const text = extractGeminiText(raw)?.trim();
+          if (!text) {
+            throw new SidecarError("provider_failed", "Gemini returned an empty translation.", 502);
+          }
+          return text;
+        };
+
+        let translated = await requestChunkTranslation(false);
+        if (isLikelyUntranslatedEcho(chunk, translated)) {
+          this.#logger?.warn("Skill markdown translation chunk returned untranslated, retrying", {
+            chunkChars: chunk.length,
+          });
+          const retried = await requestChunkTranslation(true);
+          if (!isLikelyUntranslatedEcho(chunk, retried)) {
+            translated = retried;
+          } else {
+            complete = false;
+            this.#logger?.warn(
+              "Skill markdown translation chunk remained untranslated after retry",
+              { chunkChars: chunk.length },
+            );
+          }
         }
         translatedChunks.push(translated);
       }
-      return translatedChunks.join("\n\n");
+      return { markdown: translatedChunks.join("\n\n"), complete };
     };
 
-    const [bodyResult, fmResult] = await Promise.all([
-      needsBody ? translateMarkdownBody() : Promise.resolve(markdown),
+    const [bodyOutcome, fmResult] = await Promise.all([
+      needsBody ? translateMarkdownBody() : Promise.resolve({ markdown, complete: true }),
       translatableFm.length > 0
         ? translateFrontmatterEntries(modelService, translatableFm, input.signal).catch((error) => {
             if (!needsBody) throw error;
@@ -1008,14 +1059,17 @@ export class LocalSkillDetailService {
           })
         : Promise.resolve({} as Readonly<Record<string, string>>),
     ]);
+    const bodyResult = bodyOutcome.markdown;
 
-    const nowIso = new Date(this.#now()).toISOString();
-    this.#detailCache[cacheKey] = {
-      translatedMarkdown: bodyResult,
-      translatedFrontmatter: fmResult,
-      updatedAt: nowIso,
-    };
-    this.#saveDetailCache();
+    if (bodyOutcome.complete) {
+      const nowIso = new Date(this.#now()).toISOString();
+      this.#detailCache[cacheKey] = {
+        translatedMarkdown: bodyResult,
+        translatedFrontmatter: fmResult,
+        updatedAt: nowIso,
+      };
+      this.#saveDetailCache();
+    }
 
     return {
       translatedMarkdown: bodyResult,

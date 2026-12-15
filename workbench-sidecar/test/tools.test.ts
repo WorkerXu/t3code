@@ -1497,6 +1497,67 @@ describe("LocalSkillDetailService (safe SKILL.md read + detail & batch descripti
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("retries untranslated English echo chunks and refuses to cache incomplete translations", async () => {
+    const root = makeTempDir("t3-skill-translate-retry-");
+    try {
+      const homeDir = path.join(root, "home");
+      const t3StateDir = path.join(homeDir, ".t3", "userdata");
+      const dataDir = path.join(root, "wb");
+      mkdirSync(dataDir, { recursive: true });
+
+      const englishDoc =
+        "## Step 5: If the User Chooses to Test-Run the Task Now\n\n" +
+        "When the user agrees to a test run, execute the task once in the current conversation and summarize verified permissions clearly.";
+
+      let calls = 0;
+      const retryModelService = {
+        generateContent: async () => {
+          calls += 1;
+          // Attempt 1 echoes English verbatim; Attempt 2 translates properly to Chinese.
+          const text =
+            calls === 1
+              ? englishDoc
+              : "## 第 5 步：如果用户选择立即测试运行任务\n\n当用户同意测试运行时，在当前对话中执行一次任务并清晰总结已验证权限。";
+          return { candidates: [{ content: { parts: [{ text }] } }] };
+        },
+      } as unknown as import("../src/shared/modelService.ts").ModelService;
+
+      const service = new LocalSkillDetailService({
+        homeDir,
+        t3StateDir,
+        workbenchDataDir: dataDir,
+        modelService: retryModelService,
+      });
+
+      const res = await service.translateDetail({ markdown: englishDoc });
+      assert.equal(calls, 2);
+      assert.ok(res.translatedMarkdown.includes("第 5 步"));
+
+      // If both attempts still echo English, it must not poison the disk cache.
+      let alwaysEchoCalls = 0;
+      const echoModelService = {
+        generateContent: async () => {
+          alwaysEchoCalls += 1;
+          return { candidates: [{ content: { parts: [{ text: englishDoc }] } }] };
+        },
+      } as unknown as import("../src/shared/modelService.ts").ModelService;
+
+      const service2 = new LocalSkillDetailService({
+        homeDir,
+        t3StateDir,
+        workbenchDataDir: path.join(root, "wb2"),
+        modelService: echoModelService,
+      });
+      await service2.translateDetail({ markdown: englishDoc });
+      assert.equal(alwaysEchoCalls, 2);
+      // Calling again should NOT hit cache (must attempt translation again).
+      await service2.translateDetail({ markdown: englishDoc });
+      assert.equal(alwaysEchoCalls, 4);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Native provider MCP discovery, hindsight/magpie passive cache, and secret redaction", () => {
