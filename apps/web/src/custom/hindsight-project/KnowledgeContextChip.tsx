@@ -17,6 +17,7 @@ import {
   parseThreadSkillsContextRecord,
   stripThreadSkillsTagForDisplay,
 } from "../mcp-tools/threadSkillContextRecords";
+import { parseCamoucatContextRecord } from "../workbench-mentions/camoucatContextRecords";
 import {
   parseMcpToolContextRecord,
   stripMcpToolTagForDisplay,
@@ -230,6 +231,34 @@ export function renderCustomUserMessageContextChip(input: {
           <div className="max-h-64 overflow-y-auto px-2 py-2">
             <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-popover-foreground">
               {displayBody}
+            </pre>
+          </div>
+        </div>
+      </ContextChipPopover>
+    );
+  }
+
+  const parsedCamoucat = parseCamoucatContextRecord(input.record);
+  if (parsedCamoucat) {
+    const { payload } = parsedCamoucat;
+    const chipLabel = input.reference.label || payload.title;
+    return (
+      <ContextChipPopover
+        kind="mention"
+        icon={<GlobeIcon aria-hidden="true" />}
+        label={chipLabel}
+        accessibleLabel={payload.title}
+        copyMarkdown={input.copyMarkdown}
+      >
+        <div className="max-w-full overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-border/60 px-2 py-1.5">
+            <div className="min-w-0 truncate text-xs font-medium text-popover-foreground">
+              {payload.title}
+            </div>
+          </div>
+          <div className="max-h-64 overflow-y-auto px-2 py-2">
+            <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-popover-foreground">
+              {payload.content}
             </pre>
           </div>
         </div>

@@ -1,6 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench mention chips */
 import {
   BugIcon,
+  GlobeIcon,
   HashIcon,
   LibraryBigIcon,
   MessageSquareDotIcon,
@@ -28,6 +29,8 @@ export function WorkbenchMentionChips({ draftKey }: { readonly draftKey: string 
         >
           {chip.sourceId === "dingtalk" ? (
             <MessageSquareDotIcon className="size-3 shrink-0 text-primary" />
+          ) : chip.sourceId === "camoucat" ? (
+            <GlobeIcon className="size-3 shrink-0 text-primary" />
           ) : chip.sourceId === "slack" ? (
             <HashIcon className="size-3 shrink-0 text-primary" />
           ) : chip.sourceId === "library" ? (

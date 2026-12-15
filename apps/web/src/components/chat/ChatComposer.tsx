@@ -2309,6 +2309,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       setComposerHighlightedItemId(null);
       if (item.source === "memory") {
         setMemoryPickerOpen(true);
+      } else if (item.source === "camoucat") {
+        useWorkbenchMentionStore.getState().addMention(composerDraftTargetKey, {
+          sourceId: "camoucat",
+          itemId: "browser",
+          label: item.label,
+        });
       } else {
         const mcpInitialQuery =
           item.source === "mcp-tool" ? resolveMcpToolInitialQuery(typedQuery) : undefined;

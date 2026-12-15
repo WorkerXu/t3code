@@ -5,6 +5,7 @@ import type { ComposerFileAttachment } from "../../composerDraftStore";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
+import { parseCamoucatContextRecord } from "./camoucatContextRecords";
 import {
   encodeLibraryFileMentionItemId,
   encodeLibrarySnippetMentionItemId,
@@ -753,6 +754,58 @@ describe("workbenchSendContext", () => {
     expect(applied.text).toContain("t3-context://v1/workbench-mcp-tool/");
     expect(applied.text).not.toContain("<workbench_mcp_tool>");
     expect(applied.context?.records).toHaveLength(2);
+  });
+
+  it("expands camoucat mentions into inline context records without sidecar or attachments", async () => {
+    const draftKey = "draft:camoucat-only";
+    useWorkbenchMentionStore.getState().setMentions(draftKey, [
+      {
+        sourceId: "camoucat",
+        itemId: "browser",
+        label: "Camoucat 浏览器",
+      },
+    ]);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+      atom === localEnvironmentIdAtom ? ENV_ID : undefined,
+    );
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const snapshot = snapshotWorkbenchExtras(draftKey, ENV_ID);
+    const prepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-camoucat",
+      draftKey,
+      promptText: "打开后台并获取数据",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: false,
+      extrasSnapshot: snapshot,
+    });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(prepared.attachments).toEqual([]);
+    expect(prepared.contextRecords).toHaveLength(1);
+
+    const parsed = parseCamoucatContextRecord(prepared.contextRecords[0]);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.payload).toEqual({
+      v: 1,
+      title: "Camoucat 浏览器",
+      content:
+        "使用 Camoucat 浏览器完成当前任务。\n登录态固定保存在 /home/ubuntu/.local/share/t3-camoucat/profiles，按站点建子目录复用。",
+    });
+
+    const applied = applyWorkbenchContextToMessage({
+      text: "打开后台并获取数据",
+      context: undefined,
+      contextRecords: prepared.contextRecords,
+    });
+    expect(applied.text).toContain("t3-context://v1/workbench-camoucat/");
+    expect(applied.context?.records).toHaveLength(1);
   });
 
   it("merges mcp-tool inline context records with external mentions and memory items, and aborts cleanly on expand failure", async () => {

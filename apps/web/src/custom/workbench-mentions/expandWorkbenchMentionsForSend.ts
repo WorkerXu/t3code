@@ -18,6 +18,7 @@ import {
   expandWorkbenchMentions,
   type WorkbenchMentionExpandItem,
 } from "../workbench/api";
+import { buildCamoucatContextRecords } from "./camoucatContextRecords";
 import { buildMcpToolContextRecords } from "./mcpToolContextRecords";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
@@ -120,9 +121,14 @@ export async function expandWorkbenchMentionsForSend(input: {
 
   expandSeq += 1;
   const requestId = `wm-${Date.now()}-${expandSeq}`;
+  const inlineCamoucatChips: WorkbenchMentionChip[] = [];
   const inlineMcpToolChips: WorkbenchMentionChip[] = [];
   const payload: WorkbenchMentionExpandItem[] = [];
   for (const chip of input.mentions) {
+    if (chip.sourceId === "camoucat") {
+      inlineCamoucatChips.push(chip);
+      continue;
+    }
     if (chip.sourceId === "mcp-tool") {
       inlineMcpToolChips.push(chip);
       continue;
@@ -241,6 +247,14 @@ export async function expandWorkbenchMentionsForSend(input: {
       ...buildMcpToolContextRecords({
         requestId,
         chips: inlineMcpToolChips,
+      }),
+    );
+  }
+  if (inlineCamoucatChips.length > 0) {
+    contextRecords.push(
+      ...buildCamoucatContextRecords({
+        requestId,
+        chips: inlineCamoucatChips,
       }),
     );
   }

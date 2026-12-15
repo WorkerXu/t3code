@@ -199,6 +199,7 @@ const MCP_TOOL_KEYWORDS = [
   "exa",
   "firecrawl",
 ];
+const CAMOUCAT_KEYWORDS = ["camoucat", "camoufox", "browser", "浏览器"];
 
 const MCP_TOOL_GENERIC_QUERIES = new Set([
   "mcp",
@@ -304,6 +305,18 @@ export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionC
       source: "mcp-tool",
       label: "MCP 工具",
       description: "搜索并指定本次对话调用的具体 MCP 工具",
+    });
+  }
+  if (
+    needle.length === 0 ||
+    CAMOUCAT_KEYWORDS.some((kw) => kw.includes(needle) || needle.includes(kw))
+  ) {
+    items.push({
+      id: "workbench-mention:camoucat",
+      type: "workbench-mention",
+      source: "camoucat",
+      label: "Camoucat 浏览器",
+      description: "让 Agent 在本机使用 Camoucat 打开网页并获取数据",
     });
   }
   return items;
