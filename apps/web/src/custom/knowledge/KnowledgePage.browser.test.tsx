@@ -141,7 +141,7 @@ describe("KnowledgePage", () => {
     await expect.element(page.getByText("知识库仅支持在本机工作台环境使用")).toBeVisible();
   });
 
-  it("unifies Hindsight knowledge pages and project rules in one two-column layout without top tabs", async () => {
+  it("separates Hindsight knowledge pages and compact project rules into dual sidebar tabs", async () => {
     using _cleanup = createTestCleanup();
     await page.viewport(1280, 820);
     mockState.projects = [
@@ -561,27 +561,40 @@ describe("KnowledgePage", () => {
       returnTo: "/env-local/thread-1",
     });
 
-    // 1. Single-page layout: no top segmented tabs, both sections rendered in left sidebar
+    // 1. Dual sidebar tabs: default is knowledge pages tab; rules section is not mixed in
     await expect.element(page.getByRole("button", { name: "返回对话" })).toBeVisible();
     await expect.element(page.getByRole("heading", { name: "知识库" })).toBeVisible();
-    expect(document.querySelector('[role="tab"]')).toBeNull();
-    expect(document.querySelector('[data-knowledge-group="pages"]')).not.toBeNull();
-    expect(document.querySelector('[data-knowledge-group="rules"]')).not.toBeNull();
+    await expect.element(page.getByText("Sidecar 监听 127.0.0.1:3880。")).toBeVisible();
 
-    // Tree folder, custom page, built-in page, and rule targets are all visible
-    await expect.element(page.getByText("运维手册")).toBeVisible();
+    const pagesTab = document.querySelector('[data-knowledge-sidebar-tab="pages"]')!;
+    const rulesTab = document.querySelector('[data-knowledge-sidebar-tab="rules"]')!;
+    expect(pagesTab.getAttribute("role")).toBe("tab");
+    expect(pagesTab.getAttribute("aria-selected")).toBe("true");
+    expect(pagesTab.textContent).toContain("知识页");
+    expect(pagesTab.textContent).toContain("2");
+    expect(rulesTab.getAttribute("role")).toBe("tab");
+    expect(rulesTab.getAttribute("aria-selected")).toBe("false");
+    expect(rulesTab.textContent).toContain("规则文件");
+    expect(rulesTab.textContent).toContain("5");
+
+    expect(document.querySelector('[data-knowledge-group="pages"]')).not.toBeNull();
+    expect(document.querySelector('[data-knowledge-group="rules"]')).toBeNull();
+    expect(document.querySelector('[data-knowledge-health-bar="true"]')).not.toBeNull();
+
+    // Tree folder, custom page, and built-in page are visible; rule targets are not rendered here
+    await expect.element(page.getByText("运维手册").first()).toBeVisible();
     await expect.element(page.getByText("部署清单").first()).toBeVisible();
     await expect.element(page.getByText("Component map")).toBeVisible();
-    await expect.element(page.getByText("当前目录根")).toBeVisible();
-    await expect.element(page.getByText("全局三端")).toBeVisible();
+    await expect.element(page.getByText("当前目录根")).not.toBeInTheDocument();
+    await expect.element(page.getByText("全局三端")).not.toBeInTheDocument();
     await expect.element(page.getByText("Beta Web")).not.toBeInTheDocument();
 
-    // Unified search filters across both sections and auto-expands matching other projects
-    const searchInput = page.getByLabelText("搜索知识页或规则文件");
-    await userEvent.fill(searchInput, "Beta Web");
-    await expect.element(page.getByText("Beta Web")).toBeVisible();
+    // Knowledge pages tab search filters only knowledge pages
+    const pageSearchInput = page.getByLabelText("搜索知识页");
+    await userEvent.fill(pageSearchInput, "Beta Web");
     await expect.element(page.getByText("无匹配知识页")).toBeVisible();
-    await userEvent.clear(searchInput);
+    await expect.element(page.getByText("Beta Web")).not.toBeInTheDocument();
+    await userEvent.clear(pageSearchInput);
     await expect.element(page.getByText("Sidecar 监听 127.0.0.1:3880。")).toBeVisible();
 
     // 2. Toggle collapsible parameters drawer
@@ -656,13 +669,63 @@ describe("KnowledgePage", () => {
     expect(document.querySelector('[data-knowledge-edit-page-btn="true"]')).toBeNull();
     expect(document.querySelector('[data-knowledge-delete-page-btn="true"]')).toBeNull();
 
-    // 9. Seamlessly switch to project rules in the same page: edit, translate keeps draft, cross-section guard, save, symlink, unlink
-    await userEvent.click(
-      document.querySelector('[data-project-rules-target="dir:/home/ubuntu/work/task-1"]')!,
-    );
+    // 9. Switch to rules tab: immediately opens rule editor, hides pages group & health bar, renders compact single-line rows
+    await userEvent.click(document.querySelector('[data-knowledge-sidebar-tab="rules"]')!);
+    expect(
+      document.querySelector('[data-knowledge-sidebar-tab="rules"]')?.getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(
+      document.querySelector('[data-knowledge-sidebar-tab="pages"]')?.getAttribute("aria-selected"),
+    ).toBe("false");
+    expect(document.querySelector('[data-knowledge-group="rules"]')).not.toBeNull();
+    expect(document.querySelector('[data-knowledge-group="pages"]')).toBeNull();
+    expect(document.querySelector('[data-knowledge-health-bar="true"]')).toBeNull();
+
     const ruleEditor = page.getByLabelText("规则文件内容");
     await expect.element(ruleEditor).toHaveValue("# Project Agents Rules\n");
 
+    // Compact single-line RuleTargetRow omits pathHint in sidebar button while right pane header keeps full path
+    const rootRuleBtn = document.querySelector(
+      '[data-project-rules-target="dir:/home/ubuntu/work/task-1"]',
+    )!;
+    const globalRuleBtn = document.querySelector('[data-project-rules-target="global"]')!;
+    expect(rootRuleBtn.textContent).toContain("当前目录根");
+    expect(rootRuleBtn.textContent).not.toContain("~/work/task-1");
+    expect(rootRuleBtn.textContent).not.toContain("/home/ubuntu/work/task-1");
+    expect(globalRuleBtn.textContent).toContain("全局三端");
+    expect(globalRuleBtn.textContent).not.toContain("~/.codex");
+
+    // Hovering a compact rule row reveals its full pathHint via Tooltip
+    await userEvent.hover(globalRuleBtn);
+    await expect.element(page.getByText("~/.codex · ~/.claude · ~/.gemini")).toBeVisible();
+    await userEvent.unhover(globalRuleBtn);
+
+    const rulesPane = document.querySelector('[data-project-rules-pane="true"]')!;
+    expect(rulesPane.textContent).toContain("~/work/task-1");
+    expect(rulesPane.textContent).toContain("~/work/task-1/AGENTS.md");
+
+    // Rules tab independent search filters by project name or path and auto-expands "其他项目"
+    await expect.element(page.getByText("Beta Web")).not.toBeInTheDocument();
+    const rulesSearchInput = page.getByLabelText("搜索规则文件");
+    expect(document.querySelector('[data-knowledge-rules-search-input="true"]')).not.toBeNull();
+    await userEvent.fill(rulesSearchInput, "Beta Web");
+    await expect.element(page.getByText("Beta Web")).toBeVisible();
+    const betaRuleBtn = document.querySelector(
+      '[data-project-rules-target="dir:/home/ubuntu/projects/beta-web"]',
+    )!;
+    expect(betaRuleBtn.textContent).not.toContain("~/projects/beta-web");
+
+    await userEvent.clear(rulesSearchInput);
+    await userEvent.fill(rulesSearchInput, "/projects/gamma-ops");
+    await expect.element(page.getByText("Gamma Ops")).toBeVisible();
+    const gammaRuleBtn = document.querySelector(
+      '[data-project-rules-target="dir:/home/ubuntu/projects/gamma-ops"]',
+    )!;
+    expect(gammaRuleBtn.textContent).not.toContain("~/projects/gamma-ops");
+    await userEvent.clear(rulesSearchInput);
+    await expect.element(page.getByText("Beta Web")).not.toBeInTheDocument();
+
+    // Edit CLAUDE.md, translate keeps draft, unsaved guard on switching back to pages tab, save, symlink, unlink
     await userEvent.click(document.querySelector('[data-project-rules-file-tab="CLAUDE.md"]')!);
     await expect.element(ruleEditor).toHaveValue("# Claude Project Rules\n");
     await userEvent.fill(ruleEditor, "# Claude Project Rules\n\nKeep tests green.\n");
@@ -673,10 +736,16 @@ describe("KnowledgePage", () => {
     await userEvent.click(document.querySelector('[data-project-rules-translate-btn="true"]')!);
     await expect.element(ruleEditor).toHaveValue("# Claude Project Rules\n\nKeep tests green.\n");
 
-    // Cross-section unsaved draft guard when clicking a knowledge page
-    await userEvent.click(document.querySelector('[data-knowledge-page-item="kp-deploy"]')!);
+    // Unsaved draft guard when clicking "知识页" tab: "继续编辑" keeps draft on rules tab
+    await userEvent.click(document.querySelector('[data-knowledge-sidebar-tab="pages"]')!);
     await expect.element(page.getByText("当前内容有未保存修改，切换将丢弃草稿。")).toBeVisible();
+    expect(
+      document.querySelector('[data-knowledge-sidebar-tab="rules"]')?.getAttribute("aria-selected"),
+    ).toBe("true");
     await userEvent.click(page.getByRole("button", { name: "继续编辑" }));
+    await expect
+      .element(page.getByText("当前内容有未保存修改，切换将丢弃草稿。"))
+      .not.toBeInTheDocument();
     await expect.element(ruleEditor).toHaveValue("# Claude Project Rules\n\nKeep tests green.\n");
 
     // Save, symlink, unlink
@@ -691,22 +760,100 @@ describe("KnowledgePage", () => {
     await userEvent.click(document.querySelector('[data-project-rules-unlink-btn="true"]')!);
     await vi.waitFor(() => expect(ruleUnlinkCalls).toEqual(["CLAUDE.md"]));
 
-    // Discard unsaved rule edit and switch back to knowledge page
+    // Discard unsaved rule edit via "放弃修改并切换" and restore the previously viewed knowledge page (kp-builtin-map)
     await userEvent.fill(ruleEditor, "# Unsaved discardable edit\n");
-    await userEvent.click(document.querySelector('[data-knowledge-page-item="kp-deploy"]')!);
+    await userEvent.click(document.querySelector('[data-knowledge-sidebar-tab="pages"]')!);
     await expect.element(page.getByText("当前内容有未保存修改，切换将丢弃草稿。")).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "放弃修改并切换" }));
-    await expect.element(page.getByText("Sidecar 监听 127.0.0.1:3880。")).toBeVisible();
+    expect(
+      document.querySelector('[data-knowledge-sidebar-tab="pages"]')?.getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(document.querySelector('[data-knowledge-group="pages"]')).not.toBeNull();
+    expect(document.querySelector('[data-knowledge-group="rules"]')).toBeNull();
+    expect(document.querySelector('[data-knowledge-health-bar="true"]')).not.toBeNull();
+    await expect.element(page.getByText("Built-in read-only system map.")).toBeVisible();
+
+    // Switching back to rules tab remembers the previously selected rule target and file tab (CLAUDE.md)
+    await userEvent.click(document.querySelector('[data-knowledge-sidebar-tab="rules"]')!);
+    await expect
+      .element(page.getByLabelText("规则文件内容"))
+      .toHaveValue("# Claude Project Rules\n\nKeep tests green.\n");
+    expect(
+      document
+        .querySelector('[data-project-rules-file-tab="CLAUDE.md"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("true");
   });
 
   it("keeps project rules usable when Hindsight is unreachable", async () => {
     using _cleanup = createTestCleanup();
     await page.viewport(1280, 800);
 
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    let globalContent = "# Global Fallback Rules\n";
+    const writeCalls: Array<{ file: string; content: string }> = [];
+
+    const buildGlobalInspect = () => ({
+      scope: "global",
+      dir: null,
+      resolvedDir: null,
+      files: [
+        {
+          name: "AGENTS.md",
+          path: "/home/ubuntu/.codex/AGENTS.md",
+          exists: true,
+          kind: "file",
+          symlinkTarget: null,
+          resolvedPath: null,
+          symlinksToAgents: false,
+          includesAgentsDirective: false,
+          content: globalContent,
+          sizeBytes: globalContent.length,
+          mtimeMs: 1000,
+          targetMtimeMs: 1000,
+          tooLarge: false,
+          error: null,
+        },
+        {
+          name: "CLAUDE.md",
+          path: "/home/ubuntu/.claude/CLAUDE.md",
+          exists: false,
+          kind: "missing",
+          symlinkTarget: null,
+          resolvedPath: null,
+          symlinksToAgents: false,
+          includesAgentsDirective: false,
+          content: "",
+          sizeBytes: 0,
+          mtimeMs: null,
+          targetMtimeMs: null,
+          tooLarge: false,
+          error: null,
+        },
+        {
+          name: "GEMINI.md",
+          path: "/home/ubuntu/.gemini/GEMINI.md",
+          exists: false,
+          kind: "missing",
+          symlinkTarget: null,
+          resolvedPath: null,
+          symlinksToAgents: false,
+          includesAgentsDirective: false,
+          content: "",
+          sizeBytes: 0,
+          mtimeMs: null,
+          targetMtimeMs: null,
+          tooLarge: false,
+          error: null,
+        },
+      ],
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const rawUrl =
         typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const url = new URL(rawUrl, "http://127.0.0.1");
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
 
       if (url.pathname === "/api/workbench/memory/banks") {
         return makeJsonResponse(
@@ -716,61 +863,13 @@ describe("KnowledgePage", () => {
       }
 
       if (url.pathname === "/api/workbench/instruction-files/inspect") {
-        return makeJsonResponse({
-          scope: "global",
-          dir: null,
-          resolvedDir: null,
-          files: [
-            {
-              name: "AGENTS.md",
-              path: "/home/ubuntu/.codex/AGENTS.md",
-              exists: true,
-              kind: "file",
-              symlinkTarget: null,
-              resolvedPath: null,
-              symlinksToAgents: false,
-              includesAgentsDirective: false,
-              content: "# Global Fallback Rules\n",
-              sizeBytes: 24,
-              mtimeMs: 1000,
-              targetMtimeMs: 1000,
-              tooLarge: false,
-              error: null,
-            },
-            {
-              name: "CLAUDE.md",
-              path: "/home/ubuntu/.claude/CLAUDE.md",
-              exists: false,
-              kind: "missing",
-              symlinkTarget: null,
-              resolvedPath: null,
-              symlinksToAgents: false,
-              includesAgentsDirective: false,
-              content: "",
-              sizeBytes: 0,
-              mtimeMs: null,
-              targetMtimeMs: null,
-              tooLarge: false,
-              error: null,
-            },
-            {
-              name: "GEMINI.md",
-              path: "/home/ubuntu/.gemini/GEMINI.md",
-              exists: false,
-              kind: "missing",
-              symlinkTarget: null,
-              resolvedPath: null,
-              symlinksToAgents: false,
-              includesAgentsDirective: false,
-              content: "",
-              sizeBytes: 0,
-              mtimeMs: null,
-              targetMtimeMs: null,
-              tooLarge: false,
-              error: null,
-            },
-          ],
-        });
+        return makeJsonResponse(buildGlobalInspect());
+      }
+
+      if (url.pathname === "/api/workbench/instruction-files/write" && method === "PUT") {
+        globalContent = String(body.content ?? "");
+        writeCalls.push({ file: String(body.file ?? "AGENTS.md"), content: globalContent });
+        return makeJsonResponse(buildGlobalInspect());
       }
 
       return makeJsonResponse({ error: "not found" }, 404);
@@ -778,10 +877,23 @@ describe("KnowledgePage", () => {
 
     await using _screen = await renderPage();
     await expect.element(page.getByText("Hindsight 未连接")).toBeVisible();
-    await userEvent.click(document.querySelector('[data-project-rules-target="global"]')!);
-    await expect
-      .element(page.getByLabelText("规则文件内容"))
-      .toHaveValue("# Global Fallback Rules\n");
+    expect(document.querySelector('[data-knowledge-group="pages"]')).not.toBeNull();
+    expect(document.querySelector('[data-knowledge-group="rules"]')).toBeNull();
+
+    // Switch to rules tab: global rules editor loads and remains editable + saveable
+    await userEvent.click(document.querySelector('[data-knowledge-sidebar-tab="rules"]')!);
+    expect(document.querySelector('[data-knowledge-group="rules"]')).not.toBeNull();
+    expect(document.querySelector('[data-knowledge-group="pages"]')).toBeNull();
+
+    const ruleEditor = page.getByLabelText("规则文件内容");
+    await expect.element(ruleEditor).toHaveValue("# Global Fallback Rules\n");
+    await userEvent.fill(ruleEditor, "# Global Fallback Rules\n\nEdited offline.\n");
+    await userEvent.click(document.querySelector('[data-project-rules-save-btn="true"]')!);
+    await vi.waitFor(() => expect(writeCalls).toHaveLength(1));
+    expect(writeCalls[0]).toEqual({
+      file: "AGENTS.md",
+      content: "# Global Fallback Rules\n\nEdited offline.\n",
+    });
   });
 
   it("supports searchable portaled multi-select tags beyond top 8, zero-count configured labels, custom tags, edit echo, and stale-while-revalidate refresh", async () => {

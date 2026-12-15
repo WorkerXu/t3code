@@ -3,10 +3,12 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import {
   AlertCircleIcon,
   BookMarkedIcon,
+  BookOpenIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   ChevronsDownUpIcon,
   ChevronsUpDownIcon,
+  FileCode2Icon,
   FilePlus2Icon,
   FileTextIcon,
   FolderGit2Icon,
@@ -45,6 +47,8 @@ import {
   type KnowledgeSystemPageSummary,
   type KnowledgeTreeNode,
 } from "./api";
+
+export type KnowledgeSidebarTab = "pages" | "rules";
 
 type SidebarSearchMode = "filter" | "semantic";
 
@@ -240,40 +244,47 @@ function RuleTargetRow({
   readonly onSelect: (targetId: string) => void;
 }) {
   return (
-    <button
-      type="button"
-      data-project-rules-target={target.id}
-      onClick={() => onSelect(target.id)}
-      className={cn(
-        "flex w-full cursor-pointer flex-col gap-0.5 rounded-md px-2 py-1.5 text-left transition-colors",
-        selected ? "bg-accent text-accent-foreground" : "text-foreground hover:bg-muted/60",
-      )}
-    >
-      <div className="flex items-center justify-between gap-2">
-        <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium">
-          {target.scope === "global" ? (
-            <GlobeIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-          ) : target.group === "subrepo" ? (
-            <FolderGit2Icon
-              className="size-3.5 shrink-0 text-muted-foreground"
-              aria-hidden="true"
-            />
-          ) : (
-            <FolderRootIcon
-              className="size-3.5 shrink-0 text-muted-foreground"
-              aria-hidden="true"
-            />
-          )}
-          <span className="truncate">{target.label}</span>
-        </span>
-        {target.badge ? (
-          <Badge variant="secondary" size="sm">
-            {target.badge}
-          </Badge>
-        ) : null}
-      </div>
-      <span className="truncate font-mono text-2xs text-muted-foreground">{target.pathHint}</span>
-    </button>
+    <Tooltip>
+      <TooltipTrigger
+        delay={300}
+        render={
+          <button
+            type="button"
+            data-project-rules-target={target.id}
+            onClick={() => onSelect(target.id)}
+            className={cn(
+              "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors",
+              selected ? "bg-accent text-accent-foreground" : "text-foreground hover:bg-muted/60",
+            )}
+          >
+            <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium">
+              {target.scope === "global" ? (
+                <GlobeIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              ) : target.group === "subrepo" ? (
+                <FolderGit2Icon
+                  className="size-3.5 shrink-0 text-muted-foreground"
+                  aria-hidden="true"
+                />
+              ) : (
+                <FolderRootIcon
+                  className="size-3.5 shrink-0 text-muted-foreground"
+                  aria-hidden="true"
+                />
+              )}
+              <span className="truncate">{target.label}</span>
+            </span>
+            {target.badge ? (
+              <Badge variant="secondary" size="sm" className="shrink-0">
+                {target.badge}
+              </Badge>
+            ) : null}
+          </button>
+        }
+      />
+      <TooltipPopup side="right">
+        <span className="font-mono text-2xs">{target.pathHint}</span>
+      </TooltipPopup>
+    </Tooltip>
   );
 }
 
@@ -531,6 +542,9 @@ function KnowledgeTreeBranch({
 
 interface KnowledgeSidebarProps {
   readonly environmentId: EnvironmentId;
+  readonly activeTab: KnowledgeSidebarTab;
+  readonly onSelectTab: (tab: KnowledgeSidebarTab) => void;
+  readonly totalPageCount: number;
   readonly searchQuery: string;
   readonly onSearchQueryChange: (next: string) => void;
   readonly statusFilter: KnowledgeStatusFilter;
@@ -559,6 +573,9 @@ interface KnowledgeSidebarProps {
 
 export function KnowledgeSidebar({
   environmentId,
+  activeTab,
+  onSelectTab,
+  totalPageCount,
   searchQuery,
   onSearchQueryChange,
   statusFilter,
@@ -585,6 +602,7 @@ export function KnowledgeSidebar({
   hasConversationContext,
 }: KnowledgeSidebarProps) {
   const [searchMode, setSearchMode] = useState<SidebarSearchMode>("filter");
+  const [ruleSearchQuery, setRuleSearchQuery] = useState("");
   const [semanticQuery, setSemanticQuery] = useState("");
   const [semanticState, setSemanticState] = useState<{
     readonly bankId: string | null;
@@ -639,15 +657,16 @@ export function KnowledgeSidebar({
       : { bankId: activeBankId, loading: false, query: "", hits: null, error: null };
 
   const lowerQuery = effectiveSearchMode === "filter" ? searchQuery.trim().toLowerCase() : "";
+  const lowerRuleQuery = ruleSearchQuery.trim().toLowerCase();
   const filteredTree = filterTreeNodes(tree, lowerQuery, statusFilter);
   const filteredSystemPages = systemPages.filter((item) =>
     matchesSystemPage(item, lowerQuery, statusFilter),
   );
   const filteredPrimaryRules = primaryRuleTargets.filter((target) =>
-    matchesRuleTarget(target, lowerQuery),
+    matchesRuleTarget(target, lowerRuleQuery),
   );
   const filteredOtherRules = otherRuleTargets.filter((target) =>
-    matchesRuleTarget(target, lowerQuery),
+    matchesRuleTarget(target, lowerRuleQuery),
   );
 
   const allFolderIds = collectAllFolderIds(tree);
@@ -659,17 +678,13 @@ export function KnowledgeSidebar({
     otherRuleTargets.some((target) => target.id === selectedRuleTargetId);
   const defaultOtherExpanded = !hasConversationContext && otherRuleTargets.length <= 2;
   const otherExpanded =
-    lowerQuery.length > 0 || hasSelectedOtherRule || (otherProjectsToggle ?? defaultOtherExpanded);
+    lowerRuleQuery.length > 0 ||
+    hasSelectedOtherRule ||
+    (otherProjectsToggle ?? defaultOtherExpanded);
 
   const pagesMatchCount = countTreeNodes(filteredTree) + filteredSystemPages.length;
+  const totalRulesCount = primaryRuleTargets.length + otherRuleTargets.length;
   const rulesMatchCount = filteredPrimaryRules.length + filteredOtherRules.length;
-  const noMatchesAtAll =
-    effectiveSearchMode === "filter" &&
-    lowerQuery.length > 0 &&
-    statusFilter === "all" &&
-    pagesMatchCount === 0 &&
-    rulesMatchCount === 0 &&
-    activeBankId !== null;
 
   const updateCollapsedMap = (nextMap: Readonly<Record<string, boolean>>) => {
     writeCollapsedFolders(activeBankId, nextMap);
@@ -751,413 +766,480 @@ export function KnowledgeSidebar({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="shrink-0 space-y-2 border-b border-border/60 p-2.5">
-        <div className="grid grid-cols-2 gap-1 rounded-md bg-muted/60 p-0.5">
-          <button
-            type="button"
-            data-knowledge-search-mode="filter"
-            aria-pressed={effectiveSearchMode === "filter"}
-            onClick={() => setSearchMode("filter")}
-            className={cn(
-              "flex cursor-pointer items-center justify-center gap-1 rounded px-2 py-1 text-2xs font-medium transition-colors",
-              effectiveSearchMode === "filter"
-                ? "bg-background text-foreground shadow-xs"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <SearchIcon className="size-3" aria-hidden="true" />
-            <span>过滤目录</span>
-          </button>
-          <button
-            type="button"
-            data-knowledge-search-mode="semantic"
-            aria-pressed={effectiveSearchMode === "semantic"}
-            disabled={!canSemanticSearch}
-            onClick={() => setSearchMode("semantic")}
-            className={cn(
-              "flex cursor-pointer items-center justify-center gap-1 rounded px-2 py-1 text-2xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-              effectiveSearchMode === "semantic"
-                ? "bg-background text-foreground shadow-xs"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <TargetIcon className="size-3" aria-hidden="true" />
-            <span>测试命中</span>
-          </button>
-        </div>
-
-        {effectiveSearchMode === "filter" ? (
-          <div className="flex items-center gap-1.5">
-            <div className="min-w-0 flex-1">
-              <Input
-                size="sm"
-                aria-label="搜索知识页或规则文件"
-                data-knowledge-search-input="true"
-                value={searchQuery}
-                onChange={(event) => onSearchQueryChange(event.currentTarget.value)}
-                placeholder="按标题、目录、标签过滤…"
-              />
-            </div>
-            {searchQuery ? (
-              <Button
-                type="button"
-                size="icon-xs"
-                variant="ghost"
-                aria-label="清空搜索"
-                onClick={() => onSearchQueryChange("")}
-              >
-                <XIcon className="size-3.5" />
-              </Button>
-            ) : null}
-          </div>
-        ) : (
-          <form
-            onSubmit={(event) => void handleSemanticSubmit(event)}
-            className="flex items-center gap-1.5"
-          >
-            <div className="min-w-0 flex-1">
-              <Input
-                size="sm"
-                aria-label="测试命中查询"
-                data-knowledge-semantic-input="true"
-                value={semanticQuery}
-                onChange={(event) => {
-                  const next = event.currentTarget.value;
-                  setSemanticQuery(next);
-                  if (!next.trim()) {
-                    semanticAbortRef.current?.controller.abort();
-                    semanticAbortRef.current = null;
-                    setSemanticState({
-                      bankId: activeBankId,
-                      loading: false,
-                      query: "",
-                      hits: null,
-                      error: null,
-                    });
-                  }
-                }}
-                placeholder="输入任务描述，模拟 Agent 命中…"
-              />
-            </div>
-            {semanticQuery ? (
-              <Button
-                type="button"
-                size="icon-xs"
-                variant="ghost"
-                aria-label="清空测试命中"
-                onClick={() => {
-                  semanticAbortRef.current?.controller.abort();
-                  semanticAbortRef.current = null;
-                  setSemanticQuery("");
-                  setSemanticState({
-                    bankId: activeBankId,
-                    loading: false,
-                    query: "",
-                    hits: null,
-                    error: null,
-                  });
-                }}
-              >
-                <XIcon className="size-3.5" />
-              </Button>
-            ) : null}
-            <Button
-              type="submit"
-              size="xs"
-              variant="secondary"
-              disabled={activeSemanticState.loading || !semanticQuery.trim()}
-              data-knowledge-semantic-submit="true"
-              className="shrink-0"
-            >
-              {activeSemanticState.loading ? <Spinner size="xs" aria-hidden="true" /> : "测试"}
-            </Button>
-          </form>
-        )}
+      <div
+        role="tablist"
+        aria-label="知识库导航分类"
+        className="grid shrink-0 grid-cols-2 gap-1 border-b border-border/60 bg-muted/20 p-2"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "pages"}
+          data-knowledge-sidebar-tab="pages"
+          onClick={() => onSelectTab("pages")}
+          className={cn(
+            "flex cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors",
+            activeTab === "pages"
+              ? "bg-background text-foreground shadow-xs"
+              : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+          )}
+        >
+          <BookOpenIcon className="size-3.5 shrink-0" aria-hidden="true" />
+          <span>知识页</span>
+          {totalPageCount > 0 ? (
+            <span className="text-3xs tabular-nums text-muted-foreground">{totalPageCount}</span>
+          ) : null}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "rules"}
+          data-knowledge-sidebar-tab="rules"
+          onClick={() => onSelectTab("rules")}
+          className={cn(
+            "flex cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors",
+            activeTab === "rules"
+              ? "bg-background text-foreground shadow-xs"
+              : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+          )}
+        >
+          <FileCode2Icon className="size-3.5 shrink-0" aria-hidden="true" />
+          <span>规则文件</span>
+          <span className="text-3xs tabular-nums text-muted-foreground">{totalRulesCount}</span>
+        </button>
       </div>
 
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-2.5 scrollbar-gutter-both">
-        {effectiveSearchMode === "semantic" ? (
-          <section data-knowledge-semantic-results="true" className="space-y-2">
-            <div className="flex items-center justify-between px-1.5">
-              <span className="text-xs font-semibold text-foreground">语义命中测试</span>
-              {activeSemanticState.hits ? (
-                <span className="text-2xs tabular-nums text-muted-foreground">
-                  {activeSemanticState.hits.length} 条命中
-                </span>
-              ) : null}
+      {activeTab === "pages" ? (
+        <>
+          <div className="shrink-0 space-y-2 border-b border-border/60 p-2.5">
+            <div className="grid grid-cols-2 gap-1 rounded-md bg-muted/60 p-0.5">
+              <button
+                type="button"
+                data-knowledge-search-mode="filter"
+                aria-pressed={effectiveSearchMode === "filter"}
+                onClick={() => setSearchMode("filter")}
+                className={cn(
+                  "flex cursor-pointer items-center justify-center gap-1 rounded px-2 py-1 text-2xs font-medium transition-colors",
+                  effectiveSearchMode === "filter"
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <SearchIcon className="size-3" aria-hidden="true" />
+                <span>过滤目录</span>
+              </button>
+              <button
+                type="button"
+                data-knowledge-search-mode="semantic"
+                aria-pressed={effectiveSearchMode === "semantic"}
+                disabled={!canSemanticSearch}
+                onClick={() => setSearchMode("semantic")}
+                className={cn(
+                  "flex cursor-pointer items-center justify-center gap-1 rounded px-2 py-1 text-2xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                  effectiveSearchMode === "semantic"
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <TargetIcon className="size-3" aria-hidden="true" />
+                <span>测试命中</span>
+              </button>
             </div>
 
-            {activeSemanticState.loading ? (
-              <div className="flex items-center gap-2 px-2 py-4 text-xs text-muted-foreground">
-                <Spinner size="xs" aria-hidden="true" />
-                <span>正在检索相关知识页…</span>
-              </div>
-            ) : activeSemanticState.error ? (
-              <div
-                role="alert"
-                className="flex items-start gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 p-2 text-xs text-destructive"
-              >
-                <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                <span>{activeSemanticState.error}</span>
-              </div>
-            ) : activeSemanticState.hits === null ? (
-              <div className="rounded-md border border-border/60 bg-muted/20 p-3 text-xs leading-relaxed text-muted-foreground">
-                输入真实开发任务描述并点击「测试」，查看 Agent 实际会召回哪些知识页及排名得分。
-              </div>
-            ) : activeSemanticState.hits.length === 0 ? (
-              <div className="rounded-md border border-border/60 bg-muted/20 p-3 text-center text-xs text-muted-foreground">
-                未命中相关知识页，可尝试调整描述或补充源查询。
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                {activeSemanticState.hits.map((hit) => {
-                  const isSelected = selectedPageId === hit.pageId;
-                  return (
-                    <button
-                      key={hit.pageId}
-                      type="button"
-                      data-knowledge-semantic-hit={hit.pageId}
-                      onClick={() => onSelectPage(hit.pageId)}
-                      className={cn(
-                        "flex w-full cursor-pointer flex-col gap-1 rounded-lg border p-2 text-left transition-colors",
-                        isSelected
-                          ? "border-primary/40 bg-accent text-accent-foreground"
-                          : "border-border/60 bg-card/60 text-foreground hover:border-border hover:bg-muted/50",
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <span className="inline-flex shrink-0 items-center rounded bg-primary/10 px-1.5 py-0.5 font-mono text-3xs font-semibold tabular-nums text-primary">
-                            #{hit.rank}
-                          </span>
-                          <span className="truncate text-xs font-medium">{hit.name}</span>
-                        </span>
-                        <Badge variant="secondary" size="sm">
-                          <span className="tabular-nums">{formatRelevanceScore(hit.score)}</span>
-                        </Badge>
-                      </div>
-                      <div className="flex items-center gap-1.5 text-3xs text-muted-foreground">
-                        {hit.folderPath ? (
-                          <span className="truncate">{hit.folderPath}</span>
-                        ) : (
-                          <span>根目录</span>
-                        )}
-                        {hit.isSystem ? (
-                          <Badge variant="outline" size="sm">
-                            {hit.systemKind === "initiative" ? "倡议" : "内置"}
-                          </Badge>
-                        ) : null}
-                      </div>
-                      {hit.snippet ? (
-                        <p className="line-clamp-2 text-2xs leading-relaxed text-muted-foreground">
-                          {hit.snippet}
-                        </p>
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        ) : noMatchesAtAll ? (
-          <div
-            data-knowledge-search-empty="true"
-            className="px-2 py-8 text-center text-xs text-muted-foreground"
-          >
-            没有匹配的知识页或规则文件
-          </div>
-        ) : (
-          <>
-            <section data-knowledge-group="pages" className="space-y-2">
-              <div className="flex items-center justify-between gap-1 px-1.5">
-                <span className="text-xs font-semibold text-foreground">知识页</span>
-                {activeBankId && !knowledgeError ? (
-                  <div className="flex shrink-0 items-center gap-0.5">
-                    {hasFolders ? (
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <Button
-                              type="button"
-                              size="icon-xs"
-                              variant="ghost"
-                              aria-label={anyCollapsed ? "全部展开目录" : "全部收起目录"}
-                              data-knowledge-expand-all-btn={anyCollapsed ? "true" : undefined}
-                              data-knowledge-collapse-all-btn={!anyCollapsed ? "true" : undefined}
-                              onClick={anyCollapsed ? handleExpandAll : handleCollapseAll}
-                            >
-                              {anyCollapsed ? (
-                                <ChevronsUpDownIcon className="size-3.5" aria-hidden="true" />
-                              ) : (
-                                <ChevronsDownUpIcon className="size-3.5" aria-hidden="true" />
-                              )}
-                            </Button>
-                          }
-                        />
-                        <TooltipPopup side="bottom">
-                          {anyCollapsed ? "全部展开目录" : "全部收起目录"}
-                        </TooltipPopup>
-                      </Tooltip>
-                    ) : null}
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      data-knowledge-new-folder-btn="true"
-                      onClick={() => onOpenCreateFolder(null)}
-                    >
-                      <FolderPlusIcon className="size-3.5" aria-hidden="true" />
-                      <span>目录</span>
-                    </Button>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      data-knowledge-new-page-btn="true"
-                      onClick={() => onOpenCreatePage(null)}
-                    >
-                      <PlusIcon className="size-3.5" aria-hidden="true" />
-                      <span>知识页</span>
-                    </Button>
-                  </div>
+            {effectiveSearchMode === "filter" ? (
+              <div className="flex items-center gap-1.5">
+                <div className="min-w-0 flex-1">
+                  <Input
+                    size="sm"
+                    aria-label="搜索知识页"
+                    data-knowledge-search-input="true"
+                    value={searchQuery}
+                    onChange={(event) => onSearchQueryChange(event.currentTarget.value)}
+                    placeholder="按标题、目录、标签过滤…"
+                  />
+                </div>
+                {searchQuery ? (
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label="清空搜索"
+                    onClick={() => onSearchQueryChange("")}
+                  >
+                    <XIcon className="size-3.5" />
+                  </Button>
                 ) : null}
               </div>
-
-              {pagesLoading ? (
-                <div className="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
-                  <Spinner size="xs" aria-hidden="true" />
-                  <span>正在读取…</span>
+            ) : (
+              <form
+                onSubmit={(event) => void handleSemanticSubmit(event)}
+                className="flex items-center gap-1.5"
+              >
+                <div className="min-w-0 flex-1">
+                  <Input
+                    size="sm"
+                    aria-label="测试命中查询"
+                    data-knowledge-semantic-input="true"
+                    value={semanticQuery}
+                    onChange={(event) => {
+                      const next = event.currentTarget.value;
+                      setSemanticQuery(next);
+                      if (!next.trim()) {
+                        semanticAbortRef.current?.controller.abort();
+                        semanticAbortRef.current = null;
+                        setSemanticState({
+                          bankId: activeBankId,
+                          loading: false,
+                          query: "",
+                          hits: null,
+                          error: null,
+                        });
+                      }
+                    }}
+                    placeholder="输入任务描述，模拟 Agent 命中…"
+                  />
                 </div>
-              ) : knowledgeError ? (
-                <div
-                  data-knowledge-pages-error="true"
-                  className="space-y-1.5 rounded-md border border-destructive/30 bg-destructive/10 p-2 text-xs text-destructive"
-                >
-                  <div className="flex items-center gap-1.5">
-                    <AlertCircleIcon className="size-3.5 shrink-0" aria-hidden="true" />
-                    <span className="min-w-0 break-words">{knowledgeError}</span>
-                  </div>
-                  <Button type="button" size="xs" variant="outline" onClick={onRetryPages}>
-                    重试
+                {semanticQuery ? (
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label="清空测试命中"
+                    onClick={() => {
+                      semanticAbortRef.current?.controller.abort();
+                      semanticAbortRef.current = null;
+                      setSemanticQuery("");
+                      setSemanticState({
+                        bankId: activeBankId,
+                        loading: false,
+                        query: "",
+                        hits: null,
+                        error: null,
+                      });
+                    }}
+                  >
+                    <XIcon className="size-3.5" />
                   </Button>
-                </div>
-              ) : !activeBankId ? (
-                <div
-                  data-knowledge-unbound-notice="true"
-                  className="rounded-md border border-border/70 bg-muted/30 p-2.5 text-xs text-muted-foreground"
+                ) : null}
+                <Button
+                  type="submit"
+                  size="xs"
+                  variant="secondary"
+                  disabled={activeSemanticState.loading || !semanticQuery.trim()}
+                  data-knowledge-semantic-submit="true"
+                  className="shrink-0"
                 >
-                  当前未选择记忆库，可在顶部切换已有记忆库或先在项目设置中绑定。
-                </div>
-              ) : pagesMatchCount === 0 ? (
-                <div className="space-y-1.5 px-2 py-2 text-xs text-muted-foreground">
-                  <div>
-                    {statusFilter !== "all"
-                      ? "当前状态筛选下无匹配知识页"
-                      : lowerQuery
-                        ? "无匹配知识页"
-                        : "暂无知识页"}
-                  </div>
-                  {statusFilter !== "all" ? (
-                    <Button type="button" size="xs" variant="outline" onClick={onClearStatusFilter}>
-                      查看全部页面
-                    </Button>
-                  ) : null}
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {filteredTree.length > 0 ? (
-                    <KnowledgeTreeBranch
-                      nodes={filteredTree}
-                      selectedPageId={selectedPageId}
-                      collapsedFolders={collapsedFolders}
-                      forceExpand={lowerQuery.length > 0 || statusFilter !== "all"}
-                      refreshingFolderId={refreshingFolderId}
-                      onToggleFolder={toggleFolder}
-                      onSelectPage={onSelectPage}
-                      onOpenCreatePageInFolder={(folderId) => onOpenCreatePage(folderId)}
-                      onOpenCreateSubfolder={(folderId) => onOpenCreateFolder(folderId)}
-                      onRefreshFolder={onRefreshFolder}
-                      onEditFolder={onEditFolder}
-                      onDeleteFolder={onDeleteFolder}
-                    />
-                  ) : null}
+                  {activeSemanticState.loading ? <Spinner size="xs" aria-hidden="true" /> : "测试"}
+                </Button>
+              </form>
+            )}
+          </div>
 
-                  {filteredSystemPages.length > 0 ? (
-                    <div data-knowledge-system-pages="true" className="space-y-1">
-                      <div className="flex items-center justify-between px-2 text-2xs font-medium text-muted-foreground">
-                        <span>内置与倡议页</span>
-                        <span className="tabular-nums">{filteredSystemPages.length}</span>
-                      </div>
-                      <div className="space-y-0.5">
-                        {filteredSystemPages.map((item) => {
-                          const isSelected = selectedPageId === item.id;
-                          const sysDotClass =
-                            item.lastRefreshFailedAt !== null
-                              ? "bg-destructive"
-                              : item.isStale
-                                ? "bg-warning"
-                                : null;
-                          return (
-                            <button
-                              key={item.id}
-                              type="button"
-                              data-knowledge-page-item={item.id}
-                              data-knowledge-system-item="true"
-                              onClick={() => onSelectPage(item.id)}
-                              className={cn(
-                                "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
-                                isSelected
-                                  ? "bg-accent font-medium text-accent-foreground"
-                                  : "text-foreground hover:bg-muted/60",
-                              )}
-                            >
-                              <span className="flex min-w-0 items-center gap-1.5">
-                                <BookMarkedIcon
-                                  className="size-3.5 shrink-0 text-muted-foreground"
-                                  aria-hidden="true"
-                                />
-                                <span className="truncate">{item.name}</span>
+          <div className="min-h-0 flex-1 overflow-y-auto p-2.5 scrollbar-gutter-both">
+            {effectiveSearchMode === "semantic" ? (
+              <section data-knowledge-semantic-results="true" className="space-y-2">
+                <div className="flex items-center justify-between px-1.5">
+                  <span className="text-xs font-semibold text-foreground">语义命中测试</span>
+                  {activeSemanticState.hits ? (
+                    <span className="text-2xs tabular-nums text-muted-foreground">
+                      {activeSemanticState.hits.length} 条命中
+                    </span>
+                  ) : null}
+                </div>
+
+                {activeSemanticState.loading ? (
+                  <div className="flex items-center gap-2 px-2 py-4 text-xs text-muted-foreground">
+                    <Spinner size="xs" aria-hidden="true" />
+                    <span>正在检索相关知识页…</span>
+                  </div>
+                ) : activeSemanticState.error ? (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 p-2 text-xs text-destructive"
+                  >
+                    <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                    <span>{activeSemanticState.error}</span>
+                  </div>
+                ) : activeSemanticState.hits === null ? (
+                  <div className="rounded-md border border-border/60 bg-muted/20 p-3 text-xs leading-relaxed text-muted-foreground">
+                    输入真实开发任务描述并点击「测试」，查看 Agent 实际会召回哪些知识页及排名得分。
+                  </div>
+                ) : activeSemanticState.hits.length === 0 ? (
+                  <div className="rounded-md border border-border/60 bg-muted/20 p-3 text-center text-xs text-muted-foreground">
+                    未命中相关知识页，可尝试调整描述或补充源查询。
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {activeSemanticState.hits.map((hit) => {
+                      const isSelected = selectedPageId === hit.pageId;
+                      return (
+                        <button
+                          key={hit.pageId}
+                          type="button"
+                          data-knowledge-semantic-hit={hit.pageId}
+                          onClick={() => onSelectPage(hit.pageId)}
+                          className={cn(
+                            "flex w-full cursor-pointer flex-col gap-1 rounded-lg border p-2 text-left transition-colors",
+                            isSelected
+                              ? "border-primary/40 bg-accent text-accent-foreground"
+                              : "border-border/60 bg-card/60 text-foreground hover:border-border hover:bg-muted/50",
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span className="inline-flex shrink-0 items-center rounded bg-primary/10 px-1.5 py-0.5 font-mono text-3xs font-semibold tabular-nums text-primary">
+                                #{hit.rank}
                               </span>
-                              <span className="flex shrink-0 items-center gap-1.5">
-                                {sysDotClass ? (
-                                  <span
-                                    aria-label={
-                                      item.lastRefreshFailedAt !== null
-                                        ? "上次刷新失败"
-                                        : "已有新记忆待刷新"
-                                    }
-                                    className={cn("size-2 rounded-full", sysDotClass)}
-                                  />
-                                ) : null}
-                                <Badge variant="outline" size="sm">
-                                  {item.kind === "initiative" ? "倡议" : "内置"}
-                                </Badge>
+                              <span className="truncate text-xs font-medium">{hit.name}</span>
+                            </span>
+                            <Badge variant="secondary" size="sm">
+                              <span className="tabular-nums">
+                                {formatRelevanceScore(hit.score)}
                               </span>
-                            </button>
-                          );
-                        })}
-                      </div>
+                            </Badge>
+                          </div>
+                          <div className="flex items-center gap-1.5 text-3xs text-muted-foreground">
+                            {hit.folderPath ? (
+                              <span className="truncate">{hit.folderPath}</span>
+                            ) : (
+                              <span>根目录</span>
+                            )}
+                            {hit.isSystem ? (
+                              <Badge variant="outline" size="sm">
+                                {hit.systemKind === "initiative" ? "倡议" : "内置"}
+                              </Badge>
+                            ) : null}
+                          </div>
+                          {hit.snippet ? (
+                            <p className="line-clamp-2 text-2xs leading-relaxed text-muted-foreground">
+                              {hit.snippet}
+                            </p>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            ) : (
+              <section data-knowledge-group="pages" className="space-y-2">
+                <div className="flex items-center justify-between gap-1 px-1.5">
+                  <span className="text-xs font-semibold text-foreground">知识页</span>
+                  {activeBankId && !knowledgeError ? (
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {hasFolders ? (
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Button
+                                type="button"
+                                size="icon-xs"
+                                variant="ghost"
+                                aria-label={anyCollapsed ? "全部展开目录" : "全部收起目录"}
+                                data-knowledge-expand-all-btn={anyCollapsed ? "true" : undefined}
+                                data-knowledge-collapse-all-btn={!anyCollapsed ? "true" : undefined}
+                                onClick={anyCollapsed ? handleExpandAll : handleCollapseAll}
+                              >
+                                {anyCollapsed ? (
+                                  <ChevronsUpDownIcon className="size-3.5" aria-hidden="true" />
+                                ) : (
+                                  <ChevronsDownUpIcon className="size-3.5" aria-hidden="true" />
+                                )}
+                              </Button>
+                            }
+                          />
+                          <TooltipPopup side="bottom">
+                            {anyCollapsed ? "全部展开目录" : "全部收起目录"}
+                          </TooltipPopup>
+                        </Tooltip>
+                      ) : null}
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        data-knowledge-new-folder-btn="true"
+                        onClick={() => onOpenCreateFolder(null)}
+                      >
+                        <FolderPlusIcon className="size-3.5" aria-hidden="true" />
+                        <span>目录</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        data-knowledge-new-page-btn="true"
+                        onClick={() => onOpenCreatePage(null)}
+                      >
+                        <PlusIcon className="size-3.5" aria-hidden="true" />
+                        <span>知识页</span>
+                      </Button>
                     </div>
                   ) : null}
                 </div>
-              )}
-            </section>
 
-            <section
-              data-knowledge-group="rules"
-              className="space-y-2 border-t border-border/60 pt-3"
-            >
-              <div className="flex items-center justify-between gap-2 px-1.5">
-                <span className="text-xs font-semibold text-foreground">规则文件</span>
-                <span className="text-2xs tabular-nums text-muted-foreground">
-                  {rulesMatchCount}
-                </span>
+                {pagesLoading ? (
+                  <div className="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
+                    <Spinner size="xs" aria-hidden="true" />
+                    <span>正在读取…</span>
+                  </div>
+                ) : knowledgeError ? (
+                  <div
+                    data-knowledge-pages-error="true"
+                    className="space-y-1.5 rounded-md border border-destructive/30 bg-destructive/10 p-2 text-xs text-destructive"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <AlertCircleIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span className="min-w-0 break-words">{knowledgeError}</span>
+                    </div>
+                    <Button type="button" size="xs" variant="outline" onClick={onRetryPages}>
+                      重试
+                    </Button>
+                  </div>
+                ) : !activeBankId ? (
+                  <div
+                    data-knowledge-unbound-notice="true"
+                    className="rounded-md border border-border/70 bg-muted/30 p-2.5 text-xs text-muted-foreground"
+                  >
+                    当前未选择记忆库，可在顶部切换已有记忆库或先在项目设置中绑定。
+                  </div>
+                ) : pagesMatchCount === 0 ? (
+                  <div className="space-y-1.5 px-2 py-2 text-xs text-muted-foreground">
+                    <div>
+                      {statusFilter !== "all"
+                        ? "当前状态筛选下无匹配知识页"
+                        : lowerQuery
+                          ? "无匹配知识页"
+                          : "暂无知识页"}
+                    </div>
+                    {statusFilter !== "all" ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={onClearStatusFilter}
+                      >
+                        查看全部页面
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {filteredTree.length > 0 ? (
+                      <KnowledgeTreeBranch
+                        nodes={filteredTree}
+                        selectedPageId={selectedPageId}
+                        collapsedFolders={collapsedFolders}
+                        forceExpand={lowerQuery.length > 0 || statusFilter !== "all"}
+                        refreshingFolderId={refreshingFolderId}
+                        onToggleFolder={toggleFolder}
+                        onSelectPage={onSelectPage}
+                        onOpenCreatePageInFolder={(folderId) => onOpenCreatePage(folderId)}
+                        onOpenCreateSubfolder={(folderId) => onOpenCreateFolder(folderId)}
+                        onRefreshFolder={onRefreshFolder}
+                        onEditFolder={onEditFolder}
+                        onDeleteFolder={onDeleteFolder}
+                      />
+                    ) : null}
+
+                    {filteredSystemPages.length > 0 ? (
+                      <div data-knowledge-system-pages="true" className="space-y-1">
+                        <div className="flex items-center justify-between px-2 text-2xs font-medium text-muted-foreground">
+                          <span>内置与倡议页</span>
+                          <span className="tabular-nums">{filteredSystemPages.length}</span>
+                        </div>
+                        <div className="space-y-0.5">
+                          {filteredSystemPages.map((item) => {
+                            const isSelected = selectedPageId === item.id;
+                            const sysDotClass =
+                              item.lastRefreshFailedAt !== null
+                                ? "bg-destructive"
+                                : item.isStale
+                                  ? "bg-warning"
+                                  : null;
+                            return (
+                              <button
+                                key={item.id}
+                                type="button"
+                                data-knowledge-page-item={item.id}
+                                data-knowledge-system-item="true"
+                                onClick={() => onSelectPage(item.id)}
+                                className={cn(
+                                  "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+                                  isSelected
+                                    ? "bg-accent font-medium text-accent-foreground"
+                                    : "text-foreground hover:bg-muted/60",
+                                )}
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <BookMarkedIcon
+                                    className="size-3.5 shrink-0 text-muted-foreground"
+                                    aria-hidden="true"
+                                  />
+                                  <span className="truncate">{item.name}</span>
+                                </span>
+                                <span className="flex shrink-0 items-center gap-1.5">
+                                  {sysDotClass ? (
+                                    <span
+                                      aria-label={
+                                        item.lastRefreshFailedAt !== null
+                                          ? "上次刷新失败"
+                                          : "已有新记忆待刷新"
+                                      }
+                                      className={cn("size-2 rounded-full", sysDotClass)}
+                                    />
+                                  ) : null}
+                                  <Badge variant="outline" size="sm">
+                                    {item.kind === "initiative" ? "倡议" : "内置"}
+                                  </Badge>
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="shrink-0 border-b border-border/60 p-2.5">
+            <div className="flex items-center gap-1.5">
+              <div className="min-w-0 flex-1">
+                <Input
+                  size="sm"
+                  aria-label="搜索规则文件"
+                  data-knowledge-rules-search-input="true"
+                  value={ruleSearchQuery}
+                  onChange={(event) => setRuleSearchQuery(event.currentTarget.value)}
+                  placeholder="按项目名或路径过滤…"
+                />
               </div>
+              {ruleSearchQuery ? (
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label="清空规则搜索"
+                  onClick={() => setRuleSearchQuery("")}
+                >
+                  <XIcon className="size-3.5" />
+                </Button>
+              ) : null}
+            </div>
+          </div>
 
+          <div className="min-h-0 flex-1 overflow-y-auto p-2.5 scrollbar-gutter-both">
+            <section data-knowledge-group="rules" className="space-y-1.5">
               {rulesMatchCount === 0 ? (
-                <div className="px-2 py-2 text-xs text-muted-foreground">无匹配项目目录</div>
+                <div className="px-2 py-6 text-center text-xs text-muted-foreground">
+                  无匹配项目目录
+                </div>
               ) : (
-                <div className="space-y-1">
+                <div className="space-y-0.5">
                   {filteredPrimaryRules.map((target) => (
                     <RuleTargetRow
                       key={target.id}
@@ -1168,7 +1250,7 @@ export function KnowledgeSidebar({
                   ))}
 
                   {filteredOtherRules.length > 0 ? (
-                    <div className="pt-1">
+                    <div className="pt-1.5">
                       <button
                         type="button"
                         data-project-rules-other-toggle="true"
@@ -1188,7 +1270,7 @@ export function KnowledgeSidebar({
                       </button>
 
                       {otherExpanded ? (
-                        <div className="mt-1 space-y-1">
+                        <div className="mt-0.5 space-y-0.5">
                           {filteredOtherRules.map((target) => (
                             <RuleTargetRow
                               key={target.id}
@@ -1204,9 +1286,9 @@ export function KnowledgeSidebar({
                 </div>
               )}
             </section>
-          </>
-        )}
-      </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }

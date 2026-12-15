@@ -47,7 +47,7 @@ import {
   flattenFolderOptions,
 } from "./KnowledgeNodeDialogs";
 import { KnowledgePageViewerPane } from "./KnowledgePageViewerPane";
-import { KnowledgeSidebar } from "./KnowledgeSidebar";
+import { KnowledgeSidebar, type KnowledgeSidebarTab } from "./KnowledgeSidebar";
 import { ProjectRuleEditorPane } from "./ProjectRuleEditorPane";
 import {
   batchRefreshKnowledgePages,
@@ -96,7 +96,8 @@ type PendingAction =
   | { readonly kind: "select_page"; readonly pageId: string }
   | { readonly kind: "select_rule_target"; readonly targetId: string }
   | { readonly kind: "select_rule_file"; readonly file: InstructionFileName }
-  | { readonly kind: "switch_bank"; readonly bankId: string };
+  | { readonly kind: "switch_bank"; readonly bankId: string }
+  | { readonly kind: "switch_sidebar_tab"; readonly tab: KnowledgeSidebarTab };
 
 function isSafeInternalReturnTo(value: string | undefined): value is string {
   return Boolean(value && value.startsWith("/") && !value.startsWith("//"));
@@ -170,6 +171,11 @@ function KnowledgePageInner({
   const [selection, setSelection] = useState<ActiveSelection | null>(
     initialPageId ? { kind: "page", pageId: initialPageId } : null,
   );
+  const [lastPageId, setLastPageId] = useState<string | null>(initialPageId);
+  const [lastRuleSelection, setLastRuleSelection] = useState<{
+    readonly targetId: string | null;
+    readonly file: InstructionFileName;
+  }>({ targetId: null, file: "AGENTS.md" });
   const [activeDirty, setActiveDirty] = useState(false);
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
 
@@ -382,6 +388,9 @@ function KnowledgePageInner({
         null)
       : null;
 
+  const activeSidebarTab: KnowledgeSidebarTab =
+    effectiveSelection.kind === "rule" ? "rules" : "pages";
+
   const isNoOpAction = (action: PendingAction): boolean => {
     if (action.kind === "select_page") {
       return effectiveSelection.kind === "page" && effectiveSelection.pageId === action.pageId;
@@ -392,6 +401,9 @@ function KnowledgePageInner({
     if (action.kind === "select_rule_file") {
       return effectiveSelection.kind === "rule" && effectiveSelection.file === action.file;
     }
+    if (action.kind === "switch_sidebar_tab") {
+      return activeSidebarTab === action.tab;
+    }
     return action.bankId === activeBankId;
   };
 
@@ -400,12 +412,15 @@ function KnowledgePageInner({
     setActiveDirty(false);
     setDiscardNonce((n) => n + 1);
     if (action.kind === "select_page") {
+      setLastPageId(action.pageId);
       setSelection({ kind: "page", pageId: action.pageId });
       setNarrowSidebarOpen(false);
       return;
     }
     if (action.kind === "select_rule_target") {
-      const nextFile = effectiveSelection.kind === "rule" ? effectiveSelection.file : "AGENTS.md";
+      const nextFile =
+        effectiveSelection.kind === "rule" ? effectiveSelection.file : lastRuleSelection.file;
+      setLastRuleSelection({ targetId: action.targetId, file: nextFile });
       setSelection({ kind: "rule", targetId: action.targetId, file: nextFile });
       setNarrowSidebarOpen(false);
       return;
@@ -415,21 +430,48 @@ function KnowledgePageInner({
         effectiveSelection.kind === "rule"
           ? effectiveSelection.targetId
           : (allRuleTargets[0]?.id ?? "global");
+      setLastRuleSelection({ targetId, file: action.file });
       setSelection({ kind: "rule", targetId, file: action.file });
+      return;
+    }
+    if (action.kind === "switch_sidebar_tab") {
+      if (action.tab === "rules") {
+        const rememberedTargetId =
+          lastRuleSelection.targetId &&
+          allRuleTargets.some((target) => target.id === lastRuleSelection.targetId)
+            ? lastRuleSelection.targetId
+            : (allRuleTargets[0]?.id ?? "global");
+        setLastRuleSelection({ targetId: rememberedTargetId, file: lastRuleSelection.file });
+        setSelection({
+          kind: "rule",
+          targetId: rememberedTargetId,
+          file: lastRuleSelection.file,
+        });
+      } else {
+        const rememberedPageId =
+          lastPageId !== null && (pagesLoading || allPageIds.has(lastPageId))
+            ? lastPageId
+            : firstPageId;
+        setSelection({ kind: "page", pageId: rememberedPageId });
+      }
       return;
     }
     setSelectedBankOverride(action.bankId);
     setStatusFilter("all");
+    setLastPageId(null);
     setSelection(null);
   };
 
   const requestAction = (action: PendingAction) => {
     if (isNoOpAction(action)) {
-      setNarrowSidebarOpen(false);
+      if (action.kind !== "switch_sidebar_tab") {
+        setNarrowSidebarOpen(false);
+      }
       return;
     }
     if (activeDirty) {
       setPendingAction(action);
+      setNarrowSidebarOpen(false);
       return;
     }
     executeAction(action);
@@ -565,6 +607,9 @@ function KnowledgePageInner({
   const sidebarNode = (
     <KnowledgeSidebar
       environmentId={localEnvironmentId}
+      activeTab={activeSidebarTab}
+      onSelectTab={(tab) => requestAction({ kind: "switch_sidebar_tab", tab })}
+      totalPageCount={totalPageCount}
       searchQuery={searchQuery}
       onSearchQueryChange={setSearchQuery}
       statusFilter={statusFilter}
@@ -596,7 +641,13 @@ function KnowledgePageInner({
     />
   );
 
-  const showHealthBar = Boolean(activeBankId && !banksError && !pagesError && pagesData !== null);
+  const showHealthBar = Boolean(
+    activeSidebarTab === "pages" &&
+    activeBankId &&
+    !banksError &&
+    !pagesError &&
+    pagesData !== null,
+  );
 
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
@@ -863,6 +914,7 @@ function KnowledgePageInner({
                 onRetryPages={() => setReloadNonce((n) => n + 1)}
                 onOpenEditPage={(detail) => setPageDialog({ mode: "edit", page: detail })}
                 onPageDeleted={() => {
+                  setLastPageId(null);
                   setSelection(null);
                   setReloadNonce((n) => n + 1);
                 }}
@@ -900,6 +952,7 @@ function KnowledgePageInner({
             bankId={activeBankId}
             folder={deletingFolder}
             onDeleted={() => {
+              setLastPageId(null);
               setSelection(null);
               setReloadNonce((n) => n + 1);
             }}
@@ -926,6 +979,7 @@ function KnowledgePageInner({
             onSaved={(savedPage) => {
               setActiveDirty(false);
               setDiscardNonce((n) => n + 1);
+              setLastPageId(savedPage.id);
               setSelection({ kind: "page", pageId: savedPage.id });
               setReloadNonce((n) => n + 1);
               setPageDetailReloadNonce((n) => n + 1);
