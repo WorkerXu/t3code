@@ -290,6 +290,7 @@ import { usePromptAutocomplete } from "../../custom/prompt-autocomplete/usePromp
 import { SkillSearchDialog } from "../../custom/skill-search/SkillSearchDialog";
 import { WorkbenchMentionChips } from "../../custom/workbench-mentions/WorkbenchMentionChips";
 import { WorkbenchMentionPicker } from "../../custom/workbench-mentions/WorkbenchMentionPicker";
+import { resolveMcpToolInitialQuery } from "../../custom/workbench-mentions/mentionItems";
 import {
   useDraftWorkbenchMentions,
   useWorkbenchMentionStore,
@@ -1219,7 +1220,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     readonly query: string;
   } | null>(null);
   const [workbenchMentionPicker, setWorkbenchMentionPicker] = useState<{
-    readonly source: "dingtalk" | "jarvis" | "webpage" | "library";
+    readonly source: "dingtalk" | "jarvis" | "webpage" | "library" | "mcp-tool";
     readonly initialQuery?: string;
   } | null>(null);
   const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);
@@ -2289,11 +2290,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       if (item.source === "memory") {
         setMemoryPickerOpen(true);
       } else {
+        const mcpInitialQuery =
+          item.source === "mcp-tool" ? resolveMcpToolInitialQuery(typedQuery) : undefined;
         setWorkbenchMentionPicker({
           source: item.source,
           ...(item.source === "webpage" && /^https?:\/\//iu.test(typedQuery)
             ? { initialQuery: typedQuery }
-            : {}),
+            : mcpInitialQuery
+              ? { initialQuery: mcpInitialQuery }
+              : {}),
         });
       }
       return;
@@ -4831,6 +4836,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           source={workbenchMentionPicker.source}
           initialQuery={workbenchMentionPicker.initialQuery}
           environmentId={environmentId}
+          projectId={activeProjectId ?? null}
+          driver={selectedProviderEntry?.driverKind ?? null}
+          cwd={gitCwd ?? null}
           onClose={() => setWorkbenchMentionPicker(null)}
           onSelect={(chips) => {
             const store = useWorkbenchMentionStore.getState();

@@ -63,11 +63,15 @@ import {
   encodeWebpageClipMentionItemId,
   encodeWebpageMentionItemId,
 } from "./mentionItems";
+import { McpToolMentionPicker } from "./McpToolMentionPicker";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
 export interface WorkbenchMentionPickerProps {
-  readonly source: "dingtalk" | "jarvis" | "webpage" | "library";
+  readonly source: "dingtalk" | "jarvis" | "webpage" | "library" | "mcp-tool";
   readonly environmentId: string;
+  readonly projectId?: string | null | undefined;
+  readonly driver?: string | null | undefined;
+  readonly cwd?: string | null | undefined;
   readonly initialQuery?: string | undefined;
   readonly onSelect: (chips: readonly WorkbenchMentionChip[]) => void;
   readonly onClose: () => void;
@@ -125,6 +129,9 @@ function useFocusPickerInput(
 export function WorkbenchMentionPicker({
   source,
   environmentId,
+  projectId,
+  driver,
+  cwd,
   initialQuery,
   onSelect,
   onClose,
@@ -149,6 +156,17 @@ export function WorkbenchMentionPicker({
       <LibraryMentionPicker
         key={environmentId}
         environmentId={environmentId}
+        onSelect={onSelect}
+        onClose={onClose}
+      />
+    ) : source === "mcp-tool" ? (
+      <McpToolMentionPicker
+        key={`${environmentId}:${projectId ?? ""}:${driver ?? ""}:${cwd ?? ""}:${initialQuery ?? ""}`}
+        environmentId={environmentId}
+        projectId={projectId}
+        driver={driver}
+        cwd={cwd}
+        initialQuery={initialQuery}
         onSelect={onSelect}
         onClose={onClose}
       />

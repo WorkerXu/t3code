@@ -8,9 +8,11 @@ import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/
 import {
   encodeLibraryFileMentionItemId,
   encodeLibrarySnippetMentionItemId,
+  encodeMcpToolMentionItemId,
   encodeWebpageClipMentionItemId,
   encodeWebpageMentionItemId,
 } from "./mentionItems";
+import { parseMcpToolContextRecord, stripMcpToolTagForDisplay } from "./mcpToolContextRecords";
 import { useWorkbenchMentionStore, type WorkbenchMentionChip } from "./workbenchMentionStore";
 
 const uploadMocks = vi.hoisted(() => ({
@@ -904,5 +906,190 @@ describe("workbenchSendContext", () => {
     expect(secondText).not.toContain("来源：");
     expect(secondText).toContain("第二份剪藏正文。");
     expect(uploadMocks.started).toHaveLength(2);
+  });
+
+  it("expands mcp-tool mentions directly into lightweight inline context records without /mentions/expand or file attachments", async () => {
+    const draftKey = "draft:mcp-tool-only";
+    const chipWithPayload: WorkbenchMentionChip = {
+      sourceId: "mcp-tool",
+      itemId: encodeMcpToolMentionItemId("hindsight", "hindsight_recall"),
+      label: "hindsight · hindsight_recall",
+      sublabel: "Antigravity 原生",
+      inlineMcpTool: {
+        serverName: "hindsight",
+        toolName: "hindsight_recall",
+        description: "Recall long-term project memories",
+        sourceLabel: "Antigravity 原生",
+      },
+    };
+    const chipIdFallback: WorkbenchMentionChip = {
+      sourceId: "mcp-tool",
+      itemId: encodeMcpToolMentionItemId("exa", "web_search_exa"),
+      label: "exa · web_search_exa",
+    };
+    useWorkbenchMentionStore.getState().setMentions(draftKey, [chipWithPayload, chipIdFallback]);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+      atom === localEnvironmentIdAtom ? ENV_ID : undefined,
+    );
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const snapshot = snapshotWorkbenchExtras(draftKey, ENV_ID);
+
+    // Succeeds even when file attachment uploads are disabled, and never calls fetch
+    const prepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-mcp-only",
+      draftKey,
+      promptText: "帮我查一下鉴权相关的历史经验",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: false,
+      extrasSnapshot: snapshot,
+    });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(prepared.attachments).toEqual([]);
+    expect(uploadMocks.started).toEqual([]);
+    expect(prepared.contextRecords).toHaveLength(2);
+
+    const firstParsed = parseMcpToolContextRecord(prepared.contextRecords[0]);
+    expect(firstParsed).not.toBeNull();
+    expect(firstParsed?.label).toBe("hindsight · hindsight_recall");
+    expect(firstParsed?.payload).toMatchObject({
+      v: 1,
+      serverName: "hindsight",
+      toolName: "hindsight_recall",
+      sourceLabel: "Antigravity 原生",
+      description: "Recall long-term project memories",
+    });
+    const firstDisplay = stripMcpToolTagForDisplay(firstParsed!.payload.content);
+    expect(firstDisplay).toContain("hindsight");
+    expect(firstDisplay).toContain("hindsight_recall");
+    expect(firstDisplay).toContain("Recall long-term project memories");
+
+    const secondParsed = parseMcpToolContextRecord(prepared.contextRecords[1]);
+    expect(secondParsed?.payload).toMatchObject({
+      serverName: "exa",
+      toolName: "web_search_exa",
+    });
+
+    const applied = applyWorkbenchContextToMessage({
+      text: "帮我查一下鉴权相关的历史经验",
+      context: undefined,
+      contextRecords: prepared.contextRecords,
+    });
+    expect(applied.text).toContain("帮我查一下鉴权相关的历史经验");
+    expect(applied.text).toContain("t3-context://v1/workbench-mcp-tool/");
+    expect(applied.text).not.toContain("<workbench_mcp_tool>");
+    expect(applied.context?.records).toHaveLength(2);
+  });
+
+  it("merges mcp-tool inline context records with external mentions and memory items, and aborts cleanly on expand failure", async () => {
+    const draftKey = "draft:mcp-mixed";
+    const mcpChip: WorkbenchMentionChip = {
+      sourceId: "mcp-tool",
+      itemId: encodeMcpToolMentionItemId("magpie", "magpie_search"),
+      label: "magpie · magpie_search",
+      inlineMcpTool: {
+        serverName: "magpie",
+        toolName: "magpie_search",
+        description: "Semantic code search",
+      },
+    };
+    useWorkbenchMentionStore.getState().setMentions(draftKey, [makeMention("dt-1"), mcpChip]);
+    useMemoryAssistStore.getState().setItems(draftKey, [makePage("kp-1", "架构约定")]);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+      atom === localEnvironmentIdAtom ? ENV_ID : undefined,
+    );
+
+    const expandBodies: Array<{ mentions?: Array<{ sourceId: string; itemId: string }> }> = [];
+    let shouldFailExpand = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/mentions/expand")) {
+        expandBodies.push(
+          JSON.parse(String(init?.body ?? "{}")) as {
+            mentions?: Array<{ sourceId: string; itemId: string }>;
+          },
+        );
+        if (shouldFailExpand) {
+          return new Response(
+            JSON.stringify({ error: { code: "expand_failed", message: "钉钉展开失败" } }),
+            { status: 502, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            blocks: [
+              {
+                sourceId: "dingtalk",
+                filename: "dingtalk-chat.txt",
+                text: "张三：线上接口报错了",
+              },
+              {
+                sourceId: "memory",
+                delivery: "inline",
+                filename: "hindsight-page-index.txt",
+                text: "<hindsight_memory>\n1. [知识页 · 架构约定]\n</hindsight_memory>",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const snapshot = snapshotWorkbenchExtras(draftKey, ENV_ID);
+    const prepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-mixed",
+      draftKey,
+      promptText: "结合钉钉消息并用 magpie 查一下代码",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: false,
+      usesAttachmentUploads: true,
+      extrasSnapshot: snapshot,
+    });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    // Only dingtalk and memory are sent to /mentions/expand; mcp-tool stays client-inline
+    expect(expandBodies).toHaveLength(1);
+    expect(expandBodies[0]?.mentions?.map((m) => m.sourceId)).toEqual(["dingtalk", "memory"]);
+    expect(prepared.attachments.map((file) => file.name)).toEqual(["dingtalk-chat.txt"]);
+    expect(prepared.contextRecords.map((record) => record.kind)).toEqual([
+      "hindsight-knowledge",
+      "workbench-mcp-tool",
+    ]);
+
+    // When /mentions/expand fails, preparation aborts and preserves all chips (including mcp-tool)
+    shouldFailExpand = true;
+    const failed = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-mixed",
+      draftKey,
+      promptText: "重试",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: false,
+      usesAttachmentUploads: true,
+      extrasSnapshot: snapshot,
+    });
+    expect(failed.ok).toBe(false);
+    expect(
+      useWorkbenchMentionStore
+        .getState()
+        .getMentions(draftKey)
+        .map((c) => c.sourceId),
+    ).toEqual(["dingtalk", "mcp-tool"]);
   });
 });

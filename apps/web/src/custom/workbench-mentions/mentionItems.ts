@@ -8,6 +8,22 @@ function toBase64Url(text: string): string {
   return btoa(binary).replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/u, "");
 }
 
+function fromBase64Url(encoded: string): string | null {
+  if (!encoded) return null;
+  try {
+    const normalized = encoded.replace(/-/gu, "+").replace(/_/gu, "/");
+    const padLength = (4 - (normalized.length % 4)) % 4;
+    const binary = atob(`${normalized}${"=".repeat(padLength)}`);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
 export function encodeDingTalkConversationItemId(conversationId: string): string {
   return `dt:${toBase64Url(JSON.stringify({ kind: "conversation", conversationId }))}`;
 }
@@ -54,6 +70,30 @@ export function encodeLibrarySnippetMentionItemId(input: {
   )}`;
 }
 
+export function encodeMcpToolMentionItemId(serverName: string, toolName: string): string {
+  return `mcp:${toBase64Url(JSON.stringify({ serverName, toolName }))}`;
+}
+
+export function decodeMcpToolMentionItemId(
+  itemId: string,
+): { readonly serverName: string; readonly toolName: string } | null {
+  if (!itemId.startsWith("mcp:")) return null;
+  const raw = fromBase64Url(itemId.slice(4));
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as { serverName?: unknown; toolName?: unknown };
+    if (typeof obj.serverName !== "string" || typeof obj.toolName !== "string") return null;
+    const serverName = obj.serverName.trim();
+    const toolName = obj.toolName.trim();
+    if (!serverName || !toolName) return null;
+    return { serverName, toolName };
+  } catch {
+    return null;
+  }
+}
+
 export type WorkbenchMentionCommandItem = Extract<
   ComposerCommandItem,
   { type: "workbench-mention" }
@@ -76,6 +116,48 @@ const WEBPAGE_KEYWORDS = [
   "https",
 ];
 const LIBRARY_KEYWORDS = ["资料", "本地资料", "资料库", "library", "docs", "文档", "zvec"];
+const MCP_TOOL_KEYWORDS = [
+  "mcp",
+  "tool",
+  "tools",
+  "工具",
+  "插件",
+  "服务器",
+  "server",
+  "hindsight",
+  "magpie",
+  "zhihu",
+  "exa",
+  "firecrawl",
+];
+
+const MCP_TOOL_GENERIC_QUERIES = new Set([
+  "mcp",
+  "tool",
+  "tools",
+  "工具",
+  "mcp工具",
+  "mcp 工具",
+  "插件",
+  "服务器",
+  "server",
+]);
+
+const MCP_TOOL_GENERIC_PREFIXES = ["mcp", "tool", "tools", "工具", "插件", "服务器", "server"];
+
+export function resolveMcpToolInitialQuery(rawQuery: string): string | undefined {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return undefined;
+  const normalized = trimmed.toLocaleLowerCase();
+  if (MCP_TOOL_GENERIC_QUERIES.has(normalized)) return undefined;
+  if (
+    normalized.length <= 4 &&
+    MCP_TOOL_GENERIC_PREFIXES.some((prefix) => prefix.startsWith(normalized))
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
 
 export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionCommandItem[] {
   const needle = query.trim().toLocaleLowerCase();
@@ -144,6 +226,19 @@ export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionC
       source: "library",
       label: "本地资料库",
       description: "语义检索或选取本地资料库中的文档与片段",
+    });
+  }
+  if (
+    !isUrlQuery &&
+    (needle.length === 0 ||
+      MCP_TOOL_KEYWORDS.some((kw) => kw.includes(needle) || needle.includes(kw)))
+  ) {
+    items.push({
+      id: "workbench-mention:mcp-tool",
+      type: "workbench-mention",
+      source: "mcp-tool",
+      label: "MCP 工具",
+      description: "搜索并指定本次对话调用的具体 MCP 工具",
     });
   }
   return items;

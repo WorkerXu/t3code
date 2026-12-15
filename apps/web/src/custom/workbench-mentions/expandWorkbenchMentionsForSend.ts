@@ -18,6 +18,7 @@ import {
   expandWorkbenchMentions,
   type WorkbenchMentionExpandItem,
 } from "../workbench/api";
+import { buildMcpToolContextRecords } from "./mcpToolContextRecords";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
 export type ExpandWorkbenchMentionsResult =
@@ -161,8 +162,13 @@ export async function expandWorkbenchMentionsForSend(input: {
   expandSeq += 1;
   const requestId = `wm-${Date.now()}-${expandSeq}`;
   const inlineWebpageChips: WorkbenchMentionChip[] = [];
+  const inlineMcpToolChips: WorkbenchMentionChip[] = [];
   const payload: WorkbenchMentionExpandItem[] = [];
   for (const chip of input.mentions) {
+    if (chip.sourceId === "mcp-tool") {
+      inlineMcpToolChips.push(chip);
+      continue;
+    }
     if (chip.sourceId === "webpage" && chip.inlineWebpageClip) {
       inlineWebpageChips.push(chip);
       continue;
@@ -308,6 +314,15 @@ export async function expandWorkbenchMentionsForSend(input: {
       sizeBytes: file.size,
       file,
     });
+  }
+
+  if (inlineMcpToolChips.length > 0) {
+    contextRecords.push(
+      ...buildMcpToolContextRecords({
+        requestId,
+        chips: inlineMcpToolChips,
+      }),
+    );
   }
 
   if (attachments.length > 0 && !input.usesAttachmentUploads) {

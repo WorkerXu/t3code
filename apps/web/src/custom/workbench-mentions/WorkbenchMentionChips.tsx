@@ -4,6 +4,7 @@ import {
   GlobeIcon,
   LibraryBigIcon,
   MessageSquareDotIcon,
+  PlugIcon,
   ScissorsIcon,
   XIcon,
 } from "lucide-react";
@@ -36,6 +37,8 @@ export function WorkbenchMentionChips({ draftKey }: { readonly draftKey: string 
             )
           ) : chip.sourceId === "library" ? (
             <LibraryBigIcon className="size-3 shrink-0 text-primary" />
+          ) : chip.sourceId === "mcp-tool" ? (
+            <PlugIcon className="size-3 shrink-0 text-primary" />
           ) : (
             <BugIcon className="size-3 shrink-0 text-primary" />
           )}

@@ -1,9 +1,36 @@
+import { RegistryContext } from "@effect/atom-react";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  McpServerName,
+  ProjectId,
+  type ServerSettings,
+} from "@t3tools/contracts";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
+import { decodeMcpToolMentionItemId } from "./mentionItems";
 import { WorkbenchMentionPicker } from "./WorkbenchMentionPicker";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
+
+const serverSettingsMocks = vi.hoisted(() => ({
+  settingsAtom: null as Atom.Writable<ServerSettings | null> | null,
+}));
+
+vi.mock(import("../../state/server"), async (original) => {
+  const actual = await original();
+  const { Atom: EffectAtom } = await import("effect/reactivity");
+  const atom = EffectAtom.make<ServerSettings | null>(null);
+  serverSettingsMocks.settingsAtom = atom;
+  return {
+    ...actual,
+    serverEnvironment: {
+      ...actual.serverEnvironment,
+      settingsValueAtom: () => serverSettingsMocks.settingsAtom! as never,
+    },
+  };
+});
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -1081,5 +1108,395 @@ describe("WorkbenchMentionPicker", () => {
     } finally {
       setIntervalSpy.mockRestore();
     }
+  });
+
+  it("loads enabled T3 and native MCP tools, filters by server pill and bilingual search, and emits inlineMcpTool chips", async () => {
+    using env = stubFetch();
+    const registry = AtomRegistry.make();
+    const projectId = ProjectId.make("proj-mcp-1");
+    const settings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpServers: {
+        [McpServerName.make("exa")]: {
+          enabled: true,
+          transport: { type: "http", url: "https://mcp.exa.ai/mcp", headers: [] },
+        },
+        [McpServerName.make("disabled-global")]: {
+          enabled: false,
+          transport: { type: "stdio", command: "disabled-global-mcp", args: [], env: [] },
+        },
+        [McpServerName.make("disabled-project")]: {
+          enabled: true,
+          transport: { type: "stdio", command: "disabled-project-mcp", args: [], env: [] },
+        },
+      },
+      projectSettingsOverrides: {
+        [projectId]: {
+          mcpServers: {
+            [McpServerName.make("disabled-project")]: { enabled: false },
+          },
+        },
+      },
+    };
+    registry.set(serverSettingsMocks.settingsAtom!, settings);
+
+    let metadataUrl = "";
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/tools/metadata")) {
+        metadataUrl = url;
+        return jsonResponse({
+          ok: true,
+          data: {
+            probingMcpNames: [],
+            servers: {
+              exa: {
+                name: "exa",
+                source: "probed",
+                tools: [
+                  {
+                    name: "web_search_exa",
+                    description: "Search the web in real time using Exa",
+                  },
+                ],
+                instructions: null,
+                note: "",
+                probing: false,
+                lastError: null,
+                updatedAt: "2026-12-15T00:00:00Z",
+              },
+              "disabled-global": {
+                name: "disabled-global",
+                source: "probed",
+                tools: [{ name: "hidden_global_tool", description: "Must stay hidden" }],
+                instructions: null,
+                note: "",
+                probing: false,
+                lastError: null,
+                updatedAt: "2026-12-15T00:00:00Z",
+              },
+              "disabled-project": {
+                name: "disabled-project",
+                source: "probed",
+                tools: [
+                  { name: "hidden_project_tool", description: "Must stay hidden in project" },
+                ],
+                instructions: null,
+                note: "",
+                probing: false,
+                lastError: null,
+                updatedAt: "2026-12-15T00:00:00Z",
+              },
+              hindsight: {
+                name: "hindsight",
+                source: "probed",
+                tools: [
+                  {
+                    name: "hindsight_recall",
+                    description: "Recall long-term project memories",
+                  },
+                  {
+                    name: "hindsight_reflect",
+                    description: "Synthesize reasoning over stored facts",
+                  },
+                ],
+                instructions: null,
+                note: "",
+                probing: false,
+                lastError: null,
+                updatedAt: "2026-12-15T00:00:00Z",
+              },
+            },
+            nativeServers: [
+              {
+                name: "hindsight",
+                transportType: "stdio",
+                summary: "hindsight-mcp",
+                sourceLabel: "Antigravity 原生",
+                managedByT3: false,
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes("/api/workbench/tools/translate-descriptions")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          items?: ReadonlyArray<{ id: string; text: string }>;
+        };
+        const translations: Record<string, string> = {};
+        for (const item of body.items ?? []) {
+          if (item.id === "mcp-tool:exa:web_search_exa") {
+            translations[item.id] = "使用 Exa 实时搜索全网信息";
+          } else if (item.id === "mcp-tool:hindsight:hindsight_recall") {
+            translations[item.id] = "检索长期项目记忆";
+          } else if (item.id === "mcp-tool:hindsight:hindsight_reflect") {
+            translations[item.id] = "基于已存事实进行深度推理";
+          }
+        }
+        return jsonResponse({
+          ok: true,
+          data: {
+            translations,
+            degraded: false,
+            cachedCount: 0,
+            translatedCount: Object.keys(translations).length,
+          },
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    const selected: WorkbenchMentionChip[] = [];
+    const onClose = vi.fn();
+    await using _screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <WorkbenchMentionPicker
+          source="mcp-tool"
+          environmentId="env-local"
+          projectId={projectId}
+          driver="antigravity"
+          cwd="/work/demo"
+          onSelect={(chips) => selected.push(...chips)}
+          onClose={onClose}
+        />
+      </RegistryContext.Provider>,
+    );
+
+    const dialog = document.body.querySelector<HTMLDivElement>(
+      'div[data-mcp-tool-mention-picker="true"]',
+    );
+    expect(dialog).not.toBeNull();
+
+    await vi.waitFor(() => expect(dialog!.textContent).toContain("web_search_exa"));
+    expect(dialog!.textContent).toContain("hindsight_recall");
+    expect(dialog!.textContent).toContain("hindsight_reflect");
+    // Disabled global and project-disabled T3 MCP tools must be filtered out
+    expect(dialog!.textContent).not.toContain("hidden_global_tool");
+    expect(dialog!.textContent).not.toContain("hidden_project_tool");
+
+    // Verify metadata query params forwarded projectId, driver, cwd
+    expect(metadataUrl).toContain(`projectId=${projectId}`);
+    expect(metadataUrl).toContain("driver=antigravity");
+    expect(metadataUrl).toContain("cwd=%2Fwork%2Fdemo");
+
+    // Verify server filter pills include native marker and tool counts
+    const allPill = dialog!.querySelector<HTMLButtonElement>(
+      'button[data-mcp-picker-server-pill="all"]',
+    );
+    const hindsightPill = dialog!.querySelector<HTMLButtonElement>(
+      'button[data-mcp-picker-server-pill="hindsight"]',
+    );
+    expect(allPill?.textContent).toContain("3");
+    expect(hindsightPill?.textContent).toContain("原生");
+    expect(hindsightPill?.textContent).toContain("2");
+
+    // Chinese translation appears and supports Chinese keyword search
+    await vi.waitFor(() => expect(dialog!.textContent).toContain("使用 Exa 实时搜索全网信息"));
+    const searchInput = dialog!.querySelector<HTMLInputElement>(
+      'input[data-mcp-picker-search="true"]',
+    )!;
+    expect(document.activeElement).toBe(searchInput);
+
+    await userEvent.type(searchInput, "实时搜索");
+    await vi.waitFor(() => {
+      expect(dialog!.querySelector('[data-mcp-picker-tool="exa:web_search_exa"]')).not.toBeNull();
+      expect(
+        dialog!.querySelector('[data-mcp-picker-tool="hindsight:hindsight_recall"]'),
+      ).toBeNull();
+    });
+
+    // English description search also matches while Chinese translations are active
+    await userEvent.clear(searchInput);
+    await userEvent.type(searchInput, "Synthesize reasoning");
+    await vi.waitFor(() => {
+      expect(
+        dialog!.querySelector('[data-mcp-picker-tool="hindsight:hindsight_reflect"]'),
+      ).not.toBeNull();
+      expect(dialog!.querySelector('[data-mcp-picker-tool="exa:web_search_exa"]')).toBeNull();
+    });
+
+    // Toggle to raw English view
+    const rawLangBtn = dialog!.querySelector<HTMLButtonElement>(
+      'button[data-mcp-picker-lang="raw"]',
+    )!;
+    await act(async () => {
+      rawLangBtn.click();
+    });
+    expect(dialog!.textContent).toContain("Synthesize reasoning over stored facts");
+
+    // Clear search, filter by hindsight server pill, pick one tool, then return to all and pick another
+    await userEvent.clear(searchInput);
+    await act(async () => {
+      hindsightPill!.click();
+    });
+    expect(dialog!.querySelector('[data-mcp-picker-tool="exa:web_search_exa"]')).toBeNull();
+    expect(
+      dialog!.querySelector('[data-mcp-picker-tool="hindsight:hindsight_recall"]'),
+    ).not.toBeNull();
+
+    await act(async () => {
+      dialog!
+        .querySelector<HTMLButtonElement>('[data-mcp-picker-tool="hindsight:hindsight_recall"]')!
+        .click();
+    });
+
+    await act(async () => {
+      allPill!.click();
+    });
+    await act(async () => {
+      dialog!
+        .querySelector<HTMLButtonElement>('[data-mcp-picker-tool="exa:web_search_exa"]')!
+        .click();
+    });
+
+    expect(dialog!.textContent).toContain("已选 2 / 4 项");
+
+    const confirmBtn = dialog!.querySelector<HTMLButtonElement>(
+      'button[data-mcp-picker-confirm="true"]',
+    )!;
+    await act(async () => {
+      confirmBtn.click();
+    });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(selected).toHaveLength(2);
+    expect(selected[0]).toMatchObject({
+      sourceId: "mcp-tool",
+      label: "hindsight · hindsight_recall",
+      sublabel: "Antigravity 原生",
+      inlineMcpTool: {
+        serverName: "hindsight",
+        toolName: "hindsight_recall",
+        description: "Recall long-term project memories",
+        sourceLabel: "Antigravity 原生",
+      },
+    });
+    expect(decodeMcpToolMentionItemId(selected[0]!.itemId)).toEqual({
+      serverName: "hindsight",
+      toolName: "hindsight_recall",
+    });
+    expect(selected[1]).toMatchObject({
+      sourceId: "mcp-tool",
+      label: "exa · web_search_exa",
+      inlineMcpTool: {
+        serverName: "exa",
+        toolName: "web_search_exa",
+        description: "Search the web in real time using Exa",
+      },
+    });
+  });
+
+  it("supports syncing MCP tool definitions, initialQuery prefill, and closing via Escape", async () => {
+    using env = stubFetch();
+    const registry = AtomRegistry.make();
+    registry.set(serverSettingsMocks.settingsAtom!, null);
+
+    let syncCalls = 0;
+    let lastSyncBody: Record<string, unknown> | null = null;
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/tools/metadata")) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            probingMcpNames: [],
+            servers: {},
+            nativeServers: [
+              {
+                name: "magpie",
+                transportType: "stdio",
+                summary: "magpie-mcp",
+                sourceLabel: "Codex 原生",
+                managedByT3: false,
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes("/api/workbench/tools/mcp-sync")) {
+        syncCalls += 1;
+        lastSyncBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({
+          ok: true,
+          data: {
+            probingMcpNames: [],
+            servers: {
+              magpie: {
+                name: "magpie",
+                source: "probed",
+                tools: [
+                  {
+                    name: "magpie_search",
+                    description: "按语义搜索本地代码仓库",
+                  },
+                ],
+                instructions: null,
+                note: "",
+                probing: false,
+                lastError: null,
+                updatedAt: "2026-12-15T00:01:00Z",
+              },
+            },
+            nativeServers: [
+              {
+                name: "magpie",
+                transportType: "stdio",
+                summary: "magpie-mcp",
+                sourceLabel: "Codex 原生",
+                managedByT3: false,
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    const onClose = vi.fn();
+    await using _screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <WorkbenchMentionPicker
+          source="mcp-tool"
+          environmentId="env-local"
+          projectId="proj-2"
+          driver="codex"
+          cwd="/work/repo"
+          initialQuery="magpie"
+          onSelect={vi.fn()}
+          onClose={onClose}
+        />
+      </RegistryContext.Provider>,
+    );
+
+    const dialog = document.body.querySelector<HTMLDivElement>(
+      'div[data-mcp-tool-mention-picker="true"]',
+    )!;
+    await vi.waitFor(() => expect(dialog.textContent).toContain("暂无可用 MCP 工具"));
+
+    const searchInput = dialog.querySelector<HTMLInputElement>(
+      'input[data-mcp-picker-search="true"]',
+    )!;
+    expect(searchInput.value).toBe("magpie");
+
+    const syncBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[data-mcp-picker-sync-btn="true"]',
+    )!;
+    await act(async () => {
+      syncBtn.click();
+    });
+
+    await vi.waitFor(() => expect(dialog.textContent).toContain("magpie_search"));
+    expect(syncCalls).toBe(1);
+    expect(lastSyncBody).toEqual({
+      environmentId: "env-local",
+      projectId: "proj-2",
+      driver: "codex",
+      cwd: "/work/repo",
+    });
+
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

@@ -10,12 +10,20 @@ interface InlineWebpageClipPayload {
   readonly markdown: string;
 }
 
+interface InlineMcpToolPayload {
+  readonly serverName: string;
+  readonly toolName: string;
+  readonly description?: string | undefined;
+  readonly sourceLabel?: string | undefined;
+}
+
 export interface WorkbenchMentionChip {
-  readonly sourceId: "dingtalk" | "jarvis" | "webpage" | "library";
+  readonly sourceId: "dingtalk" | "jarvis" | "webpage" | "library" | "mcp-tool";
   readonly itemId: string;
   readonly label: string;
   readonly sublabel?: string;
   readonly inlineWebpageClip?: InlineWebpageClipPayload | undefined;
+  readonly inlineMcpTool?: InlineMcpToolPayload | undefined;
 }
 
 interface WorkbenchMentionState {

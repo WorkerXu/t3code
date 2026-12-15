@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  decodeMcpToolMentionItemId,
   encodeDingTalkConversationItemId,
   encodeDingTalkMessagesItemId,
   encodeJarvisBugItemId,
   encodeLibraryFileMentionItemId,
   encodeLibrarySnippetMentionItemId,
+  encodeMcpToolMentionItemId,
   encodeWebpageClipMentionItemId,
   encodeWebpageMentionItemId,
   matchWorkbenchMentionMenuItems,
+  resolveMcpToolInitialQuery,
 } from "./mentionItems";
 import {
   MAX_WORKBENCH_MENTIONS_PER_DRAFT,
@@ -42,6 +45,23 @@ describe("workbench mention items & store", () => {
       heading: "鉴权说明",
     });
     expect(librarySnippetId.startsWith("lib:")).toBe(true);
+
+    const mcpToolId = encodeMcpToolMentionItemId("hindsight", "hindsight_recall");
+    expect(mcpToolId.startsWith("mcp:")).toBe(true);
+    expect(decodeMcpToolMentionItemId(mcpToolId)).toEqual({
+      serverName: "hindsight",
+      toolName: "hindsight_recall",
+    });
+
+    const unicodeMcpToolId = encodeMcpToolMentionItemId("本地MCP", "检索_知识");
+    expect(decodeMcpToolMentionItemId(unicodeMcpToolId)).toEqual({
+      serverName: "本地MCP",
+      toolName: "检索_知识",
+    });
+
+    expect(decodeMcpToolMentionItemId("dt:invalid")).toBeNull();
+    expect(decodeMcpToolMentionItemId("mcp:%%%")).toBeNull();
+    expect(decodeMcpToolMentionItemId("mcp:")).toBeNull();
   });
 
   it("matches @ menu items by Chinese, English, and URL keywords", () => {
@@ -51,6 +71,7 @@ describe("workbench mention items & store", () => {
       "jarvis",
       "webpage",
       "library",
+      "mcp-tool",
     ]);
     expect(matchWorkbenchMentionMenuItems("记忆").map((i) => i.source)).toEqual(["memory"]);
     expect(matchWorkbenchMentionMenuItems("钉钉").map((i) => i.source)).toEqual(["dingtalk"]);
@@ -58,7 +79,10 @@ describe("workbench mention items & store", () => {
     expect(matchWorkbenchMentionMenuItems("网页").map((i) => i.source)).toEqual(["webpage"]);
     expect(matchWorkbenchMentionMenuItems("剪藏").map((i) => i.source)).toEqual(["webpage"]);
     expect(matchWorkbenchMentionMenuItems("粘贴").map((i) => i.source)).toEqual(["webpage"]);
-    expect(matchWorkbenchMentionMenuItems("firecrawl").map((i) => i.source)).toEqual(["webpage"]);
+    expect(matchWorkbenchMentionMenuItems("firecrawl").map((i) => i.source)).toEqual([
+      "webpage",
+      "mcp-tool",
+    ]);
     expect(
       matchWorkbenchMentionMenuItems("https://docs.example.com/guide").map((i) => i.source),
     ).toEqual(["webpage"]);
@@ -66,7 +90,34 @@ describe("workbench mention items & store", () => {
     expect(matchWorkbenchMentionMenuItems("资料库").map((i) => i.source)).toEqual(["library"]);
     expect(matchWorkbenchMentionMenuItems("library").map((i) => i.source)).toEqual(["library"]);
     expect(matchWorkbenchMentionMenuItems("zvec").map((i) => i.source)).toEqual(["library"]);
+    expect(matchWorkbenchMentionMenuItems("mcp").map((i) => i.source)).toEqual(["mcp-tool"]);
+    expect(matchWorkbenchMentionMenuItems("工具").map((i) => i.source)).toEqual(["mcp-tool"]);
+    expect(matchWorkbenchMentionMenuItems("插件").map((i) => i.source)).toEqual(["mcp-tool"]);
+    expect(matchWorkbenchMentionMenuItems("magpie").map((i) => i.source)).toEqual(["mcp-tool"]);
+    expect(matchWorkbenchMentionMenuItems("zhihu").map((i) => i.source)).toEqual(["mcp-tool"]);
+    expect(matchWorkbenchMentionMenuItems("exa").map((i) => i.source)).toEqual(["mcp-tool"]);
+    expect(matchWorkbenchMentionMenuItems("hindsight").map((i) => i.source)).toEqual([
+      "memory",
+      "mcp-tool",
+    ]);
     expect(matchWorkbenchMentionMenuItems("unrelated-xyz")).toEqual([]);
+  });
+
+  it("filters generic MCP trigger words out of initialQuery while preserving specific queries", () => {
+    expect(resolveMcpToolInitialQuery("")).toBeUndefined();
+    expect(resolveMcpToolInitialQuery("mcp")).toBeUndefined();
+    expect(resolveMcpToolInitialQuery("MCP")).toBeUndefined();
+    expect(resolveMcpToolInitialQuery("mc")).toBeUndefined();
+    expect(resolveMcpToolInitialQuery("tool")).toBeUndefined();
+    expect(resolveMcpToolInitialQuery("tools")).toBeUndefined();
+    expect(resolveMcpToolInitialQuery("工具")).toBeUndefined();
+    expect(resolveMcpToolInitialQuery("插件")).toBeUndefined();
+    expect(resolveMcpToolInitialQuery("服务器")).toBeUndefined();
+    expect(resolveMcpToolInitialQuery("hindsight")).toBe("hindsight");
+    expect(resolveMcpToolInitialQuery("magpie")).toBe("magpie");
+    expect(resolveMcpToolInitialQuery("zhihu")).toBe("zhihu");
+    expect(resolveMcpToolInitialQuery("exa")).toBe("exa");
+    expect(resolveMcpToolInitialQuery("hindsight_recall")).toBe("hindsight_recall");
   });
 
   it("deduplicates and enforces max 4 mentions per draft", () => {
