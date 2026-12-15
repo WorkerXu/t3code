@@ -2482,6 +2482,107 @@ export function buildLibraryRawUrl(
   return `${WORKBENCH_BASE}/library/raw?${params.toString()}`;
 }
 
+export function buildLibraryHistoricalAttachmentRawUrl(
+  environmentId: string,
+  attachmentId: string,
+  options: { readonly download?: boolean } = {},
+): string {
+  const params = new URLSearchParams({ environmentId, attachmentId });
+  if (options.download) {
+    params.set("download", "1");
+  }
+  return `${WORKBENCH_BASE}/library/attachment-raw?${params.toString()}`;
+}
+
+const MAX_HISTORICAL_ATTACHMENT_TEXT_PREVIEW_BYTES = 64 * 1024;
+
+function parseContentRangeExceedsEnd(contentRange: string | null): boolean {
+  if (!contentRange) return false;
+  const match = /^bytes\s+\d+-(\d+)\/(\d+)$/iu.exec(contentRange.trim());
+  if (!match) return false;
+  const end = Number(match[1]);
+  const total = Number(match[2]);
+  return Number.isFinite(end) && Number.isFinite(total) && total > end + 1;
+}
+
+export async function fetchLibraryHistoricalAttachmentText(
+  environmentId: string,
+  attachmentId: string,
+  signal?: AbortSignal,
+): Promise<{ readonly content: string; readonly truncated: boolean }> {
+  const url = buildLibraryHistoricalAttachmentRawUrl(environmentId, attachmentId);
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      credentials: "include",
+      headers: {
+        range: `bytes=0-${String(MAX_HISTORICAL_ATTACHMENT_TEXT_PREVIEW_BYTES)}`,
+      },
+      ...(signal ? { signal } : {}),
+    });
+  } catch {
+    throw new WorkbenchApiError(
+      "workbench_unreachable",
+      describeWorkbenchError("workbench_unreachable"),
+      0,
+    );
+  }
+  if (!response.ok) {
+    throw await parseWorkbenchErrorResponse(response);
+  }
+
+  let truncated = parseContentRangeExceedsEnd(response.headers.get("content-range"));
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  if (response.body) {
+    const reader = response.body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = MAX_HISTORICAL_ATTACHMENT_TEXT_PREVIEW_BYTES - totalBytes;
+        if (value.byteLength > remaining) {
+          if (remaining > 0) {
+            chunks.push(value.subarray(0, remaining));
+            totalBytes += remaining;
+          }
+          truncated = true;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        chunks.push(value);
+        totalBytes += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  } else {
+    const rawBytes = new Uint8Array(await response.arrayBuffer());
+    if (rawBytes.byteLength > MAX_HISTORICAL_ATTACHMENT_TEXT_PREVIEW_BYTES) {
+      chunks.push(rawBytes.subarray(0, MAX_HISTORICAL_ATTACHMENT_TEXT_PREVIEW_BYTES));
+      totalBytes = MAX_HISTORICAL_ATTACHMENT_TEXT_PREVIEW_BYTES;
+      truncated = true;
+    } else {
+      chunks.push(rawBytes);
+      totalBytes = rawBytes.byteLength;
+    }
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  const decoder = new TextDecoder("utf-8");
+  const content = truncated ? decoder.decode(combined, { stream: true }) : decoder.decode(combined);
+  return { content, truncated };
+}
+
 export function buildLibraryPassageMediaUrl(
   environmentId: string,
   documentId: string,

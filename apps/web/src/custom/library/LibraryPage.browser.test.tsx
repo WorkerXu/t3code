@@ -2787,4 +2787,348 @@ describe("LibraryPage", () => {
       mediaTypes: ["document"],
     });
   });
+
+  it("renders historical attachment thumbnails, media filter capsules, and split previews without accidental selection", async () => {
+    using env = stubFetch("env-local");
+    const historicalItems: LibraryHistoricalAttachmentData[] = [
+      {
+        attachmentId: "att-img-1",
+        fileName: "image.png",
+        extension: ".png",
+        mediaType: "image",
+        mimeType: "image/png",
+        sizeBytes: 24_000,
+        threadTitle: "首页设计评审",
+        createdAt: 1760000005000,
+      },
+      {
+        attachmentId: "att-img-2",
+        fileName: "image.png",
+        extension: ".png",
+        mediaType: "image",
+        mimeType: "image/png",
+        sizeBytes: 18_500,
+        threadTitle: "报错截图排查",
+        createdAt: 1760000004000,
+      },
+      {
+        attachmentId: "att-text-1",
+        fileName: "notes.md",
+        extension: ".md",
+        mediaType: "text",
+        mimeType: "text/markdown; charset=utf-8",
+        sizeBytes: 512,
+        threadTitle: "发版记录对话",
+        createdAt: 1760000003000,
+      },
+      {
+        attachmentId: "att-pdf-1",
+        fileName: "spec.pdf",
+        extension: ".pdf",
+        mediaType: "document",
+        mimeType: "application/pdf",
+        sizeBytes: 120_000,
+        threadTitle: "产品需求评审",
+        createdAt: 1760000002000,
+      },
+      {
+        attachmentId: "att-docx-1",
+        fileName: "report.docx",
+        extension: ".docx",
+        mediaType: "document",
+        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        sizeBytes: 64_000,
+        threadTitle: "季度汇报",
+        createdAt: 1760000001500,
+      },
+      {
+        attachmentId: "att-audio-1",
+        fileName: "voice.mp3",
+        extension: ".mp3",
+        mediaType: "audio",
+        mimeType: "audio/mpeg",
+        sizeBytes: 320_000,
+        threadTitle: "会议录音",
+        createdAt: 1760000001000,
+      },
+      {
+        attachmentId: "att-video-1",
+        fileName: "demo.mp4",
+        extension: ".mp4",
+        mediaType: "video",
+        mimeType: "video/mp4",
+        sizeBytes: 2_400_000,
+        threadTitle: "交互演示录屏",
+        createdAt: 1760000000500,
+      },
+    ];
+    const importPayloads: Array<Record<string, unknown>> = [];
+    const attachmentRawRequests: string[] = [];
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/library/status")) {
+        return jsonResponse(makeStatus());
+      }
+      if (url.includes("/api/workbench/library/tree")) {
+        return jsonResponse({ folders: [], files: [], totalFiles: 0, totalSizeBytes: 0 });
+      }
+      if (url.includes("/api/workbench/library/crawl")) {
+        return jsonResponse({ jobs: [] });
+      }
+      if (url.includes("/api/workbench/library/attachments") && method === "GET") {
+        return jsonResponse({ items: historicalItems });
+      }
+      if (url.includes("/api/workbench/library/attachment-raw") && method === "GET") {
+        attachmentRawRequests.push(url);
+        return new Response("# 发版清单\n\n第一条：检查历史附件缩略图预览。", {
+          status: 200,
+          headers: { "content-type": "text/markdown; charset=utf-8" },
+        });
+      }
+      if (url.includes("/api/workbench/library/import-attachments") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        importPayloads.push(body);
+        return jsonResponse({
+          ok: true,
+          imported: [
+            {
+              path: "demo.mp4",
+              name: "demo.mp4",
+              folder: "",
+              extension: ".mp4",
+              mediaType: "video",
+              mimeType: "video/mp4",
+              sizeBytes: 2_400_000,
+              updatedAt: 1760000009000,
+            },
+          ],
+          skipped: [],
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <SidebarProvider defaultOpen>
+        <ToastProvider>
+          <LibraryPage />
+        </ToastProvider>
+      </SidebarProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("本地资料库"));
+
+    // Open historical attachments dialog
+    const importTriggerBtn = [...document.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("历史附件"),
+    );
+    expect(importTriggerBtn).toBeDefined();
+    await act(async () => {
+      importTriggerBtn!.click();
+    });
+
+    const dialog = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLElement>(
+        'div[role="dialog"][aria-label="导入历史对话附件"]',
+      );
+      expect(el).not.toBeNull();
+      expect(el?.textContent).toContain("image.png");
+      return el!;
+    });
+
+    // 1. Duplicate image.png rows render distinct lazy thumbnails pointing to /attachment-raw
+    const thumbImgs = [...dialog.querySelectorAll<HTMLImageElement>('img[loading="lazy"]')];
+    expect(thumbImgs).toHaveLength(2);
+    expect(thumbImgs[0]?.getAttribute("src")).toContain("/api/workbench/library/attachment-raw?");
+    expect(thumbImgs[0]?.getAttribute("src")).toContain("attachmentId=att-img-1");
+    expect(thumbImgs[1]?.getAttribute("src")).toContain("/api/workbench/library/attachment-raw?");
+    expect(thumbImgs[1]?.getAttribute("src")).toContain("attachmentId=att-img-2");
+
+    // 2. Media type filter capsule「图片」filters list down to only image items
+    const filterGroup = dialog.querySelector('[role="group"][aria-label="按媒体类型筛选附件"]');
+    expect(filterGroup).not.toBeNull();
+    const imageFilterBtn = [...filterGroup!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "图片",
+    );
+    const allFilterBtn = [...filterGroup!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "全部",
+    );
+    expect(imageFilterBtn).toBeDefined();
+    expect(allFilterBtn).toBeDefined();
+
+    await act(async () => {
+      imageFilterBtn!.click();
+    });
+    await vi.waitFor(() => {
+      expect(dialog.querySelectorAll("[data-attachment-id]")).toHaveLength(2);
+      expect(dialog.textContent).not.toContain("notes.md");
+      expect(dialog.textContent).not.toContain("spec.pdf");
+    });
+
+    // Reset filter to 全部
+    await act(async () => {
+      allFilterBtn!.click();
+    });
+    await vi.waitFor(() => expect(dialog.querySelectorAll("[data-attachment-id]")).toHaveLength(7));
+
+    // 3. Preview image.png via row「预览」button -> does NOT select row, renders large <img> + 新标签打开
+    const previewImgBtns = dialog.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label="预览 image.png"]',
+    );
+    expect(previewImgBtns).toHaveLength(2);
+    await act(async () => {
+      previewImgBtns[0]!.click();
+    });
+    await vi.waitFor(() => {
+      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
+      expect(previewPane).not.toBeNull();
+      const bigImg = previewPane?.querySelector<HTMLImageElement>("img");
+      expect(bigImg).not.toBeNull();
+      expect(bigImg?.getAttribute("src")).toContain("/api/workbench/library/attachment-raw?");
+      expect(bigImg?.getAttribute("src")).toContain("attachmentId=att-img-1");
+      expect(previewPane?.textContent).toContain("新标签打开");
+    });
+    expect(dialog.textContent).toContain("已选 0 个附件");
+
+    // Clicking second image thumbnail switches preview without toggling selection
+    const thumbButtons = dialog.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label="预览缩略图 image.png"]',
+    );
+    expect(thumbButtons).toHaveLength(2);
+    await act(async () => {
+      thumbButtons[1]!.click();
+    });
+    await vi.waitFor(() => {
+      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
+      const bigImg = previewPane?.querySelector<HTMLImageElement>("img");
+      expect(bigImg?.getAttribute("src")).toContain("attachmentId=att-img-2");
+    });
+    expect(dialog.textContent).toContain("已选 0 个附件");
+
+    // 4. Preview text file notes.md -> fetches /attachment-raw and displays body text
+    const previewTextBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="预览 notes.md"]',
+    );
+    expect(previewTextBtn).not.toBeNull();
+    await act(async () => {
+      previewTextBtn!.click();
+    });
+    await vi.waitFor(() => {
+      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
+      expect(previewPane?.textContent).toContain("第一条：检查历史附件缩略图预览。");
+    });
+    expect(attachmentRawRequests.some((reqUrl) => reqUrl.includes("attachmentId=att-text-1"))).toBe(
+      true,
+    );
+    expect(dialog.textContent).toContain("已选 0 个附件");
+
+    // 5. Preview PDF spec.pdf -> renders <iframe> pointing to /attachment-raw
+    const previewPdfBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="预览 spec.pdf"]',
+    );
+    await act(async () => {
+      previewPdfBtn!.click();
+    });
+    await vi.waitFor(() => {
+      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
+      const iframe = previewPane?.querySelector<HTMLIFrameElement>("iframe");
+      expect(iframe).not.toBeNull();
+      expect(iframe?.getAttribute("src")).toContain("/api/workbench/library/attachment-raw?");
+      expect(iframe?.getAttribute("src")).toContain("attachmentId=att-pdf-1");
+    });
+    expect(dialog.textContent).toContain("已选 0 个附件");
+
+    // 6. Preview Office report.docx -> renders download card
+    const previewDocxBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="预览 report.docx"]',
+    );
+    await act(async () => {
+      previewDocxBtn!.click();
+    });
+    await vi.waitFor(() => {
+      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
+      const downloadLink = previewPane?.querySelector<HTMLAnchorElement>("a[download]");
+      expect(downloadLink).not.toBeNull();
+      expect(downloadLink?.getAttribute("href")).toContain("download=1");
+      expect(previewPane?.textContent).toContain("下载原文件");
+    });
+
+    // 7. Preview audio voice.mp3 -> renders <audio controls>
+    const previewAudioBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="预览 voice.mp3"]',
+    );
+    await act(async () => {
+      previewAudioBtn!.click();
+    });
+    await vi.waitFor(() => {
+      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
+      const audio = previewPane?.querySelector<HTMLAudioElement>("audio[controls]");
+      expect(audio).not.toBeNull();
+      expect(audio?.getAttribute("src")).toContain("attachmentId=att-audio-1");
+    });
+
+    // 8. Preview video demo.mp4 -> renders <video controls>, then check & import directly from preview
+    const previewVideoBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="预览 demo.mp4"]',
+    );
+    await act(async () => {
+      previewVideoBtn!.click();
+    });
+    await vi.waitFor(() => {
+      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
+      const video = previewPane?.querySelector<HTMLVideoElement>("video[controls]");
+      expect(video).not.toBeNull();
+      expect(video?.getAttribute("src")).toContain("/api/workbench/library/attachment-raw?");
+      expect(video?.getAttribute("src")).toContain("attachmentId=att-video-1");
+    });
+    expect(dialog.textContent).toContain("已选 0 个附件");
+
+    // Escape closes preview first without closing the dialog
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await vi.waitFor(() => {
+      expect(dialog.querySelector('section[aria-label="附件内容预览"]')).toBeNull();
+    });
+    expect(
+      document.body.querySelector('div[role="dialog"][aria-label="导入历史对话附件"]'),
+    ).not.toBeNull();
+
+    // Re-open demo.mp4 preview and toggle select from preview header, then import
+    await act(async () => {
+      previewVideoBtn!.click();
+    });
+    const previewSelectBtn = await vi.waitFor(() => {
+      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
+      const btn = [...(previewPane?.querySelectorAll("button") ?? [])].find(
+        (candidate) => candidate.textContent?.trim() === "勾选导入",
+      );
+      expect(btn).toBeDefined();
+      return btn!;
+    });
+    await act(async () => {
+      previewSelectBtn.click();
+    });
+    await vi.waitFor(() => expect(dialog.textContent).toContain("已选 1 个附件"));
+
+    const confirmImportBtn = [...dialog.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "导入到资料库",
+    );
+    expect(confirmImportBtn).toBeDefined();
+    await act(async () => {
+      confirmImportBtn!.click();
+    });
+    await vi.waitFor(() => expect(importPayloads).toHaveLength(1));
+    expect(importPayloads[0]).toMatchObject({
+      environmentId: "env-local",
+      attachmentIds: ["att-video-1"],
+    });
+  });
 });
