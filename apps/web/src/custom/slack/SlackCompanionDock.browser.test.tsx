@@ -779,4 +779,149 @@ describe("SlackCompanionDock browser workflow", () => {
     );
     await expect.element(page.getByText("生产集群延迟正常")).toBeVisible();
   });
+
+  it("supports freely dragging the floating dock, clamping within viewport, bottom resize, and double-click header reset", async () => {
+    await page.viewport(1280, 800);
+    using _env = setupSlackTestEnv(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({
+          ok: true,
+          pid: 100,
+          uptimeMs: 100,
+          localEnvironmentId: "env-local",
+        });
+      }
+      if (url.includes("/api/workbench/slack/status")) {
+        return jsonResponse({
+          configured: false,
+          maskedToken: null,
+          teamId: null,
+          teamName: null,
+          userId: null,
+          userName: null,
+          personas: { muse: null, dot: null },
+          error: null,
+        });
+      }
+      if (url.includes("/api/workbench/slack/summary")) {
+        return jsonResponse({
+          configured: false,
+          totalUnread: 0,
+          museUnread: 0,
+          dotUnread: 0,
+          hasNewReply: false,
+          checkedAt: 1_700_000_000_000,
+        });
+      }
+      return jsonResponse({});
+    });
+
+    await using _screen = await render(
+      <ToastProvider>
+        <SharedTooltipProvider>
+          <SidebarProvider>
+            <div className="flex h-dvh w-full">
+              <div className="flex-1 p-4">
+                <SidebarMenu className="flex-row">
+                  <SidebarWorkbenchLauncher environmentId="env-local" />
+                </SidebarMenu>
+              </div>
+              <SlackCompanionDock environmentId={LOCAL_ENV_ID} />
+            </div>
+          </SidebarProvider>
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-companion-trigger]")!,
+    );
+    await expect.element(page.getByText("30 秒极简接入 Slack")).toBeVisible();
+
+    const dockEl = document.querySelector<HTMLElement>("[data-slack-companion-dock]")!;
+    const headerEl = document.querySelector<HTMLElement>("[data-slack-drag-header]")!;
+    expect(dockEl.getAttribute("data-slack-floating-custom")).toBe("false");
+
+    const initialRect = dockEl.getBoundingClientRect();
+
+    // Drag header left by 260px and down by 80px
+    await act(async () => {
+      headerEl.dispatchEvent(
+        new MouseEvent("mousedown", {
+          bubbles: true,
+          button: 0,
+          clientX: initialRect.left + 140,
+          clientY: initialRect.top + 16,
+        }),
+      );
+      window.dispatchEvent(
+        new MouseEvent("mousemove", {
+          bubbles: true,
+          clientX: initialRect.left - 120,
+          clientY: initialRect.top + 96,
+        }),
+      );
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+
+    expect(dockEl.getAttribute("data-slack-floating-custom")).toBe("true");
+    const movedRect = dockEl.getBoundingClientRect();
+    expect(Math.round(movedRect.left)).toBeLessThan(Math.round(initialRect.left) - 200);
+    expect(Math.round(movedRect.top)).toBeGreaterThanOrEqual(Math.round(initialRect.top) + 60);
+
+    // Dragging above the topbar clamps top >= 56
+    await act(async () => {
+      headerEl.dispatchEvent(
+        new MouseEvent("mousedown", {
+          bubbles: true,
+          button: 0,
+          clientX: movedRect.left + 140,
+          clientY: movedRect.top + 16,
+        }),
+      );
+      window.dispatchEvent(
+        new MouseEvent("mousemove", {
+          bubbles: true,
+          clientX: movedRect.left + 140,
+          clientY: -200,
+        }),
+      );
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    expect(dockEl.getBoundingClientRect().top).toBeGreaterThanOrEqual(56);
+
+    // Bottom edge resize shrinks height cleanly and respects minimum height
+    const bottomHandle = document.querySelector<HTMLElement>("[data-slack-resize-bottom]")!;
+    const beforeResizeHeight = dockEl.getBoundingClientRect().height;
+    await act(async () => {
+      bottomHandle.dispatchEvent(
+        new MouseEvent("mousedown", {
+          bubbles: true,
+          button: 0,
+          clientX: 400,
+          clientY: 700,
+        }),
+      );
+      window.dispatchEvent(
+        new MouseEvent("mousemove", {
+          bubbles: true,
+          clientX: 400,
+          clientY: 560,
+        }),
+      );
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    const afterResizeHeight = dockEl.getBoundingClientRect().height;
+    expect(afterResizeHeight).toBeLessThan(beforeResizeHeight - 80);
+    expect(afterResizeHeight).toBeGreaterThanOrEqual(400);
+
+    // Double-clicking header snaps back to default right-edge position
+    await act(async () => {
+      headerEl.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    expect(dockEl.getAttribute("data-slack-floating-custom")).toBe("false");
+  });
 });

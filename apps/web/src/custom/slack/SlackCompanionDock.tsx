@@ -10,6 +10,7 @@ import {
   ChevronDownIcon,
   CopyIcon,
   ExternalLinkIcon,
+  GripVerticalIcon,
   HashIcon,
   LibraryBigIcon,
   LockIcon,
@@ -78,7 +79,11 @@ import {
 } from "../workbench-mentions/workbenchMentionStore";
 import {
   SLACK_COMPANION_MAX_WIDTH,
+  SLACK_COMPANION_MIN_HEIGHT,
   SLACK_COMPANION_MIN_WIDTH,
+  SLACK_COMPANION_TOPBAR_CLEARANCE,
+  clampSlackFloatHeight,
+  clampSlackFloatPos,
   formatSlackCompanionShortcut,
   useSlackCompanionStore,
 } from "./slackCompanionStore";
@@ -876,12 +881,17 @@ function SlackSettingsPanel({
 function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: string }) {
   const mode = useSlackCompanionStore((state) => state.mode);
   const width = useSlackCompanionStore((state) => state.width);
+  const floatPos = useSlackCompanionStore((state) => state.floatPos);
+  const floatHeight = useSlackCompanionStore((state) => state.floatHeight);
   const activeTab = useSlackCompanionStore((state) => state.activeTab);
   const selectedChannelId = useSlackCompanionStore((state) => state.selectedChannelId);
   const activeThreadTs = useSlackCompanionStore((state) => state.activeThreadTs);
   const settingsOpen = useSlackCompanionStore((state) => state.settingsOpen);
   const summary = useSlackCompanionStore((state) => state.summary);
   const draftsByKey = useSlackCompanionStore((state) => state.draftsByKey);
+
+  const [draggingWindow, setDraggingWindow] = useState(false);
+  const dockRef = useRef<HTMLElement | null>(null);
 
   const [status, setStatus] = useState<SlackStatusData | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(true);
@@ -1168,16 +1178,171 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
     }
   };
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- re-clamps custom floating coordinates when browser viewport resizes so the dock stays reachable
+  useEffect(() => {
+    if (mode !== "float" || floatPos === null) return;
+    const onViewportResize = () => {
+      const state = useSlackCompanionStore.getState();
+      if (!state.floatPos) return;
+      state.setFloatBounds({
+        floatPos: clampSlackFloatPos(state.floatPos, state.width),
+        floatHeight:
+          state.floatHeight !== null
+            ? clampSlackFloatHeight(state.floatHeight, state.floatPos.y)
+            : null,
+      });
+    };
+    window.addEventListener("resize", onViewportResize);
+    return () => window.removeEventListener("resize", onViewportResize);
+  }, [mode, floatPos]);
+
+  const handleHeaderMouseDown = (event: ReactMouseEvent<HTMLElement>) => {
+    if (mode !== "float" || event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button, a, input, select, textarea, [role='button'], [data-no-drag]")) {
+      return;
+    }
+    const rect = dockRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const startClientX = event.clientX;
+    const startClientY = event.clientY;
+    const startLeft = rect.left;
+    const startTop = rect.top;
+    const currentState = useSlackCompanionStore.getState();
+    const lockedHeight = currentState.floatHeight ?? Math.round(rect.height);
+    let activeDrag = false;
+    const prevUserSelect = document.body.style.userSelect;
+
+    const onMouseMove = (moveEvent: globalThis.MouseEvent) => {
+      const dx = moveEvent.clientX - startClientX;
+      const dy = moveEvent.clientY - startClientY;
+      if (!activeDrag && Math.hypot(dx, dy) < 3) {
+        return;
+      }
+      if (!activeDrag) {
+        activeDrag = true;
+        setDraggingWindow(true);
+        document.body.style.userSelect = "none";
+      }
+      useSlackCompanionStore.getState().setFloatBounds({
+        floatPos: { x: startLeft + dx, y: startTop + dy },
+        floatHeight: lockedHeight,
+      });
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      if (activeDrag) {
+        document.body.style.userSelect = prevUserSelect;
+        setDraggingWindow(false);
+      }
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  };
+
+  const handleHeaderDoubleClick = (event: ReactMouseEvent<HTMLElement>) => {
+    if (mode !== "float") return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button, a, input, select, textarea, [role='button'], [data-no-drag]")) {
+      return;
+    }
+    useSlackCompanionStore.getState().resetFloatBounds();
+  };
+
   const handleResizeMouseDown = (event: ReactMouseEvent<HTMLDivElement>) => {
     event.preventDefault();
     const startX = event.clientX;
-    const startWidth = useSlackCompanionStore.getState().width;
+    const startState = useSlackCompanionStore.getState();
+    const startWidth = startState.width;
+    const startFloatPos = startState.floatPos;
+    const startRightEdge = startFloatPos ? startFloatPos.x + startWidth : null;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.userSelect = "none";
 
     const onMouseMove = (moveEvent: globalThis.MouseEvent) => {
       const delta = startX - moveEvent.clientX;
-      useSlackCompanionStore.getState().setWidth(startWidth + delta);
+      const nextWidth = Math.max(
+        SLACK_COMPANION_MIN_WIDTH,
+        Math.min(SLACK_COMPANION_MAX_WIDTH, Math.round(startWidth + delta)),
+      );
+      if (mode === "float" && startFloatPos && startRightEdge !== null) {
+        useSlackCompanionStore.getState().setFloatBounds({
+          width: nextWidth,
+          floatPos: { x: startRightEdge - nextWidth, y: startFloatPos.y },
+        });
+      } else {
+        useSlackCompanionStore.getState().setWidth(nextWidth);
+      }
     };
     const onMouseUp = () => {
+      document.body.style.userSelect = prevUserSelect;
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  };
+
+  const handleRightResizeMouseDown = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (mode !== "float") return;
+    event.preventDefault();
+    const rect = dockRef.current?.getBoundingClientRect();
+    const startX = event.clientX;
+    const startWidth = useSlackCompanionStore.getState().width;
+    const startTop = rect?.top ?? SLACK_COMPANION_TOPBAR_CLEARANCE;
+    const startLeft = rect?.left ?? 0;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.userSelect = "none";
+
+    const onMouseMove = (moveEvent: globalThis.MouseEvent) => {
+      const nextWidth = startWidth + (moveEvent.clientX - startX);
+      useSlackCompanionStore.getState().setFloatBounds({
+        width: nextWidth,
+        floatPos: useSlackCompanionStore.getState().floatPos ?? { x: startLeft, y: startTop },
+      });
+    };
+    const onMouseUp = () => {
+      document.body.style.userSelect = prevUserSelect;
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  };
+
+  const handleBottomResizeMouseDown = (
+    event: ReactMouseEvent<HTMLDivElement>,
+    includeWidth: boolean,
+  ) => {
+    if (mode !== "float") return;
+    event.preventDefault();
+    const rect = dockRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startWidth = useSlackCompanionStore.getState().width;
+    const startHeight = Math.round(rect.height);
+    const currentPos = useSlackCompanionStore.getState().floatPos ?? {
+      x: Math.round(rect.left),
+      y: Math.round(rect.top),
+    };
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.userSelect = "none";
+
+    const onMouseMove = (moveEvent: globalThis.MouseEvent) => {
+      const nextHeight = startHeight + (moveEvent.clientY - startY);
+      const nextWidth = includeWidth ? startWidth + (moveEvent.clientX - startX) : startWidth;
+      useSlackCompanionStore.getState().setFloatBounds({
+        width: nextWidth,
+        floatPos: currentPos,
+        floatHeight: nextHeight,
+      });
+    };
+    const onMouseUp = () => {
+      document.body.style.userSelect = prevUserSelect;
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
     };
@@ -1396,16 +1561,47 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
       ? formatSlackConversationTitle(activeConversation)
       : "频道";
 
+  const isCustomFloating = mode === "float" && floatPos !== null;
+  const effectiveFloatPos = isCustomFloating ? clampSlackFloatPos(floatPos, width) : null;
+  const effectiveFloatHeight =
+    mode === "float" && floatHeight !== null
+      ? clampSlackFloatHeight(floatHeight, effectiveFloatPos?.y)
+      : null;
+
+  const dockStyle =
+    mode === "float" && effectiveFloatPos !== null
+      ? {
+          width: `${width}px`,
+          left: `${effectiveFloatPos.x}px`,
+          top: `${effectiveFloatPos.y}px`,
+          ...(effectiveFloatHeight !== null
+            ? { height: `${effectiveFloatHeight}px` }
+            : { bottom: "12px" }),
+        }
+      : mode === "float" && effectiveFloatHeight !== null
+        ? {
+            width: `${width}px`,
+            height: `${effectiveFloatHeight}px`,
+          }
+        : { width: `${width}px` };
+
   return (
     <aside
+      ref={dockRef}
       role="complementary"
       aria-label="Slack 伴随聊"
       data-slack-companion-dock=""
       data-slack-mode={mode}
-      style={{ width: `${width}px` }}
+      data-slack-floating-custom={isCustomFloating ? "true" : "false"}
+      style={dockStyle}
       className={cn(
         mode === "float"
-          ? "fixed top-[calc(var(--workspace-topbar-height,52px)+4px)] right-3 bottom-3 z-[60] flex max-w-[calc(100vw-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border bg-card/95 text-card-foreground shadow-2xl backdrop-blur-md"
+          ? cn(
+              "fixed z-[60] flex max-w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-2xl border border-border bg-card/95 text-card-foreground shadow-2xl backdrop-blur-md",
+              !isCustomFloating && "top-[calc(var(--workspace-topbar-height,52px)+4px)] right-3",
+              !isCustomFloating && effectiveFloatHeight === null && "bottom-3",
+              draggingWindow && "ring-1 ring-primary/40",
+            )
           : "relative flex h-full max-w-[55vw] shrink-0 flex-col overflow-hidden border-l border-border bg-card pt-(--workspace-topbar-height) text-card-foreground",
       )}
     >
@@ -1430,14 +1626,58 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
         }}
         className="absolute inset-y-0 left-0 z-20 w-1.5 cursor-col-resize outline-hidden transition-colors hover:bg-primary/30 focus-visible:bg-primary/40"
       />
+      {mode === "float" && isCustomFloating ? (
+        <div
+          aria-hidden="true"
+          data-slack-resize-right=""
+          onMouseDown={handleRightResizeMouseDown}
+          className="absolute inset-y-0 right-0 z-20 w-1.5 cursor-col-resize transition-colors hover:bg-primary/30"
+        />
+      ) : null}
+      {mode === "float" ? (
+        <>
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="调整 Slack 伴随舱高度"
+            aria-valuemin={SLACK_COMPANION_MIN_HEIGHT}
+            data-slack-resize-bottom=""
+            onMouseDown={(event) => handleBottomResizeMouseDown(event, false)}
+            className="absolute inset-x-3 bottom-0 z-20 h-1.5 cursor-row-resize transition-colors hover:bg-primary/30"
+          />
+          <div
+            aria-hidden="true"
+            data-slack-resize-corner=""
+            onMouseDown={(event) => handleBottomResizeMouseDown(event, true)}
+            className="absolute right-0 bottom-0 z-30 size-3.5 cursor-nwse-resize"
+          />
+        </>
+      ) : null}
 
       <header
+        data-slack-drag-header=""
+        onMouseDown={handleHeaderMouseDown}
+        onDoubleClick={handleHeaderDoubleClick}
         className={cn(
           "flex shrink-0 items-center justify-between gap-1.5 border-b border-border/80 bg-card/90 px-2.5 py-2",
           mode === "dock" && "border-t border-border/80",
+          mode === "float" && (draggingWindow ? "cursor-grabbing select-none" : "cursor-grab"),
         )}
       >
         <div className="flex min-w-0 flex-1 items-center gap-1">
+          {mode === "float" ? (
+            <SharedTooltipTrigger
+              label="按住顶栏可自由拖动，双击还原默认位置"
+              render={
+                <span
+                  aria-hidden="true"
+                  className="inline-flex shrink-0 items-center text-muted-foreground/60"
+                >
+                  <GripVerticalIcon className="size-3.5" />
+                </span>
+              }
+            />
+          ) : null}
           <button
             type="button"
             data-slack-tab="muse"
