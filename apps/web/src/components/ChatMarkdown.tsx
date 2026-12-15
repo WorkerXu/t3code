@@ -151,7 +151,16 @@ import {
 import { isElectron } from "../env";
 import { readLocalApi } from "../localApi";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
+import { hostEnvironmentIdAtom, localEnvironmentIdAtom } from "../state/primaryEnvironment";
+import { useWorkbenchLocalEnvironment } from "../custom/skill-search/useSkillSearchInstall";
+import {
+  CHAT_WEB_CRAWL_DEFAULT_FOLDER,
+  ChatWebLinkLibraryTrigger,
+  buildLibraryWebLinkContextMenuItems,
+  isCrawlablePublicWebUrl,
+  notifyLibraryCrawlJobStarted,
+} from "../custom/library/ChatWebLinkLibraryActions";
+import { LibraryCrawlDialog } from "../custom/library/LibraryCrawlDialog";
 import { cn } from "../lib/utils";
 import { resolveRemoteOpenState, useRemoteOpenResolution } from "../remoteOpen";
 import { rightPanelHostRef, useRightPanelStore } from "../rightPanelStore";
@@ -641,10 +650,19 @@ function useChatMarkdownState(
   const expandMedia =
     onImageExpand ??
     ((preview: ExpandedImagePreview) => setLocalMedia({ scope: mediaScopeKey, preview }));
+  const [libraryCrawlTarget, setLibraryCrawlTarget] = useState<{
+    readonly url: string;
+    readonly mode: "scrape" | "crawl";
+  } | null>(null);
+  const openLibraryCrawlDialog = (url: string, mode: "scrape" | "crawl") => {
+    setLibraryCrawlTarget({ url, mode });
+  };
+  const closeLibraryCrawlDialog = () => setLibraryCrawlTarget(null);
   const [mediaScope, setMediaScope] = useState(mediaScopeKey);
   if (mediaScope !== mediaScopeKey) {
     setMediaScope(mediaScopeKey);
     setLocalMedia(null);
+    setLibraryCrawlTarget(null);
   }
   // Layout cleanup blocks stale requests from reaching onImageExpand before paint.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- layout cleanup invalidates media requests still loading for the old scope before paint
@@ -671,6 +689,13 @@ function useChatMarkdownState(
   });
   const pullRequestLinking = usePullRequestLinking(threadRef?.environmentId);
   const environmentId = threadRef?.environmentId ?? explicitEnvironmentId ?? null;
+  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
+  const localLibraryEnvironmentId =
+    !inline && localEnvironmentId !== null && environmentId === localEnvironmentId
+      ? localEnvironmentId
+      : null;
+  const isLocalWorkbenchReachable = useWorkbenchLocalEnvironment(localLibraryEnvironmentId);
+  const canSaveToLibrary = localLibraryEnvironmentId !== null && isLocalWorkbenchReachable;
   const canOperateHost = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperatePreview = useEnvironmentScope(environmentId, AuthPreviewOperateScope);
   const isClientHost = useAtomValue(clientHostEnvironmentAtom(environmentId));
@@ -1136,9 +1161,12 @@ function useChatMarkdownState(
     agentDirectories,
     canOperateHost,
     canOperatePreview,
+    canSaveToLibrary,
     cwd,
     diffThemeName,
     environmentId,
+    localLibraryEnvironmentId,
+    openLibraryCrawlDialog,
     expandMedia,
     fileLinkChip,
     sourceControlMedia,
@@ -1182,6 +1210,9 @@ function useChatMarkdownState(
     markdownRef,
     localMediaPreview,
     closeLocalMediaPreview,
+    libraryCrawlTarget,
+    closeLibraryCrawlDialog,
+    localLibraryEnvironmentId,
   };
 }
 
@@ -1370,8 +1401,11 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const {
       canOperateHost,
       canOperatePreview,
+      canSaveToLibrary,
       cwd,
       environmentId,
+      localLibraryEnvironmentId,
+      openLibraryCrawlDialog,
       imageBaseDir,
       markdownFileLinkMetaByHref,
       threadRef,
@@ -1435,6 +1469,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
       : null;
     if (!fileLinkMeta) {
       const faviconHost = resolveExternalWebLinkHost(href);
+      const crawlableUrl = canSaveToLibrary ? isCrawlablePublicWebUrl(href) : null;
       const hasText = hastHasText(node);
       const pullRequestAutolink = String(
         (props as Record<string, unknown>)["data-pull-request-autolink"] ?? "",
@@ -1582,10 +1617,20 @@ const CHAT_MARKDOWN_COMPONENTS = {
                 : resolveThreadPullRequest(href) === null
                   ? undefined
                   : "link-to-thread";
+            const extraItems =
+              canSaveToLibrary && localLibraryEnvironmentId !== null
+                ? buildLibraryWebLinkContextMenuItems({
+                    href,
+                    environmentId: localLibraryEnvironmentId,
+                    isLocalWorkbenchReachable: canSaveToLibrary,
+                    onOpenCrawlDialog: openLibraryCrawlDialog,
+                  })
+                : undefined;
             void showExternalLinkContextMenu({
               href,
               canOpenInPreview,
               threadLinkAction,
+              extraItems,
               position: { x: event.clientX, y: event.clientY },
               showContextMenu: (items, position) => api.contextMenu.show(items, position, source),
               openInPreview: async (target) => {
@@ -1638,8 +1683,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
       if (!faviconHost || !href) {
         return link;
       }
+      let renderedLink: ReactNode;
       if (pullRequestPreviewTarget !== null) {
-        return (
+        renderedLink = (
           <PullRequestLinkPreview
             link={link}
             originalUrl={href}
@@ -1681,11 +1727,26 @@ const CHAT_MARKDOWN_COMPONENTS = {
             }
           />
         );
+      } else if (issuePreviewTarget !== null) {
+        renderedLink = (
+          <IssueLinkPreview link={link} originalUrl={href} target={issuePreviewTarget} />
+        );
+      } else {
+        renderedLink = <SharedTooltipTrigger render={link} label={href} />;
       }
-      if (issuePreviewTarget !== null) {
-        return <IssueLinkPreview link={link} originalUrl={href} target={issuePreviewTarget} />;
+      if (crawlableUrl !== null && localLibraryEnvironmentId !== null) {
+        return (
+          <span className="group/weblink inline">
+            {renderedLink}
+            <ChatWebLinkLibraryTrigger
+              url={crawlableUrl}
+              environmentId={localLibraryEnvironmentId}
+              onOpenCrawlDialog={openLibraryCrawlDialog}
+            />
+          </span>
+        );
       }
-      return <SharedTooltipTrigger render={link} label={href} />;
+      return renderedLink;
     }
 
     const label = nodeToPlainText(children);
@@ -2256,8 +2317,16 @@ function ChatMarkdown({
     props.isStreaming === true && !inline && extensions === NO_EXTENSIONS && !props.onTaskListChange
       ? (splitMarkdownBlocks(text) ?? [text])
       : null;
-  const { componentState, handleCopy, markdownRef, localMediaPreview, closeLocalMediaPreview } =
-    useChatMarkdownState({ text, inline, ...props }, streamingBlocks);
+  const {
+    componentState,
+    handleCopy,
+    markdownRef,
+    localMediaPreview,
+    closeLocalMediaPreview,
+    libraryCrawlTarget,
+    closeLibraryCrawlDialog,
+    localLibraryEnvironmentId,
+  } = useChatMarkdownState({ text, inline, ...props }, streamingBlocks);
   const Root = inline ? "span" : "div";
   const bindMarkdownRef = (node: HTMLElement | null) => {
     markdownRef.current = node;
@@ -2298,6 +2367,19 @@ function ChatMarkdown({
       </ChatMarkdownRendererContext>
       {localMediaPreview ? (
         <ExpandedImageDialog preview={localMediaPreview} onClose={closeLocalMediaPreview} />
+      ) : null}
+      {libraryCrawlTarget && localLibraryEnvironmentId !== null ? (
+        <LibraryCrawlDialog
+          open
+          environmentId={localLibraryEnvironmentId}
+          defaultFolder={CHAT_WEB_CRAWL_DEFAULT_FOLDER}
+          initialUrl={libraryCrawlTarget.url}
+          initialMode={libraryCrawlTarget.mode}
+          onStarted={(job) => {
+            notifyLibraryCrawlJobStarted(localLibraryEnvironmentId, job);
+          }}
+          onClose={closeLibraryCrawlDialog}
+        />
       ) : null}
     </Root>
   );

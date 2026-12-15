@@ -1,6 +1,6 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench library crawl dialog */
 import { ChevronDownIcon, ChevronUpIcon, GlobeIcon, XIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { Button } from "../../components/ui/button";
@@ -8,6 +8,7 @@ import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
 import {
   WorkbenchApiError,
+  fetchLibraryTree,
   startLibraryCrawl,
   type LibraryCrawlBrowserMode,
   type LibraryCrawlJobData,
@@ -40,8 +41,10 @@ const BROWSER_OPTIONS: readonly {
 interface LibraryCrawlDialogProps {
   readonly open: boolean;
   readonly environmentId: string;
-  readonly folders: readonly LibraryFolderEntry[];
+  readonly folders?: readonly LibraryFolderEntry[] | undefined;
   readonly defaultFolder: string;
+  readonly initialUrl?: string | undefined;
+  readonly initialMode?: "scrape" | "crawl" | undefined;
   readonly onStarted: (job: LibraryCrawlJobData) => void;
   readonly onClose: () => void;
 }
@@ -96,16 +99,20 @@ export function LibraryCrawlDialog({
   environmentId,
   folders,
   defaultFolder,
+  initialUrl = "",
+  initialMode = "scrape",
   onStarted,
   onClose,
 }: LibraryCrawlDialogProps) {
   if (!open) return null;
   return (
     <LibraryCrawlDialogInner
-      key={`${environmentId}:${defaultFolder}`}
+      key={`${environmentId}:${defaultFolder}:${initialMode}:${initialUrl}`}
       environmentId={environmentId}
       folders={folders}
       defaultFolder={defaultFolder}
+      initialUrl={initialUrl}
+      initialMode={initialMode}
       onStarted={onStarted}
       onClose={onClose}
     />
@@ -116,12 +123,18 @@ function LibraryCrawlDialogInner({
   environmentId,
   folders,
   defaultFolder,
+  initialUrl,
+  initialMode,
   onStarted,
   onClose,
-}: Omit<LibraryCrawlDialogProps, "open">) {
-  const [mode, setMode] = useState<"scrape" | "crawl">("scrape");
-  const [urlInput, setUrlInput] = useState("");
+}: Omit<LibraryCrawlDialogProps, "open" | "initialUrl" | "initialMode"> & {
+  readonly initialUrl: string;
+  readonly initialMode: "scrape" | "crawl";
+}) {
+  const [mode, setMode] = useState<"scrape" | "crawl">(initialMode);
+  const [urlInput, setUrlInput] = useState(initialUrl);
   const [folderInput, setFolderInput] = useState(defaultFolder);
+  const [fetchedFolders, setFetchedFolders] = useState<readonly LibraryFolderEntry[]>([]);
   const [limitInput, setLimitInput] = useState("50");
   const [maxDepthInput, setMaxDepthInput] = useState("2");
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -134,6 +147,7 @@ function LibraryCrawlDialogInner({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const folderOptionsId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -141,6 +155,26 @@ function LibraryCrawlDialogInner({
   useLibraryDialogEscape(true, () => {
     if (!submitting) onClose();
   });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads existing library collection folders from sidecar when dialog opens without caller-supplied folders
+  useEffect(() => {
+    if (folders !== undefined) return;
+    const controller = new AbortController();
+    void fetchLibraryTree(environmentId, { signal: controller.signal })
+      .then((tree) => {
+        if (controller.signal.aborted) return;
+        const sorted = [...tree.folders].sort((a, b) => a.path.localeCompare(b.path));
+        setFetchedFolders(sorted);
+      })
+      .catch(() => {
+        // Graceful fallback: users can still enter any collection folder manually.
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [environmentId, folders]);
+
+  const availableFolders = folders ?? fetchedFolders;
 
   const includePaths = parsePatternLines(includePathsInput);
   const excludePaths = parsePatternLines(excludePathsInput);
@@ -339,28 +373,36 @@ function LibraryCrawlDialogInner({
               </label>
               <Input
                 id="library-crawl-folder"
+                list={availableFolders.length > 0 ? folderOptionsId : undefined}
                 value={folderInput}
                 onChange={(event) => setFolderInput(event.target.value)}
                 placeholder="留空按站点归类，如 web/docs"
                 size="sm"
               />
-              {folders.length > 0 ? (
-                <div className="flex flex-wrap gap-1 pt-0.5">
-                  {folders.slice(0, 8).map((folder) => (
-                    <button
-                      key={folder.path}
-                      type="button"
-                      onClick={() => setFolderInput(folder.path)}
-                      className={`rounded border px-1.5 py-0.5 text-2xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
-                        normalizeLibraryFolderPath(folderInput) === folder.path
-                          ? "border-primary bg-primary/10 text-primary"
-                          : "border-border bg-muted/50 text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      {folder.path}
-                    </button>
-                  ))}
-                </div>
+              {availableFolders.length > 0 ? (
+                <>
+                  <datalist id={folderOptionsId}>
+                    {availableFolders.map((folder) => (
+                      <option key={folder.path} value={folder.path} />
+                    ))}
+                  </datalist>
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {availableFolders.slice(0, 8).map((folder) => (
+                      <button
+                        key={folder.path}
+                        type="button"
+                        onClick={() => setFolderInput(folder.path)}
+                        className={`rounded border px-1.5 py-0.5 text-2xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 ${
+                          normalizeLibraryFolderPath(folderInput) === folder.path
+                            ? "border-primary bg-primary/10 text-primary"
+                            : "border-border bg-muted/50 text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        {folder.path}
+                      </button>
+                    ))}
+                  </div>
+                </>
               ) : null}
             </div>
 
