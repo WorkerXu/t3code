@@ -14,6 +14,7 @@ import {
   type LibraryMentionService,
 } from "../library/mentions.ts";
 import type { MemoryService } from "../memory/service.ts";
+import { SLACK_MENTION_MAX_ITEM_ID_LENGTH, type SlackMentionService } from "../slack/mentions.ts";
 import { isRecord, readJsonBody, readString, sendJson } from "../util.ts";
 import {
   MENTION_EXPAND_TIMEOUT_MS,
@@ -25,12 +26,15 @@ import {
   type MentionInput,
 } from "./mentions.ts";
 
+export type MentionSourceId = "dingtalk" | "jarvis" | "memory" | "webpage" | "library" | "slack";
+
 export interface MentionRouteDeps {
   readonly dingtalk?: DingTalkMentionService;
   readonly jarvis?: JarvisMentionService;
   readonly memory?: MemoryService;
   readonly firecrawl?: FirecrawlService;
   readonly library?: LibraryMentionService;
+  readonly slack?: SlackMentionService;
 }
 
 export interface MentionRouteHelpers {
@@ -42,7 +46,7 @@ export interface MentionRouteHelpers {
 }
 
 export interface ExpandedMentionBlock {
-  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage" | "library";
+  readonly sourceId: MentionSourceId;
   readonly delivery?: "inline" | "attachment";
   readonly filename: string;
   readonly text: string;
@@ -191,7 +195,8 @@ function parseMentions(value: unknown): MentionInput[] {
       sourceId !== "jarvis" &&
       sourceId !== "memory" &&
       sourceId !== "webpage" &&
-      sourceId !== "library"
+      sourceId !== "library" &&
+      sourceId !== "slack"
     ) {
       throw new SidecarError(
         "invalid_request",
@@ -204,7 +209,9 @@ function parseMentions(value: unknown): MentionInput[] {
         ? WEBPAGE_MENTION_MAX_ITEM_ID_LENGTH
         : sourceId === "library"
           ? LIBRARY_MENTION_MAX_ITEM_ID_LENGTH
-          : MENTION_MAX_ITEM_ID_LENGTH;
+          : sourceId === "slack"
+            ? SLACK_MENTION_MAX_ITEM_ID_LENGTH
+            : MENTION_MAX_ITEM_ID_LENGTH;
     if (!itemId || itemId.length > maxItemIdLength) {
       throw new SidecarError("invalid_request", "Invalid mention itemId.", 400);
     }
@@ -221,7 +228,7 @@ function parseMentions(value: unknown): MentionInput[] {
   if (externalCount > MENTION_MAX_ITEMS) {
     throw new SidecarError(
       "mention_limit_exceeded",
-      `单轮最多引用 ${MENTION_MAX_ITEMS} 条钉钉/Jarvis/网页上下文，请减少引用后重试。`,
+      `单轮最多引用 ${MENTION_MAX_ITEMS} 条钉钉/Slack/Jarvis/网页上下文，请减少引用后重试。`,
       400,
     );
   }
@@ -289,6 +296,7 @@ export async function handleMentionRoute(
       const memoryMentions = mentions.filter((m) => m.sourceId === "memory");
       const webpageMentions = mentions.filter((m) => m.sourceId === "webpage");
       const libraryMentions = mentions.filter((m) => m.sourceId === "library");
+      const slackMentions = mentions.filter((m) => m.sourceId === "slack");
 
       const tasks: Promise<readonly ExpandedMentionBlock[]>[] = [];
       if (memoryMentions.length > 0) {
@@ -359,6 +367,16 @@ export async function handleMentionRoute(
         }
         tasks.push(
           deps.library.expandMentions(libraryMentions, {
+            signal,
+          }),
+        );
+      }
+      if (slackMentions.length > 0) {
+        if (!deps.slack) {
+          throw new SidecarError("service_unavailable", "Slack 服务未启用。", 503);
+        }
+        tasks.push(
+          deps.slack.expandMentions(slackMentions, {
             signal,
           }),
         );

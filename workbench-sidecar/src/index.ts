@@ -42,6 +42,10 @@ import { SecretStore } from "./shared/secrets.ts";
 import { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
 import { Installer } from "./skills/installer.ts";
 import { SkillsShService } from "./skills/skills-sh.ts";
+import { SlackClient } from "./slack/client.ts";
+import { SlackConfigStore } from "./slack/configStore.ts";
+import { SlackMentionService } from "./slack/mentions.ts";
+import { SlackService } from "./slack/service.ts";
 import { ReadOnlyRelationWorker, serveReadOnlyWorker } from "./state/readOnlyWorker.ts";
 import {
   describeTargets,
@@ -289,6 +293,25 @@ const libraryClipToken = new LibraryClipTokenStore({
   secrets,
   logger,
 });
+const slackConfigStore = new SlackConfigStore({
+  dataDir: config.workbenchDataDir,
+  secrets,
+  logger,
+});
+const slackClient = new SlackClient({
+  timeoutMs: Math.max(config.fetchTimeoutMs, 15_000),
+  logger,
+});
+const slackService = new SlackService({
+  configStore: slackConfigStore,
+  client: slackClient,
+  libraryStorage,
+  libraryEngine: libraryRunner,
+  logger,
+});
+const slackMentions = new SlackMentionService({
+  reader: slackService,
+});
 const dingtalkDispatcher = new DingTalkDispatcher({
   service: dingtalkService,
   settings: dingtalkAgentSettings,
@@ -421,6 +444,10 @@ const server = createServer({
     mentions: libraryMentions,
     clip: libraryClipService,
     clipToken: libraryClipToken,
+  },
+  slack: {
+    service: slackService,
+    mentions: slackMentions,
   },
   hostDisk: hostDiskService,
   promptPredict: promptPredictService,

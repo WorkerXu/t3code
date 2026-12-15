@@ -50,6 +50,7 @@ import {
 } from "./shared/modelService.ts";
 import { SecretStore } from "./shared/secrets.ts";
 import type { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
+import { handleSlackRoute, type SlackRouteDeps } from "./slack/routes.ts";
 import { ProjectWorkspacesReader } from "./state/ProjectWorkspacesReader.ts";
 import type { ThreadLaunchRelationReader } from "./state/ThreadLaunchRelations.ts";
 import { isRecord, readCookieHeader, readJsonBody, readString, sendJson } from "./util.ts";
@@ -92,6 +93,7 @@ export interface ServerDependencies {
   readonly instructionFiles?: InstructionFilesService;
   readonly firecrawl?: FirecrawlService;
   readonly library?: LibraryRouteDeps;
+  readonly slack?: SlackRouteDeps;
   readonly hostDisk?: HostDiskServiceLike;
   readonly promptPredict?: PromptPredictServiceLike;
   readonly tools?: ToolsRouteDeps;
@@ -149,6 +151,7 @@ const FS_PICKER_PREFIX = "/api/workbench/fs-picker/";
 const INSTRUCTION_FILES_PREFIX = "/api/workbench/instruction-files/";
 const LIBRARY_PREFIX = "/api/workbench/library/";
 const LIBRARY_EXT_PREFIX = "/api/workbench/library/ext/";
+const SLACK_PREFIX = "/api/workbench/slack/";
 const WEBPAGE_SCRAPE_PATH = "/api/workbench/webpage/scrape";
 const MENTIONS_PREFIX = "/api/workbench/mentions/";
 const TOOLS_PREFIX = "/api/workbench/tools/";
@@ -162,6 +165,8 @@ const SAFE_DETAIL_KEYS: ReadonlySet<string> = new Set([
   "agents",
   "httpStatus",
   "upstreamCode",
+  "neededScope",
+  "retryAfterSeconds",
   "backupPath",
   "backupRetained",
   "failedThreadIds",
@@ -1435,6 +1440,27 @@ export function createServer(dependencies: ServerDependencies): http.Server {
       return;
     }
 
+    if (pathname.startsWith(SLACK_PREFIX)) {
+      if (!dependencies.slack) {
+        throw new SidecarError("service_unavailable", "Slack module is not configured.", 503);
+      }
+      await handleSlackRoute(
+        pathname.slice(SLACK_PREFIX.length),
+        request,
+        response,
+        url,
+        dependencies.slack,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
+          requireJsonContentType,
+        },
+      );
+      return;
+    }
+
     if (pathname.startsWith(TOOLS_PREFIX)) {
       await handleToolsRoute(
         pathname.slice(TOOLS_PREFIX.length),
@@ -1511,6 +1537,7 @@ export function createServer(dependencies: ServerDependencies): http.Server {
           ...(dependencies.jarvis ? { jarvis: dependencies.jarvis.mentions } : {}),
           ...(dependencies.memory ? { memory: dependencies.memory } : {}),
           ...(dependencies.library ? { library: dependencies.library.mentions } : {}),
+          ...(dependencies.slack ? { slack: dependencies.slack.mentions } : {}),
           firecrawl,
         },
         mentionController,
