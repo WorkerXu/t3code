@@ -47,7 +47,7 @@ function validateClipperToken(rawToken: string): string {
 const USERSCRIPT_TEMPLATE = `// ==UserScript==
 // @name         T3 资料库网页剪藏
 // @namespace    __T3_ORIGIN__/
-// @version      1.3.0
+// @version      1.3.1
 // @description  在当前网页原地提取正文并转 Markdown 存入 T3 本地资料库（支持同源 iframe 穿透、可视化选区与虚拟滚动采全）
 // @match        http://*/*
 // @match        https://*/*
@@ -1233,16 +1233,14 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
     ".t3-progress-row{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--fg);}",
     ".t3-picker-selected-layer{position:fixed;inset:0;pointer-events:none;z-index:2147483645;}",
     ".t3-picker-selected{position:fixed;pointer-events:none;z-index:2147483645;border:2px solid #16a34a;background:rgba(34,197,94,0.14);border-radius:4px;display:none;}",
-    ".t3-picker-selected-badge{position:absolute;top:-1px;left:-1px;pointer-events:auto;cursor:pointer;padding:1px 6px;border-radius:0 0 5px 0;background:#16a34a;color:#ffffff;font:700 11px/1.35 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;box-shadow:0 1px 3px rgba(0,0,0,0.2);white-space:nowrap;}",
+    ".t3-picker-selected.active{box-shadow:0 0 0 2px rgba(22,163,74,0.28);}",
+    ".t3-picker-selected-badge{position:absolute;top:-1px;left:-1px;pointer-events:auto;cursor:pointer;padding:1px 6px;border-radius:0 0 5px 0;background:#16a34a;color:#ffffff;font:700 11px/1.35 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;box-shadow:0 1px 3px rgba(0,0,0,0.2);white-space:nowrap;transition:background .12s ease;}",
+    ".t3-picker-selected-badge:hover{background:#dc2626;}",
     ".t3-picker-highlight{position:fixed;pointer-events:none;z-index:2147483646;border:2px solid var(--primary);background:rgba(37,99,235,0.14);border-radius:4px;display:none;}",
     ".t3-picker-bar{position:fixed;top:calc(12px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);z-index:2147483647;max-width:calc(100vw - 24px);display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px;padding:6px 10px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--fg);box-shadow:var(--shadow);}",
-    ".t3-picker-status{font-size:12px;font-weight:600;color:var(--fg);padding:0 4px;white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis;}",
+    ".t3-picker-status{font-size:12px;font-weight:600;color:var(--fg);padding:0 4px;white-space:nowrap;max-width:300px;overflow:hidden;text-overflow:ellipsis;}",
     ".t3-picker-btn{appearance:none;border:1px solid var(--border);background:var(--bg);color:var(--fg);border-radius:7px;min-height:32px;padding:0 10px;font:inherit;font-size:12px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;}",
     ".t3-picker-btn:hover:not(:disabled){background:var(--bg-muted);}",
-    ".t3-picker-btn.accent{border-color:var(--ok-border);background:var(--ok-bg);color:var(--ok-fg);}",
-    ".t3-picker-btn.accent:hover:not(:disabled){opacity:0.9;}",
-    ".t3-picker-btn.danger{border-color:var(--err-border);background:var(--err-bg);color:var(--err-fg);}",
-    ".t3-picker-btn.danger:hover:not(:disabled){opacity:0.9;}",
     ".t3-picker-btn.primary{border-color:var(--primary);background:var(--primary);color:var(--primary-fg);}",
     ".t3-picker-btn.primary:hover:not(:disabled){opacity:0.92;}",
     ".t3-picker-btn:disabled{opacity:0.45;cursor:not-allowed;}",
@@ -1481,13 +1479,10 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       var statusEl = el("span", "t3-picker-status", "点选内容区");
       var expandBtn = el("button", "t3-picker-btn", "扩大一层");
       expandBtn.type = "button";
-      expandBtn.title = "扩大一层 (↑)";
+      expandBtn.title = "扩大当前选中模块一层 (↑)";
       var shrinkBtn = el("button", "t3-picker-btn", "缩小一层");
       shrinkBtn.type = "button";
-      shrinkBtn.title = "缩小一层 (↓)";
-      var toggleSelectBtn = el("button", "t3-picker-btn", "加入选区");
-      toggleSelectBtn.type = "button";
-      toggleSelectBtn.title = "加入或移出选区 (Space)";
+      shrinkBtn.title = "缩小当前选中模块一层 (↓)";
       var clearBtn = el("button", "t3-picker-btn", "清空");
       clearBtn.type = "button";
       clearBtn.title = "清空已选模块";
@@ -1499,7 +1494,6 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       barEl.appendChild(statusEl);
       barEl.appendChild(expandBtn);
       barEl.appendChild(shrinkBtn);
-      barEl.appendChild(toggleSelectBtn);
       barEl.appendChild(clearBtn);
       barEl.appendChild(confirmBtn);
       barEl.appendChild(pickerCancelBtn);
@@ -1507,12 +1501,11 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       pickerMount.appendChild(highlightEl);
       pickerMount.appendChild(barEl);
 
-      var locked = false;
-      var currentEl = null;
-      var currentDoc = null;
-      var currentFrameChain = [];
-      var drillStack = [];
+      var hoverEl = null;
+      var hoverDoc = null;
+      var hoverFrameChain = [];
       var selectedItems = [];
+      var activeIndex = -1;
       var selectedBoxPool = [];
       var statusHint = "";
       var boundListeners = [];
@@ -1595,14 +1588,34 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
         return result;
       }
 
-      function canExpandCurrent() {
+      function getActiveItem() {
+        if (activeIndex < 0 || activeIndex >= selectedItems.length) return null;
+        return selectedItems[activeIndex] || null;
+      }
+
+      function canExpandItem(item) {
         return Boolean(
-          currentEl &&
-            currentDoc &&
-            currentEl !== currentDoc.body &&
-            currentEl.parentElement &&
-            currentEl.parentElement !== currentDoc.documentElement,
+          item &&
+            item.el &&
+            item.doc &&
+            item.el !== item.doc.body &&
+            item.el.parentElement &&
+            item.el.parentElement !== item.doc.documentElement,
         );
+      }
+
+      function removeSelectedAt(idx) {
+        if (idx < 0 || idx >= selectedItems.length) return;
+        selectedItems.splice(idx, 1);
+        if (selectedItems.length === 0) {
+          activeIndex = -1;
+        } else if (activeIndex === idx) {
+          activeIndex = Math.min(idx, selectedItems.length - 1);
+        } else if (activeIndex > idx) {
+          activeIndex -= 1;
+        }
+        statusHint = "";
+        syncPickerUi();
       }
 
       function syncSelectedBoxes() {
@@ -1610,19 +1623,12 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
           (function () {
             var box = el("div", "t3-picker-selected");
             var badge = el("span", "t3-picker-selected-badge", "");
+            badge.setAttribute("role", "button");
             var rec = { box: box, badge: badge, index: selectedBoxPool.length };
             badge.addEventListener("click", function (event) {
               event.preventDefault();
               event.stopPropagation();
-              var picked = selectedItems[rec.index];
-              if (!picked) return;
-              locked = true;
-              currentEl = picked.el;
-              currentDoc = picked.doc;
-              currentFrameChain = picked.frameChain ? picked.frameChain.slice() : [];
-              drillStack = [];
-              statusHint = "";
-              syncPickerUi();
+              removeSelectedAt(rec.index);
             });
             box.appendChild(badge);
             selectedLayerEl.appendChild(box);
@@ -1640,8 +1646,14 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
           var boxRec = selectedBoxPool[i];
           boxRec.index = i;
           boxRec.box.setAttribute("data-t3-selected-index", String(i + 1));
-          boxRec.badge.textContent = "#" + String(i + 1);
-          boxRec.badge.title = "点击锁定 #" + String(i + 1) + " 模块";
+          if (i === activeIndex) {
+            boxRec.box.classList.add("active");
+          } else {
+            boxRec.box.classList.remove("active");
+          }
+          boxRec.badge.textContent = "#" + String(i + 1) + " ×";
+          boxRec.badge.title = "点击移出 #" + String(i + 1) + " 模块";
+          boxRec.badge.setAttribute("aria-label", "移出 #" + String(i + 1) + " 模块");
           var rect = getTopViewportRect(item.el, item.frameChain);
           if (rect && (rect.width > 0 || rect.height > 0)) {
             boxRec.box.style.display = "block";
@@ -1658,8 +1670,8 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       function syncPickerUi() {
         syncSelectedBoxes();
 
-        if (currentEl) {
-          var rect = getTopViewportRect(currentEl, currentFrameChain);
+        if (hoverEl && findSelectedIndex(hoverEl, hoverDoc) === -1) {
+          var rect = getTopViewportRect(hoverEl, hoverFrameChain);
           if (rect && (rect.width > 0 || rect.height > 0)) {
             highlightEl.style.display = "block";
             highlightEl.style.left = String(Math.round(rect.left)) + "px";
@@ -1673,44 +1685,45 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
           highlightEl.style.display = "none";
         }
 
+        var activeItem = getActiveItem();
         if (selectedItems.length > 0) {
           var countLabel = "已选 " + String(selectedItems.length) + " 块";
           if (statusHint) {
             statusEl.textContent = countLabel + " · " + statusHint;
-          } else if (currentEl && locked) {
-            var lockedTag = (currentEl.tagName || "div").toLowerCase();
-            var lockedChars = textLengthOf(currentEl);
-            statusEl.textContent =
-              countLabel + " · " + lockedTag + " · " + formatCount(lockedChars) + " 字";
+          } else if (activeItem && activeItem.el) {
+            var activeTag = (activeItem.el.tagName || "div").toLowerCase();
+            var activeChars = textLengthOf(activeItem.el);
+            if (selectedItems.length === 1) {
+              statusEl.textContent =
+                countLabel + " · " + activeTag + " · " + formatCount(activeChars) + " 字";
+            } else {
+              statusEl.textContent =
+                countLabel +
+                " · #" +
+                String(activeIndex + 1) +
+                " " +
+                activeTag +
+                " · " +
+                formatCount(activeChars) +
+                " 字";
+            }
           } else {
             statusEl.textContent = countLabel;
           }
-        } else if (currentEl) {
-          var tag = (currentEl.tagName || "div").toLowerCase();
-          var chars = textLengthOf(currentEl);
+        } else if (hoverEl) {
+          var tag = (hoverEl.tagName || "div").toLowerCase();
+          var chars = textLengthOf(hoverEl);
           statusEl.textContent = tag + " · " + formatCount(chars) + " 字";
         } else {
           statusEl.textContent = "点选内容区";
         }
 
-        expandBtn.disabled = !canExpandCurrent();
-        shrinkBtn.disabled = drillStack.length === 0;
-
-        var isCurrentSelected = Boolean(currentEl && findSelectedIndex(currentEl, currentDoc) !== -1);
-        toggleSelectBtn.textContent = isCurrentSelected ? "移出选区" : "加入选区";
-        toggleSelectBtn.disabled = !currentEl;
-        if (isCurrentSelected) {
-          toggleSelectBtn.classList.add("danger");
-          toggleSelectBtn.classList.remove("accent");
-        } else {
-          toggleSelectBtn.classList.remove("danger");
-          if (currentEl) {
-            toggleSelectBtn.classList.add("accent");
-          } else {
-            toggleSelectBtn.classList.remove("accent");
-          }
-        }
-
+        expandBtn.disabled = !canExpandItem(activeItem);
+        shrinkBtn.disabled = !(
+          activeItem &&
+          activeItem.drillStack &&
+          activeItem.drillStack.length > 0
+        );
         clearBtn.disabled = selectedItems.length === 0;
 
         if (selectedItems.length > 0) {
@@ -1718,7 +1731,7 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
           confirmBtn.disabled = false;
         } else {
           confirmBtn.textContent = "确认";
-          confirmBtn.disabled = !currentEl;
+          confirmBtn.disabled = true;
         }
       }
 
@@ -1733,6 +1746,7 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
         }
         boundListeners.length = 0;
         selectedItems = [];
+        activeIndex = -1;
         selectedBoxPool.length = 0;
         clearChildren(pickerMount);
         pickerActive = false;
@@ -1744,76 +1758,81 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       }
 
       function expandLevel() {
-        if (!canExpandCurrent()) return;
-        locked = true;
+        var activeItem = getActiveItem();
+        if (!canExpandItem(activeItem)) return;
         statusHint = "";
-        drillStack.push(currentEl);
-        currentEl = currentEl.parentElement;
+        activeItem.drillStack.push(activeItem.el);
+        activeItem.el = activeItem.el.parentElement;
+
+        var nextSelected = [];
+        var nextActiveIndex = -1;
+        for (var i = 0; i < selectedItems.length; i++) {
+          var item = selectedItems[i];
+          if (item === activeItem) {
+            nextActiveIndex = nextSelected.length;
+            nextSelected.push(item);
+            continue;
+          }
+          if (isSameItem(activeItem, item) || isAncestorOfItem(activeItem, item)) {
+            continue;
+          }
+          nextSelected.push(item);
+        }
+        selectedItems = nextSelected;
+        activeIndex = nextActiveIndex;
         syncPickerUi();
       }
 
       function shrinkLevel() {
-        if (drillStack.length === 0) return;
-        locked = true;
+        var activeItem = getActiveItem();
+        if (!activeItem || !activeItem.drillStack || activeItem.drillStack.length === 0) return;
         statusHint = "";
-        currentEl = drillStack.pop();
+        activeItem.el = activeItem.drillStack.pop();
         syncPickerUi();
       }
 
-      function toggleCurrentInSelection() {
-        if (!currentEl || !currentDoc) return;
-        var existingIdx = findSelectedIndex(currentEl, currentDoc);
+      function toggleElementSelection(candidate, entry) {
+        if (!candidate || !entry || !entry.doc) return;
+        var existingIdx = findSelectedIndex(candidate, entry.doc);
         if (existingIdx !== -1) {
-          selectedItems.splice(existingIdx, 1);
-          locked = false;
-          currentEl = null;
-          currentDoc = null;
-          currentFrameChain = [];
-          drillStack = [];
-          statusHint = "";
-          syncPickerUi();
+          removeSelectedAt(existingIdx);
           return;
         }
 
-        var ancestorIdx = findContainingSelectedIndex(currentEl, currentDoc);
+        var ancestorIdx = findContainingSelectedIndex(candidate, entry.doc);
         if (ancestorIdx !== -1) {
-          locked = false;
-          currentEl = null;
-          currentDoc = null;
-          currentFrameChain = [];
-          drillStack = [];
-          statusHint = "已包含在 #" + String(ancestorIdx + 1) + " 中";
+          activeIndex = ancestorIdx;
+          var num = String(ancestorIdx + 1);
+          statusHint = "已包含在 #" + num + "（点 #" + num + " × 移出）";
           syncPickerUi();
           return;
         }
 
         var newItem = {
-          el: currentEl,
-          doc: currentDoc,
-          frameChain: currentFrameChain ? currentFrameChain.slice() : [],
+          el: candidate,
+          doc: entry.doc,
+          frameChain: entry.frameChain ? entry.frameChain.slice() : [],
+          drillStack: [],
         };
         var nextSelected = [];
-        var inserted = false;
+        var insertedIdx = -1;
         for (var i = 0; i < selectedItems.length; i++) {
           var existing = selectedItems[i];
           if (isAncestorOfItem(newItem, existing)) {
-            if (!inserted) {
+            if (insertedIdx === -1) {
+              insertedIdx = nextSelected.length;
               nextSelected.push(newItem);
-              inserted = true;
             }
             continue;
           }
           nextSelected.push(existing);
         }
-        if (!inserted) {
+        if (insertedIdx === -1) {
+          insertedIdx = nextSelected.length;
           nextSelected.push(newItem);
         }
         selectedItems = nextSelected;
-        locked = false;
-        currentEl = null;
-        currentDoc = null;
-        currentFrameChain = [];
-        drillStack = [];
+        activeIndex = insertedIdx;
         statusHint = "";
         syncPickerUi();
       }
@@ -1821,45 +1840,13 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       function clearSelection() {
         if (selectedItems.length === 0) return;
         selectedItems = [];
+        activeIndex = -1;
         statusHint = "";
         syncPickerUi();
       }
 
       function confirmPick() {
-        var rawItems = [];
-        if (selectedItems.length === 0) {
-          if (!currentEl || !currentDoc) return;
-          rawItems.push({
-            el: currentEl,
-            doc: currentDoc,
-            frameChain: currentFrameChain ? currentFrameChain.slice() : [],
-          });
-        } else {
-          rawItems = selectedItems.slice();
-          if (locked && currentEl && currentDoc) {
-            var candidateItem = {
-              el: currentEl,
-              doc: currentDoc,
-              frameChain: currentFrameChain ? currentFrameChain.slice() : [],
-            };
-            var overlaps = false;
-            for (var si = 0; si < rawItems.length; si++) {
-              if (
-                isSameItem(rawItems[si], candidateItem) ||
-                isAncestorOfItem(rawItems[si], candidateItem) ||
-                isAncestorOfItem(candidateItem, rawItems[si])
-              ) {
-                overlaps = true;
-                break;
-              }
-            }
-            if (!overlaps) {
-              rawItems.push(candidateItem);
-            }
-          }
-        }
-
-        var finalItems = dedupeAncestorItems(rawItems);
+        var finalItems = dedupeAncestorItems(selectedItems);
         if (finalItems.length === 0) return;
         stopPicker(true);
 
@@ -1921,9 +1908,6 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       shrinkBtn.addEventListener("click", function () {
         shrinkLevel();
       });
-      toggleSelectBtn.addEventListener("click", function () {
-        toggleCurrentInSelection();
-      });
       clearBtn.addEventListener("click", function () {
         clearSelection();
       });
@@ -1936,7 +1920,7 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
 
       var pickerDocs = collectAccessibleDocuments(document, 3);
       var onViewportChange = function () {
-        if (currentEl || selectedItems.length > 0) syncPickerUi();
+        if (hoverEl || selectedItems.length > 0) syncPickerUi();
       };
       addBound(window, "scroll", onViewportChange, true);
       addBound(window, "resize", onViewportChange, false);
@@ -1944,15 +1928,13 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
       for (var di = 0; di < pickerDocs.length; di++) {
         (function (entry) {
           var onMouseMove = function (event) {
-            if (!pickerActive || locked || isOwnUiEvent(event)) return;
+            if (!pickerActive || isOwnUiEvent(event)) return;
             var candidate = normalizeTargetElement(event.target, entry.doc);
             if (!candidate) return;
-            if (candidate !== currentEl || entry.doc !== currentDoc) {
-              currentEl = candidate;
-              currentDoc = entry.doc;
-              currentFrameChain = entry.frameChain;
-              drillStack = [];
-              statusHint = "";
+            if (candidate !== hoverEl || entry.doc !== hoverDoc) {
+              hoverEl = candidate;
+              hoverDoc = entry.doc;
+              hoverFrameChain = entry.frameChain;
               syncPickerUi();
             }
           };
@@ -1966,13 +1948,10 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
             }
             var candidate = normalizeTargetElement(event.target, entry.doc);
             if (!candidate) return;
-            locked = true;
-            currentEl = candidate;
-            currentDoc = entry.doc;
-            currentFrameChain = entry.frameChain;
-            drillStack = [];
-            statusHint = "";
-            syncPickerUi();
+            hoverEl = candidate;
+            hoverDoc = entry.doc;
+            hoverFrameChain = entry.frameChain;
+            toggleElementSelection(candidate, entry);
           };
 
           var onKeyDown = function (event) {
@@ -2004,20 +1983,7 @@ const USERSCRIPT_TEMPLATE = `// ==UserScript==
               shrinkLevel();
               return;
             }
-            if ((event.key === " " || event.code === "Space") && !isOwnUiEvent(event) && currentEl) {
-              event.preventDefault();
-              event.stopPropagation();
-              if (typeof event.stopImmediatePropagation === "function") {
-                event.stopImmediatePropagation();
-              }
-              toggleCurrentInSelection();
-              return;
-            }
-            if (
-              event.key === "Enter" &&
-              !isOwnUiEvent(event) &&
-              (selectedItems.length > 0 || currentEl)
-            ) {
+            if (event.key === "Enter" && !isOwnUiEvent(event) && selectedItems.length > 0) {
               event.preventDefault();
               event.stopPropagation();
               if (typeof event.stopImmediatePropagation === "function") {
