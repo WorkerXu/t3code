@@ -1,13 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench mention chips */
-import {
-  BugIcon,
-  GlobeIcon,
-  LibraryBigIcon,
-  MessageSquareDotIcon,
-  PlugIcon,
-  ScissorsIcon,
-  XIcon,
-} from "lucide-react";
+import { BugIcon, LibraryBigIcon, MessageSquareDotIcon, PlugIcon, XIcon } from "lucide-react";
 
 import { useDraftWorkbenchMentions, useWorkbenchMentionStore } from "./workbenchMentionStore";
 
@@ -29,12 +21,6 @@ export function WorkbenchMentionChips({ draftKey }: { readonly draftKey: string 
         >
           {chip.sourceId === "dingtalk" ? (
             <MessageSquareDotIcon className="size-3 shrink-0 text-primary" />
-          ) : chip.sourceId === "webpage" ? (
-            chip.inlineWebpageClip ? (
-              <ScissorsIcon className="size-3 shrink-0 text-primary" />
-            ) : (
-              <GlobeIcon className="size-3 shrink-0 text-primary" />
-            )
           ) : chip.sourceId === "library" ? (
             <LibraryBigIcon className="size-3 shrink-0 text-primary" />
           ) : chip.sourceId === "mcp-tool" ? (

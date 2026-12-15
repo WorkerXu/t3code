@@ -31,7 +31,7 @@ export type ExpandWorkbenchMentionsResult =
 
 /**
  * Index-only Hindsight knowledge page refs stay inline UnknownContextRecords; selected memories,
- * reflection conclusions, and external @DingTalk/@Jarvis/@Webpage become file attachments.
+ * reflection conclusions, and external @DingTalk/@Jarvis/@Library become file attachments.
  * Any failure aborts the send and preserves the user's draft and chips.
  */
 let expandSeq = 0;
@@ -55,50 +55,6 @@ function deduplicateMarkdownFilename(
   }
   usedNames.add(candidate.toLowerCase());
   return candidate;
-}
-
-function buildWebpageAttachmentFilename(
-  block: {
-    readonly filename: string;
-    readonly title?: string | undefined;
-    readonly host?: string | undefined;
-  },
-  usedNames: Set<string>,
-): string {
-  const rawBase = (block.title?.trim() || block.host?.trim() || "").replace(
-    /[\\/:*?"<>|\u0000-\u001f\u007f]+/gu,
-    " ",
-  );
-  const compact = rawBase
-    .replace(/\s+/gu, "-")
-    .replace(/^\.+|\.+$/gu, "")
-    .replace(/^-+|-+$/gu, "")
-    .slice(0, 48)
-    .replace(/[-.]+$/gu, "");
-  const fallbackBase = block.filename.replace(/\.md$/iu, "").trim() || "webpage-context";
-  const stem = compact ? `webpage-${compact}` : fallbackBase;
-  let candidate = `${stem}.md`;
-  let suffix = 2;
-  while (usedNames.has(candidate.toLowerCase())) {
-    candidate = `${stem}-${String(suffix)}.md`;
-    suffix += 1;
-  }
-  usedNames.add(candidate.toLowerCase());
-  return candidate;
-}
-
-function formatInlineWebpageClipMarkdown(
-  clip: NonNullable<WorkbenchMentionChip["inlineWebpageClip"]>,
-): string {
-  const title = clip.title.trim();
-  const sourceUrl = clip.sourceUrl?.trim();
-  const body = clip.markdown.trim();
-  if (!title && !sourceUrl) return body;
-  const lines: string[] = [];
-  if (title) lines.push(`# ${title}`);
-  if (sourceUrl) lines.push(`来源：${sourceUrl}`);
-  lines.push("", body);
-  return lines.join("\n");
 }
 
 function buildLibraryAttachmentFilename(
@@ -147,10 +103,7 @@ export async function expandWorkbenchMentionsForSend(input: {
   const needsFileAttachments =
     input.mentions.some(
       (chip) =>
-        chip.sourceId === "dingtalk" ||
-        chip.sourceId === "jarvis" ||
-        chip.sourceId === "webpage" ||
-        chip.sourceId === "library",
+        chip.sourceId === "dingtalk" || chip.sourceId === "jarvis" || chip.sourceId === "library",
     ) || memoryItems.some((item) => item.ref.kind !== "page");
   if (needsFileAttachments && !input.usesAttachmentUploads) {
     return {
@@ -161,16 +114,11 @@ export async function expandWorkbenchMentionsForSend(input: {
 
   expandSeq += 1;
   const requestId = `wm-${Date.now()}-${expandSeq}`;
-  const inlineWebpageChips: WorkbenchMentionChip[] = [];
   const inlineMcpToolChips: WorkbenchMentionChip[] = [];
   const payload: WorkbenchMentionExpandItem[] = [];
   for (const chip of input.mentions) {
     if (chip.sourceId === "mcp-tool") {
       inlineMcpToolChips.push(chip);
-      continue;
-    }
-    if (chip.sourceId === "webpage" && chip.inlineWebpageClip) {
-      inlineWebpageChips.push(chip);
       continue;
     }
     payload.push({
@@ -252,20 +200,6 @@ export async function expandWorkbenchMentionsForSend(input: {
       );
       continue;
     }
-    if (block.sourceId === "webpage") {
-      if (block.text.trim().length === 0) continue;
-      const filename = buildWebpageAttachmentFilename(block, usedAttachmentNames);
-      const file = new File([block.text], filename, { type: "text/markdown;charset=utf-8" });
-      attachments.push({
-        type: "file",
-        id: `wb-mention-${requestId}-${index}`,
-        name: filename,
-        mimeType: "text/markdown",
-        sizeBytes: file.size,
-        file,
-      });
-      continue;
-    }
     if (block.sourceId === "library") {
       if (block.text.trim().length === 0) continue;
       const filename = buildLibraryAttachmentFilename(block, usedAttachmentNames);
@@ -287,30 +221,6 @@ export async function expandWorkbenchMentionsForSend(input: {
       id: `wb-mention-${requestId}-${index}`,
       name: block.filename,
       mimeType: "text/plain",
-      sizeBytes: file.size,
-      file,
-    });
-  }
-
-  for (const [clipIndex, chip] of inlineWebpageChips.entries()) {
-    const clip = chip.inlineWebpageClip;
-    if (!clip) continue;
-    const text = formatInlineWebpageClipMarkdown(clip);
-    if (text.trim().length === 0) continue;
-    const filename = buildWebpageAttachmentFilename(
-      {
-        filename: clip.filename,
-        title: clip.title,
-        host: clip.host,
-      },
-      usedAttachmentNames,
-    );
-    const file = new File([text], filename, { type: "text/markdown;charset=utf-8" });
-    attachments.push({
-      type: "file",
-      id: `wb-mention-${requestId}-clip-${clipIndex}`,
-      name: filename,
-      mimeType: "text/markdown",
       sizeBytes: file.size,
       file,
     });

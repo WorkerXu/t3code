@@ -297,305 +297,24 @@ describe("WorkbenchMentionPicker", () => {
     expect(seenUrls.some((url) => url.includes("/api/workbench/jarvis/status"))).toBe(false);
   });
 
-  it("pre-populates URL, previews scraped webpage, handles errors, and adds webpage mention chip", async () => {
-    using env = stubFetch();
-    const scrapePayloads: Array<Record<string, unknown>> = [];
-    env.fetchMock.mockImplementation(async (input, init) => {
-      const url =
-        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes("/api/workbench/webpage/scrape")) {
-        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        scrapePayloads.push(body);
-        if (String(body.url).includes("127.0.0.1")) {
-          return jsonResponse(
-            {
-              error: {
-                code: "blocked_target",
-                message: "出于安全限制，暂不允许抓取本机或内网地址。",
-              },
-            },
-            400,
-          );
-        }
-        return jsonResponse({
-          webpage: {
-            url: "https://docs.example.com/guide",
-            finalUrl: "https://docs.example.com/guide",
-            host: "docs.example.com",
-            title: "Firecrawl Local 文档",
-            description: "本地抓取说明",
-            markdown: "# Firecrawl Local\n\n支持静态抓取与浏览器渲染。",
-            engine: "local-browser",
-            truncated: true,
-            fetchedAt: 1760000000000,
-            cached: false,
-          },
-        });
-      }
-      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
-    });
-
-    const selected: WorkbenchMentionChip[] = [];
-    const onClose = vi.fn();
-    await using _screen = await render(
-      <WorkbenchMentionPicker
-        source="webpage"
-        initialQuery="https://docs.example.com/guide"
-        environmentId="env-local"
-        onSelect={(chips) => selected.push(...chips)}
-        onClose={onClose}
-      />,
-    );
-
-    const input = document.querySelector<HTMLInputElement>("input");
-    expect(input?.value).toBe("https://docs.example.com/guide");
-
-    const previewBtn = [...document.querySelectorAll("button")].find(
-      (b) => b.textContent?.trim() === "抓取预览",
-    );
-    expect(previewBtn).toBeDefined();
-    await act(async () => {
-      previewBtn!.click();
-    });
-
-    await vi.waitFor(() => expect(document.body.textContent).toContain("Firecrawl Local 文档"));
-    expect(document.body.textContent).toContain("docs.example.com");
-    expect(document.body.textContent).toContain("浏览器渲染");
-    expect(document.body.textContent).toContain("已截断");
-    expect(document.body.textContent).toContain("支持静态抓取与浏览器渲染");
-    expect(scrapePayloads).toHaveLength(1);
-    expect(scrapePayloads[0]).toMatchObject({
-      environmentId: "env-local",
-      url: "https://docs.example.com/guide",
-    });
-
-    const addBtn = [...document.querySelectorAll("button")].find(
-      (b) => b.textContent?.trim() === "加入本轮引用",
-    );
-    expect(addBtn).toBeDefined();
-    await act(async () => {
-      addBtn!.click();
-    });
-
-    expect(selected).toHaveLength(1);
-    expect(selected[0]?.sourceId).toBe("webpage");
-    expect(selected[0]?.itemId.startsWith("wp:")).toBe(true);
-    expect(selected[0]?.label).toBe("Firecrawl Local 文档");
-    expect(selected[0]?.sublabel).toBe("docs.example.com");
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it("shows Chinese error banner when webpage scrape target is blocked", async () => {
-    using env = stubFetch();
-    env.fetchMock.mockImplementation(async (input) => {
-      const url =
-        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes("/api/workbench/webpage/scrape")) {
-        return jsonResponse(
-          {
-            error: {
-              code: "blocked_target",
-              message: "出于安全限制，暂不允许抓取本机或内网地址。",
-            },
-          },
-          400,
-        );
-      }
-      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
-    });
-
-    await using _screen = await render(
-      <WorkbenchMentionPicker
-        source="webpage"
-        initialQuery="http://127.0.0.1:3880/secret"
-        environmentId="env-local"
-        onSelect={vi.fn()}
-        onClose={vi.fn()}
-      />,
-    );
-
-    const previewBtn = [...document.querySelectorAll("button")].find(
-      (b) => b.textContent?.trim() === "抓取预览",
-    );
-    await act(async () => {
-      previewBtn!.click();
-    });
-
-    await vi.waitFor(() =>
-      expect(document.body.textContent).toContain("出于安全限制，暂不允许抓取本机或内网地址。"),
-    );
-  });
-
-  it("switches to paste-clip tab, converts pasted HTML via /library/capture, re-captures on mode toggle, and attaches inline webpage clip chip", async () => {
-    using env = stubFetch();
-    const captureRequests: Array<Record<string, unknown>> = [];
-    let captureSeq = 0;
-
-    env.fetchMock.mockImplementation(async (input, init) => {
-      const url =
-        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes("/api/workbench/library/capture")) {
-        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        captureRequests.push(body);
-        if (String(body.text ?? "").trim() === "https://linux.do/t/only-url/1") {
-          return jsonResponse(
-            {
-              error: {
-                code: "clip_url_only",
-                message: "你粘贴的是一条网址，请直接复制网页正文内容，或切回「网址抓取」。",
-              },
-            },
-            400,
-          );
-        }
-        captureSeq += 1;
-        const mode = body.mode === "full" ? "full" : "main";
-        return jsonResponse({
-          captureId: `cap-${String(captureSeq)}`,
-          title: "Linux.do 登录帖子",
-          sourceUrl: "https://linux.do/t/demo/123",
-          capturedUrl: "https://linux.do/t/demo/123",
-          folder: "web/linux-do",
-          fileName: "linux-do-post.md",
-          markdown:
-            mode === "full"
-              ? "# Linux.do 登录帖子\n\n包含侧栏与完整回复正文。"
-              : "# Linux.do 登录帖子\n\n仅核心正文内容。",
-          charCount: mode === "full" ? 26 : 20,
-          mode,
-          selectionOnly: false,
-          postsCaptured: null,
-          conflict: null,
-          warning: null,
-        });
-      }
-      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
-    });
-
-    const selected: WorkbenchMentionChip[] = [];
-    const onClose = vi.fn();
-    await using _screen = await render(
-      <WorkbenchMentionPicker
-        source="webpage"
-        environmentId="env-local"
-        onSelect={(chips) => selected.push(...chips)}
-        onClose={onClose}
-      />,
-    );
-
-    // Switch to「粘贴剪藏」tab
-    const clipTab = [...document.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find(
-      (btn) => btn.textContent?.includes("粘贴剪藏"),
-    );
-    expect(clipTab).toBeDefined();
-    await act(async () => {
-      clipTab!.click();
-    });
-
-    const pasteArea = document.querySelector<HTMLTextAreaElement>("#webpage-mention-clip-paste");
-    expect(pasteArea).not.toBeNull();
-
-    // Pasting a bare URL shows Sidecar's Chinese error guidance
-    const urlOnlyDt = new DataTransfer();
-    urlOnlyDt.setData("text/plain", "https://linux.do/t/only-url/1");
-    await act(async () => {
-      pasteArea!.dispatchEvent(
-        new ClipboardEvent("paste", {
-          clipboardData: urlOnlyDt,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-    });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("你粘贴的是一条网址"));
-
-    // Fill optional source URL, then paste rich HTML
-    const clipUrlInput = document.querySelector<HTMLInputElement>("#webpage-mention-clip-url");
-    expect(clipUrlInput).not.toBeNull();
-    await userEvent.fill(clipUrlInput!, "https://linux.do/t/demo/123");
-
-    const richDt = new DataTransfer();
-    richDt.setData("text/html", "<article><h1>Linux.do 登录帖子</h1><p>核心正文</p></article>");
-    richDt.setData("text/plain", "Linux.do 登录帖子 核心正文");
-    await act(async () => {
-      pasteArea!.dispatchEvent(
-        new ClipboardEvent("paste", {
-          clipboardData: richDt,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-    });
-
-    await vi.waitFor(() => expect(captureRequests).toHaveLength(2));
-    expect(captureRequests[1]).toMatchObject({
-      environmentId: "env-local",
-      source: "paste",
-      url: "https://linux.do/t/demo/123",
-      mode: "main",
-      html: "<article><h1>Linux.do 登录帖子</h1><p>核心正文</p></article>",
-    });
-    await vi.waitFor(() =>
-      expect(document.querySelector('[data-webpage-clip-preview="true"]')?.textContent).toContain(
-        "仅核心正文内容。",
-      ),
-    );
-
-    // Switch extraction mode to「保留全页」and verify auto re-capture
-    const fullModeBtn = [...document.querySelectorAll("button")].find(
-      (btn) => btn.textContent?.trim() === "保留全页",
-    );
-    expect(fullModeBtn).toBeDefined();
-    await act(async () => {
-      fullModeBtn!.click();
-    });
-    await vi.waitFor(() => expect(captureRequests).toHaveLength(3));
-    expect(captureRequests[2]).toMatchObject({ mode: "full" });
-    await vi.waitFor(() =>
-      expect(document.querySelector('[data-webpage-clip-preview="true"]')?.textContent).toContain(
-        "包含侧栏与完整回复正文。",
-      ),
-    );
-
-    // Edit attachment title and add to current turn
-    const titleInput = document.querySelector<HTMLInputElement>("#webpage-mention-clip-title");
-    expect(titleInput).not.toBeNull();
-    await userEvent.clear(titleInput!);
-    await userEvent.type(titleInput!, "自定义剪藏标题");
-
-    const addBtn = [...document.querySelectorAll("button")].find(
-      (btn) => btn.textContent?.trim() === "加入本轮引用",
-    );
-    expect(addBtn).toBeDefined();
-    await act(async () => {
-      addBtn!.click();
-    });
-
-    expect(selected).toHaveLength(1);
-    expect(selected[0]).toMatchObject({
-      sourceId: "webpage",
-      itemId: "wpclip:cap-2",
-      label: "自定义剪藏标题",
-      sublabel: "linux.do",
-      inlineWebpageClip: {
-        filename: "linux-do-post.md",
-        title: "自定义剪藏标题",
-        host: "linux.do",
-        sourceUrl: "https://linux.do/t/demo/123",
-        markdown: "# Linux.do 登录帖子\n\n包含侧栏与完整回复正文。",
-      },
-    });
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
   it("portals the picker backdrop to document.body so clipped/transformed ancestors cannot cover it", async () => {
+    using env = stubFetch();
+    env.fetchMock.mockImplementation(async () =>
+      jsonResponse({
+        available: true,
+        pending: false,
+        errorCode: null,
+        conversations: [],
+      }),
+    );
+
     await using screen = await render(
       <div
         data-test-clipped-parent="true"
         style={{ overflow: "hidden", transform: "translateZ(0)", width: "200px", height: "120px" }}
       >
         <WorkbenchMentionPicker
-          source="webpage"
+          source="dingtalk"
           environmentId="env-local"
           onSelect={vi.fn()}
           onClose={vi.fn()}
@@ -604,14 +323,24 @@ describe("WorkbenchMentionPicker", () => {
     );
 
     const clippedParent = screen.container.querySelector('[data-test-clipped-parent="true"]');
-    expect(clippedParent?.textContent).not.toContain("抓取网页内容");
+    expect(clippedParent?.textContent).not.toContain("引用钉钉会话或消息");
 
     const portalDialog = document.body.querySelector('div[role="dialog"][aria-modal="true"]');
     expect(portalDialog).not.toBeNull();
     expect(portalDialog?.parentElement).toBe(document.body);
   });
 
-  it("focuses the URL input on mount and closes via window Escape or backdrop click even if focus leaves the dialog", async () => {
+  it("focuses the search input on mount and closes via window Escape or backdrop click even if focus leaves the dialog", async () => {
+    using env = stubFetch();
+    env.fetchMock.mockImplementation(async () =>
+      jsonResponse({
+        available: true,
+        pending: false,
+        errorCode: null,
+        conversations: [],
+      }),
+    );
+
     const backgroundInput = document.createElement("input");
     document.body.appendChild(backgroundInput);
     backgroundInput.focus();
@@ -620,7 +349,7 @@ describe("WorkbenchMentionPicker", () => {
     try {
       await using _screen = await render(
         <WorkbenchMentionPicker
-          source="webpage"
+          source="dingtalk"
           environmentId="env-local"
           onSelect={vi.fn()}
           onClose={onClose}
@@ -631,9 +360,9 @@ describe("WorkbenchMentionPicker", () => {
         'div[role="dialog"][aria-modal="true"]',
       );
       expect(dialog).not.toBeNull();
-      const urlInput = dialog?.querySelector<HTMLInputElement>("input");
-      expect(urlInput).not.toBeNull();
-      await vi.waitFor(() => expect(document.activeElement).toBe(urlInput));
+      const searchInput = dialog?.querySelector<HTMLInputElement>("input");
+      expect(searchInput).not.toBeNull();
+      await vi.waitFor(() => expect(document.activeElement).toBe(searchInput));
 
       // Even if focus moves back to a background element, pressing Escape closes the picker.
       backgroundInput.focus();

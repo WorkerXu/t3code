@@ -9,8 +9,6 @@ import {
   encodeLibraryPassageMentionItemId,
   encodeLibrarySnippetMentionItemId,
   encodeMcpToolMentionItemId,
-  encodeWebpageClipMentionItemId,
-  encodeWebpageMentionItemId,
   matchWorkbenchMentionMenuItems,
   resolveMcpToolInitialQuery,
 } from "./mentionItems";
@@ -29,12 +27,6 @@ describe("workbench mention items & store", () => {
 
     const bugId = encodeJarvisBugItemId(101, 202);
     expect(bugId.startsWith("jv:")).toBe(true);
-
-    const webpageId = encodeWebpageMentionItemId("https://example.com/article");
-    expect(webpageId.startsWith("wp:")).toBe(true);
-
-    const webpageClipId = encodeWebpageClipMentionItemId("cap-123");
-    expect(webpageClipId).toBe("wpclip:cap-123");
 
     const libraryFileId = encodeLibraryFileMentionItemId("guides/auth.md");
     expect(libraryFileId.startsWith("lib:")).toBe(true);
@@ -75,28 +67,27 @@ describe("workbench mention items & store", () => {
     expect(decodeMcpToolMentionItemId("mcp:")).toBeNull();
   });
 
-  it("matches @ menu items by Chinese, English, and URL keywords", () => {
-    expect(matchWorkbenchMentionMenuItems("").map((i) => i.source)).toEqual([
+  it("matches @ menu items by Chinese and English keywords and excludes removed webpage entry", () => {
+    const defaultItems = matchWorkbenchMentionMenuItems("");
+    expect(defaultItems.map((i) => i.source)).toEqual([
       "memory",
       "dingtalk",
       "jarvis",
-      "webpage",
       "library",
       "mcp-tool",
     ]);
+    expect(defaultItems.some((i) => i.label.includes("抓取网页内容"))).toBe(false);
     expect(matchWorkbenchMentionMenuItems("记忆").map((i) => i.source)).toEqual(["memory"]);
     expect(matchWorkbenchMentionMenuItems("钉钉").map((i) => i.source)).toEqual(["dingtalk"]);
     expect(matchWorkbenchMentionMenuItems("jarvis").map((i) => i.source)).toEqual(["jarvis"]);
-    expect(matchWorkbenchMentionMenuItems("网页").map((i) => i.source)).toEqual(["webpage"]);
-    expect(matchWorkbenchMentionMenuItems("剪藏").map((i) => i.source)).toEqual(["webpage"]);
-    expect(matchWorkbenchMentionMenuItems("粘贴").map((i) => i.source)).toEqual(["webpage"]);
-    expect(matchWorkbenchMentionMenuItems("firecrawl").map((i) => i.source)).toEqual([
-      "webpage",
-      "mcp-tool",
-    ]);
-    expect(
-      matchWorkbenchMentionMenuItems("https://docs.example.com/guide").map((i) => i.source),
-    ).toEqual(["webpage"]);
+    expect(matchWorkbenchMentionMenuItems("网页")).toEqual([]);
+    expect(matchWorkbenchMentionMenuItems("抓取网页内容")).toEqual([]);
+    expect(matchWorkbenchMentionMenuItems("剪藏")).toEqual([]);
+    expect(matchWorkbenchMentionMenuItems("粘贴")).toEqual([]);
+    expect(matchWorkbenchMentionMenuItems("url")).toEqual([]);
+    expect(matchWorkbenchMentionMenuItems("https://docs.example.com/guide")).toEqual([]);
+    expect(matchWorkbenchMentionMenuItems("http://example.com")).toEqual([]);
+    expect(matchWorkbenchMentionMenuItems("firecrawl").map((i) => i.source)).toEqual(["mcp-tool"]);
     expect(matchWorkbenchMentionMenuItems("本地资料").map((i) => i.source)).toEqual(["library"]);
     expect(matchWorkbenchMentionMenuItems("资料库").map((i) => i.source)).toEqual(["library"]);
     expect(matchWorkbenchMentionMenuItems("library").map((i) => i.source)).toEqual(["library"]);

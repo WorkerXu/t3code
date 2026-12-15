@@ -244,7 +244,7 @@ async function mountSameOriginIframe(
   return iframe;
 }
 
-describe("UserscriptClipper v1.2.0 in Chromium", () => {
+describe("UserscriptClipper v1.3.0 in Chromium", () => {
   it("pierces same-origin iframe, strips title watermarks, resolves relative URLs, and keeps iframe doc on full mode", async () => {
     const baseHref = `${window.location.origin}/frames/nested/`;
 
@@ -569,5 +569,286 @@ describe("UserscriptClipper v1.2.0 in Chromium", () => {
     expect(harness.captureRequests[2]!.body.mode).toBe("full");
     expect(harness.captureRequests[2]!.body.html).toContain("VIRTUAL_BLOCK_1：");
     expect(harness.captureRequests[2]!.body.html).toContain("VIRTUAL_BLOCK_9：");
+  });
+
+  it("supports multi-module region picking in order with numbered highlight boxes, auto-unlock, scroll sync, and ignores un-locked hover", async () => {
+    let scrollerEl: HTMLDivElement | null = null;
+    let blockA: HTMLElement | null = null;
+    let blockB: HTMLElement | null = null;
+    let blockC: HTMLElement | null = null;
+    let noiseBlock: HTMLElement | null = null;
+
+    using harness = await mountUserscriptHarness((stage) => {
+      document.title = "多模块选区测试页";
+      const scroller = document.createElement("div");
+      scroller.id = "multi-scroller";
+      scroller.style.cssText =
+        "width: 640px; height: 260px; overflow-y: auto; padding: 12px; border: 1px solid #cbd5e1;";
+
+      const makeSection = (id: string, heading: string, body: string) => {
+        const sec = document.createElement("section");
+        sec.id = id;
+        sec.style.cssText = "padding: 16px; margin-bottom: 16px; min-height: 90px;";
+        const h2 = document.createElement("h2");
+        h2.textContent = heading;
+        const p = document.createElement("p");
+        p.textContent = body;
+        sec.appendChild(h2);
+        sec.appendChild(p);
+        scroller.appendChild(sec);
+        return sec;
+      };
+
+      blockA = makeSection("block-a", "模块甲标题", "MODULE_A_BODY：第一块需要剪藏的核心正文。");
+      noiseBlock = makeSection("block-noise", "广告噪音区", "NOISE_BLOCK_BODY：绝不应该被误选。");
+      blockB = makeSection("block-b", "模块乙标题", "MODULE_B_BODY：第二块备选模块正文。");
+      blockC = makeSection("block-c", "模块丙标题", "MODULE_C_BODY：第三块需要合并的核心正文。");
+
+      stage.appendChild(scroller);
+      scrollerEl = scroller;
+    });
+
+    harness.clickFab();
+    await vi.waitFor(() => {
+      expect(harness.queryButtonByText("重选区域")).not.toBeNull();
+    });
+
+    harness.queryButtonByText("重选区域")!.click();
+    await vi.waitFor(() => {
+      expect(harness.shadow.querySelector(".t3-picker-bar")).not.toBeNull();
+    });
+
+    // Initial disabled states before picking anything
+    expect(harness.queryButtonByText("加入选区")?.disabled).toBe(true);
+    expect(harness.queryButtonByText("清空")?.disabled).toBe(true);
+    expect(harness.queryButtonByText("确认")?.disabled).toBe(true);
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(0);
+
+    // 1. Click blockA -> click "加入选区" -> #1 highlight box rendered and lock released
+    blockA!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toMatch(
+      /^section · \d+ 字$/u,
+    );
+    expect(harness.queryButtonByText("加入选区")?.disabled).toBe(false);
+
+    harness.queryButtonByText("加入选区")!.click();
+
+    const selectedBoxes1 = harness.shadow.querySelectorAll<HTMLElement>(".t3-picker-selected");
+    expect(selectedBoxes1).toHaveLength(1);
+    expect(selectedBoxes1[0]!.querySelector(".t3-picker-selected-badge")?.textContent?.trim()).toBe(
+      "#1",
+    );
+    expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toBe("已选 1 块");
+    expect(harness.queryButtonByText("确认 (1 块)")?.disabled).toBe(false);
+    expect(harness.queryButtonByText("清空")?.disabled).toBe(false);
+
+    // Verify locked was released after "加入选区": mousemove hovers noiseBlock without clicking
+    noiseBlock!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    const hoverHighlight = harness.shadow.querySelector<HTMLElement>(".t3-picker-highlight")!;
+    expect(hoverHighlight.style.display).toBe("block");
+
+    // Verify scroll event updates #1 selected box top position
+    const topBeforeScroll = Number.parseFloat(selectedBoxes1[0]!.style.top);
+    scrollerEl!.scrollTop = 60;
+    scrollerEl!.dispatchEvent(new Event("scroll", { bubbles: false }));
+    const topAfterScroll = Number.parseFloat(selectedBoxes1[0]!.style.top);
+    expect(topAfterScroll).toBeLessThan(topBeforeScroll);
+
+    // 2. Click blockC -> click "加入选区" -> #2 highlight box rendered, confirm shows "确认 (2 块)"
+    blockC!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toMatch(
+      /^已选 1 块 · section · \d+ 字$/u,
+    );
+    harness.queryButtonByText("加入选区")!.click();
+
+    const selectedBoxes2 = harness.shadow.querySelectorAll<HTMLElement>(".t3-picker-selected");
+    expect(selectedBoxes2).toHaveLength(2);
+    expect(
+      Array.from(selectedBoxes2).map((box) =>
+        box.querySelector(".t3-picker-selected-badge")?.textContent?.trim(),
+      ),
+    ).toEqual(["#1", "#2"]);
+    expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toBe("已选 2 块");
+    const confirmTwoBtn = harness.queryButtonByText("确认 (2 块)");
+    expect(confirmTwoBtn).not.toBeNull();
+
+    // Hovering over noiseBlock without locking must NOT be included when confirming
+    noiseBlock!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    confirmTwoBtn!.click();
+
+    await vi.waitFor(() => {
+      expect(harness.captureRequests.length).toBe(2);
+    });
+
+    const mergedReq = harness.captureRequests[1]!.body;
+    const mergedHtml = mergedReq.html ?? "";
+    const mergedText = mergedReq.text ?? "";
+    expect(mergedHtml).toContain('<section data-t3-picked-block="1">');
+    expect(mergedHtml).toContain("\n<hr />\n");
+    expect(mergedHtml.indexOf("MODULE_A_BODY")).toBeGreaterThan(-1);
+    expect(mergedHtml.indexOf("MODULE_C_BODY")).toBeGreaterThan(
+      mergedHtml.indexOf("MODULE_A_BODY"),
+    );
+    expect(mergedHtml).not.toContain("NOISE_BLOCK_BODY");
+    expect(mergedHtml).not.toContain("MODULE_B_BODY");
+
+    expect(mergedText.indexOf("MODULE_A_BODY")).toBeGreaterThan(-1);
+    expect(mergedText.indexOf("MODULE_C_BODY")).toBeGreaterThan(
+      mergedText.indexOf("MODULE_A_BODY"),
+    );
+    expect(mergedText).toContain("\n\n");
+    expect(mergedText).not.toContain("NOISE_BLOCK_BODY");
+
+    await vi.waitFor(() => {
+      expect(harness.getBadgeTexts()).toContain("已选 2 个模块");
+    });
+
+    // Ensure unused reference warning doesn't happen and blockB is still intact in DOM
+    expect(blockB!.textContent).toContain("MODULE_B_BODY");
+  });
+
+  it("deduplicates parent-child nested selections, supports remove/clear/Space, and preserves single-select direct confirm", async () => {
+    let parentBox: HTMLElement | null = null;
+    let childA: HTMLElement | null = null;
+    let childB: HTMLElement | null = null;
+    let siblingBox: HTMLElement | null = null;
+
+    using harness = await mountUserscriptHarness((stage) => {
+      document.title = "嵌套去重与移出清空测试";
+      const wrap = document.createElement("div");
+      wrap.style.cssText = "padding: 12px;";
+
+      parentBox = document.createElement("div");
+      parentBox.id = "nested-parent";
+      parentBox.style.cssText = "padding: 12px; margin-bottom: 12px;";
+      const heading = document.createElement("h3");
+      heading.textContent = "NESTED_PARENT_HEADER";
+      childA = document.createElement("p");
+      childA.id = "nested-child-a";
+      childA.textContent = "NESTED_CHILD_A_UNIQUE";
+      childB = document.createElement("p");
+      childB.id = "nested-child-b";
+      childB.textContent = "NESTED_CHILD_B_UNIQUE";
+      parentBox.appendChild(heading);
+      parentBox.appendChild(childA);
+      parentBox.appendChild(childB);
+
+      siblingBox = document.createElement("article");
+      siblingBox.id = "independent-sibling";
+      siblingBox.style.cssText = "padding: 12px;";
+      siblingBox.textContent = "INDEPENDENT_SIBLING_UNIQUE";
+
+      wrap.appendChild(parentBox);
+      wrap.appendChild(siblingBox);
+      stage.appendChild(wrap);
+    });
+
+    harness.clickFab();
+    await vi.waitFor(() => {
+      expect(harness.queryButtonByText("重选区域")).not.toBeNull();
+    });
+
+    // Part 1: Child-first -> expand to parent -> replace child without duplication; then ignore nested child
+    harness.queryButtonByText("重选区域")!.click();
+    await vi.waitFor(() => {
+      expect(harness.shadow.querySelector(".t3-picker-bar")).not.toBeNull();
+    });
+
+    // Select childA via Space shortcut
+    childA!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true }),
+    );
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(1);
+    expect(harness.queryButtonByText("确认 (1 块)")).not.toBeNull();
+
+    // Click childA again, expand to parentBox, and add parentBox -> replaces childA (still 1 block)
+    childA!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(harness.queryButtonByText("移出选区")).not.toBeNull();
+    harness.queryButtonByText("扩大一层")!.click();
+    expect(harness.queryButtonByText("加入选区")).not.toBeNull();
+    harness.queryButtonByText("加入选区")!.click();
+
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(1);
+    expect(harness.queryButtonByText("确认 (1 块)")).not.toBeNull();
+
+    // Attempting to add childB (already inside #1 parentBox) is ignored with a hint
+    childB!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    harness.queryButtonByText("加入选区")!.click();
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(1);
+    expect(harness.shadow.querySelector(".t3-picker-status")?.textContent).toContain("已包含在 #1");
+
+    // Add independent siblingBox -> 2 blocks
+    siblingBox!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    harness.queryButtonByText("加入选区")!.click();
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(2);
+
+    harness.queryButtonByText("确认 (2 块)")!.click();
+    await vi.waitFor(() => {
+      expect(harness.captureRequests.length).toBe(2);
+    });
+
+    const dedupedHtml = harness.captureRequests[1]!.body.html ?? "";
+    expect(dedupedHtml.split("NESTED_CHILD_A_UNIQUE").length - 1).toBe(1);
+    expect(dedupedHtml.split("NESTED_CHILD_B_UNIQUE").length - 1).toBe(1);
+    expect(dedupedHtml.split("INDEPENDENT_SIBLING_UNIQUE").length - 1).toBe(1);
+    await vi.waitFor(() => {
+      expect(harness.getBadgeTexts()).toContain("已选 2 个模块");
+    });
+
+    // Part 2: Re-enter picker -> test "移出选区", "清空", and single-select direct "确认"
+    await vi.waitFor(() => {
+      expect(harness.queryButtonByText("重选区域")).not.toBeNull();
+    });
+    harness.queryButtonByText("重选区域")!.click();
+    await vi.waitFor(() => {
+      expect(harness.shadow.querySelector(".t3-picker-bar")).not.toBeNull();
+    });
+
+    parentBox!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    harness.queryButtonByText("加入选区")!.click();
+    siblingBox!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    harness.queryButtonByText("加入选区")!.click();
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(2);
+
+    // Click already-selected parentBox -> button turns into "移出选区" -> removes #1, #2 renumbers to #1
+    parentBox!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    const removeBtn = harness.queryButtonByText("移出选区");
+    expect(removeBtn).not.toBeNull();
+    removeBtn!.click();
+
+    const remainingBoxes = harness.shadow.querySelectorAll<HTMLElement>(".t3-picker-selected");
+    expect(remainingBoxes).toHaveLength(1);
+    expect(remainingBoxes[0]!.querySelector(".t3-picker-selected-badge")?.textContent?.trim()).toBe(
+      "#1",
+    );
+    expect(harness.queryButtonByText("确认 (1 块)")).not.toBeNull();
+
+    // Click "清空" -> clears all selected blocks, disables "清空", reverts confirm text to "确认"
+    const clearBtn = harness.queryButtonByText("清空")!;
+    expect(clearBtn.disabled).toBe(false);
+    clearBtn.click();
+
+    expect(harness.shadow.querySelectorAll(".t3-picker-selected")).toHaveLength(0);
+    expect(harness.queryButtonByText("清空")?.disabled).toBe(true);
+    expect(harness.queryButtonByText("确认")?.disabled).toBe(true);
+
+    // Backward-compatible single-select: click siblingBox and directly click "确认"
+    siblingBox!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    const directConfirmBtn = harness.queryButtonByText("确认");
+    expect(directConfirmBtn).not.toBeNull();
+    expect(directConfirmBtn?.disabled).toBe(false);
+    directConfirmBtn!.click();
+
+    await vi.waitFor(() => {
+      expect(harness.captureRequests.length).toBe(3);
+    });
+    const singleHtml = harness.captureRequests[2]!.body.html ?? "";
+    expect(singleHtml).toContain("INDEPENDENT_SIBLING_UNIQUE");
+    expect(singleHtml).not.toContain("NESTED_PARENT_HEADER");
+    expect(singleHtml).not.toContain("<hr />");
+    await vi.waitFor(() => {
+      expect(harness.getBadgeTexts()).toContain("已选区域");
+    });
   });
 });

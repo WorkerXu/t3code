@@ -2,14 +2,6 @@ import { create } from "zustand";
 
 export const MAX_WORKBENCH_MENTIONS_PER_DRAFT = 4;
 
-interface InlineWebpageClipPayload {
-  readonly filename: string;
-  readonly title: string;
-  readonly host?: string | undefined;
-  readonly sourceUrl?: string | null | undefined;
-  readonly markdown: string;
-}
-
 interface InlineMcpToolPayload {
   readonly serverName: string;
   readonly toolName: string;
@@ -18,11 +10,10 @@ interface InlineMcpToolPayload {
 }
 
 export interface WorkbenchMentionChip {
-  readonly sourceId: "dingtalk" | "jarvis" | "webpage" | "library" | "mcp-tool";
+  readonly sourceId: "dingtalk" | "jarvis" | "library" | "mcp-tool";
   readonly itemId: string;
   readonly label: string;
   readonly sublabel?: string;
-  readonly inlineWebpageClip?: InlineWebpageClipPayload | undefined;
   readonly inlineMcpTool?: InlineMcpToolPayload | undefined;
 }
 

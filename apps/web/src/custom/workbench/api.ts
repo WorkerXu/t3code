@@ -1430,13 +1430,13 @@ export async function scrapeWorkbenchWebpage(
 }
 
 export interface WorkbenchMentionExpandItem {
-  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage" | "library";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "library";
   readonly itemId: string;
   readonly label?: string;
 }
 
 export interface ExpandedMentionBlockData {
-  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "webpage" | "library";
+  readonly sourceId: "dingtalk" | "jarvis" | "memory" | "library";
   readonly delivery?: "inline" | "attachment";
   readonly filename: string;
   readonly text: string;

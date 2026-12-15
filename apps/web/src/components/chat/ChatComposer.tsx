@@ -1220,7 +1220,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     readonly query: string;
   } | null>(null);
   const [workbenchMentionPicker, setWorkbenchMentionPicker] = useState<{
-    readonly source: "dingtalk" | "jarvis" | "webpage" | "library" | "mcp-tool";
+    readonly source: "dingtalk" | "jarvis" | "library" | "mcp-tool";
     readonly initialQuery?: string;
   } | null>(null);
   const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);
@@ -2294,11 +2294,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           item.source === "mcp-tool" ? resolveMcpToolInitialQuery(typedQuery) : undefined;
         setWorkbenchMentionPicker({
           source: item.source,
-          ...(item.source === "webpage" && /^https?:\/\//iu.test(typedQuery)
-            ? { initialQuery: typedQuery }
-            : mcpInitialQuery
-              ? { initialQuery: mcpInitialQuery }
-              : {}),
+          ...(mcpInitialQuery ? { initialQuery: mcpInitialQuery } : {}),
         });
       }
       return;
