@@ -54,13 +54,13 @@ type SidebarSearchMode = "filter" | "semantic";
 
 const COLLAPSED_STORAGE_PREFIX = "t3.knowledge.collapsedFolders.";
 
-function readCollapsedFolders(bankId: string | null): Readonly<Record<string, boolean>> {
-  if (!bankId) return {};
+function readCollapsedFolders(bankId: string | null): Readonly<Record<string, boolean>> | null {
+  if (!bankId) return null;
   try {
     const raw = window.localStorage.getItem(`${COLLAPSED_STORAGE_PREFIX}${bankId}`);
-    if (!raw) return {};
+    if (raw === null) return null;
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return {};
+    if (!Array.isArray(parsed)) return null;
     const map: Record<string, boolean> = {};
     for (const item of parsed) {
       if (typeof item === "string" && item.length > 0) {
@@ -69,7 +69,7 @@ function readCollapsedFolders(bankId: string | null): Readonly<Record<string, bo
     }
     return map;
   } catch {
-    return {};
+    return null;
   }
 }
 
@@ -100,6 +100,55 @@ function collectAllFolderIds(nodes: readonly KnowledgeTreeNode[], out: string[] 
     }
   }
   return out;
+}
+
+function findFolderAncestorIds(
+  nodes: readonly KnowledgeTreeNode[],
+  targetFolderId: string,
+  ancestors: readonly string[] = [],
+): ReadonlySet<string> | null {
+  for (const node of nodes) {
+    if (node.kind !== "folder") continue;
+    const nextPath = [...ancestors, node.id];
+    if (node.id === targetFolderId) {
+      return new Set(nextPath);
+    }
+    const found = findFolderAncestorIds(node.children, targetFolderId, nextPath);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+function findPageAncestorFolderIds(
+  nodes: readonly KnowledgeTreeNode[],
+  pageId: string | null,
+  ancestors: readonly string[] = [],
+): ReadonlySet<string> | null {
+  if (!pageId) return null;
+  for (const node of nodes) {
+    if (node.kind === "page") {
+      if (node.id === pageId) {
+        return new Set(ancestors);
+      }
+      continue;
+    }
+    const found = findPageAncestorFolderIds(node.children, pageId, [...ancestors, node.id]);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+function buildAccordionCollapsedMap(
+  allFolderIds: readonly string[],
+  keepOpenIds: ReadonlySet<string>,
+): Readonly<Record<string, boolean>> {
+  const next: Record<string, boolean> = {};
+  for (const id of allFolderIds) {
+    if (!keepOpenIds.has(id)) {
+      next[id] = true;
+    }
+  }
+  return next;
 }
 
 function countFolderPages(folder: KnowledgeFolderNode): number {
@@ -207,15 +256,6 @@ function countTreeNodes(nodes: readonly KnowledgeTreeNode[]): number {
   return count;
 }
 
-function subtreeContainsPage(node: KnowledgeFolderNode, pageId: string | null): boolean {
-  if (!pageId) return false;
-  for (const child of node.children) {
-    if (child.kind === "page" && child.id === pageId) return true;
-    if (child.kind === "folder" && subtreeContainsPage(child, pageId)) return true;
-  }
-  return false;
-}
-
 function matchesRuleTarget(target: InstructionScopeTarget, lowerQuery: string): boolean {
   if (!lowerQuery) return true;
   return (
@@ -319,9 +359,7 @@ function KnowledgeTreeBranch({
     <div className="space-y-0.5">
       {nodes.map((node) => {
         if (node.kind === "folder") {
-          const containsSelected = subtreeContainsPage(node, selectedPageId);
-          const isCollapsed =
-            !forceExpand && !containsSelected && Boolean(collapsedFolders[node.id]);
+          const isCollapsed = !forceExpand && Boolean(collapsedFolders[node.id]);
           const pageCount = countFolderPages(node);
           const isRefreshingFolder = refreshingFolderId === node.id;
 
@@ -624,7 +662,7 @@ export function KnowledgeSidebar({
 
   const [collapsedState, setCollapsedState] = useState<{
     readonly bankId: string | null;
-    readonly map: Readonly<Record<string, boolean>>;
+    readonly map: Readonly<Record<string, boolean>> | null;
   }>(() => ({
     bankId: activeBankId,
     map: readCollapsedFolders(activeBankId),
@@ -642,10 +680,22 @@ export function KnowledgeSidebar({
     };
   }, [activeBankId]);
 
-  const collapsedFolders =
+  const storedCollapsedFolders =
     collapsedState.bankId === activeBankId
       ? collapsedState.map
       : readCollapsedFolders(activeBankId);
+
+  const allFolderIds = collectAllFolderIds(tree);
+  const rootFolders = tree.filter((node): node is KnowledgeFolderNode => node.kind === "folder");
+  const collapsedFolders: Readonly<Record<string, boolean>> =
+    storedCollapsedFolders !== null
+      ? storedCollapsedFolders
+      : rootFolders.length >= 2
+        ? buildAccordionCollapsedMap(
+            allFolderIds,
+            findPageAncestorFolderIds(tree, selectedPageId) ?? new Set([rootFolders[0]!.id]),
+          )
+        : {};
 
   const knowledgeError = pagesError ?? banksError;
   const canSemanticSearch = Boolean(activeBankId && !knowledgeError);
@@ -669,7 +719,6 @@ export function KnowledgeSidebar({
     matchesRuleTarget(target, lowerRuleQuery),
   );
 
-  const allFolderIds = collectAllFolderIds(tree);
   const hasFolders = allFolderIds.length > 0;
   const anyCollapsed = allFolderIds.some((id) => Boolean(collapsedFolders[id]));
 
@@ -692,10 +741,23 @@ export function KnowledgeSidebar({
   };
 
   const toggleFolder = (folderId: string) => {
+    if (collapsedFolders[folderId]) {
+      const keepOpen = findFolderAncestorIds(tree, folderId) ?? new Set([folderId]);
+      updateCollapsedMap(buildAccordionCollapsedMap(allFolderIds, keepOpen));
+      return;
+    }
     updateCollapsedMap({
       ...collapsedFolders,
-      [folderId]: !collapsedFolders[folderId],
+      [folderId]: true,
     });
+  };
+
+  const revealPageFolder = (pageId: string) => {
+    const ancestors = findPageAncestorFolderIds(tree, pageId);
+    if (!ancestors || ancestors.size === 0) return;
+    const anyAncestorCollapsed = [...ancestors].some((id) => Boolean(collapsedFolders[id]));
+    if (!anyAncestorCollapsed) return;
+    updateCollapsedMap(buildAccordionCollapsedMap(allFolderIds, ancestors));
   };
 
   const handleExpandAll = () => {
@@ -977,7 +1039,10 @@ export function KnowledgeSidebar({
                           key={hit.pageId}
                           type="button"
                           data-knowledge-semantic-hit={hit.pageId}
-                          onClick={() => onSelectPage(hit.pageId)}
+                          onClick={() => {
+                            revealPageFolder(hit.pageId);
+                            onSelectPage(hit.pageId);
+                          }}
                           className={cn(
                             "flex w-full cursor-pointer flex-col gap-1 rounded-lg border p-2 text-left transition-colors",
                             isSelected
