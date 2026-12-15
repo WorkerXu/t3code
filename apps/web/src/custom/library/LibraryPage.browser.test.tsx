@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { SidebarProvider } from "../../components/ui/sidebar";
@@ -88,6 +88,14 @@ function readHeader(headers: HeadersInit | undefined, name: string): string | nu
   }
   const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase());
   return entry ? entry[1] : null;
+}
+
+async function useViewport(width: number, height: number) {
+  const previous = { width: window.innerWidth, height: window.innerHeight };
+  await page.viewport(width, height);
+  return {
+    [Symbol.asyncDispose]: () => page.viewport(previous.width, previous.height),
+  };
 }
 
 describe("LibraryPage", () => {
@@ -469,6 +477,12 @@ describe("LibraryPage", () => {
         if (url.includes("/api/workbench/library/attachments") && method === "GET") {
           return jsonResponse({ items: historicalItems });
         }
+        if (url.includes("/api/workbench/library/attachment-raw") && method === "GET") {
+          return new Response("# 发版说明\n\n本次发版新增资料库导入。", {
+            status: 200,
+            headers: { "content-type": "text/markdown; charset=utf-8" },
+          });
+        }
         if (url.includes("/api/workbench/library/import-attachments") && method === "POST") {
           const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
           importPayloads.push(body);
@@ -601,11 +615,12 @@ describe("LibraryPage", () => {
       });
       await vi.waitFor(() => expect(document.body.textContent).toContain("release-notes.md"));
 
-      const attachmentRow = [...document.querySelectorAll("button")].find((btn) =>
-        btn.textContent?.includes("release-notes.md"),
+      const attachmentCheckbox = document.querySelector<HTMLButtonElement>(
+        'button[role="checkbox"][aria-label="选择 release-notes.md"]',
       );
+      expect(attachmentCheckbox).not.toBeNull();
       await act(async () => {
-        attachmentRow!.click();
+        attachmentCheckbox!.click();
       });
       const importFolderSelect =
         document.querySelector<HTMLSelectElement>("#library-import-folder");
@@ -2640,23 +2655,98 @@ describe("LibraryPage", () => {
     await vi.waitFor(() => expect(document.body.textContent).toContain("poster.png"));
     expect(document.querySelector('select[aria-label="选择向量模型"]')).toBeNull();
 
-    // 1. Preview image file -> renders <img> pointing to /api/workbench/library/raw
+    // 1. Preview image file -> renders LibraryZoomableImage pointing to /api/workbench/library/raw with zoom toolbar & layered lightbox Escape
     const previewImgBtn = document.querySelector<HTMLButtonElement>(
       'button[aria-label="预览 poster.png"]',
     );
     await act(async () => {
       previewImgBtn!.click();
     });
-    await vi.waitFor(() => {
-      const modal = document.body.querySelector('div[role="dialog"][aria-modal="true"]');
+    const imageModal = await vi.waitFor(() => {
+      const modal = document.body.querySelector<HTMLElement>(
+        'div[role="dialog"][aria-label="预览资料文档"]',
+      );
       const img = modal?.querySelector<HTMLImageElement>("img");
       expect(img).not.toBeNull();
       expect(img?.getAttribute("src")).toContain("/api/workbench/library/raw?");
       expect(img?.getAttribute("src")).toContain(encodeURIComponent("media/poster.png"));
+      expect(modal?.querySelector('[data-library-zoom-value="true"]')?.textContent).toBe("适应");
+      return modal!;
     });
+
+    // Zoom controls in main library image preview modal
+    const modalZoomInBtn = imageModal.querySelector<HTMLButtonElement>(
+      'button[aria-label="放大图片"]',
+    );
+    const modalOriginalBtn = [...imageModal.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "1:1 原图",
+    );
+    const modalFitBtn = [...imageModal.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "适应窗口",
+    );
+    expect(modalZoomInBtn).not.toBeNull();
+    expect(modalOriginalBtn).toBeDefined();
+    expect(modalFitBtn).toBeDefined();
+
+    await act(async () => {
+      modalZoomInBtn!.click();
+    });
+    await vi.waitFor(() =>
+      expect(imageModal.querySelector('[data-library-zoom-value="true"]')?.textContent).toBe(
+        "150%",
+      ),
+    );
+    await act(async () => {
+      modalOriginalBtn!.click();
+    });
+    await vi.waitFor(() =>
+      expect(imageModal.querySelector('[data-library-zoom-value="true"]')?.textContent).toBe(
+        "100%",
+      ),
+    );
+    await act(async () => {
+      modalFitBtn!.click();
+    });
+    await vi.waitFor(() =>
+      expect(imageModal.querySelector('[data-library-zoom-value="true"]')?.textContent).toBe(
+        "适应",
+      ),
+    );
+
+    // Click image in fit mode -> opens fullscreen lightbox portaled to document.body
+    const modalImg = imageModal.querySelector<HTMLImageElement>("img");
+    expect(modalImg).not.toBeNull();
+    await act(async () => {
+      modalImg!.click();
+    });
+    await vi.waitFor(() => {
+      const lightbox = document.body.querySelector<HTMLElement>(
+        '[data-library-image-lightbox="true"]',
+      );
+      expect(lightbox).not.toBeNull();
+      expect(lightbox?.parentElement).toBe(document.body);
+    });
+
+    // First Escape closes only the fullscreen lightbox; main preview modal remains open
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
+    await vi.waitFor(() =>
+      expect(document.body.querySelector('[data-library-image-lightbox="true"]')).toBeNull(),
+    );
+    expect(
+      document.body.querySelector('div[role="dialog"][aria-label="预览资料文档"]'),
+    ).not.toBeNull();
+
+    // Second Escape closes the main preview modal
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await vi.waitFor(() =>
+      expect(
+        document.body.querySelector('div[role="dialog"][aria-label="预览资料文档"]'),
+      ).toBeNull(),
+    );
 
     // 2. Preview Office .docx file -> renders download card
     const previewDocxBtn = document.querySelector<HTMLButtonElement>(
@@ -2788,7 +2878,8 @@ describe("LibraryPage", () => {
     });
   });
 
-  it("renders historical attachment thumbnails, media filter capsules, and split previews without accidental selection", async () => {
+  it("renders redesigned historical attachment import dialog with row-click preview, zoomable lightbox, layered Escape, and independent checkbox selection", async () => {
+    await using _viewport = await useViewport(1280, 860);
     using env = stubFetch("env-local");
     const historicalItems: LibraryHistoricalAttachmentData[] = [
       {
@@ -2925,7 +3016,398 @@ describe("LibraryPage", () => {
 
     await vi.waitFor(() => expect(document.body.textContent).toContain("本地资料库"));
 
-    // Open historical attachments dialog
+    const openImportDialog = async () => {
+      const importTriggerBtn = [...document.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("历史附件"),
+      );
+      expect(importTriggerBtn).toBeDefined();
+      await act(async () => {
+        importTriggerBtn!.click();
+      });
+      return vi.waitFor(() => {
+        const el = document.body.querySelector<HTMLElement>(
+          'div[role="dialog"][aria-label="导入历史对话附件"]',
+        );
+        expect(el).not.toBeNull();
+        expect(el?.textContent).toContain("image.png");
+        return el!;
+      });
+    };
+
+    const dialog = await openImportDialog();
+
+    // 1. Desktop auto-previews the first visible attachment immediately without selecting it
+    await vi.waitFor(() => {
+      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
+      expect(previewPane).not.toBeNull();
+      const bigImg = previewPane?.querySelector<HTMLImageElement>("img");
+      expect(bigImg).not.toBeNull();
+      expect(bigImg?.getAttribute("src")).toContain("attachmentId=att-img-1");
+      expect(previewPane?.textContent).toContain("新标签打开");
+      expect(previewPane?.textContent).toContain("下载");
+    });
+    expect(dialog.textContent).toContain("已选 0 个附件");
+    expect(
+      dialog.querySelector('[data-attachment-id="att-img-1"]')?.getAttribute("data-preview-active"),
+    ).toBe("true");
+
+    // 2. Standalone eye preview buttons are removed; each row has only checkbox + unified row trigger
+    expect(dialog.querySelectorAll('button[aria-label^="预览 "]')).toHaveLength(0);
+    expect(dialog.querySelectorAll('button[aria-label^="预览缩略图 "]')).toHaveLength(0);
+    const firstRowButtons = dialog.querySelectorAll('[data-attachment-id="att-img-1"] button');
+    expect(firstRowButtons).toHaveLength(2);
+
+    // Duplicate image.png rows render distinct lazy thumbnails pointing to /attachment-raw
+    const thumbImgs = [...dialog.querySelectorAll<HTMLImageElement>('img[loading="lazy"]')];
+    expect(thumbImgs).toHaveLength(2);
+    expect(thumbImgs[0]?.getAttribute("src")).toContain("/api/workbench/library/attachment-raw?");
+    expect(thumbImgs[0]?.getAttribute("src")).toContain("attachmentId=att-img-1");
+    expect(thumbImgs[1]?.getAttribute("src")).toContain("/api/workbench/library/attachment-raw?");
+    expect(thumbImgs[1]?.getAttribute("src")).toContain("attachmentId=att-img-2");
+
+    // 3. Clicking the second image row directly switches preview WITHOUT toggling import selection
+    const secondImageRowTrigger = dialog.querySelector<HTMLButtonElement>(
+      '[data-attachment-id="att-img-2"] button[data-attachment-row-trigger="true"]',
+    );
+    expect(secondImageRowTrigger).not.toBeNull();
+    await act(async () => {
+      secondImageRowTrigger!.click();
+    });
+    await vi.waitFor(() => {
+      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
+      const bigImg = previewPane?.querySelector<HTMLImageElement>("img");
+      expect(bigImg?.getAttribute("src")).toContain("attachmentId=att-img-2");
+    });
+    expect(
+      dialog.querySelector('[data-attachment-id="att-img-2"]')?.getAttribute("data-preview-active"),
+    ).toBe("true");
+    expect(dialog.textContent).toContain("已选 0 个附件");
+
+    // 4. Clicking checkbox on another row toggles selection WITHOUT disturbing the active preview
+    const notesCheckbox = dialog.querySelector<HTMLButtonElement>(
+      '[data-attachment-id="att-text-1"] button[role="checkbox"]',
+    );
+    expect(notesCheckbox).not.toBeNull();
+    await act(async () => {
+      notesCheckbox!.click();
+    });
+    await vi.waitFor(() => expect(dialog.textContent).toContain("已选 1 个附件"));
+    expect(notesCheckbox?.getAttribute("aria-checked")).toBe("true");
+    expect(
+      dialog.querySelector('section[aria-label="附件内容预览"] img')?.getAttribute("src"),
+    ).toContain("attachmentId=att-img-2");
+    // Uncheck to reset back to 0 selected
+    await act(async () => {
+      notesCheckbox!.click();
+    });
+    await vi.waitFor(() => expect(dialog.textContent).toContain("已选 0 个附件"));
+
+    // 5. Inline image zoom toolbar (zoom in / out / 1:1 / fit / double-click) and fullscreen lightbox
+    const previewPane = dialog.querySelector<HTMLElement>('section[aria-label="附件内容预览"]')!;
+    const readZoomLabel = () =>
+      previewPane.querySelector('[data-library-zoom-value="true"]')?.textContent?.trim();
+    expect(readZoomLabel()).toBe("适应");
+
+    const zoomInBtn = previewPane.querySelector<HTMLButtonElement>('button[aria-label="放大图片"]');
+    const zoomOutBtn = previewPane.querySelector<HTMLButtonElement>(
+      'button[aria-label="缩小图片"]',
+    );
+    const originalBtn = [...previewPane.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "1:1 原图",
+    );
+    const fitBtn = [...previewPane.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "适应窗口",
+    );
+    const fullscreenBtn = [...previewPane.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("全屏放大"),
+    );
+    expect(zoomInBtn).not.toBeNull();
+    expect(zoomOutBtn).not.toBeNull();
+    expect(originalBtn).toBeDefined();
+    expect(fitBtn).toBeDefined();
+    expect(fullscreenBtn).toBeDefined();
+
+    await act(async () => {
+      zoomInBtn!.click();
+    });
+    await vi.waitFor(() => expect(readZoomLabel()).toBe("150%"));
+
+    await act(async () => {
+      zoomInBtn!.click();
+    });
+    await vi.waitFor(() => expect(readZoomLabel()).toBe("200%"));
+
+    await act(async () => {
+      zoomOutBtn!.click();
+    });
+    await vi.waitFor(() => expect(readZoomLabel()).toBe("150%"));
+
+    await act(async () => {
+      originalBtn!.click();
+    });
+    await vi.waitFor(() => expect(readZoomLabel()).toBe("100%"));
+
+    await act(async () => {
+      zoomOutBtn!.click();
+    });
+    await vi.waitFor(() => expect(readZoomLabel()).toBe("75%"));
+
+    await act(async () => {
+      zoomOutBtn!.click();
+    });
+    await vi.waitFor(() => expect(readZoomLabel()).toBe("50%"));
+    expect(zoomOutBtn?.disabled).toBe(true);
+
+    await act(async () => {
+      fitBtn!.click();
+    });
+    await vi.waitFor(() => expect(readZoomLabel()).toBe("适应"));
+
+    // Double-clicking the image toggles quickly between fit and 200%
+    const inlineImg = previewPane.querySelector<HTMLImageElement>("img")!;
+    await act(async () => {
+      inlineImg.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    });
+    await vi.waitFor(() => expect(readZoomLabel()).toBe("200%"));
+    await act(async () => {
+      inlineImg.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    });
+    await vi.waitFor(() => expect(readZoomLabel()).toBe("适应"));
+
+    // Clicking the fitted image opens the fullscreen lightbox
+    await act(async () => {
+      inlineImg.click();
+    });
+    const firstLightbox = await vi.waitFor(() => {
+      const lb = document.body.querySelector<HTMLElement>('[data-library-image-lightbox="true"]');
+      expect(lb).not.toBeNull();
+      expect(lb?.parentElement).toBe(document.body);
+      return lb!;
+    });
+
+    // Wheel zoom works inside the fullscreen lightbox, and clicking backdrop closes it
+    const lightboxStage = firstLightbox.querySelector<HTMLElement>(
+      '[data-library-image-stage="lightbox"]',
+    )!;
+    await act(async () => {
+      lightboxStage.dispatchEvent(
+        new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }),
+      );
+    });
+    await vi.waitFor(() =>
+      expect(firstLightbox.querySelector('[data-library-zoom-value="true"]')?.textContent).toBe(
+        "150%",
+      ),
+    );
+    await act(async () => {
+      firstLightbox.click();
+    });
+    await vi.waitFor(() =>
+      expect(document.body.querySelector('[data-library-image-lightbox="true"]')).toBeNull(),
+    );
+    expect(
+      document.body.querySelector('div[role="dialog"][aria-label="导入历史对话附件"]'),
+    ).not.toBeNull();
+
+    // 6. Media type filter capsules filter list cleanly and smoothly fall back preview when active item is filtered out
+    const clickRow = async (attachmentId: string) => {
+      const trigger = dialog.querySelector<HTMLButtonElement>(
+        `[data-attachment-id="${attachmentId}"] button[data-attachment-row-trigger="true"]`,
+      );
+      expect(trigger).not.toBeNull();
+      await act(async () => {
+        trigger!.click();
+      });
+    };
+
+    // Preview text file notes.md via row click
+    await clickRow("att-text-1");
+    await vi.waitFor(() => {
+      expect(previewPane.textContent).toContain("第一条：检查历史附件缩略图预览。");
+      expect(previewPane.textContent).toContain("复制内容");
+    });
+    expect(attachmentRawRequests.some((reqUrl) => reqUrl.includes("attachmentId=att-text-1"))).toBe(
+      true,
+    );
+    expect(dialog.textContent).toContain("已选 0 个附件");
+
+    // Preview PDF spec.pdf via row click
+    await clickRow("att-pdf-1");
+    await vi.waitFor(() => {
+      const iframe = previewPane.querySelector<HTMLIFrameElement>("iframe");
+      expect(iframe).not.toBeNull();
+      expect(iframe?.getAttribute("src")).toContain("attachmentId=att-pdf-1");
+    });
+    expect(dialog.textContent).toContain("已选 0 个附件");
+
+    // Preview Office report.docx via row click
+    await clickRow("att-docx-1");
+    await vi.waitFor(() => {
+      const downloadLinks = [...previewPane.querySelectorAll<HTMLAnchorElement>("a[download]")];
+      expect(downloadLinks.length).toBeGreaterThan(0);
+      expect(downloadLinks.some((link) => link.getAttribute("href")?.includes("download=1"))).toBe(
+        true,
+      );
+      expect(previewPane.textContent).toContain("下载原文件");
+    });
+
+    // Preview audio voice.mp3 via row click
+    await clickRow("att-audio-1");
+    await vi.waitFor(() => {
+      const audio = previewPane.querySelector<HTMLAudioElement>("audio[controls]");
+      expect(audio).not.toBeNull();
+      expect(audio?.getAttribute("src")).toContain("attachmentId=att-audio-1");
+    });
+
+    // Preview video demo.mp4 via row click
+    await clickRow("att-video-1");
+    await vi.waitFor(() => {
+      const video = previewPane.querySelector<HTMLVideoElement>("video[controls]");
+      expect(video).not.toBeNull();
+      expect(video?.getAttribute("src")).toContain("attachmentId=att-video-1");
+    });
+    expect(dialog.textContent).toContain("已选 0 个附件");
+
+    // Switching media filter to「图片」filters out demo.mp4 and falls back preview to first visible image
+    const filterGroup = dialog.querySelector('[role="group"][aria-label="按媒体类型筛选附件"]');
+    expect(filterGroup).not.toBeNull();
+    const imageFilterBtn = [...filterGroup!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "图片",
+    );
+    const allFilterBtn = [...filterGroup!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "全部",
+    );
+    await act(async () => {
+      imageFilterBtn!.click();
+    });
+    await vi.waitFor(() => {
+      expect(dialog.querySelectorAll("[data-attachment-id]")).toHaveLength(2);
+      expect(dialog.textContent).not.toContain("notes.md");
+      expect(previewPane.querySelector<HTMLImageElement>("img")?.getAttribute("src")).toContain(
+        "attachmentId=att-img-1",
+      );
+    });
+
+    // Reset filter to「全部」restores all 7 items while keeping image preview active
+    await act(async () => {
+      allFilterBtn!.click();
+    });
+    await vi.waitFor(() => expect(dialog.querySelectorAll("[data-attachment-id]")).toHaveLength(7));
+
+    // 7. Fullscreen button opens lightbox -> first Escape closes ONLY lightbox -> second Escape closes import dialog
+    const reopenFullscreenBtn = [...previewPane.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("全屏放大"),
+    );
+    expect(reopenFullscreenBtn).toBeDefined();
+    await act(async () => {
+      reopenFullscreenBtn!.click();
+    });
+    await vi.waitFor(() =>
+      expect(document.body.querySelector('[data-library-image-lightbox="true"]')).not.toBeNull(),
+    );
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await vi.waitFor(() =>
+      expect(document.body.querySelector('[data-library-image-lightbox="true"]')).toBeNull(),
+    );
+    expect(
+      document.body.querySelector('div[role="dialog"][aria-label="导入历史对话附件"]'),
+    ).not.toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await vi.waitFor(() =>
+      expect(
+        document.body.querySelector('div[role="dialog"][aria-label="导入历史对话附件"]'),
+      ).toBeNull(),
+    );
+
+    // 8. Re-open dialog, click demo.mp4 row, toggle import from preview header, and submit
+    const reopenedDialog = await openImportDialog();
+    const demoRowTrigger = reopenedDialog.querySelector<HTMLButtonElement>(
+      '[data-attachment-id="att-video-1"] button[data-attachment-row-trigger="true"]',
+    );
+    await act(async () => {
+      demoRowTrigger!.click();
+    });
+    const previewSelectBtn = await vi.waitFor(() => {
+      const pane = reopenedDialog.querySelector('section[aria-label="附件内容预览"]');
+      const btn = [...(pane?.querySelectorAll("button") ?? [])].find(
+        (candidate) => candidate.textContent?.trim() === "勾选导入",
+      );
+      expect(btn).toBeDefined();
+      return btn!;
+    });
+    await act(async () => {
+      previewSelectBtn.click();
+    });
+    await vi.waitFor(() => expect(reopenedDialog.textContent).toContain("已选 1 个附件"));
+
+    const confirmImportBtn = [...reopenedDialog.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "导入到资料库",
+    );
+    expect(confirmImportBtn).toBeDefined();
+    await act(async () => {
+      confirmImportBtn!.click();
+    });
+    await vi.waitFor(() => expect(importPayloads).toHaveLength(1));
+    expect(importPayloads[0]).toMatchObject({
+      environmentId: "env-local",
+      attachmentIds: ["att-video-1"],
+    });
+  });
+
+  it("keeps narrow-screen attachment import list first and switches to full-width preview on row click", async () => {
+    await using _viewport = await useViewport(480, 800);
+    using env = stubFetch("env-local");
+    const historicalItems: LibraryHistoricalAttachmentData[] = [
+      {
+        attachmentId: "att-narrow-1",
+        fileName: "mobile-shot.png",
+        extension: ".png",
+        mediaType: "image",
+        mimeType: "image/png",
+        sizeBytes: 12_000,
+        threadTitle: "移动端排查",
+        createdAt: 1760000005000,
+      },
+    ];
+
+    env.fetchMock.mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({ ok: true, pid: 100, uptimeMs: 100, localEnvironmentId: "env-local" });
+      }
+      if (url.includes("/api/workbench/library/status")) {
+        return jsonResponse(makeStatus());
+      }
+      if (url.includes("/api/workbench/library/tree")) {
+        return jsonResponse({ folders: [], files: [], totalFiles: 0, totalSizeBytes: 0 });
+      }
+      if (url.includes("/api/workbench/library/crawl")) {
+        return jsonResponse({ jobs: [] });
+      }
+      if (url.includes("/api/workbench/library/attachments") && method === "GET") {
+        return jsonResponse({ items: historicalItems });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <SidebarProvider defaultOpen={false}>
+        <ToastProvider>
+          <LibraryPage />
+        </ToastProvider>
+      </SidebarProvider>,
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain("本地资料库"));
+
     const importTriggerBtn = [...document.querySelectorAll("button")].find((btn) =>
       btn.textContent?.includes("历史附件"),
     );
@@ -2939,196 +3421,41 @@ describe("LibraryPage", () => {
         'div[role="dialog"][aria-label="导入历史对话附件"]',
       );
       expect(el).not.toBeNull();
-      expect(el?.textContent).toContain("image.png");
+      expect(el?.textContent).toContain("mobile-shot.png");
       return el!;
     });
 
-    // 1. Duplicate image.png rows render distinct lazy thumbnails pointing to /attachment-raw
-    const thumbImgs = [...dialog.querySelectorAll<HTMLImageElement>('img[loading="lazy"]')];
-    expect(thumbImgs).toHaveLength(2);
-    expect(thumbImgs[0]?.getAttribute("src")).toContain("/api/workbench/library/attachment-raw?");
-    expect(thumbImgs[0]?.getAttribute("src")).toContain("attachmentId=att-img-1");
-    expect(thumbImgs[1]?.getAttribute("src")).toContain("/api/workbench/library/attachment-raw?");
-    expect(thumbImgs[1]?.getAttribute("src")).toContain("attachmentId=att-img-2");
-
-    // 2. Media type filter capsule「图片」filters list down to only image items
-    const filterGroup = dialog.querySelector('[role="group"][aria-label="按媒体类型筛选附件"]');
-    expect(filterGroup).not.toBeNull();
-    const imageFilterBtn = [...filterGroup!.querySelectorAll("button")].find(
-      (btn) => btn.textContent?.trim() === "图片",
-    );
-    const allFilterBtn = [...filterGroup!.querySelectorAll("button")].find(
-      (btn) => btn.textContent?.trim() === "全部",
-    );
-    expect(imageFilterBtn).toBeDefined();
-    expect(allFilterBtn).toBeDefined();
-
-    await act(async () => {
-      imageFilterBtn!.click();
-    });
-    await vi.waitFor(() => {
-      expect(dialog.querySelectorAll("[data-attachment-id]")).toHaveLength(2);
-      expect(dialog.textContent).not.toContain("notes.md");
-      expect(dialog.textContent).not.toContain("spec.pdf");
-    });
-
-    // Reset filter to 全部
-    await act(async () => {
-      allFilterBtn!.click();
-    });
-    await vi.waitFor(() => expect(dialog.querySelectorAll("[data-attachment-id]")).toHaveLength(7));
-
-    // 3. Preview image.png via row「预览」button -> does NOT select row, renders large <img> + 新标签打开
-    const previewImgBtns = dialog.querySelectorAll<HTMLButtonElement>(
-      'button[aria-label="预览 image.png"]',
-    );
-    expect(previewImgBtns).toHaveLength(2);
-    await act(async () => {
-      previewImgBtns[0]!.click();
-    });
-    await vi.waitFor(() => {
-      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
-      expect(previewPane).not.toBeNull();
-      const bigImg = previewPane?.querySelector<HTMLImageElement>("img");
-      expect(bigImg).not.toBeNull();
-      expect(bigImg?.getAttribute("src")).toContain("/api/workbench/library/attachment-raw?");
-      expect(bigImg?.getAttribute("src")).toContain("attachmentId=att-img-1");
-      expect(previewPane?.textContent).toContain("新标签打开");
-    });
-    expect(dialog.textContent).toContain("已选 0 个附件");
-
-    // Clicking second image thumbnail switches preview without toggling selection
-    const thumbButtons = dialog.querySelectorAll<HTMLButtonElement>(
-      'button[aria-label="预览缩略图 image.png"]',
-    );
-    expect(thumbButtons).toHaveLength(2);
-    await act(async () => {
-      thumbButtons[1]!.click();
-    });
-    await vi.waitFor(() => {
-      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
-      const bigImg = previewPane?.querySelector<HTMLImageElement>("img");
-      expect(bigImg?.getAttribute("src")).toContain("attachmentId=att-img-2");
-    });
-    expect(dialog.textContent).toContain("已选 0 个附件");
-
-    // 4. Preview text file notes.md -> fetches /attachment-raw and displays body text
-    const previewTextBtn = dialog.querySelector<HTMLButtonElement>(
-      'button[aria-label="预览 notes.md"]',
-    );
-    expect(previewTextBtn).not.toBeNull();
-    await act(async () => {
-      previewTextBtn!.click();
-    });
-    await vi.waitFor(() => {
-      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
-      expect(previewPane?.textContent).toContain("第一条：检查历史附件缩略图预览。");
-    });
-    expect(attachmentRawRequests.some((reqUrl) => reqUrl.includes("attachmentId=att-text-1"))).toBe(
-      true,
-    );
-    expect(dialog.textContent).toContain("已选 0 个附件");
-
-    // 5. Preview PDF spec.pdf -> renders <iframe> pointing to /attachment-raw
-    const previewPdfBtn = dialog.querySelector<HTMLButtonElement>(
-      'button[aria-label="预览 spec.pdf"]',
-    );
-    await act(async () => {
-      previewPdfBtn!.click();
-    });
-    await vi.waitFor(() => {
-      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
-      const iframe = previewPane?.querySelector<HTMLIFrameElement>("iframe");
-      expect(iframe).not.toBeNull();
-      expect(iframe?.getAttribute("src")).toContain("/api/workbench/library/attachment-raw?");
-      expect(iframe?.getAttribute("src")).toContain("attachmentId=att-pdf-1");
-    });
-    expect(dialog.textContent).toContain("已选 0 个附件");
-
-    // 6. Preview Office report.docx -> renders download card
-    const previewDocxBtn = dialog.querySelector<HTMLButtonElement>(
-      'button[aria-label="预览 report.docx"]',
-    );
-    await act(async () => {
-      previewDocxBtn!.click();
-    });
-    await vi.waitFor(() => {
-      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
-      const downloadLink = previewPane?.querySelector<HTMLAnchorElement>("a[download]");
-      expect(downloadLink).not.toBeNull();
-      expect(downloadLink?.getAttribute("href")).toContain("download=1");
-      expect(previewPane?.textContent).toContain("下载原文件");
-    });
-
-    // 7. Preview audio voice.mp3 -> renders <audio controls>
-    const previewAudioBtn = dialog.querySelector<HTMLButtonElement>(
-      'button[aria-label="预览 voice.mp3"]',
-    );
-    await act(async () => {
-      previewAudioBtn!.click();
-    });
-    await vi.waitFor(() => {
-      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
-      const audio = previewPane?.querySelector<HTMLAudioElement>("audio[controls]");
-      expect(audio).not.toBeNull();
-      expect(audio?.getAttribute("src")).toContain("attachmentId=att-audio-1");
-    });
-
-    // 8. Preview video demo.mp4 -> renders <video controls>, then check & import directly from preview
-    const previewVideoBtn = dialog.querySelector<HTMLButtonElement>(
-      'button[aria-label="预览 demo.mp4"]',
-    );
-    await act(async () => {
-      previewVideoBtn!.click();
-    });
-    await vi.waitFor(() => {
-      const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
-      const video = previewPane?.querySelector<HTMLVideoElement>("video[controls]");
-      expect(video).not.toBeNull();
-      expect(video?.getAttribute("src")).toContain("/api/workbench/library/attachment-raw?");
-      expect(video?.getAttribute("src")).toContain("attachmentId=att-video-1");
-    });
-    expect(dialog.textContent).toContain("已选 0 个附件");
-
-    // Escape closes preview first without closing the dialog
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    });
-    await vi.waitFor(() => {
-      expect(dialog.querySelector('section[aria-label="附件内容预览"]')).toBeNull();
-    });
+    // Narrow viewport starts on list without auto-opening preview
     expect(
-      document.body.querySelector('div[role="dialog"][aria-label="导入历史对话附件"]'),
-    ).not.toBeNull();
+      dialog
+        .querySelector('[data-attachment-id="att-narrow-1"]')
+        ?.getAttribute("data-preview-active"),
+    ).toBe("false");
+    expect(dialog.querySelector('section[aria-label="附件内容预览"] img')).toBeNull();
 
-    // Re-open demo.mp4 preview and toggle select from preview header, then import
+    // Clicking the row opens full-width preview with「返回列表」button
+    const rowTrigger = dialog.querySelector<HTMLButtonElement>(
+      '[data-attachment-id="att-narrow-1"] button[data-attachment-row-trigger="true"]',
+    );
     await act(async () => {
-      previewVideoBtn!.click();
+      rowTrigger!.click();
     });
-    const previewSelectBtn = await vi.waitFor(() => {
+    const backBtn = await vi.waitFor(() => {
       const previewPane = dialog.querySelector('section[aria-label="附件内容预览"]');
-      const btn = [...(previewPane?.querySelectorAll("button") ?? [])].find(
-        (candidate) => candidate.textContent?.trim() === "勾选导入",
+      expect(previewPane?.querySelector("img")).not.toBeNull();
+      const btn = [...(previewPane?.querySelectorAll("button") ?? [])].find((candidate) =>
+        candidate.textContent?.includes("返回列表"),
       );
       expect(btn).toBeDefined();
       return btn!;
     });
-    await act(async () => {
-      previewSelectBtn.click();
-    });
-    await vi.waitFor(() => expect(dialog.textContent).toContain("已选 1 个附件"));
 
-    const confirmImportBtn = [...dialog.querySelectorAll("button")].find(
-      (btn) => btn.textContent?.trim() === "导入到资料库",
-    );
-    expect(confirmImportBtn).toBeDefined();
+    // Clicking「返回列表」returns cleanly to the attachment list
     await act(async () => {
-      confirmImportBtn!.click();
+      backBtn.click();
     });
-    await vi.waitFor(() => expect(importPayloads).toHaveLength(1));
-    expect(importPayloads[0]).toMatchObject({
-      environmentId: "env-local",
-      attachmentIds: ["att-video-1"],
+    await vi.waitFor(() => {
+      expect(dialog.querySelector('section[aria-label="附件内容预览"] img')).toBeNull();
     });
   });
 });

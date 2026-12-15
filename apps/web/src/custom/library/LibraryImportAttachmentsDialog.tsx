@@ -2,9 +2,9 @@
 import {
   ArrowLeftIcon,
   CheckIcon,
+  CopyIcon,
   DownloadIcon,
   ExternalLinkIcon,
-  EyeIcon,
   FileIcon,
   FileTextIcon,
   FilmIcon,
@@ -14,13 +14,14 @@ import {
   RefreshCwIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Spinner } from "../../components/ui/spinner";
+import { stackedThreadToast, toastManager } from "../../components/ui/toast";
 import {
   WorkbenchApiError,
   buildLibraryHistoricalAttachmentRawUrl,
@@ -32,6 +33,7 @@ import {
   type LibraryImportAttachmentsResponse,
   type LibraryMediaType,
 } from "../workbench/api";
+import { LibraryZoomableImage } from "./LibraryZoomableImage";
 import {
   formatLibraryBytes,
   formatLibraryTimestamp,
@@ -44,6 +46,26 @@ import {
 } from "./libraryHelpers";
 
 type AttachmentMediaFilter = "all" | LibraryMediaType;
+
+const DESKTOP_MEDIA_QUERY = "(min-width: 768px)";
+
+function subscribeIsDesktop(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => undefined;
+  }
+  const mediaQuery = window.matchMedia(DESKTOP_MEDIA_QUERY);
+  mediaQuery.addEventListener("change", onChange);
+  return () => {
+    mediaQuery.removeEventListener("change", onChange);
+  };
+}
+
+function getIsDesktop(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return true;
+  }
+  return window.matchMedia(DESKTOP_MEDIA_QUERY).matches;
+}
 
 const ATTACHMENT_MEDIA_FILTER_OPTIONS: readonly {
   readonly value: AttachmentMediaFilter;
@@ -81,7 +103,7 @@ function AttachmentMediaIcon({
 function AttachmentThumbnail({ src, alt }: { readonly src: string; readonly alt: string }) {
   const [failed, setFailed] = useState(false);
   return (
-    <span className="relative flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-md border border-border bg-muted/40">
+    <span className="relative flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-md border border-border bg-muted/40">
       {failed ? <ImageIcon className="size-4 text-muted-foreground" aria-hidden="true" /> : null}
       <img
         src={src}
@@ -91,35 +113,10 @@ function AttachmentThumbnail({ src, alt }: { readonly src: string; readonly alt:
         className={
           failed
             ? "pointer-events-none absolute size-full opacity-0"
-            : "size-10 rounded-md object-cover"
+            : "size-9 rounded-md object-cover"
         }
       />
     </span>
-  );
-}
-
-function HistoricalAttachmentImagePreview({
-  src,
-  alt,
-}: {
-  readonly src: string;
-  readonly alt: string;
-}) {
-  const [failed, setFailed] = useState(false);
-  return (
-    <div className="flex h-full flex-col items-center justify-center gap-2 py-2">
-      <img
-        src={src}
-        alt={alt}
-        onError={() => setFailed(true)}
-        className="max-h-[54vh] max-w-full rounded-lg border border-border bg-muted/20 object-contain"
-      />
-      {failed ? (
-        <p className="text-xs text-muted-foreground">
-          图片未能内联加载，可点击右上角「新标签打开」查看。
-        </p>
-      ) : null}
-    </div>
   );
 }
 
@@ -156,6 +153,7 @@ function HistoricalAttachmentTextPreviewLoader({
   readonly onRetry: () => void;
 }) {
   const [state, setState] = useState<TextPreviewState>({ status: "loading" });
+  const [copied, setCopied] = useState(false);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads UTF-8 text preview when inspecting a historical text attachment
   useEffect(() => {
@@ -177,9 +175,38 @@ function HistoricalAttachmentTextPreviewLoader({
     };
   }, [attachmentId, environmentId]);
 
+  const handleCopy = async () => {
+    if (state.status !== "loaded" || !state.content) return;
+    if (!navigator.clipboard?.writeText) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "复制失败",
+          description: "当前浏览器环境不支持剪贴板写入。",
+        }),
+      );
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(state.content);
+      setCopied(true);
+      window.setTimeout(() => {
+        setCopied(false);
+      }, 1_800);
+    } catch {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "复制失败",
+          description: "写入剪贴板被拒绝，请手动选中复制。",
+        }),
+      );
+    }
+  };
+
   if (state.status === "loading") {
     return (
-      <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+      <div className="flex h-full flex-1 items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
         <Spinner size="xs" aria-hidden="true" />
         <span>正在读取文本内容…</span>
       </div>
@@ -190,7 +217,7 @@ function HistoricalAttachmentTextPreviewLoader({
     return (
       <div
         role="alert"
-        className="flex flex-col items-center gap-2 py-10 text-center text-xs text-destructive"
+        className="flex h-full flex-1 flex-col items-center justify-center gap-2 py-10 text-center text-xs text-destructive"
       >
         <span>{state.message}</span>
         <Button size="xs" variant="outline" onClick={onRetry}>
@@ -201,16 +228,38 @@ function HistoricalAttachmentTextPreviewLoader({
   }
 
   return (
-    <div className="space-y-2">
-      {state.truncated ? (
-        <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-2xs text-muted-foreground">
-          <Badge variant="warning" size="sm">
-            已截断
-          </Badge>
-          <span>内容较长，仅预览前 64 KB，导入后将保留完整原文件。</span>
-        </div>
-      ) : null}
-      <pre className="whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/20 p-3 font-mono text-xs leading-relaxed text-foreground">
+    <div className="flex h-full min-h-0 flex-1 flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {state.truncated ? (
+          <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1 text-2xs text-muted-foreground">
+            <Badge variant="warning" size="sm">
+              已截断
+            </Badge>
+            <span>内容较长，仅预览前 64 KB，导入后将保留完整原文件。</span>
+          </div>
+        ) : (
+          <span className="text-2xs text-muted-foreground">UTF-8 文本预览</span>
+        )}
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={!state.content}
+          onClick={() => void handleCopy()}
+        >
+          {copied ? (
+            <>
+              <CheckIcon className="size-3.5 text-success" />
+              已复制
+            </>
+          ) : (
+            <>
+              <CopyIcon className="size-3.5" />
+              复制内容
+            </>
+          )}
+        </Button>
+      </div>
+      <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/20 p-4 font-mono text-xs leading-relaxed text-foreground">
         {state.content || "（空文件）"}
       </pre>
     </div>
@@ -254,6 +303,7 @@ function LibraryImportAttachmentsDialogInner({
   onImported,
   onClose,
 }: Omit<LibraryImportAttachmentsDialogProps, "open">) {
+  const isDesktop = useSyncExternalStore(subscribeIsDesktop, getIsDesktop, () => true);
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -262,20 +312,51 @@ function LibraryImportAttachmentsDialogInner({
   const [mediaFilter, setMediaFilter] = useState<AttachmentMediaFilter>("all");
   const [folderInput, setFolderInput] = useState(defaultFolder);
   const [selectedIds, setSelectedIds] = useState<readonly string[]>([]);
-  const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
+  const [selectedPreviewId, setSelectedPreviewId] = useState<string | null>(null);
+  const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
 
-  const previewItem = previewAttachmentId
-    ? (items.find((item) => item.attachmentId === previewAttachmentId) ?? null)
+  const needle = filterText.trim().toLocaleLowerCase();
+  const visibleItems = items.filter((item) => {
+    const mediaType = inferLibraryMediaType({
+      name: item.fileName,
+      extension: item.extension,
+      mimeType: item.mimeType,
+      mediaType: item.mediaType,
+    });
+    if (mediaFilter !== "all" && mediaType !== mediaFilter) {
+      return false;
+    }
+    if (!needle) return true;
+    return (
+      item.fileName.toLocaleLowerCase().includes(needle) ||
+      item.threadTitle.toLocaleLowerCase().includes(needle)
+    );
+  });
+
+  const manuallySelectedVisibleItem = selectedPreviewId
+    ? (visibleItems.find((item) => item.attachmentId === selectedPreviewId) ?? null)
     : null;
+  const previewItem = manuallySelectedVisibleItem ?? (isDesktop ? (visibleItems[0] ?? null) : null);
+
+  const previewMediaType = previewItem
+    ? inferLibraryMediaType({
+        name: previewItem.fileName,
+        extension: previewItem.extension,
+        mimeType: previewItem.mimeType,
+        mediaType: previewItem.mediaType,
+      })
+    : null;
+  const isImageLightboxActive =
+    previewItem !== null && previewMediaType === "image" && imageLightboxOpen;
 
   useFocusLibraryDialogInput(true, dialogRef, filterInputRef, "import-attachments");
-  useLibraryDialogEscape(true, () => {
+  useLibraryDialogEscape(!isImageLightboxActive, () => {
     if (importing) return;
-    if (previewItem) {
-      setPreviewAttachmentId(null);
+    if (!isDesktop && previewItem) {
+      setSelectedPreviewId(null);
       return;
     }
     onClose();
@@ -315,24 +396,6 @@ function LibraryImportAttachmentsDialogInner({
     };
   }, [environmentId]);
 
-  const needle = filterText.trim().toLocaleLowerCase();
-  const visibleItems = items.filter((item) => {
-    const mediaType = inferLibraryMediaType({
-      name: item.fileName,
-      extension: item.extension,
-      mimeType: item.mimeType,
-      mediaType: item.mediaType,
-    });
-    if (mediaFilter !== "all" && mediaType !== mediaFilter) {
-      return false;
-    }
-    if (!needle) return true;
-    return (
-      item.fileName.toLocaleLowerCase().includes(needle) ||
-      item.threadTitle.toLocaleLowerCase().includes(needle)
-    );
-  });
-
   const allVisibleSelected =
     visibleItems.length > 0 &&
     visibleItems.every((item) => selectedIds.includes(item.attachmentId));
@@ -358,6 +421,25 @@ function LibraryImportAttachmentsDialogInner({
     setSelectedIds([...next]);
   };
 
+  const handleMediaFilterChange = (nextFilter: AttachmentMediaFilter) => {
+    setMediaFilter(nextFilter);
+    if (!selectedPreviewId || nextFilter === "all") return;
+    const current = items.find((item) => item.attachmentId === selectedPreviewId);
+    if (!current) {
+      setSelectedPreviewId(null);
+      return;
+    }
+    const currentMediaType = inferLibraryMediaType({
+      name: current.fileName,
+      extension: current.extension,
+      mimeType: current.mimeType,
+      mediaType: current.mediaType,
+    });
+    if (currentMediaType !== nextFilter) {
+      setSelectedPreviewId(null);
+    }
+  };
+
   const handleImport = async () => {
     if (selectedIds.length === 0) return;
     setImporting(true);
@@ -376,14 +458,6 @@ function LibraryImportAttachmentsDialogInner({
     }
   };
 
-  const previewMediaType = previewItem
-    ? inferLibraryMediaType({
-        name: previewItem.fileName,
-        extension: previewItem.extension,
-        mimeType: previewItem.mimeType,
-        mediaType: previewItem.mediaType,
-      })
-    : null;
   const previewIsPdf =
     previewItem !== null &&
     previewMediaType === "document" &&
@@ -401,6 +475,7 @@ function LibraryImportAttachmentsDialogInner({
       })
     : null;
   const previewChecked = previewItem !== null && selectedIds.includes(previewItem.attachmentId);
+  const showMobilePreview = !isDesktop && previewItem !== null;
 
   const content = (
     <div
@@ -410,19 +485,13 @@ function LibraryImportAttachmentsDialogInner({
       aria-label="导入历史对话附件"
       tabIndex={-1}
       onClick={(event) => {
-        if (event.target === event.currentTarget && !importing) {
+        if (event.target === event.currentTarget && !importing && !isImageLightboxActive) {
           onClose();
         }
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-background/75 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-background/75 p-2 backdrop-blur-xs sm:p-4"
     >
-      <div
-        className={
-          previewItem
-            ? "flex h-[84vh] max-h-full w-full max-w-5xl flex-col rounded-xl border border-border bg-card shadow-xl"
-            : "flex max-h-[84vh] w-full max-w-2xl flex-col rounded-xl border border-border bg-card shadow-xl"
-        }
-      >
+      <div className="flex h-[90vh] max-h-full w-[min(96vw,1440px)] max-w-none flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl">
         <div className="flex items-center justify-between border-b border-border px-4 py-3">
           <div className="flex items-center gap-2">
             <PaperclipIcon className="size-4 text-primary" aria-hidden="true" />
@@ -439,103 +508,104 @@ function LibraryImportAttachmentsDialogInner({
           </Button>
         </div>
 
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border bg-muted/15 px-4 py-2.5">
+          <div className="min-w-44 flex-1 sm:max-w-xs">
+            <Input
+              ref={filterInputRef}
+              autoFocus
+              value={filterText}
+              onChange={(event) => setFilterText(event.target.value)}
+              placeholder="筛选文件名或来源对话…"
+              size="sm"
+            />
+          </div>
+
+          <div
+            role="group"
+            aria-label="按媒体类型筛选附件"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {ATTACHMENT_MEDIA_FILTER_OPTIONS.map((option) => {
+              const active = mediaFilter === option.value;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => handleMediaFilterChange(option.value)}
+                  className={
+                    active
+                      ? "rounded-full border border-primary/60 bg-primary/15 px-2.5 py-0.5 text-2xs font-medium text-primary transition-colors"
+                      : "rounded-full border border-border bg-background px-2.5 py-0.5 text-2xs text-muted-foreground transition-colors hover:text-foreground"
+                  }
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-2 lg:ml-auto">
+            <div className="flex items-center gap-1.5">
+              <label
+                htmlFor="library-import-folder"
+                className="shrink-0 text-xs text-muted-foreground"
+              >
+                目标合集
+              </label>
+              <select
+                id="library-import-folder"
+                aria-label="导入目标合集"
+                value={folderInput}
+                onChange={(event) => setFolderInput(event.target.value)}
+                className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30"
+              >
+                <option value="">根目录</option>
+                {folders.map((folder) => (
+                  <option key={folder.path} value={folder.path}>
+                    {folder.path}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <Button
+              size="icon-xs"
+              variant="outline"
+              aria-label="刷新附件列表"
+              disabled={loading || importing}
+              onClick={() => void loadAttachments()}
+            >
+              <RefreshCwIcon className="size-3.5" />
+            </Button>
+          </div>
+        </div>
+
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <div
             className={
-              previewItem
-                ? "hidden min-w-0 flex-col overflow-hidden md:flex md:w-[22rem] md:shrink-0 md:border-r md:border-border lg:w-96"
-                : "flex min-w-0 flex-1 flex-col overflow-hidden"
+              showMobilePreview
+                ? "hidden min-h-0 min-w-0 flex-col overflow-hidden md:flex md:w-72 md:shrink-0 md:border-r md:border-border lg:w-80"
+                : "flex min-h-0 w-full min-w-0 flex-col overflow-hidden md:w-72 md:shrink-0 md:border-r md:border-border lg:w-80"
             }
           >
-            <div className="space-y-2.5 border-b border-border px-4 py-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="min-w-40 flex-1">
-                  <Input
-                    ref={filterInputRef}
-                    autoFocus
-                    value={filterText}
-                    onChange={(event) => setFilterText(event.target.value)}
-                    placeholder="筛选文件名或来源对话…"
-                    size="sm"
-                  />
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <label
-                    htmlFor="library-import-folder"
-                    className="shrink-0 text-xs text-muted-foreground"
-                  >
-                    目标合集
-                  </label>
-                  <select
-                    id="library-import-folder"
-                    aria-label="导入目标合集"
-                    value={folderInput}
-                    onChange={(event) => setFolderInput(event.target.value)}
-                    className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30"
-                  >
-                    <option value="">根目录</option>
-                    {folders.map((folder) => (
-                      <option key={folder.path} value={folder.path}>
-                        {folder.path}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <Button
-                  size="icon-xs"
-                  variant="outline"
-                  aria-label="刷新附件列表"
-                  disabled={loading || importing}
-                  onClick={() => void loadAttachments()}
+            {visibleItems.length > 0 ? (
+              <div className="flex items-center justify-between border-b border-border/70 px-3 py-2 text-xs text-muted-foreground">
+                <span>
+                  {visibleItems.length === items.length
+                    ? `共 ${items.length} 个可导入附件`
+                    : `显示 ${visibleItems.length} / ${items.length} 个附件`}
+                </span>
+                <button
+                  type="button"
+                  onClick={toggleAllVisible}
+                  className="font-medium text-primary hover:underline"
                 >
-                  <RefreshCwIcon className="size-3.5" />
-                </Button>
+                  {allVisibleSelected ? "取消全选" : "全选当前"}
+                </button>
               </div>
+            ) : null}
 
-              <div
-                role="group"
-                aria-label="按媒体类型筛选附件"
-                className="flex flex-wrap items-center gap-1.5"
-              >
-                {ATTACHMENT_MEDIA_FILTER_OPTIONS.map((option) => {
-                  const active = mediaFilter === option.value;
-                  return (
-                    <button
-                      key={option.value}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setMediaFilter(option.value)}
-                      className={
-                        active
-                          ? "rounded-full border border-primary/60 bg-primary/15 px-2.5 py-0.5 text-2xs font-medium text-primary transition-colors"
-                          : "rounded-full border border-border bg-background px-2.5 py-0.5 text-2xs text-muted-foreground transition-colors hover:text-foreground"
-                      }
-                    >
-                      {option.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {visibleItems.length > 0 ? (
-                <div className="flex items-center justify-between text-xs text-muted-foreground">
-                  <span>
-                    {visibleItems.length === items.length
-                      ? `共 ${items.length} 个可导入附件`
-                      : `显示 ${visibleItems.length} / ${items.length} 个附件`}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={toggleAllVisible}
-                    className="font-medium text-primary hover:underline"
-                  >
-                    {allVisibleSelected ? "取消全选" : "全选当前"}
-                  </button>
-                </div>
-              ) : null}
-            </div>
-
-            <div className="min-h-40 flex-1 overflow-y-auto p-2">
+            <div className="min-h-0 flex-1 overflow-y-auto p-2">
               {loading ? (
                 <div className="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
                   <Spinner size="xs" aria-hidden="true" />
@@ -571,12 +641,13 @@ function LibraryImportAttachmentsDialogInner({
                       <div
                         key={item.attachmentId}
                         data-attachment-id={item.attachmentId}
+                        data-preview-active={isPreviewing ? "true" : "false"}
                         className={
                           isPreviewing
-                            ? "flex items-center gap-2 rounded-lg bg-primary/10 px-2.5 py-2 text-xs ring-1 ring-primary/40 transition-colors"
+                            ? "flex items-center gap-2 rounded-lg border border-primary/50 bg-primary/10 px-2 py-2 text-xs transition-colors"
                             : checked
-                              ? "flex items-center gap-2 rounded-lg bg-accent/70 px-2.5 py-2 text-xs text-foreground transition-colors"
-                              : "flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs transition-colors hover:bg-accent/40"
+                              ? "flex items-center gap-2 rounded-lg border border-border/70 bg-accent/60 px-2 py-2 text-xs text-foreground transition-colors"
+                              : "flex items-center gap-2 rounded-lg border border-transparent px-2 py-2 text-xs transition-colors hover:bg-accent/40"
                         }
                       >
                         <button
@@ -596,64 +667,49 @@ function LibraryImportAttachmentsDialogInner({
                           {checked ? <CheckIcon className="size-3" /> : null}
                         </button>
 
-                        {thumbUrl ? (
-                          <button
-                            type="button"
-                            aria-label={`预览缩略图 ${item.fileName}`}
-                            onClick={() => setPreviewAttachmentId(item.attachmentId)}
-                            className="shrink-0 rounded-md focus-visible:outline-2 focus-visible:outline-ring"
-                          >
+                        <button
+                          type="button"
+                          data-attachment-row-trigger="true"
+                          aria-pressed={isPreviewing}
+                          onClick={() => setSelectedPreviewId(item.attachmentId)}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md text-left focus-visible:outline-2 focus-visible:outline-ring"
+                        >
+                          {thumbUrl ? (
                             <AttachmentThumbnail
                               key={thumbUrl}
                               src={thumbUrl}
                               alt={item.fileName}
                             />
-                          </button>
-                        ) : (
-                          <span className="flex size-10 shrink-0 items-center justify-center rounded-md border border-border bg-muted/40 text-muted-foreground">
-                            <AttachmentMediaIcon mediaType={mediaType} className="size-4" />
+                          ) : (
+                            <span className="flex size-9 shrink-0 items-center justify-center rounded-md border border-border bg-muted/40 text-muted-foreground">
+                              <AttachmentMediaIcon mediaType={mediaType} className="size-4" />
+                            </span>
+                          )}
+
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center gap-1.5">
+                              <span className="truncate font-medium text-foreground">
+                                {item.fileName}
+                              </span>
+                              {mediaType !== "text" ? (
+                                <Badge variant="info" size="sm">
+                                  {libraryMediaTypeLabel(mediaType)}
+                                </Badge>
+                              ) : null}
+                            </span>
+                            <span className="mt-0.5 flex items-center gap-1.5 text-2xs text-muted-foreground">
+                              <span className="min-w-0 flex-1 truncate">
+                                {item.threadTitle || "未命名对话"}
+                              </span>
+                              <span className="shrink-0 tabular-nums">
+                                {formatLibraryBytes(item.sizeBytes)}
+                              </span>
+                            </span>
+                            <span className="mt-0.5 block truncate text-3xs text-muted-foreground/80">
+                              {formatLibraryTimestamp(item.createdAt)}
+                            </span>
                           </span>
-                        )}
-
-                        <button
-                          type="button"
-                          aria-pressed={checked}
-                          onClick={() => toggleItem(item.attachmentId)}
-                          className="min-w-0 flex-1 text-left focus-visible:outline-2 focus-visible:outline-ring"
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate font-medium text-foreground">
-                              {item.fileName}
-                            </span>
-                            {mediaType !== "text" ? (
-                              <Badge variant="info" size="sm">
-                                {libraryMediaTypeLabel(mediaType)}
-                              </Badge>
-                            ) : null}
-                            {item.extension ? (
-                              <Badge variant="secondary" size="sm">
-                                {item.extension}
-                              </Badge>
-                            ) : null}
-                          </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
-                            <span className="truncate">
-                              对话：{item.threadTitle || "未命名对话"}
-                            </span>
-                            <span>{formatLibraryBytes(item.sizeBytes)}</span>
-                            <span>{formatLibraryTimestamp(item.createdAt)}</span>
-                          </div>
                         </button>
-
-                        <Button
-                          size="icon-xs"
-                          variant={isPreviewing ? "secondary" : "ghost-muted"}
-                          aria-label={`预览 ${item.fileName}`}
-                          aria-pressed={isPreviewing}
-                          onClick={() => setPreviewAttachmentId(item.attachmentId)}
-                        >
-                          <EyeIcon className="size-3.5" />
-                        </Button>
                       </div>
                     );
                   })}
@@ -662,144 +718,161 @@ function LibraryImportAttachmentsDialogInner({
             </div>
           </div>
 
-          {previewItem && previewMediaType && previewRawUrl && previewDownloadUrl ? (
-            <section
-              aria-label="附件内容预览"
-              className="flex min-w-0 flex-1 flex-col overflow-hidden bg-muted/10"
-            >
-              <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="md:hidden">
-                    <Button size="xs" variant="ghost" onClick={() => setPreviewAttachmentId(null)}>
-                      <ArrowLeftIcon className="size-3.5" />
-                      返回列表
-                    </Button>
-                  </span>
-                  <AttachmentMediaIcon
-                    mediaType={previewMediaType}
-                    className="size-4 shrink-0 text-primary"
-                  />
-                  <h3 className="min-w-0 truncate text-xs font-semibold text-foreground">
-                    {previewItem.fileName}
-                  </h3>
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <Button
-                    size="xs"
-                    variant={previewChecked ? "outline" : "default"}
-                    disabled={importing}
-                    onClick={() => toggleItem(previewItem.attachmentId)}
-                  >
-                    {previewChecked ? (
-                      <>
-                        <CheckIcon className="size-3.5 text-primary" />
-                        取消勾选
-                      </>
-                    ) : (
-                      "勾选导入"
-                    )}
-                  </Button>
-                  {previewMediaType === "image" ||
-                  previewIsPdf ||
-                  previewMediaType === "video" ||
-                  previewMediaType === "audio" ? (
-                    <a
-                      href={previewRawUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex h-6 items-center gap-1 rounded-md border border-input bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          <section
+            aria-label="附件内容预览"
+            className={
+              showMobilePreview
+                ? "flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-muted/10"
+                : "hidden h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-muted/10 md:flex"
+            }
+          >
+            {previewItem && previewMediaType && previewRawUrl && previewDownloadUrl ? (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2.5">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    <span className="md:hidden">
+                      <Button size="xs" variant="ghost" onClick={() => setSelectedPreviewId(null)}>
+                        <ArrowLeftIcon className="size-3.5" />
+                        返回列表
+                      </Button>
+                    </span>
+                    <AttachmentMediaIcon
+                      mediaType={previewMediaType}
+                      className="size-4 shrink-0 text-primary"
+                    />
+                    <h3 className="min-w-0 truncate text-sm font-semibold text-foreground">
+                      {previewItem.fileName}
+                    </h3>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant={previewChecked ? "outline" : "default"}
+                      disabled={importing}
+                      onClick={() => toggleItem(previewItem.attachmentId)}
                     >
-                      <ExternalLinkIcon className="size-3" aria-hidden="true" />
-                      新标签打开
-                    </a>
-                  ) : null}
-                  <Button
-                    size="icon-xs"
-                    variant="ghost"
-                    aria-label="关闭预览"
-                    onClick={() => setPreviewAttachmentId(null)}
-                  >
-                    <XIcon className="size-3.5" />
-                  </Button>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 border-b border-border/70 bg-muted/30 px-4 py-1.5 text-2xs text-muted-foreground">
-                <Badge variant="secondary" size="sm">
-                  {libraryMediaTypeLabel(previewMediaType)}
-                </Badge>
-                {previewItem.extension ? (
-                  <Badge variant="outline" size="sm">
-                    {previewItem.extension}
-                  </Badge>
-                ) : null}
-                <span>{formatLibraryBytes(previewItem.sizeBytes)}</span>
-                <span>·</span>
-                <span>{formatLibraryTimestamp(previewItem.createdAt)}</span>
-                <span>·</span>
-                <span className="truncate">对话：{previewItem.threadTitle || "未命名对话"}</span>
-              </div>
-
-              <div className="min-h-0 flex-1 overflow-y-auto p-4">
-                {previewMediaType === "image" ? (
-                  <HistoricalAttachmentImagePreview
-                    key={previewRawUrl}
-                    src={previewRawUrl}
-                    alt={previewItem.fileName}
-                  />
-                ) : previewIsPdf ? (
-                  // oxlint-disable-next-line react/iframe-missing-sandbox -- Chromium's PDF plugin requires an unsandboxed frame; src is a local library historical attachment endpoint.
-                  <iframe
-                    src={previewRawUrl}
-                    title={previewItem.fileName}
-                    className="h-[56vh] w-full rounded-lg border border-border bg-background"
-                  />
-                ) : previewMediaType === "document" ? (
-                  <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-muted/20 px-6 py-12 text-center">
-                    <FileIcon className="size-10 text-primary/75" aria-hidden="true" />
-                    <div className="space-y-1">
-                      <div className="text-sm font-medium text-foreground">
-                        {previewItem.fileName}
-                      </div>
-                      <div className="text-xs text-muted-foreground">
-                        {`${previewItem.extension || "文档"} · ${formatLibraryBytes(previewItem.sizeBytes)}`}
-                      </div>
-                      <div className="text-xs text-muted-foreground">
-                        该文档格式暂不支持内联预览，可下载查看原文件
-                      </div>
-                    </div>
+                      {previewChecked ? (
+                        <>
+                          <CheckIcon className="size-3.5 text-primary" />
+                          取消勾选
+                        </>
+                      ) : (
+                        "勾选导入"
+                      )}
+                    </Button>
+                    {previewMediaType === "image" ||
+                    previewIsPdf ||
+                    previewMediaType === "video" ||
+                    previewMediaType === "audio" ? (
+                      <a
+                        href={previewRawUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex h-6 items-center gap-1 rounded-md border border-input bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                      >
+                        <ExternalLinkIcon className="size-3" aria-hidden="true" />
+                        新标签打开
+                      </a>
+                    ) : null}
                     <a
                       href={previewDownloadUrl}
                       download={previewItem.fileName}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
+                      className="inline-flex h-6 items-center gap-1 rounded-md border border-input bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
                     >
-                      <DownloadIcon className="size-3.5" aria-hidden="true" />
-                      下载原文件
+                      <DownloadIcon className="size-3" aria-hidden="true" />
+                      下载
                     </a>
                   </div>
-                ) : previewMediaType === "audio" ? (
-                  <div className="flex flex-col items-center justify-center gap-3 py-10">
-                    <MusicIcon className="size-10 text-primary/75" aria-hidden="true" />
-                    <audio controls src={previewRawUrl} className="w-full max-w-md" />
-                  </div>
-                ) : previewMediaType === "video" ? (
-                  <div className="flex items-center justify-center">
-                    <video
-                      controls
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 border-b border-border/70 bg-muted/30 px-4 py-1.5 text-2xs text-muted-foreground">
+                  <Badge variant="secondary" size="sm">
+                    {libraryMediaTypeLabel(previewMediaType)}
+                  </Badge>
+                  {previewItem.extension ? (
+                    <Badge variant="outline" size="sm">
+                      {previewItem.extension}
+                    </Badge>
+                  ) : null}
+                  <span>{formatLibraryBytes(previewItem.sizeBytes)}</span>
+                  <span>·</span>
+                  <span>{formatLibraryTimestamp(previewItem.createdAt)}</span>
+                  <span>·</span>
+                  <span className="truncate">对话：{previewItem.threadTitle || "未命名对话"}</span>
+                </div>
+
+                <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-3 sm:p-4">
+                  {previewMediaType === "image" ? (
+                    <LibraryZoomableImage
                       src={previewRawUrl}
-                      className="max-h-[56vh] w-full rounded-lg border border-border bg-muted/30"
+                      alt={previewItem.fileName}
+                      onLightboxOpenChange={setImageLightboxOpen}
                     />
-                  </div>
-                ) : (
-                  <HistoricalAttachmentTextPreview
-                    key={`${environmentId}:${previewItem.attachmentId}`}
-                    environmentId={environmentId}
-                    attachmentId={previewItem.attachmentId}
-                  />
-                )}
+                  ) : previewIsPdf ? (
+                    // oxlint-disable-next-line react/iframe-missing-sandbox -- Chromium's PDF plugin requires an unsandboxed frame; src is a local library historical attachment endpoint.
+                    <iframe
+                      src={previewRawUrl}
+                      title={previewItem.fileName}
+                      className="h-full min-h-[66vh] w-full flex-1 rounded-lg border border-border bg-background"
+                    />
+                  ) : previewMediaType === "document" ? (
+                    <div className="flex h-full flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-muted/20 px-6 py-12 text-center">
+                      <FileIcon className="size-10 text-primary/75" aria-hidden="true" />
+                      <div className="space-y-1">
+                        <div className="text-sm font-medium text-foreground">
+                          {previewItem.fileName}
+                        </div>
+                        <div className="text-xs text-muted-foreground">
+                          {`${previewItem.extension || "文档"} · ${formatLibraryBytes(previewItem.sizeBytes)}`}
+                        </div>
+                        <div className="text-xs text-muted-foreground">
+                          该文档格式暂不支持内联预览，可下载查看原文件
+                        </div>
+                      </div>
+                      <a
+                        href={previewDownloadUrl}
+                        download={previewItem.fileName}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
+                      >
+                        <DownloadIcon className="size-3.5" aria-hidden="true" />
+                        下载原文件
+                      </a>
+                    </div>
+                  ) : previewMediaType === "audio" ? (
+                    <div className="flex h-full flex-1 flex-col items-center justify-center gap-3 py-10">
+                      <MusicIcon className="size-10 text-primary/75" aria-hidden="true" />
+                      <audio controls src={previewRawUrl} className="w-full max-w-md" />
+                    </div>
+                  ) : previewMediaType === "video" ? (
+                    <div className="flex h-full min-h-0 flex-1 items-center justify-center">
+                      <video
+                        controls
+                        src={previewRawUrl}
+                        className="max-h-full max-w-full rounded-lg border border-border bg-black"
+                      />
+                    </div>
+                  ) : (
+                    <HistoricalAttachmentTextPreview
+                      key={`${environmentId}:${previewItem.attachmentId}`}
+                      environmentId={environmentId}
+                      attachmentId={previewItem.attachmentId}
+                    />
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="flex h-full flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-xs text-muted-foreground">
+                <PaperclipIcon className="size-8 text-muted-foreground/50" aria-hidden="true" />
+                <span>
+                  {loading
+                    ? "正在加载历史附件预览…"
+                    : items.length === 0
+                      ? "暂无可预览的历史附件"
+                      : "当前筛选条件下没有可预览的附件"}
+                </span>
               </div>
-            </section>
-          ) : null}
+            )}
+          </section>
         </div>
 
         <div className="flex items-center justify-between border-t border-border px-4 py-2.5 text-xs">

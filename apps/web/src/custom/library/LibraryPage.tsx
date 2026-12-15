@@ -70,6 +70,7 @@ import {
 import { LibraryClipDialog } from "./LibraryClipDialog";
 import { LibraryCrawlDialog } from "./LibraryCrawlDialog";
 import { LibraryImportAttachmentsDialog } from "./LibraryImportAttachmentsDialog";
+import { LibraryZoomableImage } from "./LibraryZoomableImage";
 import {
   LIBRARY_CLIP_ACK_MESSAGE,
   LIBRARY_CLIP_PAYLOAD_MESSAGE,
@@ -184,19 +185,21 @@ function MediaSeekPlayer({
 
   if (kind === "audio") {
     return (
-      <div className="flex flex-col items-center justify-center gap-3 py-8">
+      <div className="flex h-full w-full flex-1 flex-col items-center justify-center gap-3 py-8">
         <MusicIcon className="size-10 text-primary/75" aria-hidden="true" />
         <audio ref={audioRef} controls src={src} className="w-full max-w-xl" />
       </div>
     );
   }
   return (
-    <video
-      ref={videoRef}
-      controls
-      src={src}
-      className="mx-auto max-h-[65vh] w-full rounded-lg bg-black"
-    />
+    <div className="flex h-full min-h-0 w-full flex-1 items-center justify-center">
+      <video
+        ref={videoRef}
+        controls
+        src={src}
+        className="max-h-full max-w-full rounded-lg border border-border bg-black"
+      />
+    </div>
   );
 }
 
@@ -349,27 +352,39 @@ function LibraryFilePreviewModal({
   readonly onClose: () => void;
 }) {
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const open = preview !== null;
+  const resolvedDisplayName = preview
+    ? (preview.data?.file.name ?? preview.path.split("/").at(-1) ?? preview.path)
+    : "";
+  const resolvedMediaType = preview
+    ? (preview.data?.mediaType ??
+      preview.mediaType ??
+      inferLibraryMediaType({
+        name: resolvedDisplayName,
+        extension: preview.data?.file.extension,
+        mimeType: preview.data?.mimeType,
+      }))
+    : null;
+  const isImageLightboxActive = open && resolvedMediaType === "image" && imageLightboxOpen;
+
+  const handleClose = () => {
+    setImageLightboxOpen(false);
+    onClose();
+  };
 
   useFocusLibraryDialogInput(open, dialogRef, closeButtonRef, preview?.path ?? "");
-  useLibraryDialogEscape(open, onClose);
+  useLibraryDialogEscape(open && !isImageLightboxActive, handleClose);
 
-  if (!preview) return null;
+  if (!preview || !resolvedMediaType) return null;
 
   const copied = copiedPath === preview.path;
   const activePreviewPath = preview.path;
-  const displayName = preview.data?.file.name ?? preview.path.split("/").at(-1) ?? preview.path;
+  const displayName = resolvedDisplayName;
   const resolvedPath = preview.data?.file.path ?? preview.path;
-  const mediaType =
-    preview.data?.mediaType ??
-    preview.mediaType ??
-    inferLibraryMediaType({
-      name: displayName,
-      extension: preview.data?.file.extension,
-      mimeType: preview.data?.mimeType,
-    });
+  const mediaType = resolvedMediaType;
   const isTextPreview = preview.data ? preview.data.previewableAsText : mediaType === "text";
   const isPdf =
     mediaType === "document" &&
@@ -420,13 +435,13 @@ function LibraryFilePreviewModal({
       aria-label="预览资料文档"
       tabIndex={-1}
       onClick={(event) => {
-        if (event.target === event.currentTarget) {
-          onClose();
+        if (event.target === event.currentTarget && !isImageLightboxActive) {
+          handleClose();
         }
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-2 backdrop-blur-xs sm:p-4"
     >
-      <div className="flex max-h-full w-full max-w-4xl flex-col rounded-xl border border-border bg-card shadow-xl">
+      <div className="flex h-[88vh] max-h-full w-[min(94vw,1280px)] max-w-none flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl">
         <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
             <LibraryMediaIcon mediaType={mediaType} className="size-4 shrink-0 text-primary" />
@@ -507,7 +522,7 @@ function LibraryFilePreviewModal({
               size="icon-xs"
               variant="ghost"
               aria-label="关闭文档预览"
-              onClick={onClose}
+              onClick={handleClose}
             >
               <XIcon className="size-4" />
             </Button>
@@ -545,16 +560,16 @@ function LibraryFilePreviewModal({
           ) : null}
         </div>
 
-        <div className="min-h-48 flex-1 overflow-y-auto p-4">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-4">
           {preview.loading ? (
-            <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+            <div className="flex h-full flex-1 items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
               <Spinner size="xs" aria-hidden="true" />
               <span>正在读取资料内容…</span>
             </div>
           ) : preview.error ? (
             <div
               role="alert"
-              className="flex flex-col items-center gap-2 py-8 text-center text-xs text-destructive"
+              className="flex h-full flex-1 flex-col items-center justify-center gap-2 py-8 text-center text-xs text-destructive"
             >
               <span>{preview.error}</span>
               <Button size="xs" variant="outline" onClick={onRetry}>
@@ -562,30 +577,28 @@ function LibraryFilePreviewModal({
               </Button>
             </div>
           ) : isTextPreview ? (
-            <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-foreground">
+            <pre className="h-full min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-muted/15 p-4 font-mono text-xs leading-relaxed text-foreground">
               {preview.data?.content || "（空文件）"}
             </pre>
           ) : mediaType === "image" && rawUrl ? (
-            <div className="flex items-center justify-center py-2">
-              <img
-                src={rawUrl}
-                alt={displayName}
-                className="max-h-[68vh] max-w-full rounded-lg border border-border object-contain"
-              />
-            </div>
+            <LibraryZoomableImage
+              src={rawUrl}
+              alt={displayName}
+              onLightboxOpenChange={setImageLightboxOpen}
+            />
           ) : isPdf && rawUrl ? (
             // oxlint-disable-next-line react/iframe-missing-sandbox -- Chromium's PDF plugin requires an unsandboxed frame; src is a local library raw-file endpoint.
             <iframe
               src={typeof preview.page === "number" ? `${rawUrl}#page=${preview.page}` : rawUrl}
               title={displayName}
-              className="h-[68vh] w-full rounded-lg border border-border bg-background"
+              className="h-full min-h-[66vh] w-full flex-1 rounded-lg border border-border bg-background"
             />
           ) : mediaType === "audio" && rawUrl ? (
             <MediaSeekPlayer key={rawUrl} kind="audio" src={rawUrl} startMs={preview.startMs} />
           ) : mediaType === "video" && rawUrl ? (
             <MediaSeekPlayer key={rawUrl} kind="video" src={rawUrl} startMs={preview.startMs} />
           ) : (
-            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-muted/20 px-6 py-12 text-center">
+            <div className="flex h-full flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-muted/20 px-6 py-12 text-center">
               <FileIcon className="size-10 text-primary/75" aria-hidden="true" />
               <div className="space-y-1">
                 <div className="text-sm font-medium text-foreground">{displayName}</div>
