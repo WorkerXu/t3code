@@ -149,6 +149,7 @@ import {
   type TurnDiffSection,
 } from "@t3tools/client-runtime/state/thread-repositories";
 import { useOpenLink } from "../browser/useOpenLink";
+import { ArchifyDiffButton } from "~/custom/archify/ArchifyDiffButton";
 
 type DiffThemeType = "light" | "dark";
 const AUTOMATIC_BASE_REF = "__automatic_base_ref__";
@@ -1143,6 +1144,32 @@ export default function DiffPanel({
     }
   };
 
+  const archifyDiffKind = diffSelection.kind === "tool-call" ? null : diffSelection.kind;
+  const archifyGitCwd =
+    diffSelection.kind === "turn" && selectedSection !== null
+      ? (selectedTurn?.repositories?.find(
+          (repository) => repository.repositoryPath === selectedSection.repositoryPath,
+        )?.cwd ?? (isGitRepo ? (gitCwd ?? null) : null))
+      : isGitRepo
+        ? (gitCwd ?? null)
+        : diffSelection.kind === "turn" && selectedTurn?.repositories?.length === 1
+          ? (selectedTurn.repositories[0]?.cwd ?? null)
+          : null;
+  const archifyBaseRef =
+    diffSelection.kind === "branch" || diffSelection.kind === "commit"
+      ? (selectedBaseRef ?? selectedGitSource?.baseRef ?? null)
+      : null;
+  const archifyHasChanges =
+    archifyDiffKind !== null &&
+    (!isGitSelection || canReadFiles) &&
+    (archifyDiffKind !== "turn" || selectedTurn !== undefined) &&
+    (diffFileKeys.length > 0 ||
+      (isGitSelection && (selectedGitSource?.files?.length ?? 0) > 0) ||
+      (archifyDiffKind === "turn" &&
+        selectedSection === null &&
+        (selectedTurn?.files.length ?? 0) > 0) ||
+      (renderablePatch?.kind === "raw" && renderablePatch.text.trim().length > 0));
+
   // Two pickers leave no room for these in a phone-width panel, where a split view cannot fit anyway.
   const narrowHeaderHidden =
     repositorySections.length > 0 ? "@max-[30rem]/diff-header:hidden" : undefined;
@@ -1573,6 +1600,18 @@ export default function DiffPanel({
               layout="inline"
             />
           </span>
+        ) : null}
+        {archifyDiffKind && routeThreadRef && archifyGitCwd && archifyHasChanges ? (
+          <ArchifyDiffButton
+            environmentId={routeThreadRef.environmentId}
+            threadRef={routeThreadRef}
+            draftId={typeof composerDraftTarget === "string" ? composerDraftTarget : null}
+            composerDraftTarget={composerDraftTarget}
+            gitCwd={archifyGitCwd}
+            diffKind={archifyDiffKind}
+            baseRef={archifyBaseRef}
+            commitSha={selectedCommitSha}
+          />
         ) : null}
         {canRefreshGitDiff && (
           <SharedTooltipTrigger
