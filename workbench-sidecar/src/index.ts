@@ -19,9 +19,9 @@ import { JarvisService } from "./jarvis/service.ts";
 import { LibraryClipService } from "./library/clipService.ts";
 import { LibraryClipTokenStore } from "./library/clipToken.ts";
 import { LibraryCrawlService } from "./library/crawlService.ts";
+import { HindsightLibraryEngine } from "./library/hindsightLibraryEngine.ts";
 import { LibraryMentionService } from "./library/mentions.ts";
 import { LibraryStorage } from "./library/storage.ts";
-import { ZvecLibraryRunner } from "./library/zvecRunner.ts";
 import { MagpieClient, SerialQueue, readMagpieWebKey } from "./magpie.ts";
 import { readStrictMagpieLibrarySnapshot } from "./magpieLibrary.ts";
 import { HindsightClient } from "./memory/hindsightClient.ts";
@@ -266,12 +266,10 @@ const libraryStorage = new LibraryStorage({
   t3DatabasePath: config.t3DatabasePath,
 });
 let libraryCrawlService: LibraryCrawlService | null = null;
-const libraryRunner = new ZvecLibraryRunner({
+const libraryRunner = new HindsightLibraryEngine({
   storage: libraryStorage,
-  workbenchDataDir: config.workbenchDataDir,
-  homeDir: config.homeDir,
-  ...(config.zgBin !== undefined ? { zgBin: config.zgBin } : {}),
-  ...(config.libraryEmbeddingModel ? { defaultEmbeddingModel: config.libraryEmbeddingModel } : {}),
+  hindsight: hindsightClient,
+  ...(config.libraryKnowledgeBankId ? { bankId: config.libraryKnowledgeBankId } : {}),
   getActiveCrawlJobs: () => libraryCrawlService?.activeJobCount() ?? 0,
 });
 libraryCrawlService = new LibraryCrawlService({

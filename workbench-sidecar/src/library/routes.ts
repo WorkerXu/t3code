@@ -1,3 +1,4 @@
+import { createReadStream } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 
@@ -9,8 +10,6 @@ import {
   type LibraryClipSource,
 } from "./clipService.ts";
 import type { LibraryClipTokenStore } from "./clipToken.ts";
-import type { LibraryClipMode } from "./firecrawlHtml.ts";
-import { buildLibraryClipperUserscript } from "./userscriptTemplate.ts";
 import {
   type LibraryCrawlService,
   validateCrawlBooleanOption,
@@ -18,17 +17,20 @@ import {
   validateCrawlConcurrency,
   validateCrawlPathPatterns,
 } from "./crawlService.ts";
+import type { LibraryClipMode } from "./firecrawlHtml.ts";
+import type { LibraryIndexEngine } from "./hindsightLibraryEngine.ts";
 import type { LibraryMentionService } from "./mentions.ts";
-import type { LibraryStorage } from "./storage.ts";
-import type {
-  LibraryCrawlJob,
-  LibraryCrawlMode,
-  LibraryEntry,
-  LibraryFilePreview,
-  LibrarySearchMode,
-  LibraryStatusResponse,
+import { type LibraryStorage, getLibraryMediaCategory, getLibraryMimeType } from "./storage.ts";
+import {
+  LIBRARY_MEDIA_CATEGORIES,
+  type LibraryCrawlJob,
+  type LibraryCrawlMode,
+  type LibraryEntry,
+  type LibraryFilePreview,
+  type LibraryMediaCategory,
+  type LibraryStatusResponse,
 } from "./types.ts";
-import type { ZvecLibraryRunner } from "./zvecRunner.ts";
+import { buildLibraryClipperUserscript } from "./userscriptTemplate.ts";
 
 function serializeFolderEntry(entry: LibraryEntry) {
   return {
@@ -41,11 +43,14 @@ function serializeFolderEntry(entry: LibraryEntry) {
 }
 
 function serializeFileEntry(entry: LibraryEntry) {
+  const ext = entry.ext ?? "";
   return {
     path: entry.path,
     name: entry.name,
     folder: entry.parentPath,
-    extension: entry.ext ?? "",
+    extension: ext,
+    mediaType: entry.mediaType ?? getLibraryMediaCategory(ext || entry.name) ?? "text",
+    mimeType: entry.mimeType ?? getLibraryMimeType(ext || entry.name),
     sizeBytes: entry.sizeBytes,
     updatedAt: Math.round(entry.mtimeMs),
   };
@@ -58,6 +63,8 @@ function serializeFileFromPreview(preview: LibraryFilePreview) {
     name: preview.name,
     folder: dir === "." ? "" : dir,
     extension: preview.ext,
+    mediaType: preview.mediaType,
+    mimeType: preview.mimeType,
     sizeBytes: preview.sizeBytes,
     updatedAt: Math.round(preview.mtimeMs),
   };
@@ -65,20 +72,19 @@ function serializeFileFromPreview(preview: LibraryFilePreview) {
 
 function serializeStatus(status: LibraryStatusResponse, activeCrawlJobs: number) {
   return {
-    available: status.engine.available,
-    errorCode: status.engine.available ? null : "zg_unavailable",
-    errorMessage: status.engine.error ?? null,
-    zgExecutable: status.engine.binary,
-    zgVersion: status.engine.version,
-    libraryDir: status.storage.rootDir,
-    embeddingModel: status.index.embeddingModel,
-    availableModels: status.models,
+    engine: status.engine,
+    bankId: status.bankId,
+    available: status.available,
+    errorCode: status.available ? null : "hindsight_kb_unavailable",
+    errorMessage: status.errorMessage,
+    libraryDir: status.libraryDir,
     index: {
       state: status.index.state === "not_indexed" ? "stale" : status.index.state,
       indexedFiles: status.index.indexedFiles,
+      pendingFiles: status.index.pendingFiles,
+      failedFiles: status.index.failedFiles,
       totalFiles: status.index.totalFiles,
-      activeModel: status.index.activeEmbeddingModel,
-      ftsInfo: status.index.fts,
+      documentsByMediaType: status.index.documentsByMediaType,
       lastIndexedAt: status.index.lastIndexedAt,
       lastError: status.index.lastError,
     },
@@ -127,7 +133,7 @@ function parseTimestampMs(raw: string | null): number | null {
 
 export interface LibraryRouteDeps {
   readonly storage: LibraryStorage;
-  readonly runner: ZvecLibraryRunner;
+  readonly runner: LibraryIndexEngine;
   readonly crawl: LibraryCrawlService;
   readonly mentions: LibraryMentionService;
   readonly clip?: LibraryClipService;
@@ -304,9 +310,116 @@ function decodeJobId(raw: string): string {
   return decoded;
 }
 
-function triggerBackgroundIndex(runner: ZvecLibraryRunner): boolean {
+function triggerBackgroundIndex(runner: LibraryIndexEngine): boolean {
   void runner.triggerIndex().catch(() => undefined);
   return true;
+}
+
+function parseMediaTypesOption(raw: unknown): readonly LibraryMediaCategory[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new SidecarError("invalid_request", '"mediaTypes" must be an array of strings.', 400);
+  }
+  const result: LibraryMediaCategory[] = [];
+  const seen = new Set<LibraryMediaCategory>();
+  for (const item of raw) {
+    if (
+      typeof item !== "string" ||
+      !(LIBRARY_MEDIA_CATEGORIES as readonly string[]).includes(item)
+    ) {
+      throw new SidecarError(
+        "invalid_request",
+        '"mediaTypes" items must be one of text, document, image, audio, video.',
+        400,
+      );
+    }
+    const category = item as LibraryMediaCategory;
+    if (!seen.has(category)) {
+      seen.add(category);
+      result.push(category);
+    }
+  }
+  return result;
+}
+
+function parseSingleByteRange(
+  header: string,
+  sizeBytes: number,
+): { readonly start: number; readonly end: number } | null {
+  if (sizeBytes <= 0) return null;
+  const trimmed = header.trim();
+  const match = /^bytes=(\d*)-(\d*)$/iu.exec(trimmed);
+  if (!match) return null;
+  const rawStart = match[1] ?? "";
+  const rawEnd = match[2] ?? "";
+  if (rawStart === "" && rawEnd === "") return null;
+
+  if (rawStart === "") {
+    const suffixLength = Number(rawEnd);
+    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) return null;
+    const start = Math.max(0, sizeBytes - suffixLength);
+    return { start, end: sizeBytes - 1 };
+  }
+
+  const start = Number(rawStart);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= sizeBytes) return null;
+  if (rawEnd === "") {
+    return { start, end: sizeBytes - 1 };
+  }
+  const parsedEnd = Number(rawEnd);
+  if (!Number.isSafeInteger(parsedEnd) || parsedEnd < start) return null;
+  return { start, end: Math.min(parsedEnd, sizeBytes - 1) };
+}
+
+function encodeContentDispositionFileName(name: string): string {
+  const asciiFallback = name.replace(/[^\x20-\x7e]/gu, "_").replace(/["\\]/gu, "_");
+  return `filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
+async function streamFileRange(
+  absPath: string,
+  response: ServerResponse,
+  range?: { readonly start: number; readonly end: number },
+): Promise<void> {
+  const stream = createReadStream(
+    absPath,
+    range ? { start: range.start, end: range.end } : undefined,
+  );
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      response.off("close", onClose);
+      response.off("finish", onFinish);
+      response.off("error", onRespError);
+      stream.off("error", onStreamError);
+      if (err !== undefined) reject(err);
+      else resolve();
+    };
+    const onClose = () => {
+      stream.destroy();
+      finish();
+    };
+    const onFinish = () => finish();
+    const onRespError = () => {
+      stream.destroy();
+      finish();
+    };
+    const onStreamError = (err: Error) => {
+      if (!response.headersSent) {
+        finish(err);
+      } else {
+        response.destroy(err);
+        finish();
+      }
+    };
+    response.once("close", onClose);
+    response.once("finish", onFinish);
+    response.once("error", onRespError);
+    stream.once("error", onStreamError);
+    stream.pipe(response);
+  });
 }
 
 export async function handleLibraryRoute(
@@ -419,9 +532,13 @@ export async function handleLibraryRoute(
       sendJson(response, 200, {
         ok: true,
         file: serializeFileFromPreview(file),
+        previewableAsText: file.previewableAsText,
+        mediaType: file.mediaType,
+        mimeType: file.mimeType,
         content: file.content,
         truncated: file.truncated,
         totalChars: file.totalChars,
+        totalLines: file.totalLines,
       });
       return;
     }
@@ -464,6 +581,111 @@ export async function handleLibraryRoute(
     );
   }
 
+  if (action === "raw") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      throw new SidecarError("method_not_allowed", "Use GET or HEAD for library raw file.", 405);
+    }
+    await helpers.requireSessionScope("orchestration:read");
+    await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+    const relPath = requireQueryString(url, "path");
+    const fileInfo = await deps.storage.resolveExistingFile(relPath);
+    const rawDownload = url.searchParams.get("download");
+    const download = rawDownload === "1" || rawDownload === "true";
+
+    response.setHeader("content-type", fileInfo.mimeType);
+    response.setHeader("accept-ranges", "bytes");
+    response.setHeader("x-content-type-options", "nosniff");
+    response.setHeader("cache-control", "private, no-cache");
+    response.setHeader(
+      "content-disposition",
+      `${download ? "attachment" : "inline"}; ${encodeContentDispositionFileName(fileInfo.name)}`,
+    );
+
+    const rangeHeader = typeof request.headers.range === "string" ? request.headers.range : null;
+    if (rangeHeader) {
+      const parsedRange = parseSingleByteRange(rangeHeader, fileInfo.sizeBytes);
+      if (!parsedRange) {
+        response.statusCode = 416;
+        response.setHeader("content-range", `bytes */${String(fileInfo.sizeBytes)}`);
+        response.setHeader("content-length", "0");
+        response.end();
+        return;
+      }
+      const chunkLength = parsedRange.end - parsedRange.start + 1;
+      response.statusCode = 206;
+      response.setHeader(
+        "content-range",
+        `bytes ${String(parsedRange.start)}-${String(parsedRange.end)}/${String(fileInfo.sizeBytes)}`,
+      );
+      response.setHeader("content-length", String(chunkLength));
+      if (request.method === "HEAD") {
+        response.end();
+        return;
+      }
+      await streamFileRange(fileInfo.absPath, response, parsedRange);
+      return;
+    }
+
+    response.statusCode = 200;
+    response.setHeader("content-length", String(fileInfo.sizeBytes));
+    if (request.method === "HEAD") {
+      response.end();
+      return;
+    }
+    await streamFileRange(fileInfo.absPath, response);
+    return;
+  }
+
+  if (action === "passage-media") {
+    if (request.method !== "GET") {
+      throw new SidecarError("method_not_allowed", "Use GET for library passage media.", 405);
+    }
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!response.writableFinished) controller.abort();
+    };
+    if (response.destroyed || response.writableEnded) {
+      controller.abort();
+    } else {
+      response.once("close", onClose);
+    }
+    try {
+      await helpers.requireSessionScope("orchestration:read");
+      await helpers.requireLocalEnv(requireQueryString(url, "environmentId"));
+      const documentId = requireQueryString(url, "documentId").trim();
+      if (!/^[A-Za-z0-9._:-]{1,128}$/u.test(documentId)) {
+        throw new SidecarError("invalid_request", '"documentId" is invalid.', 400);
+      }
+      const rawIndex = requireQueryString(url, "index").trim();
+      if (!/^\d{1,7}$/u.test(rawIndex)) {
+        throw new SidecarError("invalid_request", '"index" must be a non-negative integer.', 400);
+      }
+      const passageIndex = Number(rawIndex);
+      if (controller.signal.aborted) return;
+      const media = await deps.runner.fetchPassageMedia(
+        documentId,
+        passageIndex,
+        controller.signal,
+      );
+      if (!response.writableEnded && !response.destroyed) {
+        response.statusCode = 200;
+        response.setHeader("content-type", media.contentType);
+        response.setHeader("content-length", String(media.bytes.byteLength));
+        response.setHeader("x-content-type-options", "nosniff");
+        response.setHeader("cache-control", "private, max-age=300");
+        response.end(media.bytes);
+      }
+    } catch (error) {
+      if (controller.signal.aborted && (response.destroyed || response.writableEnded)) {
+        return;
+      }
+      throw error;
+    } finally {
+      response.off("close", onClose);
+    }
+    return;
+  }
+
   if (action === "search") {
     if (request.method !== "POST") {
       throw new SidecarError("method_not_allowed", "Use POST for library search.", 405);
@@ -485,40 +707,41 @@ export async function handleLibraryRoute(
       const query = requireBodyString(body, "query", 1_000);
       const folder = optionalBodyString(body, "folder", 512);
       const limit = optionalBodyNumber(body, "limit");
-      const rawMode = optionalBodyString(body, "mode", 32);
-      let mode: LibrarySearchMode = "hybrid";
-      if (rawMode !== undefined) {
-        if (rawMode !== "hybrid" && rawMode !== "vector" && rawMode !== "fts") {
-          throw new SidecarError("invalid_request", '"mode" must be hybrid, vector, or fts.', 400);
-        }
-        mode = rawMode;
-      }
+      const mediaTypes = parseMediaTypesOption(body.mediaTypes);
       if (controller.signal.aborted) return;
       const result = await deps.runner.search({
         query,
         ...(folder !== undefined ? { folder } : {}),
         ...(limit !== undefined ? { limit } : {}),
-        mode,
+        ...(mediaTypes !== undefined ? { mediaTypes } : {}),
         signal: controller.signal,
       });
       if (!response.writableEnded && !response.destroyed) {
         sendJson(response, 200, {
           query: result.query,
-          mode: result.mode,
-          embeddingModel: result.embeddingModel,
+          folder: result.folder,
+          mediaTypes: result.mediaTypes,
           durationMs: result.durationMs,
           ...(result.indexState ? { indexState: result.indexState } : {}),
           ...(result.notice ? { notice: result.notice } : {}),
           hits: result.hits.map((hit) => {
             const dir = path.posix.dirname(hit.path);
             return {
-              id: `${hit.path}:${String(hit.startLine)}-${String(hit.endLine)}`,
+              id: `${hit.documentId}:${String(hit.passageIndex)}:${String(hit.rank)}`,
               path: hit.path,
               fileName: path.posix.basename(hit.path),
               folder: dir === "." ? "" : dir,
               rank: hit.rank,
               score: hit.score,
-              kind: hit.kind ?? hit.entityType ?? "text",
+              mediaType: hit.mediaType,
+              mimeType: hit.mimeType,
+              documentId: hit.documentId,
+              passageIndex: hit.passageIndex,
+              page: hit.page,
+              startMs: hit.startMs,
+              endMs: hit.endMs,
+              hasPassageMedia: hit.hasPassageMedia,
+              kind: hit.mediaType,
               heading: hit.heading,
               scope: hit.scope,
               startLine: hit.startLine,
@@ -550,10 +773,8 @@ export async function handleLibraryRoute(
     await helpers.requireLocalEnv(requireBodyString(body, "environmentId", 512));
     const rebuild = optionalBodyBoolean(body, "rebuild");
     const wait = optionalBodyBoolean(body, "wait");
-    const embeddingModel = optionalBodyString(body, "embeddingModel", 128);
     const outcome = await deps.runner.triggerIndex({
       ...(rebuild !== undefined ? { rebuild } : {}),
-      ...(embeddingModel !== undefined ? { embeddingModel } : {}),
       ...(wait !== undefined ? { wait } : {}),
     });
     const status = await deps.runner.getStatus();
@@ -683,6 +904,8 @@ export async function handleLibraryRoute(
         attachmentId: item.attachmentId,
         fileName: item.name,
         extension: item.ext,
+        mediaType: item.mediaType,
+        mimeType: item.mimeType,
         sizeBytes: item.sizeBytes,
         threadTitle: item.threadTitle,
         createdAt: parseTimestampMs(item.createdAt) ?? Math.round(item.mtimeMs),

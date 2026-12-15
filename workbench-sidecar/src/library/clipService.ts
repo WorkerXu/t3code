@@ -16,9 +16,14 @@ import {
   type FirecrawlHtmlCliRunner,
   type LibraryClipMode,
 } from "./firecrawlHtml.ts";
-import { LibraryStorage, validateLibraryRelativePath } from "./storage.ts";
+import type { LibraryIndexEngine } from "./hindsightLibraryEngine.ts";
+import {
+  LibraryStorage,
+  getLibraryMediaCategory,
+  getLibraryMimeType,
+  validateLibraryRelativePath,
+} from "./storage.ts";
 import type { LibraryEntry } from "./types.ts";
-import type { ZvecLibraryRunner } from "./zvecRunner.ts";
 
 export const MAX_CLIP_HTML_BYTES = 4 * 1024 * 1024;
 export const MAX_CLIP_TEXT_BYTES = 2 * 1024 * 1024;
@@ -83,7 +88,7 @@ export interface LibraryClipCommitResult {
 
 export interface LibraryClipServiceOptions {
   readonly storage: LibraryStorage;
-  readonly runner: Pick<ZvecLibraryRunner, "triggerIndex">;
+  readonly runner: Pick<LibraryIndexEngine, "triggerIndex">;
   readonly firecrawl?: Pick<FirecrawlService, "resolveExecutable"> | undefined;
   readonly runHtmlCli?: FirecrawlHtmlCliRunner | undefined;
   readonly now?: (() => number) | undefined;
@@ -382,7 +387,7 @@ interface CachedClipPreview {
 
 export class LibraryClipService {
   readonly #storage: LibraryStorage;
-  readonly #runner: Pick<ZvecLibraryRunner, "triggerIndex">;
+  readonly #runner: Pick<LibraryIndexEngine, "triggerIndex">;
   readonly #firecrawl: Pick<FirecrawlService, "resolveExecutable"> | undefined;
   readonly #runHtmlCli: FirecrawlHtmlCliRunner | undefined;
   readonly #now: () => number;
@@ -735,6 +740,7 @@ export class LibraryClipService {
     const stat = await fs.stat(absPath);
     const name = path.posix.basename(safeRel);
     const dir = path.posix.dirname(safeRel);
+    const ext = path.posix.extname(name).toLowerCase();
     return {
       kind: "file",
       name,
@@ -742,7 +748,9 @@ export class LibraryClipService {
       parentPath: dir === "." ? "" : dir,
       sizeBytes: stat.size,
       mtimeMs: stat.mtimeMs,
-      ext: path.posix.extname(name).toLowerCase(),
+      ext,
+      mediaType: getLibraryMediaCategory(ext) ?? "text",
+      mimeType: getLibraryMimeType(ext),
     };
   }
 }

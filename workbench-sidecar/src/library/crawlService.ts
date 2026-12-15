@@ -10,6 +10,7 @@ import {
   type FirecrawlService,
   validatePublicWebpageUrl,
 } from "../firecrawl/service.ts";
+import type { LibraryIndexEngine } from "./hindsightLibraryEngine.ts";
 import { LibraryStorage, validateLibraryRelativePath } from "./storage.ts";
 import type {
   LibraryCrawlBrowserMode,
@@ -18,7 +19,6 @@ import type {
   LibraryCrawlMode,
   LibraryEntry,
 } from "./types.ts";
-import type { ZvecLibraryRunner } from "./zvecRunner.ts";
 
 export const DEFAULT_CRAWL_LIMIT = 50;
 export const MIN_CRAWL_LIMIT = 1;
@@ -146,7 +146,7 @@ export type CrawlSpawner = (input: CrawlSpawnInput) => CrawlProcessHandle;
 
 export interface LibraryCrawlServiceOptions {
   readonly storage: LibraryStorage;
-  readonly runner: Pick<ZvecLibraryRunner, "triggerIndex">;
+  readonly runner: Pick<LibraryIndexEngine, "triggerIndex">;
   readonly firecrawl: Pick<FirecrawlService, "scrape" | "resolveExecutable">;
   readonly spawnCrawl?: CrawlSpawner;
   readonly now?: () => number;
@@ -377,7 +377,7 @@ function toPublicJob(job: InternalCrawlJob): LibraryCrawlJob {
 
 export class LibraryCrawlService {
   readonly #storage: LibraryStorage;
-  readonly #runner: Pick<ZvecLibraryRunner, "triggerIndex">;
+  readonly #runner: Pick<LibraryIndexEngine, "triggerIndex">;
   readonly #firecrawl: Pick<FirecrawlService, "scrape" | "resolveExecutable">;
   readonly #spawnCrawl: CrawlSpawner;
   readonly #now: () => number;

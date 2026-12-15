@@ -13,14 +13,15 @@ import type {
   ImportedAttachmentsResult,
   LibraryEntry,
   LibraryFilePreview,
+  LibraryMediaCategory,
   LibraryStorageSummary,
   LibraryTreeResponse,
 } from "./types.ts";
 
-export const MAX_LIBRARY_UPLOAD_BYTES = 50 * 1024 * 1024;
+export const MAX_LIBRARY_UPLOAD_BYTES = 200 * 1024 * 1024;
 export const BINARY_SNIFF_BYTES = 4 * 1024;
 export const UNSUPPORTED_FILE_TYPE_MESSAGE =
-  "当前纯文本资料库仅支持 Markdown、TXT、HTML、JSON、YAML、CSV 及常见代码文件，暂不支持图片或 PDF 等二进制文件。";
+  "不支持该文件格式，当前支持文本/Markdown/代码、PDF/Office 文档、图片及音视频文件。";
 
 const MAX_RELATIVE_PATH_LENGTH = 512;
 const MAX_SEGMENT_BYTES = 220;
@@ -31,21 +32,27 @@ const MAX_HISTORICAL_ATTACHMENTS = 500;
 const MAX_IMPORT_BATCH_SIZE = 50;
 const SQLITE_BUSY_TIMEOUT_MS = 3_000;
 
-export const ALLOWED_LIBRARY_EXTENSIONS: ReadonlySet<string> = new Set([
+export const TEXT_LIBRARY_EXTENSIONS: ReadonlySet<string> = new Set([
   ".md",
+  ".markdown",
   ".mdx",
   ".txt",
   ".rst",
+  ".adoc",
   ".html",
   ".htm",
   ".json",
   ".jsonc",
+  ".jsonl",
   ".yaml",
   ".yml",
   ".toml",
   ".xml",
   ".csv",
+  ".tsv",
   ".ts",
+  ".mts",
+  ".cts",
   ".tsx",
   ".js",
   ".jsx",
@@ -64,28 +71,179 @@ export const ALLOWED_LIBRARY_EXTENSIONS: ReadonlySet<string> = new Set([
   ".sh",
   ".bash",
   ".zsh",
+  ".fish",
   ".sql",
   ".css",
   ".scss",
   ".less",
   ".vue",
   ".svelte",
+  ".astro",
   ".swift",
   ".kt",
+  ".kts",
+  ".scala",
   ".rb",
   ".php",
   ".graphql",
+  ".gql",
+  ".proto",
+  ".tf",
+  ".hcl",
+  ".ini",
+  ".conf",
+  ".cfg",
+  ".log",
+  ".tex",
+  ".org",
+  ".lua",
+  ".r",
+  ".dart",
+  ".ex",
+  ".exs",
+  ".erl",
+  ".hs",
+  ".ml",
+  ".clj",
+  ".zig",
+  ".nim",
+]);
+
+export const DOCUMENT_LIBRARY_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".pdf",
+  ".docx",
+  ".pptx",
+  ".xlsx",
+  ".doc",
+  ".ppt",
+  ".xls",
+  ".odt",
+  ".epub",
+]);
+
+export const IMAGE_LIBRARY_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+]);
+
+export const AUDIO_LIBRARY_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".mp3",
+  ".wav",
+  ".m4a",
+  ".ogg",
+  ".flac",
+  ".aac",
+]);
+
+export const VIDEO_LIBRARY_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".mp4",
+  ".mov",
+  ".webm",
+  ".mkv",
+]);
+
+export const ALLOWED_LIBRARY_EXTENSIONS: ReadonlySet<string> = new Set([
+  ...TEXT_LIBRARY_EXTENSIONS,
+  ...DOCUMENT_LIBRARY_EXTENSIONS,
+  ...IMAGE_LIBRARY_EXTENSIONS,
+  ...AUDIO_LIBRARY_EXTENSIONS,
+  ...VIDEO_LIBRARY_EXTENSIONS,
 ]);
 
 export const ALLOWED_LIBRARY_BASENAMES: ReadonlySet<string> = new Set(["dockerfile", "makefile"]);
 
+const LIBRARY_MIME_TYPES: Readonly<Record<string, string>> = {
+  ".pdf": "application/pdf",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".doc": "application/msword",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".xls": "application/vnd.ms-excel",
+  ".odt": "application/vnd.oasis.opendocument.text",
+  ".epub": "application/epub+zip",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".flac": "audio/flac",
+  ".aac": "audio/aac",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+  ".md": "text/markdown; charset=utf-8",
+  ".markdown": "text/markdown; charset=utf-8",
+  ".mdx": "text/markdown; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".jsonc": "application/json; charset=utf-8",
+  ".jsonl": "application/x-ndjson; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".tsv": "text/tab-separated-values; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".yaml": "text/yaml; charset=utf-8",
+  ".yml": "text/yaml; charset=utf-8",
+};
+
+function normalizeExtLookup(extOrFileName: string): {
+  readonly base: string;
+  readonly ext: string;
+} {
+  const trimmed = extOrFileName.trim().toLowerCase();
+  if (!trimmed) return { base: "", ext: "" };
+  if (trimmed.startsWith(".") && !trimmed.includes("/") && trimmed.lastIndexOf(".") === 0) {
+    return { base: trimmed, ext: trimmed };
+  }
+  const base = path.posix.basename(trimmed);
+  if (ALLOWED_LIBRARY_BASENAMES.has(base)) {
+    return { base, ext: base };
+  }
+  const ext = path.posix.extname(base);
+  return { base, ext };
+}
+
+export function getLibraryMediaCategory(extOrFileName: string): LibraryMediaCategory | null {
+  const { base, ext } = normalizeExtLookup(extOrFileName);
+  if (!base) return null;
+  if (ALLOWED_LIBRARY_BASENAMES.has(base)) return "text";
+  if (!ext) return null;
+  if (TEXT_LIBRARY_EXTENSIONS.has(ext)) return "text";
+  if (DOCUMENT_LIBRARY_EXTENSIONS.has(ext)) return "document";
+  if (IMAGE_LIBRARY_EXTENSIONS.has(ext)) return "image";
+  if (AUDIO_LIBRARY_EXTENSIONS.has(ext)) return "audio";
+  if (VIDEO_LIBRARY_EXTENSIONS.has(ext)) return "video";
+  return null;
+}
+
+export function getLibraryMimeType(extOrFileName: string): string {
+  const { base, ext } = normalizeExtLookup(extOrFileName);
+  if (ALLOWED_LIBRARY_BASENAMES.has(base)) {
+    return "text/plain; charset=utf-8";
+  }
+  if (ext && LIBRARY_MIME_TYPES[ext]) {
+    return LIBRARY_MIME_TYPES[ext]!;
+  }
+  if (ext && TEXT_LIBRARY_EXTENSIONS.has(ext)) {
+    return "text/plain; charset=utf-8";
+  }
+  return "application/octet-stream";
+}
+
 export function isAllowedLibraryFileName(fileName: string): boolean {
   const base = path.posix.basename(fileName).trim();
   if (!base || base.startsWith(".")) return false;
-  const lower = base.toLowerCase();
-  if (ALLOWED_LIBRARY_BASENAMES.has(lower)) return true;
-  const ext = path.posix.extname(lower);
-  return ext.length > 0 && ALLOWED_LIBRARY_EXTENSIONS.has(ext);
+  return getLibraryMediaCategory(base) !== null;
 }
 
 export function assertAllowedLibraryFileName(fileName: string): void {
@@ -169,13 +327,7 @@ export function validateLibraryRelativePath(
   }
   const segments = withoutTrailing.split("/");
   for (const segment of segments) {
-    if (
-      segment.length === 0 ||
-      segment === "." ||
-      segment === ".." ||
-      segment.startsWith(".") ||
-      segment === ".zvec-grep"
-    ) {
+    if (segment.length === 0 || segment === "." || segment === ".." || segment.startsWith(".")) {
       throw new SidecarError("invalid_path", "路径包含不允许的段（如 .. 或隐藏目录）。", 400);
     }
     if (Buffer.byteLength(segment, "utf8") > MAX_SEGMENT_BYTES) {
@@ -639,6 +791,7 @@ export class LibraryStorage {
         if (!isAllowedLibraryFileName(dirent.name)) continue;
         const stat = await fs.stat(childAbs).catch(() => null);
         if (!stat) continue;
+        const ext = fileExtensionOf(dirent.name);
         files.push({
           kind: "file",
           name: dirent.name,
@@ -646,7 +799,9 @@ export class LibraryStorage {
           parentPath: relPath,
           sizeBytes: stat.size,
           mtimeMs: stat.mtimeMs,
-          ext: fileExtensionOf(dirent.name),
+          ext,
+          mediaType: getLibraryMediaCategory(ext) ?? "text",
+          mimeType: getLibraryMimeType(ext),
         });
       }
     }
@@ -684,6 +839,8 @@ export class LibraryStorage {
       readonly name: string;
       readonly folder: string;
       readonly extension: string;
+      readonly mediaType: LibraryMediaCategory;
+      readonly mimeType: string;
       readonly sizeBytes: number;
       readonly updatedAt: number;
     }[];
@@ -719,6 +876,8 @@ export class LibraryStorage {
       readonly name: string;
       readonly folder: string;
       readonly extension: string;
+      readonly mediaType: LibraryMediaCategory;
+      readonly mimeType: string;
       readonly sizeBytes: number;
       readonly updatedAt: number;
     }> = [];
@@ -756,11 +915,14 @@ export class LibraryStorage {
           totalFiles += 1;
           totalSizeBytes += stat.size;
           if (folderMatchesPrefix(relPrefix)) {
+            const ext = fileExtensionOf(dirent.name);
             matchedFiles.push({
               path: childRel,
               name: dirent.name,
               folder: relPrefix,
-              extension: fileExtensionOf(dirent.name),
+              extension: ext,
+              mediaType: getLibraryMediaCategory(ext) ?? "text",
+              mimeType: getLibraryMimeType(ext),
               sizeBytes: stat.size,
               updatedAt: Math.round(stat.mtimeMs),
             });
@@ -781,6 +943,111 @@ export class LibraryStorage {
     };
   }
 
+  async listAllIndexableFiles(): Promise<
+    readonly {
+      readonly relPath: string;
+      readonly absPath: string;
+      readonly name: string;
+      readonly folder: string;
+      readonly ext: string;
+      readonly mediaType: LibraryMediaCategory;
+      readonly mimeType: string;
+      readonly sizeBytes: number;
+      readonly mtimeMs: number;
+    }[]
+  > {
+    const realRoot = await this.ensureRoot();
+    const files: Array<{
+      readonly relPath: string;
+      readonly absPath: string;
+      readonly name: string;
+      readonly folder: string;
+      readonly ext: string;
+      readonly mediaType: LibraryMediaCategory;
+      readonly mimeType: string;
+      readonly sizeBytes: number;
+      readonly mtimeMs: number;
+    }> = [];
+
+    const walk = async (absDir: string, relPrefix: string): Promise<void> => {
+      const dirents = await fs.readdir(absDir, { withFileTypes: true }).catch(() => []);
+      for (const dirent of dirents) {
+        if (dirent.name.startsWith(".") || dirent.isSymbolicLink()) continue;
+        const childAbs = path.join(absDir, dirent.name);
+        const childRel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+        if (dirent.isDirectory()) {
+          await walk(childAbs, childRel);
+        } else if (dirent.isFile() && isAllowedLibraryFileName(dirent.name)) {
+          const stat = await fs.stat(childAbs).catch(() => null);
+          if (!stat) continue;
+          const ext = fileExtensionOf(dirent.name);
+          files.push({
+            relPath: childRel,
+            absPath: childAbs,
+            name: dirent.name,
+            folder: relPrefix,
+            ext,
+            mediaType: getLibraryMediaCategory(ext) ?? "text",
+            mimeType: getLibraryMimeType(ext),
+            sizeBytes: stat.size,
+            mtimeMs: stat.mtimeMs,
+          });
+        }
+      }
+    };
+
+    await walk(realRoot, "");
+    files.sort((a, b) => a.relPath.localeCompare(b.relPath));
+    return files;
+  }
+
+  async resolveExistingFile(rawPath: string): Promise<{
+    readonly relPath: string;
+    readonly absPath: string;
+    readonly name: string;
+    readonly ext: string;
+    readonly mediaType: LibraryMediaCategory;
+    readonly mimeType: string;
+    readonly sizeBytes: number;
+    readonly mtimeMs: number;
+  }> {
+    const { relPath, absPath, realRoot } = await this.resolveSafePath(rawPath, {
+      allowEmpty: false,
+    });
+    const name = path.posix.basename(relPath);
+    assertAllowedLibraryFileName(name);
+
+    let stat: Awaited<ReturnType<typeof fs.lstat>>;
+    try {
+      stat = await fs.lstat(absPath);
+    } catch (error) {
+      const errno = error as NodeJS.ErrnoException;
+      if (errno.code === "ENOENT") {
+        throw new SidecarError("not_found", `本地资料文件不存在：${relPath}`, 404);
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new SidecarError("invalid_path", "目标不是有效的资料文件。", 400);
+    }
+    const realAbs = await fs.realpath(absPath);
+    if (!isWithinRoot(realAbs, realRoot)) {
+      throw new SidecarError("invalid_path", "目标路径解析后超出资料库根目录。", 400);
+    }
+    const ext = fileExtensionOf(name);
+    const mediaType = getLibraryMediaCategory(ext) ?? "text";
+    return {
+      relPath,
+      absPath: realAbs,
+      name,
+      ext,
+      mediaType,
+      mimeType: getLibraryMimeType(ext),
+      sizeBytes: stat.size,
+      mtimeMs: stat.mtimeMs,
+    };
+  }
+
   async saveUploadedStream(input: {
     readonly request: IncomingMessage;
     readonly rawFileName: string | null | undefined;
@@ -789,6 +1056,7 @@ export class LibraryStorage {
   }): Promise<{ readonly file: LibraryEntry; readonly overwritten: boolean }> {
     const fileName = sanitizeLibraryFileName(input.rawFileName);
     assertAllowedLibraryFileName(fileName);
+    const mediaType = getLibraryMediaCategory(fileName) ?? "text";
 
     const rawContentLength = input.request.headers["content-length"];
     if (typeof rawContentLength === "string" && /^\d+$/u.test(rawContentLength.trim())) {
@@ -797,7 +1065,7 @@ export class LibraryStorage {
         throw new SidecarError("empty_upload", "不能上传空文件。", 400);
       }
       if (declaredLength > MAX_LIBRARY_UPLOAD_BYTES) {
-        throw new SidecarError("payload_too_large", "单个文件大小不能超过 50 MiB。", 413);
+        throw new SidecarError("payload_too_large", "单个文件大小不能超过 200 MiB。", 413);
       }
     }
 
@@ -820,10 +1088,10 @@ export class LibraryStorage {
 
         sizeBytes += chunk.byteLength;
         if (sizeBytes > MAX_LIBRARY_UPLOAD_BYTES) {
-          throw new SidecarError("payload_too_large", "单个文件大小不能超过 50 MiB。", 413);
+          throw new SidecarError("payload_too_large", "单个文件大小不能超过 200 MiB。", 413);
         }
 
-        if (sniffedBytes < BINARY_SNIFF_BYTES) {
+        if (mediaType === "text" && sniffedBytes < BINARY_SNIFF_BYTES) {
           const remaining = BINARY_SNIFF_BYTES - sniffedBytes;
           const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
           if (containsNulByte(slice)) {
@@ -907,7 +1175,7 @@ export class LibraryStorage {
       throw new SidecarError("empty_upload", "不能写入空文件。", 400);
     }
     if (buffer.byteLength > MAX_LIBRARY_UPLOAD_BYTES) {
-      throw new SidecarError("payload_too_large", "单个文件大小不能超过 50 MiB。", 413);
+      throw new SidecarError("payload_too_large", "单个文件大小不能超过 200 MiB。", 413);
     }
     if (containsNulByte(buffer)) {
       throw new SidecarError("unsupported_file_type", UNSUPPORTED_FILE_TYPE_MESSAGE, 400);
@@ -946,7 +1214,7 @@ export class LibraryStorage {
       throw new SidecarError("empty_upload", "不能写入空文件。", 400);
     }
     if (buffer.byteLength > MAX_LIBRARY_UPLOAD_BYTES) {
-      throw new SidecarError("payload_too_large", "单个文件大小不能超过 50 MiB。", 413);
+      throw new SidecarError("payload_too_large", "单个文件大小不能超过 200 MiB。", 413);
     }
     if (containsNulByte(buffer)) {
       throw new SidecarError("unsupported_file_type", UNSUPPORTED_FILE_TYPE_MESSAGE, 400);
@@ -994,47 +1262,57 @@ export class LibraryStorage {
 
   async readFileText(rawPath: string): Promise<{
     readonly relPath: string;
+    readonly absPath: string;
     readonly name: string;
     readonly ext: string;
+    readonly mediaType: "text";
+    readonly mimeType: string;
     readonly sizeBytes: number;
     readonly mtimeMs: number;
     readonly text: string;
   }> {
-    const { relPath, absPath } = await this.resolveSafePath(rawPath, { allowEmpty: false });
-    const name = path.posix.basename(relPath);
-    assertAllowedLibraryFileName(name);
-
-    let stat: Awaited<ReturnType<typeof fs.lstat>>;
-    try {
-      stat = await fs.lstat(absPath);
-    } catch (error) {
-      const errno = error as NodeJS.ErrnoException;
-      if (errno.code === "ENOENT") {
-        throw new SidecarError("not_found", `本地资料文件不存在：${relPath}`, 404);
-      }
-      throw error;
+    const info = await this.resolveExistingFile(rawPath);
+    if (info.mediaType !== "text") {
+      throw new SidecarError("unsupported_file_type", "该文件不是纯文本文档。", 400);
     }
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      throw new SidecarError("invalid_path", "目标不是有效的文本文件。", 400);
-    }
-    if (stat.size > MAX_LIBRARY_UPLOAD_BYTES) {
+    if (info.sizeBytes > MAX_LIBRARY_UPLOAD_BYTES) {
       throw new SidecarError("payload_too_large", "文件过大，无法读取预览。", 413);
     }
-    const raw = await fs.readFile(absPath);
+    const raw = await fs.readFile(info.absPath);
     if (containsNulByte(raw)) {
       throw new SidecarError("unsupported_file_type", UNSUPPORTED_FILE_TYPE_MESSAGE, 400);
     }
     return {
-      relPath,
-      name,
-      ext: fileExtensionOf(name),
-      sizeBytes: stat.size,
-      mtimeMs: stat.mtimeMs,
+      relPath: info.relPath,
+      absPath: info.absPath,
+      name: info.name,
+      ext: info.ext,
+      mediaType: "text",
+      mimeType: info.mimeType,
+      sizeBytes: info.sizeBytes,
+      mtimeMs: info.mtimeMs,
       text: raw.toString("utf8"),
     };
   }
 
   async readFilePreview(rawPath: string, rawMaxChars?: number): Promise<LibraryFilePreview> {
+    const info = await this.resolveExistingFile(rawPath);
+    if (info.mediaType !== "text") {
+      return {
+        path: info.relPath,
+        name: info.name,
+        ext: info.ext,
+        mediaType: info.mediaType,
+        mimeType: info.mimeType,
+        previewableAsText: false,
+        sizeBytes: info.sizeBytes,
+        mtimeMs: info.mtimeMs,
+        totalLines: 0,
+        totalChars: 0,
+        content: "",
+        truncated: false,
+      };
+    }
     const maxChars =
       typeof rawMaxChars === "number" && Number.isFinite(rawMaxChars)
         ? Math.min(MAX_PREVIEW_MAX_CHARS, Math.max(MIN_PREVIEW_MAX_CHARS, Math.floor(rawMaxChars)))
@@ -1047,6 +1325,9 @@ export class LibraryStorage {
       path: loaded.relPath,
       name: loaded.name,
       ext: loaded.ext,
+      mediaType: "text",
+      mimeType: loaded.mimeType,
+      previewableAsText: true,
       sizeBytes: loaded.sizeBytes,
       mtimeMs: loaded.mtimeMs,
       totalLines,
@@ -1077,6 +1358,7 @@ export class LibraryStorage {
     }
 
     if (src.relPath === dst.relPath) {
+      const ext = fileExtensionOf(dstName);
       return {
         kind: "file",
         name: dstName,
@@ -1084,7 +1366,9 @@ export class LibraryStorage {
         parentPath: parentPosixPath(dst.relPath),
         sizeBytes: srcStat.size,
         mtimeMs: srcStat.mtimeMs,
-        ext: fileExtensionOf(dstName),
+        ext,
+        mediaType: getLibraryMediaCategory(ext) ?? "text",
+        mimeType: getLibraryMimeType(ext),
       };
     }
 
@@ -1106,6 +1390,7 @@ export class LibraryStorage {
 
     await fs.rename(src.absPath, dst.absPath);
     const nextStat = await fs.stat(dst.absPath);
+    const dstExt = fileExtensionOf(dstName);
     return {
       kind: "file",
       name: dstName,
@@ -1113,7 +1398,9 @@ export class LibraryStorage {
       parentPath: dstParent,
       sizeBytes: nextStat.size,
       mtimeMs: nextStat.mtimeMs,
-      ext: fileExtensionOf(dstName),
+      ext: dstExt,
+      mediaType: getLibraryMediaCategory(dstExt) ?? "text",
+      mimeType: getLibraryMimeType(dstExt),
     };
   }
 
@@ -1186,16 +1473,22 @@ export class LibraryStorage {
       const meta = dbMeta.byDiskName.get(dirent.name) ?? dbMeta.byId.get(idFromDisk) ?? null;
       const displayName = meta?.name ?? dirent.name;
 
-      if (!isAllowedLibraryFileName(displayName)) continue;
+      const mediaType = getLibraryMediaCategory(displayName);
+      if (!mediaType) continue;
 
-      const head = await readHeadBytes(realFile, BINARY_SNIFF_BYTES).catch(() => null);
-      if (!head || containsNulByte(head)) continue;
+      if (mediaType === "text") {
+        const head = await readHeadBytes(realFile, BINARY_SNIFF_BYTES).catch(() => null);
+        if (!head || containsNulByte(head)) continue;
+      }
 
+      const ext = fileExtensionOf(displayName);
       items.push({
         attachmentId: meta?.attachmentId ?? dirent.name,
         diskName: dirent.name,
         name: displayName,
-        ext: fileExtensionOf(displayName),
+        ext,
+        mediaType,
+        mimeType: getLibraryMimeType(ext),
         sizeBytes: stat.size,
         mtimeMs: stat.mtimeMs,
         threadId: meta?.threadId ?? null,
@@ -1257,7 +1550,10 @@ export class LibraryStorage {
       const match =
         byId.get(requestedId) ?? byDiskName.get(requestedId) ?? byDiskStem.get(requestedId);
       if (!match || !realAttachmentsDir) {
-        skipped.push({ attachmentId: requestedId, reason: "附件不存在或不是可导入的纯文本文件。" });
+        skipped.push({
+          attachmentId: requestedId,
+          reason: "附件不存在或不是资料库支持的文件格式。",
+        });
         continue;
       }
 
@@ -1276,7 +1572,7 @@ export class LibraryStorage {
         safeName = sanitizeLibraryFileName(targetDisplayName);
         assertAllowedLibraryFileName(safeName);
       } catch {
-        skipped.push({ attachmentId: requestedId, reason: "文件名不符合纯文本资料库格式要求。" });
+        skipped.push({ attachmentId: requestedId, reason: "文件名不符合资料库格式要求。" });
         continue;
       }
 
@@ -1330,6 +1626,7 @@ export class LibraryStorage {
       await fs.rename(input.partPath, destPath);
       const stat = await fs.stat(destPath);
       const relPath = input.folderRel ? `${input.folderRel}/${input.fileName}` : input.fileName;
+      const ext = fileExtensionOf(input.fileName);
       return {
         file: {
           kind: "file",
@@ -1338,7 +1635,9 @@ export class LibraryStorage {
           parentPath: input.folderRel,
           sizeBytes: stat.size,
           mtimeMs: stat.mtimeMs,
-          ext: fileExtensionOf(input.fileName),
+          ext,
+          mediaType: getLibraryMediaCategory(ext) ?? "text",
+          mimeType: getLibraryMimeType(ext),
         },
         overwritten: existed,
       };
@@ -1352,6 +1651,7 @@ export class LibraryStorage {
         await fs.unlink(input.partPath).catch(() => undefined);
         const stat = await fs.stat(destPath);
         const relPath = input.folderRel ? `${input.folderRel}/${candidateName}` : candidateName;
+        const ext = fileExtensionOf(candidateName);
         return {
           file: {
             kind: "file",
@@ -1360,7 +1660,9 @@ export class LibraryStorage {
             parentPath: input.folderRel,
             sizeBytes: stat.size,
             mtimeMs: stat.mtimeMs,
-            ext: fileExtensionOf(candidateName),
+            ext,
+            mediaType: getLibraryMediaCategory(ext) ?? "text",
+            mimeType: getLibraryMimeType(ext),
           },
           overwritten: false,
         };

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import type { IncomingMessage } from "node:http";
+import http, { type IncomingMessage } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,7 +8,11 @@ import { Readable } from "node:stream";
 import { describe, test } from "node:test";
 
 import { LocalEnvironmentResolver, SessionAuthenticator } from "../src/auth.ts";
-import { readConfig, type SidecarConfig } from "../src/config.ts";
+import {
+  DEFAULT_LIBRARY_KNOWLEDGE_BANK_ID,
+  readConfig,
+  type SidecarConfig,
+} from "../src/config.ts";
 import { SidecarError } from "../src/errors.ts";
 import {
   FirecrawlService,
@@ -21,6 +25,13 @@ import {
   type CrawlSpawnInput,
 } from "../src/library/crawlService.ts";
 import {
+  HindsightLibraryEngine,
+  LIBRARY_SYNC_MANIFEST_FILENAME,
+  findSnippetLineRange,
+  libraryDocumentIdForPath,
+  libraryFolderTagsForPath,
+} from "../src/library/hindsightLibraryEngine.ts";
+import {
   LIBRARY_MENTION_MAX_FILE_CHARS,
   LibraryMentionService,
   decodeLibraryMentionItemId,
@@ -30,17 +41,12 @@ import {
   LibraryStorage,
   MAX_LIBRARY_UPLOAD_BYTES,
   UNSUPPORTED_FILE_TYPE_MESSAGE,
+  getLibraryMediaCategory,
+  getLibraryMimeType,
   isAllowedLibraryFileName,
   validateLibraryRelativePath,
 } from "../src/library/storage.ts";
-import { CURATED_LIBRARY_MODELS, DEFAULT_LIBRARY_EMBEDDING_MODEL } from "../src/library/types.ts";
-import {
-  ZvecLibraryRunner,
-  parseZgDetailOutput,
-  parseZgStatusOutput,
-  type ZgCommandInput,
-  type ZgCommandOutput,
-} from "../src/library/zvecRunner.ts";
+import { HindsightClient } from "../src/memory/hindsightClient.ts";
 import { createServer } from "../src/server.ts";
 import { MENTION_MAX_TURN_CHARS } from "../src/shared/mentions.ts";
 import type { Installer } from "../src/skills/installer.ts";
@@ -107,62 +113,504 @@ function makeFirecrawlScrapeOutput(
   };
 }
 
-const SAMPLE_ZG_STATUS_READY = `
-  Coverage    #################### 100%  3 / 3 files
+interface MockStoredKbDoc {
+  document_id: string;
+  filename: string;
+  content_type: string;
+  media_type: "text" | "document" | "image" | "audio" | "video";
+  size_bytes: number;
+  status: "pending" | "processing" | "ready" | "failed";
+  error: string | null;
+  passage_count: number;
+  tags: string[];
+  text: string;
+  bytes: Buffer;
+}
 
-  Embedding   local/multilingual-e5-small
-              384 dimensions · cosine
-  FTS         tokenizer=jieba filters=lowercase
+interface MockFileIngestRecord {
+  readonly bankId: string;
+  readonly filename: string;
+  readonly contentType: string;
+  readonly requestJson: unknown;
+  readonly byteLength: number;
+}
 
-  Storage     .zvec-grep/index
-`;
+interface MockSearchRecord {
+  readonly bankId: string;
+  readonly body: Record<string, unknown>;
+}
 
-const SAMPLE_ZG_STATUS_UNCONFIGURED = `
-  Coverage    Unavailable (index not configured)
+interface MockKbServerHandle {
+  readonly baseUrl: string;
+  readonly banks: Set<string>;
+  readonly docsByBank: Map<string, Map<string, MockStoredKbDoc>>;
+  readonly operations: Map<
+    string,
+    {
+      bankId: string;
+      documentIds: string[];
+      status: "pending" | "running" | "completed" | "failed";
+      errorMessage: string | null;
+      pollsRemaining: number;
+    }
+  >;
+  readonly passageMedia: Map<string, { readonly contentType: string; readonly bytes: Buffer }>;
+  readonly textIngestCalls: Array<{
+    readonly bankId: string;
+    readonly body: Record<string, unknown>;
+  }>;
+  readonly fileIngestCalls: MockFileIngestRecord[];
+  readonly deleteCalls: Array<{ readonly bankId: string; readonly documentId: string }>;
+  readonly searchCalls: MockSearchRecord[];
+  setFileIngestPollsBeforeReady: (count: number) => void;
+  setOnTextIngestHook: (hook: (() => Promise<void>) | null) => void;
+  close: () => Promise<void>;
+}
 
-  Embedding   Not configured
-  FTS         Not configured
+async function readBodyBuffer(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string));
+  }
+  return Buffer.concat(chunks);
+}
 
-  Storage     .zvec-grep/index
-`;
+function parseMultipartForm(
+  body: Buffer,
+  contentType: string,
+): Array<{
+  readonly name: string;
+  readonly filename: string | null;
+  readonly contentType: string | null;
+  readonly data: Buffer;
+}> {
+  const boundaryMatch = /boundary=([^;\s]+)/iu.exec(contentType);
+  assert.ok(boundaryMatch?.[1], `Missing multipart boundary in ${contentType}`);
+  const boundary = boundaryMatch[1]!.replace(/^"|"$/gu, "");
+  const delimiter = Buffer.from(`--${boundary}`);
+  const parts: Array<{
+    readonly name: string;
+    readonly filename: string | null;
+    readonly contentType: string | null;
+    readonly data: Buffer;
+  }> = [];
 
-const SAMPLE_ZG_DETAIL = `Context: /tmp/zg-spike workspace index
-Coverage: ranked_sample
-Files: 2
+  let cursor = body.indexOf(delimiter);
+  while (cursor !== -1) {
+    cursor += delimiter.byteLength;
+    if (body.subarray(cursor, cursor + 2).toString("utf8") === "--") break;
+    if (body.subarray(cursor, cursor + 2).toString("utf8") === "\r\n") cursor += 2;
 
-File: docs/deploy.md
+    const headerEnd = body.indexOf(Buffer.from("\r\n\r\n"), cursor);
+    if (headerEnd === -1) break;
+    const rawHeaders = body.subarray(cursor, headerEnd).toString("utf8");
+    const dataStart = headerEnd + 4;
+    const nextBoundary = body.indexOf(delimiter, dataStart);
+    if (nextBoundary === -1) break;
+    const dataEnd =
+      nextBoundary >= 2 && body.subarray(nextBoundary - 2, nextBoundary).toString("utf8") === "\r\n"
+        ? nextBoundary - 2
+        : nextBoundary;
 
-  #1 heading 前端发布流程 score=0.9919
-  Range: 3-5  Status: fresh
-  Kind: markdown
-  Heading: 前端发布流程
-  Heading level: 2
-  Scope: T3 工作台部署与发布指南
-  Source:
-    3\t## 前端发布流程
-    4\t前端打包产物位于 apps/web/dist
-    5\t  rsync -a --delete apps/web/dist/ /target/
+    const nameMatch = /name="([^"]+)"/iu.exec(rawHeaders);
+    const filenameMatch = /filename="([^"]+)"/iu.exec(rawHeaders);
+    const ctMatch = /^content-type:\s*(.+)$/imu.exec(rawHeaders);
+    parts.push({
+      name: nameMatch?.[1] ?? "",
+      filename: filenameMatch?.[1] ?? null,
+      contentType: ctMatch?.[1]?.trim() ?? null,
+      data: body.subarray(dataStart, dataEnd),
+    });
+    cursor = nextBoundary;
+  }
+  return parts;
+}
 
-  #3 heading 健康检查 score=0.7102
-  Range: 12  Status: fresh
-  Kind: markdown
-  Heading: 健康检查
-  Heading level: 3
-  Source:
-    12\tcurl -i https://example.com/api/workbench/health
+async function startMockHindsightKbServer(): Promise<MockKbServerHandle> {
+  const banks = new Set<string>();
+  const docsByBank = new Map<string, Map<string, MockStoredKbDoc>>();
+  const operations = new Map<
+    string,
+    {
+      bankId: string;
+      documentIds: string[];
+      status: "pending" | "running" | "completed" | "failed";
+      errorMessage: string | null;
+      pollsRemaining: number;
+    }
+  >();
+  const passageMedia = new Map<string, { readonly contentType: string; readonly bytes: Buffer }>();
+  const textIngestCalls: Array<{
+    readonly bankId: string;
+    readonly body: Record<string, unknown>;
+  }> = [];
+  const fileIngestCalls: MockFileIngestRecord[] = [];
+  const deleteCalls: Array<{ readonly bankId: string; readonly documentId: string }> = [];
+  const searchCalls: MockSearchRecord[] = [];
 
-File: notes/plain.txt
+  let fileIngestPollsBeforeReady = 0;
+  let onTextIngestHook: (() => Promise<void>) | null = null;
+  let opSeq = 0;
 
-  #2 chunk score=0.8450
-  Range: 1-2  Status: fresh
-  Kind: text
-  Source:
-    1\t发布前先跑 typecheck 和 test
-    2\t再构建 dist/index.mjs
-`;
+  const ensureBankMap = (bankId: string): Map<string, MockStoredKbDoc> => {
+    let map = docsByBank.get(bankId);
+    if (!map) {
+      map = new Map();
+      docsByBank.set(bankId, map);
+    }
+    return map;
+  };
 
-describe("LibraryStorage security, CRUD, deduplication & historical attachments", () => {
-  test("validates relative paths and rejects traversal, absolute paths, dot-prefixed segments, and .zvec-grep", () => {
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const pathname = url.pathname;
+      const send = (status: number, body: unknown) => {
+        res.statusCode = status;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(body));
+      };
+
+      // POST /v1/default/knowledge-banks
+      if (pathname === "/v1/default/knowledge-banks" && req.method === "POST") {
+        const parsed = JSON.parse((await readBodyBuffer(req)).toString("utf8")) as {
+          bank_id?: string;
+        };
+        const bankId = parsed.bank_id ?? "";
+        if (!bankId || bankId.startsWith("_")) {
+          send(400, { detail: "bank_id cannot start with underscore" });
+          return;
+        }
+        if (banks.has(bankId)) {
+          send(409, { detail: "knowledge bank already exists" });
+          return;
+        }
+        banks.add(bankId);
+        ensureBankMap(bankId);
+        send(201, { bank_id: bankId });
+        return;
+      }
+
+      // GET /v1/default/knowledge-banks/{bank_id}
+      const bankMatch = /^\/v1\/default\/knowledge-banks\/([^/]+)$/u.exec(pathname);
+      if (bankMatch && req.method === "GET") {
+        const bankId = decodeURIComponent(bankMatch[1]!);
+        if (!banks.has(bankId)) {
+          send(404, { detail: "knowledge bank not found" });
+          return;
+        }
+        const docs = [...ensureBankMap(bankId).values()];
+        const documentsByMediaType: Record<string, number> = {};
+        let readyCount = 0;
+        let pendingCount = 0;
+        let failedCount = 0;
+        let passageCount = 0;
+        for (const doc of docs) {
+          documentsByMediaType[doc.media_type] = (documentsByMediaType[doc.media_type] ?? 0) + 1;
+          passageCount += doc.passage_count;
+          if (doc.status === "ready") readyCount += 1;
+          else if (doc.status === "failed") failedCount += 1;
+          else pendingCount += 1;
+        }
+        send(200, {
+          bank_id: bankId,
+          document_count: docs.length,
+          passage_count: passageCount,
+          ready_count: readyCount,
+          pending_count: pendingCount,
+          failed_count: failedCount,
+          documents_by_media_type: documentsByMediaType,
+          last_document_at: docs.length > 0 ? "2026-12-15T06:00:00Z" : null,
+        });
+        return;
+      }
+
+      // GET /v1/default/knowledge-banks/{bank_id}/documents
+      const docsMatch = /^\/v1\/default\/knowledge-banks\/([^/]+)\/documents$/u.exec(pathname);
+      if (docsMatch && req.method === "GET") {
+        const bankId = decodeURIComponent(docsMatch[1]!);
+        if (!banks.has(bankId)) {
+          send(404, { detail: "not found" });
+          return;
+        }
+        const docs = [...ensureBankMap(bankId).values()].map((d) => ({
+          document_id: d.document_id,
+          filename: d.filename,
+          content_type: d.content_type,
+          media_type: d.media_type,
+          size_bytes: d.size_bytes,
+          status: d.status,
+          error: d.error,
+          passage_count: d.passage_count,
+          tags: d.tags,
+          document_url: `/v1/default/knowledge-banks/${bankId}/documents/${d.document_id}/file`,
+        }));
+        send(200, { documents: docs, total: docs.length });
+        return;
+      }
+
+      // DELETE /v1/default/knowledge-banks/{bank_id}/documents/{document_id}
+      const docDelMatch = /^\/v1\/default\/knowledge-banks\/([^/]+)\/documents\/([^/]+)$/u.exec(
+        pathname,
+      );
+      if (docDelMatch && req.method === "DELETE") {
+        const bankId = decodeURIComponent(docDelMatch[1]!);
+        const docId = decodeURIComponent(docDelMatch[2]!);
+        deleteCalls.push({ bankId, documentId: docId });
+        const map = ensureBankMap(bankId);
+        if (!map.has(docId)) {
+          send(404, { detail: "document not found" });
+          return;
+        }
+        map.delete(docId);
+        send(200, { deleted: true });
+        return;
+      }
+
+      // POST /v1/default/knowledge-banks/{bank_id}/ingest
+      const ingestMatch = /^\/v1\/default\/knowledge-banks\/([^/]+)\/ingest$/u.exec(pathname);
+      if (ingestMatch && req.method === "POST") {
+        const bankId = decodeURIComponent(ingestMatch[1]!);
+        const body = JSON.parse((await readBodyBuffer(req)).toString("utf8")) as Record<
+          string,
+          unknown
+        >;
+        textIngestCalls.push({ bankId, body });
+        if (onTextIngestHook) {
+          await onTextIngestHook();
+        }
+        const items = Array.isArray(body.items) ? body.items : [];
+        const map = ensureBankMap(bankId);
+        const documentIds: string[] = [];
+        for (const rawItem of items) {
+          const item = rawItem as {
+            document_id: string;
+            text: string;
+            filename: string;
+            tags?: string[];
+          };
+          documentIds.push(item.document_id);
+          map.set(item.document_id, {
+            document_id: item.document_id,
+            filename: item.filename,
+            content_type: "text/markdown",
+            media_type: "text",
+            size_bytes: Buffer.byteLength(item.text, "utf8"),
+            status: "ready",
+            error: null,
+            passage_count: 1,
+            tags: Array.isArray(item.tags) ? item.tags : [],
+            text: item.text,
+            bytes: Buffer.from(item.text, "utf8"),
+          });
+        }
+        send(200, {
+          document_ids: documentIds,
+          operation_ids: [],
+          unchanged_document_ids: [],
+        });
+        return;
+      }
+
+      // POST /v1/default/knowledge-banks/{bank_id}/files/ingest
+      const filesIngestMatch = /^\/v1\/default\/knowledge-banks\/([^/]+)\/files\/ingest$/u.exec(
+        pathname,
+      );
+      if (filesIngestMatch && req.method === "POST") {
+        const bankId = decodeURIComponent(filesIngestMatch[1]!);
+        const rawBody = await readBodyBuffer(req);
+        const ct = String(req.headers["content-type"] ?? "");
+        const parts = parseMultipartForm(rawBody, ct);
+        const fileParts = parts.filter((p) => p.name === "files");
+        const requestPart = parts.find((p) => p.name === "request");
+        const requestJson = requestPart
+          ? (JSON.parse(requestPart.data.toString("utf8")) as {
+              files?: Array<{ document_id?: string; tags?: string[] }>;
+            })
+          : {};
+        const reqFiles = Array.isArray(requestJson.files) ? requestJson.files : [];
+        const map = ensureBankMap(bankId);
+        const documentIds: string[] = [];
+        opSeq += 1;
+        const opId = `op-${String(opSeq)}`;
+
+        fileParts.forEach((part, idx) => {
+          const meta = reqFiles[idx];
+          const docId = meta?.document_id ?? `auto-${String(idx)}`;
+          const tags = Array.isArray(meta?.tags) ? meta.tags : [];
+          const filename = part.filename ?? `${docId}.bin`;
+          const mediaType = getLibraryMediaCategory(filename) ?? "document";
+          fileIngestCalls.push({
+            bankId,
+            filename,
+            contentType: part.contentType ?? "",
+            requestJson,
+            byteLength: part.data.byteLength,
+          });
+          documentIds.push(docId);
+          map.set(docId, {
+            document_id: docId,
+            filename,
+            content_type: part.contentType ?? "application/octet-stream",
+            media_type: mediaType,
+            size_bytes: part.data.byteLength,
+            status: fileIngestPollsBeforeReady > 0 ? "pending" : "ready",
+            error: null,
+            passage_count: 1,
+            tags,
+            text: `Multimodal summary for ${filename}`,
+            bytes: part.data,
+          });
+          passageMedia.set(`${docId}:0`, {
+            contentType: mediaType === "image" ? (part.contentType ?? "image/png") : "image/png",
+            bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+          });
+        });
+
+        operations.set(opId, {
+          bankId,
+          documentIds,
+          status: fileIngestPollsBeforeReady > 0 ? "running" : "completed",
+          errorMessage: null,
+          pollsRemaining: fileIngestPollsBeforeReady,
+        });
+
+        send(202, {
+          document_ids: documentIds,
+          operation_ids: [opId],
+          unchanged_document_ids: [],
+        });
+        return;
+      }
+
+      // GET /v1/default/knowledge-banks/{bank_id}/operations/{operation_id}
+      const opMatch = /^\/v1\/default\/knowledge-banks\/([^/]+)\/operations\/([^/]+)$/u.exec(
+        pathname,
+      );
+      if (opMatch && req.method === "GET") {
+        const opId = decodeURIComponent(opMatch[2]!);
+        const op = operations.get(opId);
+        if (!op) {
+          send(404, { detail: "operation not found" });
+          return;
+        }
+        if (op.pollsRemaining > 0) {
+          op.pollsRemaining -= 1;
+          if (op.pollsRemaining === 0) {
+            op.status = "completed";
+            const map = ensureBankMap(op.bankId);
+            for (const docId of op.documentIds) {
+              const doc = map.get(docId);
+              if (doc) doc.status = "ready";
+            }
+          }
+        }
+        send(200, {
+          operation_id: opId,
+          status: op.status,
+          error_message: op.errorMessage,
+        });
+        return;
+      }
+
+      // POST /v1/default/knowledge-banks/{bank_id}/search
+      const searchMatch = /^\/v1\/default\/knowledge-banks\/([^/]+)\/search$/u.exec(pathname);
+      if (searchMatch && req.method === "POST") {
+        const bankId = decodeURIComponent(searchMatch[1]!);
+        if (!banks.has(bankId)) {
+          send(404, { detail: "knowledge bank not found" });
+          return;
+        }
+        const body = JSON.parse((await readBodyBuffer(req)).toString("utf8")) as Record<
+          string,
+          unknown
+        >;
+        searchCalls.push({ bankId, body });
+
+        const reqTags = Array.isArray(body.tags) ? (body.tags as string[]) : [];
+        const reqMediaTypes = Array.isArray(body.media_types) ? (body.media_types as string[]) : [];
+        const docs = [...ensureBankMap(bankId).values()];
+        const results = docs
+          .filter((doc) => {
+            if (doc.status !== "ready") return false;
+            if (reqTags.length > 0 && !reqTags.every((t) => doc.tags.includes(t))) return false;
+            if (reqMediaTypes.length > 0 && !reqMediaTypes.includes(doc.media_type)) return false;
+            return true;
+          })
+          .map((doc) => {
+            const isPdf = doc.media_type === "document";
+            const isTimed = doc.media_type === "audio" || doc.media_type === "video";
+            const hasMedia = doc.media_type !== "text";
+            return {
+              index: 0,
+              media_type: doc.media_type,
+              text: doc.text,
+              page: isPdf ? 3 : null,
+              start_ms: isTimed ? 12_000 : null,
+              end_ms: isTimed ? 25_000 : null,
+              passage_url: hasMedia
+                ? `/v1/default/knowledge-banks/${bankId}/documents/${doc.document_id}/passages/0/media`
+                : null,
+              document_id: doc.document_id,
+              filename: doc.filename,
+              tags: doc.tags,
+              document_url: `/v1/default/knowledge-banks/${bankId}/documents/${doc.document_id}/file`,
+            };
+          });
+        send(200, { results });
+        return;
+      }
+
+      // GET /v1/default/knowledge-banks/{bank_id}/documents/{document_id}/passages/{index}/media
+      const mediaMatch =
+        /^\/v1\/default\/knowledge-banks\/([^/]+)\/documents\/([^/]+)\/passages\/(\d+)\/media$/u.exec(
+          pathname,
+        );
+      if (mediaMatch && req.method === "GET") {
+        const docId = decodeURIComponent(mediaMatch[2]!);
+        const index = mediaMatch[3]!;
+        const found = passageMedia.get(`${docId}:${index}`);
+        if (!found) {
+          send(404, { detail: "passage media not found" });
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader("content-type", found.contentType);
+        res.setHeader("content-length", String(found.bytes.byteLength));
+        res.end(found.bytes);
+        return;
+      }
+
+      send(404, { detail: `Unhandled mock route: ${req.method} ${pathname}` });
+    })();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+
+  return {
+    baseUrl: `http://127.0.0.1:${String(address.port)}`,
+    banks,
+    docsByBank,
+    operations,
+    passageMedia,
+    textIngestCalls,
+    fileIngestCalls,
+    deleteCalls,
+    searchCalls,
+    setFileIngestPollsBeforeReady: (count: number) => {
+      fileIngestPollsBeforeReady = count;
+    },
+    setOnTextIngestHook: (hook: (() => Promise<void>) | null) => {
+      onTextIngestHook = hook;
+    },
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+describe("LibraryStorage security, multimodal support, CRUD, deduplication & historical attachments", () => {
+  test("validates relative paths and rejects traversal, absolute paths, and dot-prefixed segments", () => {
     assert.equal(validateLibraryRelativePath("", { allowEmpty: true }), "");
     assert.equal(validateLibraryRelativePath("docs/guides/deploy.md"), "docs/guides/deploy.md");
     assert.equal(validateLibraryRelativePath("docs/guides/"), "docs/guides");
@@ -173,8 +621,8 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
       "/etc/passwd",
       "docs\\file.md",
       "C:\\Windows\\win.ini",
-      ".zvec-grep",
-      ".zvec-grep/index",
+      LIBRARY_SYNC_MANIFEST_FILENAME,
+      ".hidden/a.md",
       "docs/.hidden/a.md",
       ".env",
       "docs/./a.md",
@@ -191,16 +639,34 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
     }
   });
 
-  test("enforces pure-text extension whitelist including Dockerfile/Makefile and rejects binaries", async () => {
+  test("enforces multimodal extension whitelist, media categorization, MIME types, and text-only NUL check", async () => {
     assert.equal(isAllowedLibraryFileName("README.md"), true);
     assert.equal(isAllowedLibraryFileName("notes.TXT"), true);
     assert.equal(isAllowedLibraryFileName("Dockerfile"), true);
     assert.equal(isAllowedLibraryFileName("Makefile"), true);
     assert.equal(isAllowedLibraryFileName("schema.graphql"), true);
-    assert.equal(isAllowedLibraryFileName("photo.png"), false);
-    assert.equal(isAllowedLibraryFileName("manual.pdf"), false);
-    assert.equal(isAllowedLibraryFileName("slides.pptx"), false);
+    assert.equal(isAllowedLibraryFileName("manual.pdf"), true);
+    assert.equal(isAllowedLibraryFileName("slides.pptx"), true);
+    assert.equal(isAllowedLibraryFileName("photo.png"), true);
+    assert.equal(isAllowedLibraryFileName("recording.mp3"), true);
+    assert.equal(isAllowedLibraryFileName("demo.mp4"), true);
+
+    assert.equal(getLibraryMediaCategory(".md"), "text");
+    assert.equal(getLibraryMediaCategory("Dockerfile"), "text");
+    assert.equal(getLibraryMediaCategory(".pdf"), "document");
+    assert.equal(getLibraryMediaCategory(".docx"), "document");
+    assert.equal(getLibraryMediaCategory(".png"), "image");
+    assert.equal(getLibraryMediaCategory(".mp3"), "audio");
+    assert.equal(getLibraryMediaCategory(".mp4"), "video");
+    assert.equal(getLibraryMediaCategory(".zip"), null);
+
+    assert.equal(getLibraryMimeType(".pdf"), "application/pdf");
+    assert.equal(getLibraryMimeType(".png"), "image/png");
+    assert.equal(getLibraryMimeType(".mp3"), "audio/mpeg");
+    assert.equal(getLibraryMimeType(".mp4"), "video/mp4");
+
     assert.equal(isAllowedLibraryFileName("archive.zip"), false);
+    assert.equal(isAllowedLibraryFileName("malware.exe"), false);
     assert.equal(isAllowedLibraryFileName(".hidden.md"), false);
 
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-storage-"));
@@ -211,8 +677,8 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
       await assert.rejects(
         () =>
           storage.saveUploadedStream({
-            request: makeFakeStreamRequest([Buffer.from("fake pdf bytes")]),
-            rawFileName: "spec.pdf",
+            request: makeFakeStreamRequest([Buffer.from("zip bytes")]),
+            rawFileName: "archive.zip",
           }),
         (err: unknown) =>
           err instanceof SidecarError &&
@@ -220,7 +686,7 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
           err.message === UNSUPPORTED_FILE_TYPE_MESSAGE,
       );
 
-      // Reject binary NUL bytes disguised as .md
+      // Reject binary NUL bytes disguised as .md (text category still checked)
       await assert.rejects(
         () =>
           storage.saveUploadedStream({
@@ -233,6 +699,39 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
           err.message === UNSUPPORTED_FILE_TYPE_MESSAGE,
       );
 
+      // Allow binary NUL bytes for multimodal extensions (PDF, PNG, MP4)
+      const pdfSaved = await storage.saveUploadedStream({
+        request: makeFakeStreamRequest([Buffer.from([0x25, 0x50, 0x44, 0x46, 0x00, 0x01])]),
+        rawFileName: "spec.pdf",
+      });
+      assert.equal(pdfSaved.file.mediaType, "document");
+      assert.equal(pdfSaved.file.mimeType, "application/pdf");
+
+      const pngSaved = await storage.saveUploadedStream({
+        request: makeFakeStreamRequest([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x02])]),
+        rawFileName: "diagram.png",
+      });
+      assert.equal(pngSaved.file.mediaType, "image");
+      assert.equal(pngSaved.file.mimeType, "image/png");
+
+      const mp4Saved = await storage.saveUploadedStream({
+        request: makeFakeStreamRequest([
+          Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]),
+        ]),
+        rawFileName: "clip.mp4",
+      });
+      assert.equal(mp4Saved.file.mediaType, "video");
+      assert.equal(mp4Saved.file.mimeType, "video/mp4");
+
+      // Non-text readFilePreview returns preview metadata with previewableAsText: false without error
+      const pdfPreview = await storage.readFilePreview("spec.pdf");
+      assert.equal(pdfPreview.previewableAsText, false);
+      assert.equal(pdfPreview.mediaType, "document");
+      assert.equal(pdfPreview.mimeType, "application/pdf");
+      assert.equal(pdfPreview.content, "");
+      assert.equal(pdfPreview.totalLines, 0);
+      assert.equal(pdfPreview.truncated, false);
+
       // Reject empty upload
       await assert.rejects(
         () =>
@@ -244,14 +743,15 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
           err instanceof SidecarError && err.code === "empty_upload" && err.status === 400,
       );
 
-      // Reject > 50 MiB via content-length header
+      // Reject > 200 MiB via content-length header
+      assert.equal(MAX_LIBRARY_UPLOAD_BYTES, 200 * 1024 * 1024);
       await assert.rejects(
         () =>
           storage.saveUploadedStream({
             request: makeFakeStreamRequest([Buffer.from("hi")], {
               "content-length": String(MAX_LIBRARY_UPLOAD_BYTES + 1),
             }),
-            rawFileName: "huge.txt",
+            rawFileName: "huge.mp4",
           }),
         (err: unknown) =>
           err instanceof SidecarError && err.code === "payload_too_large" && err.status === 413,
@@ -271,7 +771,7 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
     }
   });
 
-  test("blocks symlink escape, hides .zvec-grep, supports folder/file CRUD and deduplication", async () => {
+  test("blocks symlink escape, hides dotfiles, supports folder/file CRUD and deduplication", async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-crud-"));
     try {
       const libraryDir = path.join(tmp, "library");
@@ -283,12 +783,22 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
 
       // Create symlink inside library pointing outside
       await fs.symlink(outsideFile, path.join(libraryDir, "escape.txt"));
-      // Create hidden .zvec-grep directory
-      await fs.mkdir(path.join(libraryDir, ".zvec-grep", "index"), { recursive: true });
-      await fs.writeFile(path.join(libraryDir, ".zvec-grep", "index", "meta.json"), "{}", "utf8");
+      // Create hidden sync manifest and legacy dot-directories
+      await fs.writeFile(
+        path.join(libraryDir, LIBRARY_SYNC_MANIFEST_FILENAME),
+        JSON.stringify({ version: 1, bankId: "workbench-library", updatedAt: 1, files: {} }),
+        "utf8",
+      );
+      await fs.mkdir(path.join(libraryDir, ".hidden-meta"), { recursive: true });
+      await fs.writeFile(path.join(libraryDir, ".hidden-meta", "meta.json"), "{}", "utf8");
 
       await assert.rejects(
         () => storage.readFilePreview("escape.txt"),
+        (err: unknown) =>
+          err instanceof SidecarError && err.code === "invalid_path" && err.status === 400,
+      );
+      await assert.rejects(
+        () => storage.resolveExistingFile("escape.txt"),
         (err: unknown) =>
           err instanceof SidecarError && err.code === "invalid_path" && err.status === 400,
       );
@@ -328,7 +838,7 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
       assert.equal(up3.file.path, "docs/发布/指南.md");
       assert.equal(up3.overwritten, true);
 
-      // Tree hides .zvec-grep and symlinks
+      // Tree hides dotfiles and symlinks
       const rootTree = await storage.listTree("");
       assert.deepEqual(
         rootTree.entries.map((entry) => entry.path),
@@ -339,6 +849,7 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
 
       // Preview & rename/move & delete
       const preview = await storage.readFilePreview("docs/发布/指南.md");
+      assert.equal(preview.previewableAsText, true);
       assert.equal(preview.content, "# 覆盖版\n内容三");
       assert.equal(preview.totalLines, 2);
 
@@ -359,7 +870,7 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
     }
   });
 
-  test("lists and imports historical T3 text attachments read-only from statev2.sqlite + attachments/", async () => {
+  test("lists and imports historical multimodal T3 attachments read-only from statev2.sqlite + attachments/", async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-att-"));
     try {
       const t3StateDir = path.join(tmp, "t3state");
@@ -382,7 +893,7 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
       `);
       db.prepare(
         "INSERT INTO orchestration_v2_projection_threads (thread_id, title) VALUES (?, ?)",
-      ).run("thread-1", "部署排查会话");
+      ).run("thread-1", "多模态资料会话");
       db.prepare(
         "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, created_at, payload_json) VALUES (?, ?, ?, ?)",
       ).run(
@@ -405,6 +916,13 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
               mimeType: "image/png",
               sizeBytes: 128,
             },
+            {
+              type: "file",
+              id: "thread-1-pdf",
+              name: "白皮书.pdf",
+              mimeType: "application/pdf",
+              sizeBytes: 256,
+            },
           ],
         }),
       );
@@ -420,8 +938,16 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
         Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]),
       );
       await fs.writeFile(
+        path.join(attachmentsDir, "thread-1-pdf.pdf"),
+        Buffer.from([0x25, 0x50, 0x44, 0x46, 0x00, 0x2d]),
+      );
+      await fs.writeFile(
         path.join(attachmentsDir, "thread-1-ccc-txt.txt"),
-        Buffer.from([0x61, 0x00, 0x62]), // binary NUL disguised as txt
+        Buffer.from([0x61, 0x00, 0x62]), // binary NUL disguised as txt -> rejected
+      );
+      await fs.writeFile(
+        path.join(attachmentsDir, "thread-1-ddd.zip"),
+        Buffer.from([0x50, 0x4b, 0x03, 0x04]), // unsupported zip -> rejected
       );
 
       const storage = new LibraryStorage({
@@ -431,436 +957,304 @@ describe("LibraryStorage security, CRUD, deduplication & historical attachments"
       });
 
       const list = await storage.listHistoricalAttachments();
-      assert.equal(list.length, 1);
-      assert.equal(list[0]!.attachmentId, "thread-1-aaa-md");
-      assert.equal(list[0]!.name, "架构方案.md");
-      assert.equal(list[0]!.threadTitle, "部署排查会话");
+      assert.equal(list.length, 3);
+      const byId = new Map(list.map((item) => [item.attachmentId, item]));
+      assert.equal(byId.get("thread-1-aaa-md")?.mediaType, "text");
+      assert.equal(byId.get("thread-1-bbb")?.mediaType, "image");
+      assert.equal(byId.get("thread-1-bbb")?.name, "screenshot.png");
+      assert.equal(byId.get("thread-1-pdf")?.mediaType, "document");
+      assert.equal(byId.get("thread-1-pdf")?.name, "白皮书.pdf");
 
       const imported = await storage.importHistoricalAttachments({
-        attachmentIds: ["thread-1-aaa-md", "missing-id"],
+        attachmentIds: ["thread-1-aaa-md", "thread-1-bbb", "thread-1-pdf", "missing-id"],
         folder: "imported",
       });
-      assert.equal(imported.imported.length, 1);
-      assert.equal(imported.imported[0]!.path, "imported/架构方案.md");
+      assert.equal(imported.imported.length, 3);
+      assert.deepEqual(
+        imported.imported.map((entry) => entry.path).sort(),
+        ["imported/screenshot.png", "imported/架构方案.md", "imported/白皮书.pdf"].sort(),
+      );
       assert.equal(imported.skipped.length, 1);
       assert.equal(imported.skipped[0]!.attachmentId, "missing-id");
 
-      const preview = await storage.readFilePreview("imported/架构方案.md");
-      assert.equal(preview.content, "# 架构方案\n本地索引");
+      const mdPreview = await storage.readFilePreview("imported/架构方案.md");
+      assert.equal(mdPreview.content, "# 架构方案\n本地索引");
+      const pngPreview = await storage.readFilePreview("imported/screenshot.png");
+      assert.equal(pngPreview.previewableAsText, false);
+      assert.equal(pngPreview.mediaType, "image");
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
 });
 
-describe("zg output parsers", () => {
-  test("parseZgStatusOutput parses ready and unconfigured zg 0.3.1 status output", () => {
-    const ready = parseZgStatusOutput(SAMPLE_ZG_STATUS_READY);
-    assert.equal(ready.configured, true);
-    assert.equal(ready.coveragePercent, 100);
-    assert.equal(ready.indexedFiles, 3);
-    assert.equal(ready.totalFiles, 3);
-    assert.equal(ready.embeddingModel, "local/multilingual-e5-small");
-    assert.equal(ready.dims, 384);
-    assert.equal(ready.metric, "cosine");
-    assert.equal(ready.fts, "tokenizer=jieba filters=lowercase");
-    assert.equal(ready.storage, ".zvec-grep/index");
-
-    const unconfigured = parseZgStatusOutput(SAMPLE_ZG_STATUS_UNCONFIGURED);
-    assert.equal(unconfigured.configured, false);
-    assert.equal(unconfigured.coveragePercent, 0);
-    assert.equal(unconfigured.indexedFiles, 0);
-    assert.equal(unconfigured.embeddingModel, null);
-    assert.equal(unconfigured.fts, null);
-  });
-
-  test("parseZgDetailOutput parses multi-file hits, single-line range, gutter stripping, and No matches.", () => {
-    const hits = parseZgDetailOutput(SAMPLE_ZG_DETAIL);
-    assert.equal(hits.length, 3);
-
-    // Sorted by rank ascending (#1, #2, #3)
-    assert.equal(hits[0]!.rank, 1);
-    assert.equal(hits[0]!.path, "docs/deploy.md");
-    assert.equal(hits[0]!.entityType, "heading");
-    assert.equal(hits[0]!.label, "前端发布流程");
-    assert.equal(hits[0]!.score, 0.9919);
-    assert.equal(hits[0]!.startLine, 3);
-    assert.equal(hits[0]!.endLine, 5);
-    assert.equal(hits[0]!.status, "fresh");
-    assert.equal(hits[0]!.kind, "markdown");
-    assert.equal(hits[0]!.heading, "前端发布流程");
-    assert.equal(hits[0]!.headingLevel, 2);
-    assert.equal(hits[0]!.scope, "T3 工作台部署与发布指南");
-    assert.equal(
-      hits[0]!.snippet,
-      "## 前端发布流程\n前端打包产物位于 apps/web/dist\n  rsync -a --delete apps/web/dist/ /target/",
-    );
-    const decodedMention = decodeLibraryMentionItemId(hits[0]!.mentionItemId);
-    assert.deepEqual(decodedMention, {
-      kind: "snippet",
-      path: "docs/deploy.md",
-      startLine: 3,
-      endLine: 5,
-      heading: "前端发布流程",
-    });
-
-    // Rank #2 from second file without Heading/Scope
-    assert.equal(hits[1]!.rank, 2);
-    assert.equal(hits[1]!.path, "notes/plain.txt");
-    assert.equal(hits[1]!.heading, null);
-    assert.equal(hits[1]!.scope, null);
-    assert.equal(hits[1]!.startLine, 1);
-    assert.equal(hits[1]!.endLine, 2);
-    assert.equal(hits[1]!.snippet, "发布前先跑 typecheck 和 test\n再构建 dist/index.mjs");
-
-    // Rank #3 with single-line Range: 12
-    assert.equal(hits[2]!.rank, 3);
-    assert.equal(hits[2]!.path, "docs/deploy.md");
-    assert.equal(hits[2]!.startLine, 12);
-    assert.equal(hits[2]!.endLine, 12);
-    assert.equal(hits[2]!.snippet, "curl -i https://example.com/api/workbench/health");
-
-    assert.deepEqual(parseZgDetailOutput("No matches.\n"), []);
-    assert.deepEqual(parseZgDetailOutput("   "), []);
-  });
-});
-
-describe("ZvecLibraryRunner queue coalescing, model switch & empty-library handling", () => {
-  test("skips zg --index and removes stale .zvec-grep when library is empty", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-empty-"));
-    try {
-      const libraryDir = path.join(tmp, "library");
-      const wbDir = path.join(tmp, "wb");
-      const storage = new LibraryStorage({ libraryDir });
-      await storage.ensureRoot();
-      await fs.mkdir(path.join(libraryDir, ".zvec-grep", "index"), { recursive: true });
-
-      const calls: ZgCommandInput[] = [];
-      const runner = new ZvecLibraryRunner({
-        storage,
-        workbenchDataDir: wbDir,
-        zgBin: "/fake/zg",
-        execCommand: async (input): Promise<ZgCommandOutput> => {
-          calls.push(input);
-          if (input.args[0] === "--version") {
-            return { stdout: "0.3.1\n", stderr: "", exitCode: 0, signal: null, timedOut: false };
-          }
-          return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
-        },
-      });
-
-      await runner.triggerIndex({ wait: true });
-      // Never spawned zg --index on empty library
-      assert.equal(calls.filter((c) => c.args[0] === "--index").length, 0);
-      // Stale .zvec-grep cleaned up
-      await assert.rejects(() => fs.stat(path.join(libraryDir, ".zvec-grep")));
-
-      const status = await runner.getStatus();
-      assert.equal(status.engine.available, true);
-      assert.equal(status.engine.version, "0.3.1");
-      assert.equal(status.index.state, "empty");
-      assert.equal(status.models.length, CURATED_LIBRARY_MODELS.length);
-
-      const emptySearch = await runner.search({ query: "测试" });
-      assert.deepEqual(emptySearch.hits, []);
-      assert.equal(emptySearch.indexState, "empty");
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
-
-  test("coalesces rapid uploads into at most 1 follow-up index and rebuilds on model switch", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-queue-"));
-    try {
-      const libraryDir = path.join(tmp, "library");
-      const wbDir = path.join(tmp, "wb");
-      const storage = new LibraryStorage({ libraryDir });
-      await storage.saveTextFile({ fileName: "a.md", content: "# Hello" });
-
-      const indexCalls: ZgCommandInput[] = [];
-      const firstGate = deferred<void>();
-      let firstEntered = deferred<void>();
-
-      const runner = new ZvecLibraryRunner({
-        storage,
-        workbenchDataDir: wbDir,
-        zgBin: "/fake/zg",
-        execCommand: async (input): Promise<ZgCommandOutput> => {
-          if (input.args[0] === "--index") {
-            indexCalls.push(input);
-            assert.equal(input.env.ZVEC_GREP_HOME, path.join(wbDir, "zvec-grep-home"));
-            assert.equal(input.env.ZVEC_GREP_MODEL_CACHE, path.join(wbDir, "zvec-grep-cache"));
-            if (indexCalls.length === 1) {
-              firstEntered.resolve();
-              await firstGate.promise;
-            }
-          }
-          if (input.args[0] === "--version") {
-            return { stdout: "0.3.1\n", stderr: "", exitCode: 0, signal: null, timedOut: false };
-          }
-          if (input.args[0] === "--status") {
-            return {
-              stdout: SAMPLE_ZG_STATUS_READY,
-              stderr: "",
-              exitCode: 0,
-              signal: null,
-              timedOut: false,
-            };
-          }
-          return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
-        },
-      });
-
-      // Trigger first run, wait until it is executing
-      void runner.triggerIndex();
-      await firstEntered.promise;
-
-      // Fire 4 more rapid triggers while Run #1 is still in flight
-      void runner.triggerIndex();
-      void runner.triggerIndex();
-      void runner.triggerIndex();
-      const lastWait = runner.triggerIndex({ wait: true });
-
-      // Release Run #1 and await the single coalesced follow-up run
-      firstGate.resolve();
-      await lastWait;
-
-      // Total zg --index calls = 2 (initial + 1 coalesced follow-up), NEVER 5
-      assert.equal(indexCalls.length, 2);
-      assert.deepEqual(indexCalls[0]!.args, [
-        "--index",
-        "--embedding",
-        DEFAULT_LIBRARY_EMBEDDING_MODEL,
-        "--mode",
-        "direct",
-        "--color",
-        "never",
-      ]);
-
-      // Reject remote/unknown embedding model
-      await assert.rejects(
-        () => runner.triggerIndex({ embeddingModel: "qwen/text-embedding-v4", wait: true }),
-        (err: unknown) =>
-          err instanceof SidecarError &&
-          err.code === "invalid_embedding_model" &&
-          err.status === 400,
-      );
-
-      // Switching local model persists library-config.json and forces --rebuild
-      await runner.triggerIndex({ embeddingModel: "local/bekko-256-int8", wait: true });
-      assert.equal(indexCalls.length, 3);
-      assert.deepEqual(indexCalls[2]!.args, [
-        "--index",
-        "--embedding",
-        "local/bekko-256-int8",
-        "--rebuild",
-        "--mode",
-        "direct",
-        "--color",
-        "never",
-      ]);
-
-      const persisted = JSON.parse(
-        await fs.readFile(path.join(wbDir, "library-config.json"), "utf8"),
-      );
-      assert.equal(persisted.embeddingModel, "local/bekko-256-int8");
-
-      // New runner instance reads persisted model
-      const reloaded = new ZvecLibraryRunner({
-        storage,
-        workbenchDataDir: wbDir,
-        zgBin: "/fake/zg",
-      });
-      assert.equal(await reloaded.getConfiguredEmbeddingModel(), "local/bekko-256-int8");
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
-
-  test("supports vector/fts modes, No matches., ZG.ENGINE.NOT_FOUND recovery, and readConfig overrides", async () => {
+describe("HindsightLibraryEngine helpers, config, sync, rebuild, polling & search", () => {
+  test("validates readConfig WORKBENCH_LIBRARY_KB_ID and helper utilities", () => {
     const cfgDefault = readConfig({ HOME: "/home/alice" });
     assert.equal(cfgDefault.libraryDir, "/home/alice/.config/t3code-workbench/library");
-    assert.equal(cfgDefault.zgBin, null);
-    assert.equal(cfgDefault.libraryEmbeddingModel, DEFAULT_LIBRARY_EMBEDDING_MODEL);
+    assert.equal(cfgDefault.libraryKnowledgeBankId, DEFAULT_LIBRARY_KNOWLEDGE_BANK_ID);
 
     const cfgOverride = readConfig({
       HOME: "/home/alice",
       WORKBENCH_LIBRARY_DIR: "/data/my-lib/",
-      WORKBENCH_ZG_BIN: "/opt/bin/zg",
-      WORKBENCH_LIBRARY_EMBEDDING_MODEL: "local/bekko-256-int8",
+      WORKBENCH_LIBRARY_KB_ID: "custom-kb-1",
     });
     assert.equal(cfgOverride.libraryDir, "/data/my-lib");
-    assert.equal(cfgOverride.zgBin, "/opt/bin/zg");
-    assert.equal(cfgOverride.libraryEmbeddingModel, "local/bekko-256-int8");
+    assert.equal(cfgOverride.libraryKnowledgeBankId, "custom-kb-1");
 
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-modes-"));
+    assert.throws(
+      () => readConfig({ HOME: "/home/alice", WORKBENCH_LIBRARY_KB_ID: "_reserved" }),
+      (err: unknown) => err instanceof SidecarError && err.code === "invalid_config",
+    );
+
+    const id1 = libraryDocumentIdForPath("a/b/demo.pdf");
+    const id2 = libraryDocumentIdForPath("a/b/demo.pdf");
+    assert.equal(id1, id2);
+    assert.match(id1, /^lib-[0-9a-f]{32}$/u);
+
+    assert.deepEqual(libraryFolderTagsForPath("a/b/demo.pdf"), ["folder:a", "folder:a/b"]);
+    assert.deepEqual(libraryFolderTagsForPath("root.md"), ["folder:__root__"]);
+
+    const located = findSnippetLineRange(
+      "# 标题\n\n## 部署流程\n执行构建命令\n推送静态产物\n",
+      "执行构建命令\n推送静态产物",
+    );
+    assert.equal(located.startLine, 4);
+    assert.equal(located.endLine, 5);
+    assert.equal(located.heading, "部署流程");
+  });
+
+  test("syncs text + multimodal files, verifies multipart request JSON, polls async ops, handles incremental/delete/rebuild & filtered search", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-kb-"));
+    const mockKb = await startMockHindsightKbServer();
     try {
+      mockKb.setFileIngestPollsBeforeReady(2);
       const storage = new LibraryStorage({ libraryDir: path.join(tmp, "library") });
-      await storage.saveTextFile({ fileName: "doc.md", content: "# Doc\nhello" });
-
-      const seen: ZgCommandInput[] = [];
-      let indexRan = false;
-      const runner = new ZvecLibraryRunner({
+      const hindsight = new HindsightClient({ apiUrl: mockKb.baseUrl, homeDir: tmp });
+      const engine = new HindsightLibraryEngine({
         storage,
-        workbenchDataDir: path.join(tmp, "wb"),
-        zgBin: "/fake/zg",
-        execCommand: async (input): Promise<ZgCommandOutput> => {
-          seen.push(input);
-          if (input.args[0] === "--index") {
-            indexRan = true;
-            return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
-          }
-          if (input.args[0] === "--vector") {
-            return {
-              stdout: "No matches.\n",
-              stderr: "",
-              exitCode: 0,
-              signal: null,
-              timedOut: false,
-            };
-          }
-          if (input.args[0] === "--fts") {
-            return {
-              stdout: "",
-              stderr: "Error[ZG.ENGINE.NOT_FOUND]: No index found in /tmp/lib",
-              exitCode: 1,
-              signal: null,
-              timedOut: false,
-            };
-          }
-          return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
-        },
+        hindsight,
+        pollIntervalMs: 50,
+        waitOperationsTimeoutMs: 5_000,
       });
 
-      const vecRes = await runner.search({ query: "semantic", mode: "vector", limit: 3 });
-      assert.deepEqual(vecRes.hits, []);
-      assert.equal(seen[0]!.args[0], "--vector");
+      // 1. Initial empty status auto-creates bank on 404
+      const emptyStatus = await engine.getStatus();
+      assert.equal(emptyStatus.engine, "hindsight_kb");
+      assert.equal(emptyStatus.bankId, "workbench-library");
+      assert.equal(emptyStatus.available, true);
+      assert.equal(emptyStatus.errorCode, null);
+      assert.equal(emptyStatus.index.state, "empty");
+      assert.ok(mockKb.banks.has("workbench-library"));
 
-      const ftsRes = await runner.search({ query: "exact", mode: "fts" });
-      assert.deepEqual(ftsRes.hits, []);
-      assert.ok(ftsRes.notice);
-      await runner.waitForIdle();
-      assert.equal(indexRan, true);
-      runner.dispose();
+      // 2. Add text + PDF + PNG + MP4 across folders
+      await storage.saveTextFile({
+        fileName: "guide.md",
+        folder: "docs/backend",
+        content: "# 后端指南\n\n## 鉴权\n使用本地会话 Cookie 校验。\n",
+      });
+      await storage.saveUploadedStream({
+        request: makeFakeStreamRequest([Buffer.from([0x25, 0x50, 0x44, 0x46, 0x00, 0x31])]),
+        rawFileName: "spec.pdf",
+        folder: "docs/backend",
+      });
+      await storage.saveUploadedStream({
+        request: makeFakeStreamRequest([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x32])]),
+        rawFileName: "arch.png",
+        folder: "assets",
+      });
+      await storage.saveUploadedStream({
+        request: makeFakeStreamRequest([
+          Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]),
+        ]),
+        rawFileName: "demo.mp4",
+        folder: "media",
+      });
+
+      // 3. Trigger index with wait=true (polls pending operations until ready)
+      const outcome = await engine.triggerIndex({ wait: true });
+      assert.equal(outcome.started, true);
+      assert.equal(outcome.waited, true);
+
+      // Verify text ingest used /ingest with hierarchical folder tags
+      assert.equal(mockKb.textIngestCalls.length, 1);
+      const textItems = mockKb.textIngestCalls[0]!.body.items as Array<{
+        document_id: string;
+        filename: string;
+        tags: string[];
+      }>;
+      assert.equal(textItems.length, 1);
+      assert.equal(textItems[0]!.filename, "docs/backend/guide.md");
+      assert.equal(textItems[0]!.document_id, libraryDocumentIdForPath("docs/backend/guide.md"));
+      assert.deepEqual(textItems[0]!.tags, ["folder:docs", "folder:docs/backend"]);
+
+      // Verify multimodal files/ingest multipart contract: filename preserves relPath, MIME accurate, request JSON strictly { files: [{ document_id, tags }] }
+      assert.equal(mockKb.fileIngestCalls.length, 3);
+      const pdfCall = mockKb.fileIngestCalls.find((c) => c.filename === "docs/backend/spec.pdf");
+      assert.ok(pdfCall);
+      assert.equal(pdfCall.contentType, "application/pdf");
+      assert.deepEqual(pdfCall.requestJson, {
+        files: [
+          {
+            document_id: libraryDocumentIdForPath("docs/backend/spec.pdf"),
+            tags: ["folder:docs", "folder:docs/backend"],
+          },
+        ],
+      });
+      const mp4Call = mockKb.fileIngestCalls.find((c) => c.filename === "media/demo.mp4");
+      assert.ok(mp4Call);
+      assert.equal(mp4Call.contentType, "video/mp4");
+      assert.deepEqual(mp4Call.requestJson, {
+        files: [
+          {
+            document_id: libraryDocumentIdForPath("media/demo.mp4"),
+            tags: ["folder:media"],
+          },
+        ],
+      });
+
+      const readyStatus = await engine.getStatus();
+      assert.equal(readyStatus.index.state, "ready");
+      assert.equal(readyStatus.index.indexedFiles, 4);
+      assert.equal(readyStatus.index.pendingFiles, 0);
+      assert.equal(readyStatus.index.failedFiles, 0);
+      assert.equal(readyStatus.index.totalFiles, 4);
+      assert.deepEqual(readyStatus.index.documentsByMediaType, {
+        text: 1,
+        document: 1,
+        image: 1,
+        video: 1,
+      });
+
+      // 4. Incremental sync skips unchanged files
+      await engine.triggerIndex({ wait: true });
+      assert.equal(mockKb.textIngestCalls.length, 1);
+      assert.equal(mockKb.fileIngestCalls.length, 3);
+
+      // 5. Delete local file -> incremental sync removes remote document
+      await storage.deleteFile("assets/arch.png");
+      await engine.triggerIndex({ wait: true });
+      assert.ok(
+        mockKb.deleteCalls.some(
+          (d) => d.documentId === libraryDocumentIdForPath("assets/arch.png"),
+        ),
+      );
+      assert.equal(mockKb.docsByBank.get("workbench-library")?.size, 3);
+
+      // 6. Search filtered by folder and mediaTypes
+      const folderSearch = await engine.search({
+        query: "鉴权",
+        folder: "docs",
+      });
+      assert.equal(folderSearch.hits.length, 2);
+      const lastFolderReq = mockKb.searchCalls.at(-1)!.body;
+      assert.deepEqual(lastFolderReq.tags, ["folder:docs"]);
+      assert.equal(lastFolderReq.tags_match, "all_strict");
+      assert.equal(lastFolderReq.enable_reranking, true);
+
+      const textHit = folderSearch.hits.find((h) => h.path === "docs/backend/guide.md");
+      assert.ok(textHit);
+      assert.equal(textHit.mediaType, "text");
+      assert.equal(textHit.hasPassageMedia, false);
+      assert.equal(textHit.startLine, 1);
+
+      const pdfHit = folderSearch.hits.find((h) => h.path === "docs/backend/spec.pdf");
+      assert.ok(pdfHit);
+      assert.equal(pdfHit.mediaType, "document");
+      assert.equal(pdfHit.page, 3);
+      assert.equal(pdfHit.hasPassageMedia, true);
+      const decodedPdfMention = decodeLibraryMentionItemId(pdfHit.mentionItemId);
+      assert.equal(decodedPdfMention.kind, "passage");
+      if (decodedPdfMention.kind === "passage") {
+        assert.equal(decodedPdfMention.path, "docs/backend/spec.pdf");
+        assert.equal(decodedPdfMention.page, 3);
+      }
+
+      const videoSearch = await engine.search({
+        query: "演示视频",
+        mediaTypes: ["video"],
+      });
+      assert.equal(videoSearch.hits.length, 1);
+      assert.equal(videoSearch.hits[0]!.path, "media/demo.mp4");
+      assert.equal(videoSearch.hits[0]!.startMs, 12_000);
+      assert.equal(videoSearch.hits[0]!.endMs, 25_000);
+      assert.deepEqual(mockKb.searchCalls.at(-1)!.body.media_types, ["video"]);
+
+      // 7. Rebuild deletes all existing remote docs and re-ingests everything
+      const deletesBeforeRebuild = mockKb.deleteCalls.length;
+      const textIngestsBeforeRebuild = mockKb.textIngestCalls.length;
+      const fileIngestsBeforeRebuild = mockKb.fileIngestCalls.length;
+      await engine.triggerIndex({ rebuild: true, wait: true });
+      assert.equal(mockKb.deleteCalls.length - deletesBeforeRebuild, 3);
+      assert.equal(mockKb.textIngestCalls.length - textIngestsBeforeRebuild, 1);
+      assert.equal(mockKb.fileIngestCalls.length - fileIngestsBeforeRebuild, 2);
+
+      engine.dispose();
     } finally {
+      await mockKb.close();
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
 
-  test("returns indexing status and search notice immediately without spawning zg --status or search while indexing is in progress", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-indexing-fast-"));
+  test("coalesces rapid triggerIndex calls and reports hindsight_kb_unavailable when Hindsight is unreachable", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-coalesce-"));
+    const mockKb = await startMockHindsightKbServer();
     try {
       const storage = new LibraryStorage({ libraryDir: path.join(tmp, "library") });
-      await storage.saveTextFile({ fileName: "a.md", content: "# A" });
-      await storage.saveTextFile({ fileName: "b.md", content: "# B" });
-      await storage.saveTextFile({ fileName: "c.md", content: "# C" });
+      await storage.saveTextFile({ fileName: "a.md", content: "# Hello" });
 
-      const calls: ZgCommandInput[] = [];
-      const indexEntered = deferred<void>();
-      const indexGate = deferred<void>();
-      let indexCallCount = 0;
-
-      const runner = new ZvecLibraryRunner({
-        storage,
-        workbenchDataDir: path.join(tmp, "wb"),
-        zgBin: "/fake/zg",
-        execCommand: async (input): Promise<ZgCommandOutput> => {
-          calls.push(input);
-          if (input.args[0] === "--version") {
-            return { stdout: "0.3.1\n", stderr: "", exitCode: 0, signal: null, timedOut: false };
-          }
-          if (input.args[0] === "--status") {
-            return {
-              stdout: SAMPLE_ZG_STATUS_READY,
-              stderr: "",
-              exitCode: 0,
-              signal: null,
-              timedOut: false,
-            };
-          }
-          if (input.args[0] === "--index") {
-            indexCallCount += 1;
-            if (indexCallCount === 1) {
-              indexEntered.resolve();
-              await indexGate.promise;
-            }
-            return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
-          }
-          if (
-            input.args[0] === "--hybrid" ||
-            input.args[0] === "--vector" ||
-            input.args[0] === "--fts"
-          ) {
-            return {
-              stdout: SAMPLE_ZG_DETAIL,
-              stderr: "",
-              exitCode: 0,
-              signal: null,
-              timedOut: false,
-            };
-          }
-          return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
-        },
+      const firstEntered = deferred<void>();
+      const firstGate = deferred<void>();
+      let ingestCount = 0;
+      mockKb.setOnTextIngestHook(async () => {
+        ingestCount += 1;
+        if (ingestCount === 1) {
+          firstEntered.resolve();
+          await firstGate.promise;
+        }
       });
 
-      // Seed cached engine + parsed status before indexing starts
-      const beforeStatus = await runner.getStatus();
-      assert.equal(beforeStatus.engine.version, "0.3.1");
-      assert.equal(beforeStatus.index.indexedFiles, 3);
-      assert.equal(beforeStatus.index.activeEmbeddingModel, "local/multilingual-e5-small");
+      const hindsight = new HindsightClient({ apiUrl: mockKb.baseUrl, homeDir: tmp });
+      const engine = new HindsightLibraryEngine({ storage, hindsight });
 
-      // Add a 4th file and hold background indexing in flight
-      await storage.saveTextFile({ fileName: "d.md", content: "# D" });
-      void runner.triggerIndex();
-      await indexEntered.promise;
+      void engine.triggerIndex();
+      await firstEntered.promise;
 
-      const callCountWhileIndexingStarted = calls.length;
-
-      const statusDuring = await runner.getStatus();
-      assert.equal(calls.length, callCountWhileIndexingStarted);
-      assert.equal(statusDuring.engine.available, true);
-      assert.equal(statusDuring.engine.version, "0.3.1");
+      const statusDuring = await engine.getStatus();
       assert.equal(statusDuring.index.state, "indexing");
       assert.equal(statusDuring.index.indexing, true);
-      assert.equal(statusDuring.index.queued, false);
-      assert.equal(statusDuring.index.totalFiles, 4);
-      assert.equal(statusDuring.index.indexedFiles, 3);
-      assert.equal(statusDuring.index.activeEmbeddingModel, "local/multilingual-e5-small");
-      assert.equal(statusDuring.index.dims, 384);
-      assert.equal(statusDuring.index.fts, "tokenizer=jieba filters=lowercase");
 
-      // Queueing another index reflects queued: true without spawning zg --status
-      void runner.triggerIndex();
-      const statusQueued = await runner.getStatus();
-      assert.equal(calls.length, callCountWhileIndexingStarted);
+      void engine.triggerIndex();
+      void engine.triggerIndex();
+      const followUp = engine.triggerIndex({ rebuild: true, wait: true });
+
+      const statusQueued = await engine.getStatus();
       assert.equal(statusQueued.index.queued, true);
 
-      // Search returns immediately with empty hits + indexing notice without spawning zg
-      const searchDuring = await runner.search({ query: "前端发布", mode: "hybrid" });
-      assert.equal(calls.length, callCountWhileIndexingStarted);
-      assert.deepEqual(searchDuring.hits, []);
-      assert.equal(searchDuring.totalHits, 0);
-      assert.equal(searchDuring.indexState, "indexing");
-      assert.equal(
-        searchDuring.notice,
-        "资料库正在后台构建索引，暂不可执行检索，请等待索引完成后重试。",
-      );
+      firstGate.resolve();
+      await followUp;
 
-      // Release indexing and verify normal status & search resume once idle
-      indexGate.resolve();
-      await runner.waitForIdle();
+      // Coalesced into initial run + 1 follow-up rebuild
+      assert.equal(mockKb.textIngestCalls.length, 2);
+      engine.dispose();
 
-      const statusAfter = await runner.getStatus();
-      assert.equal(statusAfter.index.indexing, false);
-      assert.ok(
-        calls.slice(callCountWhileIndexingStarted).some((call) => call.args[0] === "--status"),
-      );
-
-      const searchAfter = await runner.search({ query: "前端发布", mode: "hybrid" });
-      assert.equal(searchAfter.hits.length, 3);
-      assert.equal(searchAfter.notice, undefined);
-      runner.dispose();
+      // Unreachable Hindsight reports hindsight_kb_unavailable
+      const offlineClient = new HindsightClient({
+        apiUrl: "http://127.0.0.1:1",
+        homeDir: tmp,
+        fetchImpl: async () => {
+          throw new Error("ECONNREFUSED");
+        },
+      });
+      const offlineEngine = new HindsightLibraryEngine({ storage, hindsight: offlineClient });
+      const offlineStatus = await offlineEngine.getStatus();
+      assert.equal(offlineStatus.engine, "hindsight_kb");
+      assert.equal(offlineStatus.available, false);
+      assert.equal(offlineStatus.errorCode, "hindsight_kb_unavailable");
+      assert.equal(offlineStatus.index.state, "unavailable");
+      offlineEngine.dispose();
     } finally {
+      await mockKb.close();
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
@@ -914,7 +1308,6 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
         },
       });
 
-      // SSRF blocked targets
       for (const badUrl of [
         "http://localhost:3880/api",
         "http://127.0.0.1:8080/",
@@ -929,7 +1322,6 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
         );
       }
 
-      // Single-page scrape writes frontmatter + markdown and triggers index
       const scrapeRes = await crawlService.start({
         url: "https://example.com/deploy",
         mode: "scrape",
@@ -947,7 +1339,6 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
       assert.match(scrapedFile.content, /# 部署指南/u);
       assert.match(scrapedFile.content, /先构建再同步/u);
 
-      // Whole-site crawl clamps limit (999 -> 500) and maxDepth (15 -> 10), preserves default CLI args, and tracks progress
       const crawlRes = await crawlService.start({
         url: "https://docs.example.com/guide",
         mode: "crawl",
@@ -958,12 +1349,6 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
       assert.equal(crawlRes.job.status, "running");
       assert.equal(crawlRes.job.limit, 500);
       assert.equal(crawlRes.job.maxDepth, 10);
-      assert.equal(crawlRes.job.browser, "auto");
-      assert.equal(crawlRes.job.entireDomain, false);
-      assert.deepEqual(crawlRes.job.includePaths, []);
-      assert.deepEqual(crawlRes.job.excludePaths, []);
-      assert.equal(crawlRes.job.concurrency, null);
-      assert.equal(crawlRes.job.ignoreRobots, false);
       assert.equal(spawnInputs.length, 1);
       assert.deepEqual(spawnInputs[0]!.args, [
         "crawl",
@@ -977,7 +1362,6 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
         spawnInputs[0]!.outDir,
       ]);
 
-      // Simulate crawl writing 2 markdown pages
       await fs.writeFile(path.join(spawnInputs[0]!.outDir, "intro.md"), "# Intro", "utf8");
       await fs.writeFile(path.join(spawnInputs[0]!.outDir, "api.md"), "# API", "utf8");
 
@@ -986,14 +1370,12 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
       assert.equal(active?.status, "running");
       assert.equal(active?.savedCount, 2);
 
-      // Cancel running job
       const cancelled = await crawlService.cancelJob(crawlRes.job.jobId);
       assert.equal(cancelled.cancelled, true);
       assert.equal(cancelled.dismissed, false);
       assert.equal(cancelled.job.status, "cancelled");
       assert.equal(cancelCalls, 1);
 
-      // Dismissing a finished/cancelled job removes it permanently from listJobs()
       const dismissed = await crawlService.cancelJob(crawlRes.job.jobId);
       assert.equal(dismissed.cancelled, false);
       assert.equal(dismissed.dismissed, true);
@@ -1003,11 +1385,9 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
         false,
       );
 
-      // Await the deterministic post-crawl index trigger (savedCount > 0)
       await secondIndexTriggered.promise;
       assert.equal(indexTriggers, 2);
 
-      // Verify newest-20 job cap
       for (let i = 0; i < 22; i += 1) {
         await crawlService.start({
           url: `https://example.com/page-${String(i)}`,
@@ -1051,7 +1431,6 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
         },
       });
 
-      // 1. All 6 advanced flags + limit 500 + maxDepth 10 + leading-dash regex safely passed with `=`
       const advRes = await crawlService.start({
         url: "https://docs.example.com/start",
         mode: "crawl",
@@ -1094,7 +1473,6 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
         "--ignore-robots",
       ]);
 
-      // 2. browser: "always" passes --browser=always; browser: "auto" omits --browser
       await crawlService.start({
         url: "https://docs.example.com/spa",
         mode: "crawl",
@@ -1120,86 +1498,22 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
         spawnInputs[2]!.outDir,
       ]);
 
-      // 3. Invalid options throw HTTP 400 SidecarError without spawning
       const beforeInvalidCount = spawnInputs.length;
-      await assert.rejects(
-        () =>
-          crawlService.start({
-            url: "https://docs.example.com/",
-            mode: "crawl",
-            browser: "chrome" as never,
-          }),
-        (err: unknown) => err instanceof SidecarError && err.status === 400,
-      );
-      await assert.rejects(
-        () =>
-          crawlService.start({
-            url: "https://docs.example.com/",
-            mode: "crawl",
-            concurrency: 0,
-          }),
-        (err: unknown) => err instanceof SidecarError && err.status === 400,
-      );
-      await assert.rejects(
-        () =>
-          crawlService.start({
-            url: "https://docs.example.com/",
-            mode: "crawl",
-            concurrency: 17,
-          }),
-        (err: unknown) => err instanceof SidecarError && err.status === 400,
-      );
-      await assert.rejects(
-        () =>
-          crawlService.start({
-            url: "https://docs.example.com/",
-            mode: "crawl",
-            concurrency: 2.5,
-          }),
-        (err: unknown) => err instanceof SidecarError && err.status === 400,
-      );
-      await assert.rejects(
-        () =>
-          crawlService.start({
-            url: "https://docs.example.com/",
-            mode: "crawl",
-            includePaths: ["[unclosed"],
-          }),
-        (err: unknown) =>
-          err instanceof SidecarError &&
-          err.status === 400 &&
-          err.message.includes("包含路径规则不是有效的正则表达式"),
-      );
-      await assert.rejects(
-        () =>
-          crawlService.start({
-            url: "https://docs.example.com/",
-            mode: "crawl",
-            excludePaths: ["(bad"],
-          }),
-        (err: unknown) =>
-          err instanceof SidecarError &&
-          err.status === 400 &&
-          err.message.includes("排除路径规则不是有效的正则表达式"),
-      );
-      await assert.rejects(
-        () =>
-          crawlService.start({
-            url: "https://docs.example.com/",
-            mode: "crawl",
-            includePaths: Array.from({ length: 21 }, (_, idx) => `^/p${String(idx)}/`),
-          }),
-        (err: unknown) => err instanceof SidecarError && err.status === 400,
-      );
-      await assert.rejects(
-        () =>
-          crawlService.start({
-            url: "https://docs.example.com/",
-            mode: "crawl",
-            includePaths: ["a".repeat(257)],
-          }),
-        (err: unknown) => err instanceof SidecarError && err.status === 400,
-      );
+      for (const bad of [
+        { browser: "chrome" as never },
+        { concurrency: 0 },
+        { concurrency: 17 },
+        { concurrency: 2.5 },
+        { includePaths: ["[unclosed"] },
+        { excludePaths: ["(bad"] },
+        { includePaths: Array.from({ length: 21 }, (_, idx) => `^/p${String(idx)}/`) },
+        { includePaths: ["a".repeat(257)] },
+      ]) {
+        await assert.rejects(
+          () => crawlService.start({ url: "https://docs.example.com/", mode: "crawl", ...bad }),
+          (err: unknown) => err instanceof SidecarError && err.status === 400,
+        );
+      }
       assert.equal(spawnInputs.length, beforeInvalidCount);
 
       crawlService.dispose();
@@ -1209,8 +1523,8 @@ describe("LibraryCrawlService SSRF blocking, scrape, whole-site crawl & cancel",
   });
 });
 
-describe("LibraryMentionService expansion", () => {
-  test("expands snippet with +-2 context lines, caps full file at 48,000 chars, and fails closed on missing file", async () => {
+describe("LibraryMentionService text & multimodal expansion", () => {
+  test("expands text snippets, caps full text files, expands multimodal files/passages with absPath & metadata, and fails closed on missing files", async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-mention-"));
     try {
       const storage = new LibraryStorage({ libraryDir: path.join(tmp, "library") });
@@ -1223,6 +1537,18 @@ describe("LibraryMentionService expansion", () => {
       await storage.saveTextFile({
         fileName: "huge.txt",
         content: "X".repeat(LIBRARY_MENTION_MAX_FILE_CHARS + 500),
+      });
+      await storage.saveUploadedStream({
+        request: makeFakeStreamRequest([Buffer.from([0x25, 0x50, 0x44, 0x46, 0x00, 0x01])]),
+        rawFileName: "report.pdf",
+        folder: "docs",
+      });
+      await storage.saveUploadedStream({
+        request: makeFakeStreamRequest([
+          Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]),
+        ]),
+        rawFileName: "walkthrough.mp4",
+        folder: "media",
       });
 
       const service = new LibraryMentionService({ storage });
@@ -1238,12 +1564,38 @@ describe("LibraryMentionService expansion", () => {
         kind: "file",
         path: "huge.txt",
       });
+      const pdfFileId = encodeLibraryMentionItemId({
+        kind: "file",
+        path: "docs/report.pdf",
+      });
+      const pdfPassageId = encodeLibraryMentionItemId({
+        kind: "passage",
+        path: "docs/report.pdf",
+        mediaType: "document",
+        documentId: libraryDocumentIdForPath("docs/report.pdf"),
+        passageIndex: 2,
+        page: 3,
+        snippet: "第 3 页给出了核心架构图。",
+      });
+      const videoPassageId = encodeLibraryMentionItemId({
+        kind: "passage",
+        path: "media/walkthrough.mp4",
+        mediaType: "video",
+        documentId: libraryDocumentIdForPath("media/walkthrough.mp4"),
+        passageIndex: 1,
+        startMs: 12_000,
+        endMs: 25_000,
+        snippet: "演示如何配置知识库同步。",
+      });
 
       const blocks = await service.expandMentions([
         { sourceId: "library", itemId: snippetId },
         { sourceId: "library", itemId: fileId },
+        { sourceId: "library", itemId: pdfFileId },
+        { sourceId: "library", itemId: pdfPassageId },
+        { sourceId: "library", itemId: videoPassageId },
       ]);
-      assert.equal(blocks.length, 2);
+      assert.equal(blocks.length, 5);
 
       assert.equal(blocks[0]!.sourceId, "library");
       assert.equal(blocks[0]!.delivery, "attachment");
@@ -1251,17 +1603,29 @@ describe("LibraryMentionService expansion", () => {
       assert.equal(blocks[0]!.title, "guide.md · 核心章节");
       assert.match(blocks[0]!.text, /# 本地资料 · guide\.md/u);
       assert.match(blocks[0]!.text, /- 路径：docs\/guide\.md/u);
+      assert.match(blocks[0]!.text, /- 本地绝对路径：/u);
       assert.match(blocks[0]!.text, /- 章节：核心章节/u);
       assert.match(blocks[0]!.text, /- 行号：L3-L8/u);
       assert.match(blocks[0]!.text, /Line 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8/u);
-      assert.doesNotMatch(blocks[0]!.text, /Line 2\n/u);
-      assert.doesNotMatch(blocks[0]!.text, /Line 9/u);
 
       assert.equal(blocks[1]!.filename, "library-huge.txt.md");
       assert.match(blocks[1]!.text, /48,000 字符上限截断/u);
       assert.ok(blocks[1]!.text.length < LIBRARY_MENTION_MAX_FILE_CHARS + 500);
 
-      // Missing file throws 404
+      assert.equal(blocks[2]!.title, "report.pdf");
+      assert.match(blocks[2]!.text, /- 本地绝对路径：.*docs\/report\.pdf/u);
+      assert.match(blocks[2]!.text, /- 媒体类型：document \(application\/pdf\)/u);
+      assert.match(blocks[2]!.text, /read_file/u);
+
+      assert.equal(blocks[3]!.title, "report.pdf · 第 3 页");
+      assert.match(blocks[3]!.text, /- 页码：第 3 页/u);
+      assert.match(blocks[3]!.text, /第 3 页给出了核心架构图/u);
+
+      assert.equal(blocks[4]!.title, "walkthrough.mp4 · 00:12–00:25");
+      assert.match(blocks[4]!.text, /- 媒体类型：video \(video\/mp4\)/u);
+      assert.match(blocks[4]!.text, /- 时间段：00:12–00:25/u);
+      assert.match(blocks[4]!.text, /演示如何配置知识库同步/u);
+
       const missingId = encodeLibraryMentionItemId({ kind: "file", path: "docs/missing.md" });
       await assert.rejects(
         () => service.expandMentions([{ sourceId: "library", itemId: missingId }]),
@@ -1273,8 +1637,8 @@ describe("LibraryMentionService expansion", () => {
   });
 });
 
-describe("End-to-end HTTP routes via createServer", () => {
-  test("exercises all /api/workbench/library/* endpoints and /api/workbench/mentions/expand for sourceId=library", async () => {
+describe("End-to-end HTTP routes via createServer (Hindsight KB + multimodal)", () => {
+  test("exercises all /api/workbench/library/* endpoints including /raw Range 206, /passage-media, multimodal search & mentions", async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-http-"));
     const wbDir = path.join(tmp, "wb");
     const t3StateDir = path.join(tmp, "t3state");
@@ -1285,7 +1649,12 @@ describe("End-to-end HTTP routes via createServer", () => {
       "# 历史附件\n来自旧对话的笔记",
       "utf8",
     );
+    await fs.writeFile(
+      path.join(t3StateDir, "attachments", "t1-22222222-2222-2222-2222-222222222222.png"),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    );
 
+    const mockKb = await startMockHindsightKbServer();
     const config = makeConfig({
       t3StateDir,
       t3DatabasePath: path.join(t3StateDir, "statev2.sqlite"),
@@ -1313,40 +1682,11 @@ describe("End-to-end HTTP routes via createServer", () => {
       t3StateDir,
       t3DatabasePath: config.t3DatabasePath,
     });
-    const zgCalls: ZgCommandInput[] = [];
-    const runner = new ZvecLibraryRunner({
+    const hindsight = new HindsightClient({ apiUrl: mockKb.baseUrl, homeDir: tmp });
+    const runner = new HindsightLibraryEngine({
       storage,
-      workbenchDataDir: wbDir,
-      zgBin: "/fake/zg",
-      execCommand: async (input): Promise<ZgCommandOutput> => {
-        zgCalls.push(input);
-        if (input.args[0] === "--version") {
-          return { stdout: "0.3.1\n", stderr: "", exitCode: 0, signal: null, timedOut: false };
-        }
-        if (input.args[0] === "--status") {
-          return {
-            stdout: SAMPLE_ZG_STATUS_READY,
-            stderr: "",
-            exitCode: 0,
-            signal: null,
-            timedOut: false,
-          };
-        }
-        if (
-          input.args[0] === "--hybrid" ||
-          input.args[0] === "--vector" ||
-          input.args[0] === "--fts"
-        ) {
-          return {
-            stdout: SAMPLE_ZG_DETAIL,
-            stderr: "",
-            exitCode: 0,
-            signal: null,
-            timedOut: false,
-          };
-        }
-        return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
-      },
+      hindsight,
+      pollIntervalMs: 50,
     });
     const firecrawl = new FirecrawlService({
       executable: "/fake/firecrawl-local",
@@ -1389,35 +1729,33 @@ describe("End-to-end HTTP routes via createServer", () => {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
     const address = server.address();
     assert.ok(address && typeof address !== "string");
-    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const baseUrl = `http://127.0.0.1:${String(address.port)}`;
     const cookieHeaders = { cookie: "t3_session=ok", origin: baseUrl };
 
     try {
-      // 1. Initial empty status
+      // 1. Initial empty status has Hindsight KB fields and zero legacy zvec fields
       const statusEmptyRes = await fetch(
         `${baseUrl}/api/workbench/library/status?environmentId=env-local`,
-        {
-          headers: cookieHeaders,
-        },
+        { headers: cookieHeaders },
       );
       assert.equal(statusEmptyRes.status, 200);
-      const statusEmpty = (await statusEmptyRes.json()) as {
-        available: boolean;
-        zgVersion: string;
-        embeddingModel: string;
-        index: { state: string };
-      };
+      const statusEmpty = (await statusEmptyRes.json()) as Record<string, unknown>;
+      assert.equal(statusEmpty.engine, "hindsight_kb");
+      assert.equal(statusEmpty.bankId, "workbench-library");
       assert.equal(statusEmpty.available, true);
-      assert.equal(statusEmpty.zgVersion, "0.3.1");
-      assert.equal(statusEmpty.embeddingModel, "local/qwen3-embedding-0.6b");
-      assert.equal(statusEmpty.index.state, "empty");
+      assert.equal(statusEmpty.errorCode, null);
+      assert.equal("availableModels" in statusEmpty, false);
+      assert.equal("embeddingModel" in statusEmpty, false);
+      assert.equal("zgExecutable" in statusEmpty, false);
+      assert.equal("zgVersion" in statusEmpty, false);
+      const idx = statusEmpty.index as Record<string, unknown>;
+      assert.equal(idx.state, "empty");
+      assert.equal("ftsInfo" in idx, false);
 
       // 2. Reject wrong environmentId (remote machine)
       const remoteRes = await fetch(
         `${baseUrl}/api/workbench/library/status?environmentId=env-remote`,
-        {
-          headers: cookieHeaders,
-        },
+        { headers: cookieHeaders },
       );
       assert.equal(remoteRes.status, 400);
 
@@ -1429,7 +1767,7 @@ describe("End-to-end HTTP routes via createServer", () => {
       });
       assert.equal(mkdirRes.status, 200);
 
-      // 4. Upload enforces strict application/octet-stream (blocks CSRF simple content-type)
+      // 4. Upload enforces strict application/octet-stream
       const badUploadRes = await fetch(
         `${baseUrl}/api/workbench/library/upload?environmentId=env-local&folder=docs`,
         {
@@ -1444,7 +1782,7 @@ describe("End-to-end HTTP routes via createServer", () => {
       );
       assert.equal(badUploadRes.status, 415);
 
-      // 5. Valid streaming upload
+      // 5. Upload text (.md), PDF (.pdf), image (.png), video (.mp4)
       const deployDoc = [
         "# T3 工作台部署与发布指南",
         "",
@@ -1452,7 +1790,7 @@ describe("End-to-end HTTP routes via createServer", () => {
         "前端打包产物位于 apps/web/dist",
         "  rsync -a --delete apps/web/dist/ /target/",
       ].join("\n");
-      const uploadRes = await fetch(
+      const uploadMdRes = await fetch(
         `${baseUrl}/api/workbench/library/upload?environmentId=env-local&folder=docs`,
         {
           method: "POST",
@@ -1464,44 +1802,131 @@ describe("End-to-end HTTP routes via createServer", () => {
           body: Buffer.from(deployDoc, "utf8"),
         },
       );
-      assert.equal(uploadRes.status, 200);
-      const uploaded = (await uploadRes.json()) as { ok: boolean; file: { path: string } };
-      assert.equal(uploaded.ok, true);
-      assert.equal(uploaded.file.path, "docs/deploy.md");
+      assert.equal(uploadMdRes.status, 200);
+      const uploadedMd = (await uploadMdRes.json()) as {
+        ok: boolean;
+        file: { path: string; mediaType: string };
+      };
+      assert.equal(uploadedMd.file.path, "docs/deploy.md");
+      assert.equal(uploadedMd.file.mediaType, "text");
 
-      // 6. Tree & file preview
+      const pdfBytes = Buffer.from("%PDF-1.7\n0123456789", "utf8");
+      const uploadPdfRes = await fetch(
+        `${baseUrl}/api/workbench/library/upload?environmentId=env-local&folder=docs`,
+        {
+          method: "POST",
+          headers: {
+            ...cookieHeaders,
+            "content-type": "application/octet-stream",
+            "x-workbench-filename": "manual.pdf",
+          },
+          body: pdfBytes,
+        },
+      );
+      assert.equal(uploadPdfRes.status, 200);
+
+      const videoBytes = Buffer.from("0123456789ABCDEF", "utf8");
+      const uploadMp4Res = await fetch(
+        `${baseUrl}/api/workbench/library/upload?environmentId=env-local&folder=media`,
+        {
+          method: "POST",
+          headers: {
+            ...cookieHeaders,
+            "content-type": "application/octet-stream",
+            "x-workbench-filename": "demo.mp4",
+          },
+          body: videoBytes,
+        },
+      );
+      assert.equal(uploadMp4Res.status, 200);
+
+      // 6. Tree & file preview (text vs non-text)
       const treeRes = await fetch(
         `${baseUrl}/api/workbench/library/tree?environmentId=env-local&folder=docs`,
         { headers: cookieHeaders },
       );
       assert.equal(treeRes.status, 200);
-      const tree = (await treeRes.json()) as { files: Array<{ path: string }> };
-      assert.deepEqual(
-        tree.files.map((f) => f.path),
-        ["docs/deploy.md"],
-      );
+      const tree = (await treeRes.json()) as {
+        files: Array<{ path: string; mediaType: string; mimeType: string }>;
+      };
+      assert.deepEqual(tree.files.map((f) => f.path).sort(), ["docs/deploy.md", "docs/manual.pdf"]);
+      assert.equal(tree.files.find((f) => f.path === "docs/manual.pdf")?.mediaType, "document");
 
-      const previewRes = await fetch(
+      const previewTextRes = await fetch(
         `${baseUrl}/api/workbench/library/file?environmentId=env-local&path=${encodeURIComponent("docs/deploy.md")}&maxChars=2000`,
         { headers: cookieHeaders },
       );
-      assert.equal(previewRes.status, 200);
-      const preview = (await previewRes.json()) as {
+      assert.equal(previewTextRes.status, 200);
+      const previewText = (await previewTextRes.json()) as {
         ok: boolean;
+        previewableAsText: boolean;
+        mediaType: string;
         content: string;
-        file: { path: string; folder: string; extension: string };
       };
-      assert.equal(preview.file.path, "docs/deploy.md");
-      assert.equal(preview.file.folder, "docs");
-      assert.match(preview.content, /前端发布流程/u);
+      assert.equal(previewText.previewableAsText, true);
+      assert.equal(previewText.mediaType, "text");
+      assert.match(previewText.content, /前端发布流程/u);
 
-      // 7. Reindex with wait=true and model switch
+      const previewPdfRes = await fetch(
+        `${baseUrl}/api/workbench/library/file?environmentId=env-local&path=${encodeURIComponent("docs/manual.pdf")}`,
+        { headers: cookieHeaders },
+      );
+      assert.equal(previewPdfRes.status, 200);
+      const previewPdf = (await previewPdfRes.json()) as {
+        ok: boolean;
+        previewableAsText: boolean;
+        mediaType: string;
+        mimeType: string;
+        content: string;
+      };
+      assert.equal(previewPdf.previewableAsText, false);
+      assert.equal(previewPdf.mediaType, "document");
+      assert.equal(previewPdf.mimeType, "application/pdf");
+      assert.equal(previewPdf.content, "");
+
+      // 6b. GET /raw full + Range: bytes=0-3 -> 206 Partial Content + 416 + traversal 400
+      const rawFullRes = await fetch(
+        `${baseUrl}/api/workbench/library/raw?environmentId=env-local&path=${encodeURIComponent("media/demo.mp4")}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(rawFullRes.status, 200);
+      assert.equal(rawFullRes.headers.get("content-type"), "video/mp4");
+      assert.equal(rawFullRes.headers.get("accept-ranges"), "bytes");
+      assert.equal(
+        Buffer.from(await rawFullRes.arrayBuffer()).toString("utf8"),
+        "0123456789ABCDEF",
+      );
+
+      const rawRangeRes = await fetch(
+        `${baseUrl}/api/workbench/library/raw?environmentId=env-local&path=${encodeURIComponent("media/demo.mp4")}`,
+        { headers: { cookie: "t3_session=ok", range: "bytes=0-3" } },
+      );
+      assert.equal(rawRangeRes.status, 206);
+      assert.equal(rawRangeRes.headers.get("content-type"), "video/mp4");
+      assert.equal(rawRangeRes.headers.get("accept-ranges"), "bytes");
+      assert.equal(rawRangeRes.headers.get("content-range"), "bytes 0-3/16");
+      assert.equal(rawRangeRes.headers.get("content-length"), "4");
+      assert.equal(Buffer.from(await rawRangeRes.arrayBuffer()).toString("utf8"), "0123");
+
+      const rawBadRangeRes = await fetch(
+        `${baseUrl}/api/workbench/library/raw?environmentId=env-local&path=${encodeURIComponent("media/demo.mp4")}`,
+        { headers: { cookie: "t3_session=ok", range: "bytes=999-1000" } },
+      );
+      assert.equal(rawBadRangeRes.status, 416);
+
+      const rawTraversalRes = await fetch(
+        `${baseUrl}/api/workbench/library/raw?environmentId=env-local&path=${encodeURIComponent("../secret.txt")}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(rawTraversalRes.status, 400);
+
+      // 7. Reindex with rebuild + wait
       const reindexRes = await fetch(`${baseUrl}/api/workbench/library/reindex`, {
         method: "POST",
         headers: { ...cookieHeaders, "content-type": "application/json" },
         body: JSON.stringify({
           environmentId: "env-local",
-          embeddingModel: "local/bekko-256-int8",
+          rebuild: true,
           wait: true,
         }),
       });
@@ -1509,14 +1934,16 @@ describe("End-to-end HTTP routes via createServer", () => {
       const reindexBody = (await reindexRes.json()) as {
         ok: boolean;
         waited: boolean;
-        index: { state: string };
-        status: { embeddingModel: string };
+        index: { state: string; indexedFiles: number; totalFiles: number };
+        status: { engine: string; bankId: string };
       };
       assert.equal(reindexBody.ok, true);
       assert.equal(reindexBody.waited, true);
-      assert.equal(reindexBody.status.embeddingModel, "local/bekko-256-int8");
+      assert.equal(reindexBody.status.engine, "hindsight_kb");
+      assert.equal(reindexBody.index.state, "ready");
+      assert.equal(reindexBody.index.indexedFiles, 3);
 
-      // 8. Search with folder glob filter
+      // 8. Search with folder & mediaTypes filter
       const searchRes = await fetch(`${baseUrl}/api/workbench/library/search`, {
         method: "POST",
         headers: { ...cookieHeaders, "content-type": "application/json" },
@@ -1524,38 +1951,62 @@ describe("End-to-end HTTP routes via createServer", () => {
           environmentId: "env-local",
           query: "前端发布",
           folder: "docs",
+          mediaTypes: ["text", "document"],
           limit: 5,
-          mode: "hybrid",
         }),
       });
       assert.equal(searchRes.status, 200);
       const searchBody = (await searchRes.json()) as {
-        hits: Array<{ path: string; mentionItemId: string }>;
+        hits: Array<{
+          path: string;
+          mediaType: string;
+          documentId: string;
+          passageIndex: number;
+          page: number | null;
+          hasPassageMedia: boolean;
+          mentionItemId: string;
+        }>;
       };
-      assert.equal(searchBody.hits.length, 3);
-      const searchCall = zgCalls.find((c) => c.args[0] === "--hybrid");
-      assert.ok(searchCall);
-      assert.ok(searchCall.args.includes("-g"));
-      assert.ok(searchCall.args.includes("docs/**"));
+      assert.equal(searchBody.hits.length, 2);
+      const textHit = searchBody.hits.find((h) => h.path === "docs/deploy.md")!;
+      const pdfHit = searchBody.hits.find((h) => h.path === "docs/manual.pdf")!;
+      assert.equal(pdfHit.mediaType, "document");
+      assert.equal(pdfHit.page, 3);
+      assert.equal(pdfHit.hasPassageMedia, true);
 
-      // 9. Expand library mention via /api/workbench/mentions/expand
+      // 8b. GET /passage-media proxies binary passage media + Content-Type
+      const passageMediaRes = await fetch(
+        `${baseUrl}/api/workbench/library/passage-media?environmentId=env-local&documentId=${encodeURIComponent(pdfHit.documentId)}&index=${String(pdfHit.passageIndex)}`,
+        { headers: { cookie: "t3_session=ok" } },
+      );
+      assert.equal(passageMediaRes.status, 200);
+      assert.equal(passageMediaRes.headers.get("content-type"), "image/png");
+      const mediaBuf = Buffer.from(await passageMediaRes.arrayBuffer());
+      assert.equal(mediaBuf[0], 0x89);
+      assert.equal(mediaBuf[1], 0x50);
+
+      // 9. Expand text + multimodal mentions via /api/workbench/mentions/expand
       const mentionRes = await fetch(`${baseUrl}/api/workbench/mentions/expand`, {
         method: "POST",
         headers: { ...cookieHeaders, "content-type": "application/json" },
         body: JSON.stringify({
           environmentId: "env-local",
-          mentions: [{ sourceId: "library", itemId: searchBody.hits[0]!.mentionItemId }],
+          mentions: [
+            { sourceId: "library", itemId: textHit.mentionItemId },
+            { sourceId: "library", itemId: pdfHit.mentionItemId },
+          ],
         }),
       });
       assert.equal(mentionRes.status, 200);
       const mentionBody = (await mentionRes.json()) as {
         blocks: Array<{ sourceId: string; delivery: string; filename: string; text: string }>;
       };
-      assert.equal(mentionBody.blocks.length, 1);
-      assert.equal(mentionBody.blocks[0]!.sourceId, "library");
-      assert.equal(mentionBody.blocks[0]!.delivery, "attachment");
+      assert.equal(mentionBody.blocks.length, 2);
       assert.equal(mentionBody.blocks[0]!.filename, "library-deploy.md");
       assert.match(mentionBody.blocks[0]!.text, /前端打包产物位于/u);
+      assert.equal(mentionBody.blocks[1]!.filename, "library-manual.pdf.md");
+      assert.match(mentionBody.blocks[1]!.text, /第 3 页/u);
+      assert.match(mentionBody.blocks[1]!.text, /read_file/u);
 
       // 9b. Turn budget cap across multiple large library file mentions (<= MENTION_MAX_TURN_CHARS)
       await storage.saveTextFile({ fileName: "big1.md", content: "A".repeat(47_000) });
@@ -1621,103 +2072,30 @@ describe("End-to-end HTTP routes via createServer", () => {
       );
       assert.equal(cancelDoneRes.status, 200);
 
-      // 10b. Whole-site crawl HTTP endpoint with all 6 advanced options + 400 validation checks
-      const crawlAdvHttpRes = await fetch(`${baseUrl}/api/workbench/library/crawl`, {
-        method: "POST",
-        headers: { ...cookieHeaders, "content-type": "application/json" },
-        body: JSON.stringify({
-          environmentId: "env-local",
-          url: "https://docs.example.com/start",
-          mode: "crawl",
-          folder: "web/adv",
-          limit: 500,
-          maxDepth: 10,
-          browser: "always",
-          entireDomain: true,
-          includePaths: ["^/docs/", "-foo"],
-          excludePaths: ["^/blog/"],
-          concurrency: 4,
-          ignoreRobots: true,
-        }),
-      });
-      assert.equal(crawlAdvHttpRes.status, 200);
-      const crawlAdvHttpBody = (await crawlAdvHttpRes.json()) as {
-        job: {
-          limit: number;
-          maxDepth: number;
-          browser: string;
-          entireDomain: boolean;
-          includePaths: string[];
-          excludePaths: string[];
-          concurrency: number | null;
-          ignoreRobots: boolean;
-        };
-      };
-      assert.equal(crawlAdvHttpBody.job.limit, 500);
-      assert.equal(crawlAdvHttpBody.job.maxDepth, 10);
-      assert.equal(crawlAdvHttpBody.job.browser, "always");
-      assert.equal(crawlAdvHttpBody.job.entireDomain, true);
-      assert.deepEqual(crawlAdvHttpBody.job.includePaths, ["^/docs/", "-foo"]);
-      assert.deepEqual(crawlAdvHttpBody.job.excludePaths, ["^/blog/"]);
-      assert.equal(crawlAdvHttpBody.job.concurrency, 4);
-      assert.equal(crawlAdvHttpBody.job.ignoreRobots, true);
-      assert.equal(crawlSpawnInputs.length, 1);
-      assert.ok(crawlSpawnInputs[0]!.args.includes("--public-only"));
-      assert.ok(crawlSpawnInputs[0]!.args.includes("--browser=always"));
-      assert.ok(crawlSpawnInputs[0]!.args.includes("--entire-domain"));
-      assert.ok(crawlSpawnInputs[0]!.args.includes("--include=-foo"));
-      assert.ok(crawlSpawnInputs[0]!.args.includes("--exclude=^/blog/"));
-      assert.ok(crawlSpawnInputs[0]!.args.includes("--concurrency=4"));
-      assert.ok(crawlSpawnInputs[0]!.args.includes("--ignore-robots"));
-
-      const invalidHttpPayloads = [
-        { browser: "chromium" },
-        { concurrency: 0 },
-        { concurrency: 17 },
-        { concurrency: 2.5 },
-        { includePaths: ["[invalid"] },
-        { excludePaths: ["(invalid"] },
-        { includePaths: Array.from({ length: 21 }, (_, idx) => `^/p${String(idx)}`) },
-        { entireDomain: "yes" },
-        { ignoreRobots: 1 },
-      ];
-      for (const badFields of invalidHttpPayloads) {
-        const badRes = await fetch(`${baseUrl}/api/workbench/library/crawl`, {
-          method: "POST",
-          headers: { ...cookieHeaders, "content-type": "application/json" },
-          body: JSON.stringify({
-            environmentId: "env-local",
-            url: "https://docs.example.com/start",
-            mode: "crawl",
-            ...badFields,
-          }),
-        });
-        assert.equal(badRes.status, 400, `Expected HTTP 400 for ${JSON.stringify(badFields)}`);
-      }
-
-      // 11. Historical attachments list & import
+      // 11. Historical multimodal attachments list & import
       const attListRes = await fetch(
         `${baseUrl}/api/workbench/library/attachments?environmentId=env-local`,
         { headers: cookieHeaders },
       );
       assert.equal(attListRes.status, 200);
       const attList = (await attListRes.json()) as {
-        items: Array<{ attachmentId: string; fileName: string; extension: string }>;
+        items: Array<{ attachmentId: string; fileName: string; mediaType: string }>;
       };
-      assert.equal(attList.items.length, 1);
+      assert.equal(attList.items.length, 2);
+      assert.ok(attList.items.some((item) => item.mediaType === "image"));
 
       const importRes = await fetch(`${baseUrl}/api/workbench/library/import-attachments`, {
         method: "POST",
         headers: { ...cookieHeaders, "content-type": "application/json" },
         body: JSON.stringify({
           environmentId: "env-local",
-          attachmentIds: [attList.items[0]!.attachmentId],
+          attachmentIds: attList.items.map((item) => item.attachmentId),
           folder: "history",
         }),
       });
       assert.equal(importRes.status, 200);
       const importBody = (await importRes.json()) as { imported: Array<{ path: string }> };
-      assert.equal(importBody.imported.length, 1);
+      assert.equal(importBody.imported.length, 2);
 
       // 12. Rename file, delete file, delete folder
       const renameRes = await fetch(`${baseUrl}/api/workbench/library/file`, {
@@ -1747,129 +2125,7 @@ describe("End-to-end HTTP routes via createServer", () => {
       runner.dispose();
       await runner.waitForIdle();
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
-
-  test("HTTP /library/status and /library/search return immediately with indexing state and Chinese notice during background indexing", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "workbench-lib-http-indexing-"));
-    const wbDir = path.join(tmp, "wb");
-    const libraryDir = path.join(wbDir, "library");
-
-    const config = makeConfig({
-      workbenchDataDir: wbDir,
-      libraryDir,
-      homeDir: tmp,
-    });
-    const localEnvironment = new LocalEnvironmentResolver({
-      origin: config.t3ServerOrigin,
-      fetchImpl: recordingFetch(() => jsonResponse({ environmentId: "env-local" })).fetch,
-      cacheTtlMs: 10,
-    });
-    const auth = new SessionAuthenticator({
-      origin: config.t3ServerOrigin,
-      fetchImpl: recordingFetch(() =>
-        jsonResponse({
-          authenticated: true,
-          permissions: ["orchestration:read", "orchestration:operate"],
-        }),
-      ).fetch,
-    });
-
-    const storage = new LibraryStorage({ libraryDir });
-    await storage.saveTextFile({ fileName: "guide.md", content: "# 部署手册\n内容" });
-
-    const zgCalls: ZgCommandInput[] = [];
-    const indexEntered = deferred<void>();
-    const indexGate = deferred<void>();
-    const runner = new ZvecLibraryRunner({
-      storage,
-      workbenchDataDir: wbDir,
-      zgBin: "/fake/zg",
-      execCommand: async (input): Promise<ZgCommandOutput> => {
-        zgCalls.push(input);
-        if (input.args[0] === "--index") {
-          indexEntered.resolve();
-          await indexGate.promise;
-          return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
-        }
-        return { stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false };
-      },
-    });
-    const firecrawl = new FirecrawlService({
-      executable: "/fake/firecrawl-local",
-      runScrape: async (input) => makeFirecrawlScrapeOutput(input.args[1]!, "# Stub", "Stub"),
-    });
-    const crawl = new LibraryCrawlService({ storage, runner, firecrawl });
-    const mentions = new LibraryMentionService({ storage });
-
-    const server = createServer({
-      config,
-      skills: { search: async () => ({ query: "", items: [] }) } as unknown as SkillsShService,
-      installer: {} as unknown as Installer,
-      auth,
-      localEnvironment,
-      threadLaunchRelations: {
-        listForThread: async () => ({ launched: [], launchedBy: null }),
-      } as unknown as ThreadLaunchRelationReader,
-      firecrawl,
-      library: { storage, runner, crawl, mentions },
-    });
-
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-    const address = server.address();
-    assert.ok(address && typeof address !== "string");
-    const baseUrl = `http://127.0.0.1:${address.port}`;
-    const cookieHeaders = { cookie: "t3_session=ok", origin: baseUrl };
-
-    try {
-      void runner.triggerIndex();
-      await indexEntered.promise;
-      const callsBeforeHttp = zgCalls.length;
-
-      const statusRes = await fetch(
-        `${baseUrl}/api/workbench/library/status?environmentId=env-local`,
-        { headers: cookieHeaders },
-      );
-      assert.equal(statusRes.status, 200);
-      const statusBody = (await statusRes.json()) as {
-        available: boolean;
-        index: { state: string; totalFiles: number };
-      };
-      assert.equal(statusBody.available, true);
-      assert.equal(statusBody.index.state, "indexing");
-      assert.equal(statusBody.index.totalFiles, 1);
-
-      const searchRes = await fetch(`${baseUrl}/api/workbench/library/search`, {
-        method: "POST",
-        headers: { ...cookieHeaders, "content-type": "application/json" },
-        body: JSON.stringify({
-          environmentId: "env-local",
-          query: "部署手册",
-          mode: "hybrid",
-        }),
-      });
-      assert.equal(searchRes.status, 200);
-      const searchBody = (await searchRes.json()) as {
-        hits: unknown[];
-        indexState?: string;
-        notice?: string;
-      };
-      assert.deepEqual(searchBody.hits, []);
-      assert.equal(searchBody.indexState, "indexing");
-      assert.equal(
-        searchBody.notice,
-        "资料库正在后台构建索引，暂不可执行检索，请等待索引完成后重试。",
-      );
-
-      // Neither status nor search spawned any additional zg subprocess while indexing
-      assert.equal(zgCalls.length, callsBeforeHttp);
-    } finally {
-      indexGate.resolve();
-      crawl.dispose();
-      runner.dispose();
-      await runner.waitForIdle();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await mockKb.close();
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });

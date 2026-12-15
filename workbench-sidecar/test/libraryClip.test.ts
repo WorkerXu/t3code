@@ -34,9 +34,10 @@ import {
   stripInvisibleWatermarkChars,
   type FirecrawlHtmlCliInput,
 } from "../src/library/firecrawlHtml.ts";
+import { HindsightLibraryEngine } from "../src/library/hindsightLibraryEngine.ts";
 import { LibraryMentionService } from "../src/library/mentions.ts";
 import { LibraryStorage } from "../src/library/storage.ts";
-import { ZvecLibraryRunner } from "../src/library/zvecRunner.ts";
+import { HindsightClient } from "../src/memory/hindsightClient.ts";
 import { createServer } from "../src/server.ts";
 import type { Installer } from "../src/skills/installer.ts";
 import type { SkillsShService } from "../src/skills/skills-sh.ts";
@@ -662,17 +663,35 @@ describe("LibraryClipService capture, dedup, conflict strategies, TTL & HTTP rou
     });
 
     const storage = new LibraryStorage({ libraryDir });
-    const runner = new ZvecLibraryRunner({
+    const hindsight = new HindsightClient({
+      apiUrl: "http://127.0.0.1:8888",
+      homeDir: tmp,
+      fetchImpl: recordingFetch((req) => {
+        if (req.url.endsWith("/documents") || req.url.includes("/documents?")) {
+          return jsonResponse({ documents: [], total: 0 });
+        }
+        if (req.url.includes("/ingest")) {
+          return jsonResponse({
+            document_ids: [],
+            operation_ids: [],
+            unchanged_document_ids: [],
+          });
+        }
+        return jsonResponse({
+          bank_id: "workbench-library",
+          document_count: 0,
+          passage_count: 0,
+          ready_count: 0,
+          pending_count: 0,
+          failed_count: 0,
+          documents_by_media_type: {},
+          last_document_at: null,
+        });
+      }).fetch,
+    });
+    const runner = new HindsightLibraryEngine({
       storage,
-      workbenchDataDir: wbDir,
-      zgBin: "/fake/zg",
-      execCommand: async () => ({
-        stdout: "",
-        stderr: "",
-        exitCode: 0,
-        signal: null,
-        timedOut: false,
-      }),
+      hindsight,
     });
     const firecrawl = new FirecrawlService({ executable: "/fake/firecrawl-local" });
     const crawl = new LibraryCrawlService({ storage, runner, firecrawl });
@@ -1001,17 +1020,35 @@ describe("Library clip token store, userscript generator, and scoped external ro
     const storage = new LibraryStorage({ libraryDir });
     await storage.createFolder("guides");
     await storage.createFolder("web/linux-do");
-    const runner = new ZvecLibraryRunner({
+    const hindsight = new HindsightClient({
+      apiUrl: "http://127.0.0.1:8888",
+      homeDir: tmp,
+      fetchImpl: recordingFetch((req) => {
+        if (req.url.endsWith("/documents") || req.url.includes("/documents?")) {
+          return jsonResponse({ documents: [], total: 0 });
+        }
+        if (req.url.includes("/ingest")) {
+          return jsonResponse({
+            document_ids: [],
+            operation_ids: [],
+            unchanged_document_ids: [],
+          });
+        }
+        return jsonResponse({
+          bank_id: "workbench-library",
+          document_count: 0,
+          passage_count: 0,
+          ready_count: 0,
+          pending_count: 0,
+          failed_count: 0,
+          documents_by_media_type: {},
+          last_document_at: null,
+        });
+      }).fetch,
+    });
+    const runner = new HindsightLibraryEngine({
       storage,
-      workbenchDataDir: wbDir,
-      zgBin: "/fake/zg",
-      execCommand: async () => ({
-        stdout: "",
-        stderr: "",
-        exitCode: 0,
-        signal: null,
-        timedOut: false,
-      }),
+      hindsight,
     });
     const firecrawl = new FirecrawlService({ executable: "/fake/firecrawl-local" });
     const crawl = new LibraryCrawlService({ storage, runner, firecrawl });

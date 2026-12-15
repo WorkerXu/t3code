@@ -41,6 +41,95 @@ const DEFAULT_API_URL = "http://127.0.0.1:8888";
 const DEFAULT_BANK_TEMPLATE = "coding-agent::{gitProject}";
 const DEFAULT_FAST_TIMEOUT_MS = 15_000;
 const DEFAULT_REFLECT_TIMEOUT_MS = 120_000;
+const DEFAULT_KB_SEARCH_TIMEOUT_MS = 60_000;
+const DEFAULT_KB_INGEST_TIMEOUT_MS = 120_000;
+const DEFAULT_KB_MEDIA_TIMEOUT_MS = 60_000;
+const KB_DOCUMENT_PAGE_LIMIT = 500;
+const KB_DOCUMENT_MAX_PAGES = 50;
+
+export type HindsightKnowledgeMediaType = "text" | "document" | "image" | "audio" | "video";
+
+export interface HindsightKnowledgeBankInfo {
+  readonly bankId: string;
+  readonly documentCount: number;
+  readonly passageCount: number;
+  readonly readyCount: number;
+  readonly pendingCount: number;
+  readonly failedCount: number;
+  readonly documentsByMediaType: Readonly<Record<string, number>>;
+  readonly lastDocumentAt: string | null;
+}
+
+export interface HindsightKnowledgeDocument {
+  readonly documentId: string;
+  readonly filename: string;
+  readonly contentType: string | null;
+  readonly mediaType: string | null;
+  readonly sizeBytes: number;
+  readonly status: string;
+  readonly error: string | null;
+  readonly passageCount: number;
+  readonly tags: readonly string[];
+  readonly documentUrl: string | null;
+}
+
+export interface HindsightKnowledgeTextItem {
+  readonly documentId: string;
+  readonly text: string;
+  readonly filename: string;
+  readonly tags?: readonly string[];
+}
+
+export interface HindsightKnowledgeFileUploadItem {
+  readonly documentId: string;
+  readonly filename: string;
+  readonly contentType: string;
+  readonly bytes: Uint8Array;
+  readonly tags?: readonly string[];
+}
+
+export interface HindsightKnowledgeIngestResult {
+  readonly documentIds: readonly string[];
+  readonly operationIds: readonly string[];
+  readonly unchangedDocumentIds: readonly string[];
+}
+
+export interface HindsightKnowledgeOperationStatus {
+  readonly operationId: string;
+  readonly status: string;
+  readonly errorMessage: string | null;
+}
+
+export interface HindsightKnowledgeSearchRequest {
+  readonly query: string;
+  readonly budget?: HindsightBudget;
+  readonly maxTokens?: number;
+  readonly tags?: readonly string[];
+  readonly tagsMatch?: HindsightTagsMatch;
+  readonly mediaTypes?: readonly HindsightKnowledgeMediaType[];
+  readonly enableReranking?: boolean;
+}
+
+export interface HindsightKnowledgeSearchResult {
+  readonly index: number;
+  readonly mediaType: string;
+  readonly text: string;
+  readonly page: number | null;
+  readonly startMs: number | null;
+  readonly endMs: number | null;
+  readonly score: number | null;
+  readonly passageUrl: string | null;
+  readonly documentId: string;
+  readonly filename: string | null;
+  readonly tags: readonly string[];
+  readonly documentUrl: string | null;
+}
+
+export interface HindsightKnowledgePassageMedia {
+  readonly contentType: string;
+  readonly contentLength: number | null;
+  readonly bytes: Buffer;
+}
 
 interface RawHindsightPluginConfig {
   readonly apiUrl?: string;
@@ -428,17 +517,17 @@ export class HindsightClient {
     return bankIds.has(candidate) ? candidate : null;
   }
 
-  async #requestJson<T>(
+  async #sendRequest(
     method: "GET" | "POST" | "PATCH" | "DELETE",
     subPath: string,
     options: {
-      readonly body?: unknown;
+      readonly body?: string | FormData;
+      readonly contentType?: string;
+      readonly accept?: string;
       readonly timeoutMs?: number;
       readonly signal?: AbortSignal;
-      readonly allow404?: boolean;
-      readonly allowEmpty?: boolean;
     } = {},
-  ): Promise<T | null> {
+  ): Promise<Response> {
     const timeoutMs = options.timeoutMs ?? DEFAULT_FAST_TIMEOUT_MS;
     const deadlineSignal = AbortSignal.timeout(timeoutMs);
     const signal = options.signal
@@ -448,11 +537,18 @@ export class HindsightClient {
     const sendOnce = async () => {
       const conn = this.#resolveConnection();
       const headers: Record<string, string> = {
-        accept: "application/json",
+        accept: options.accept ?? "application/json",
         ...conn.apiHeaders,
       };
-      if (options.body !== undefined) {
-        headers["content-type"] = "application/json";
+      if (options.contentType !== undefined) {
+        for (const key of Object.keys(headers)) {
+          if (key.toLowerCase() === "content-type") delete headers[key];
+        }
+        headers["content-type"] = options.contentType;
+      } else if (options.body instanceof FormData) {
+        for (const key of Object.keys(headers)) {
+          if (key.toLowerCase() === "content-type") delete headers[key];
+        }
       }
       if (conn.apiToken) {
         for (const key of Object.keys(headers)) {
@@ -463,21 +559,21 @@ export class HindsightClient {
       return this.#fetchImpl(`${conn.apiUrl}${subPath}`, {
         method,
         headers,
-        ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+        ...(options.body !== undefined ? { body: options.body } : {}),
         signal,
       });
     };
 
-    let response: Response;
     try {
       const firstToken = this.#resolveConnection().apiToken;
-      response = await sendOnce();
+      let response = await sendOnce();
       if (response.status === 401) {
         const refreshedToken = this.#resolveConnection().apiToken;
         if (refreshedToken && refreshedToken !== firstToken) {
           response = await sendOnce();
         }
       }
+      return response;
     } catch (error) {
       if (options.signal?.aborted) {
         throw new SidecarError("cancelled", "请求已取消。", 400);
@@ -492,67 +588,91 @@ export class HindsightClient {
       const message = error instanceof Error ? error.message : String(error);
       throw new SidecarError("hindsight_unreachable", `无法连接 Hindsight 服务：${message}`, 502);
     }
+  }
+
+  async #throwHttpError(response: Response): Promise<never> {
+    let detail = "";
+    try {
+      const text = (await response.text()).trim();
+      if (text) {
+        try {
+          const parsed: unknown = JSON.parse(text);
+          if (isRecord(parsed) && typeof parsed.detail === "string") {
+            detail = parsed.detail;
+          } else if (isRecord(parsed) && typeof parsed.message === "string") {
+            detail = parsed.message;
+          } else {
+            detail = text.slice(0, 300);
+          }
+        } catch {
+          detail = text.slice(0, 300);
+        }
+      }
+    } catch {
+      // Ignore body read error.
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new SidecarError(
+        "hindsight_auth_error",
+        "Hindsight 鉴权失败，请检查 ~/.hindsight/coding-agent.json 中的 apiToken。",
+        502,
+      );
+    }
+    if (response.status === 404) {
+      throw new SidecarError(
+        "hindsight_not_found",
+        detail ? `Hindsight 资源不存在：${detail}` : "Hindsight 记忆库或资源不存在。",
+        404,
+      );
+    }
+    if (response.status === 409) {
+      throw new SidecarError(
+        "hindsight_conflict",
+        detail ? `Hindsight 资源冲突：${detail}` : "同名知识页已存在。",
+        409,
+      );
+    }
+    if (response.status === 422 || response.status === 400) {
+      throw new SidecarError(
+        "hindsight_invalid_request",
+        detail ? `Hindsight 参数无效：${detail}` : "Hindsight 请求参数无效。",
+        400,
+      );
+    }
+    throw new SidecarError(
+      "hindsight_error",
+      detail
+        ? `Hindsight 服务返回错误（HTTP ${response.status}）：${detail}`
+        : `Hindsight 服务返回错误（HTTP ${response.status}）。`,
+      502,
+    );
+  }
+
+  async #requestJson<T>(
+    method: "GET" | "POST" | "PATCH" | "DELETE",
+    subPath: string,
+    options: {
+      readonly body?: unknown;
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+      readonly allow404?: boolean;
+      readonly allowEmpty?: boolean;
+    } = {},
+  ): Promise<T | null> {
+    const response = await this.#sendRequest(method, subPath, {
+      ...(options.body !== undefined
+        ? { body: JSON.stringify(options.body), contentType: "application/json" }
+        : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
 
     if (response.status === 404 && options.allow404) {
       return null;
     }
 
     if (!response.ok) {
-      let detail = "";
-      try {
-        const text = (await response.text()).trim();
-        if (text) {
-          try {
-            const parsed: unknown = JSON.parse(text);
-            if (isRecord(parsed) && typeof parsed.detail === "string") {
-              detail = parsed.detail;
-            } else if (isRecord(parsed) && typeof parsed.message === "string") {
-              detail = parsed.message;
-            } else {
-              detail = text.slice(0, 300);
-            }
-          } catch {
-            detail = text.slice(0, 300);
-          }
-        }
-      } catch {
-        // Ignore body read error.
-      }
-      if (response.status === 401 || response.status === 403) {
-        throw new SidecarError(
-          "hindsight_auth_error",
-          "Hindsight 鉴权失败，请检查 ~/.hindsight/coding-agent.json 中的 apiToken。",
-          502,
-        );
-      }
-      if (response.status === 404) {
-        throw new SidecarError(
-          "hindsight_not_found",
-          detail ? `Hindsight 资源不存在：${detail}` : "Hindsight 记忆库或资源不存在。",
-          404,
-        );
-      }
-      if (response.status === 409) {
-        throw new SidecarError(
-          "hindsight_conflict",
-          detail ? `Hindsight 资源冲突：${detail}` : "同名知识页已存在。",
-          409,
-        );
-      }
-      if (response.status === 422 || response.status === 400) {
-        throw new SidecarError(
-          "hindsight_invalid_request",
-          detail ? `Hindsight 参数无效：${detail}` : "Hindsight 请求参数无效。",
-          400,
-        );
-      }
-      throw new SidecarError(
-        "hindsight_error",
-        detail
-          ? `Hindsight 服务返回错误（HTTP ${response.status}）：${detail}`
-          : `Hindsight 服务返回错误（HTTP ${response.status}）。`,
-        502,
-      );
+      await this.#throwHttpError(response);
     }
 
     if (response.status === 204) {
@@ -1209,6 +1329,328 @@ export class HindsightClient {
       basedOnCount,
       documentTokens,
       warnings: readStringArray(raw.warnings),
+    };
+  }
+
+  async ensureKnowledgeBank(
+    bankId: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly bankId: string; readonly created: boolean }> {
+    const trimmed = bankId.trim();
+    if (!trimmed || trimmed.startsWith("_")) {
+      throw new SidecarError("invalid_request", "知识库 ID 不能为空且不能以下划线开头。", 400);
+    }
+    const response = await this.#sendRequest("POST", "/v1/default/knowledge-banks", {
+      body: JSON.stringify({ bank_id: trimmed }),
+      contentType: "application/json",
+      ...(signal ? { signal } : {}),
+    });
+    if (response.status === 409) {
+      await response.text().catch(() => undefined);
+      return { bankId: trimmed, created: false };
+    }
+    if (!response.ok) {
+      await this.#throwHttpError(response);
+    }
+    await response.text().catch(() => undefined);
+    return { bankId: trimmed, created: true };
+  }
+
+  async getKnowledgeBank(
+    bankId: string,
+    signal?: AbortSignal,
+  ): Promise<HindsightKnowledgeBankInfo | null> {
+    const raw = await this.#requestJson<unknown>(
+      "GET",
+      `/v1/default/knowledge-banks/${encodeURIComponent(bankId)}`,
+      { signal, allow404: true },
+    );
+    if (!isRecord(raw)) return null;
+    const documentsByMediaType: Record<string, number> = {};
+    if (isRecord(raw.documents_by_media_type)) {
+      for (const [key, value] of Object.entries(raw.documents_by_media_type)) {
+        if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+          documentsByMediaType[key] = Math.round(value);
+        }
+      }
+    }
+    return {
+      bankId: readOptionalString(raw.bank_id) ?? bankId,
+      documentCount: Math.max(0, Math.round(readNumber(raw.document_count, 0))),
+      passageCount: Math.max(0, Math.round(readNumber(raw.passage_count, 0))),
+      readyCount: Math.max(0, Math.round(readNumber(raw.ready_count, 0))),
+      pendingCount: Math.max(0, Math.round(readNumber(raw.pending_count, 0))),
+      failedCount: Math.max(0, Math.round(readNumber(raw.failed_count, 0))),
+      documentsByMediaType,
+      lastDocumentAt: readOptionalString(raw.last_document_at),
+    };
+  }
+
+  async listKnowledgeDocuments(
+    bankId: string,
+    signal?: AbortSignal,
+  ): Promise<readonly HindsightKnowledgeDocument[]> {
+    const documents: HindsightKnowledgeDocument[] = [];
+    const seenIds = new Set<string>();
+    let offset = 0;
+
+    for (let page = 0; page < KB_DOCUMENT_MAX_PAGES; page += 1) {
+      const qs = new URLSearchParams({
+        limit: String(KB_DOCUMENT_PAGE_LIMIT),
+        offset: String(offset),
+      }).toString();
+      const raw = await this.#requestJson<unknown>(
+        "GET",
+        `/v1/default/knowledge-banks/${encodeURIComponent(bankId)}/documents?${qs}`,
+        { signal, allow404: true },
+      );
+      if (raw === null) break;
+      const rawList = Array.isArray(raw)
+        ? raw
+        : isRecord(raw) && Array.isArray(raw.items)
+          ? raw.items
+          : isRecord(raw) && Array.isArray(raw.documents)
+            ? raw.documents
+            : [];
+      let addedInPage = 0;
+      for (const entry of rawList) {
+        if (!isRecord(entry)) continue;
+        const documentId = readOptionalString(entry.document_id);
+        if (!documentId || seenIds.has(documentId)) continue;
+        seenIds.add(documentId);
+        addedInPage += 1;
+        documents.push({
+          documentId,
+          filename: readOptionalString(entry.filename) ?? "",
+          contentType: readOptionalString(entry.content_type),
+          mediaType: readOptionalString(entry.media_type),
+          sizeBytes: Math.max(0, Math.round(readNumber(entry.size_bytes, 0))),
+          status: readOptionalString(entry.status) ?? "ready",
+          error: readOptionalString(entry.error),
+          passageCount: Math.max(0, Math.round(readNumber(entry.passage_count, 0))),
+          tags: readStringArray(entry.tags),
+          documentUrl: readOptionalString(entry.document_url),
+        });
+      }
+      const total =
+        isRecord(raw) && typeof raw.total === "number" && Number.isFinite(raw.total)
+          ? Math.round(raw.total)
+          : null;
+      if (
+        addedInPage === 0 ||
+        rawList.length < KB_DOCUMENT_PAGE_LIMIT ||
+        (total !== null && documents.length >= total)
+      ) {
+        break;
+      }
+      offset += rawList.length;
+    }
+
+    return documents;
+  }
+
+  async deleteKnowledgeDocument(
+    bankId: string,
+    documentId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await this.#requestJson<unknown>(
+      "DELETE",
+      `/v1/default/knowledge-banks/${encodeURIComponent(bankId)}/documents/${encodeURIComponent(documentId)}`,
+      { signal, allow404: true, allowEmpty: true },
+    );
+  }
+
+  async ingestKnowledgeText(
+    bankId: string,
+    items: readonly HindsightKnowledgeTextItem[],
+    options: { readonly async?: boolean; readonly signal?: AbortSignal } = {},
+  ): Promise<HindsightKnowledgeIngestResult> {
+    if (items.length === 0) {
+      return { documentIds: [], operationIds: [], unchangedDocumentIds: [] };
+    }
+    const raw = await this.#requestJson<unknown>(
+      "POST",
+      `/v1/default/knowledge-banks/${encodeURIComponent(bankId)}/ingest`,
+      {
+        body: {
+          items: items.map((item) => ({
+            document_id: item.documentId,
+            text: item.text,
+            filename: item.filename,
+            ...(item.tags && item.tags.length > 0 ? { tags: [...item.tags] } : {}),
+          })),
+          async: options.async === true,
+        },
+        timeoutMs: DEFAULT_KB_INGEST_TIMEOUT_MS,
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+    );
+    if (!isRecord(raw)) {
+      throw new SidecarError("hindsight_bad_response", "Hindsight 文本入库返回格式无效。", 502);
+    }
+    return {
+      documentIds: readStringArray(raw.document_ids),
+      operationIds: readStringArray(raw.operation_ids),
+      unchangedDocumentIds: readStringArray(raw.unchanged_document_ids),
+    };
+  }
+
+  async ingestKnowledgeFiles(
+    bankId: string,
+    files: readonly HindsightKnowledgeFileUploadItem[],
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<HindsightKnowledgeIngestResult> {
+    if (files.length === 0) {
+      return { documentIds: [], operationIds: [], unchangedDocumentIds: [] };
+    }
+    const formData = new FormData();
+    const requestFiles: Array<{ readonly document_id: string; readonly tags: readonly string[] }> =
+      [];
+    for (const file of files) {
+      formData.append(
+        "files",
+        new Blob([new Uint8Array(file.bytes)], { type: file.contentType }),
+        file.filename,
+      );
+      requestFiles.push({
+        document_id: file.documentId,
+        tags: file.tags ? [...file.tags] : [],
+      });
+    }
+    formData.append("request", JSON.stringify({ files: requestFiles }));
+
+    const response = await this.#sendRequest(
+      "POST",
+      `/v1/default/knowledge-banks/${encodeURIComponent(bankId)}/files/ingest`,
+      {
+        body: formData,
+        timeoutMs: DEFAULT_KB_INGEST_TIMEOUT_MS,
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+    );
+    if (!response.ok) {
+      await this.#throwHttpError(response);
+    }
+    const text = (await response.text()).trim();
+    if (!text) {
+      throw new SidecarError("hindsight_bad_response", "Hindsight 文件入库返回了空响应。", 502);
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      throw new SidecarError(
+        "hindsight_bad_response",
+        "Hindsight 文件入库返回了无法解析的 JSON。",
+        502,
+      );
+    }
+    if (!isRecord(raw)) {
+      throw new SidecarError("hindsight_bad_response", "Hindsight 文件入库返回格式无效。", 502);
+    }
+    return {
+      documentIds: readStringArray(raw.document_ids),
+      operationIds: readStringArray(raw.operation_ids),
+      unchangedDocumentIds: readStringArray(raw.unchanged_document_ids),
+    };
+  }
+
+  async getKnowledgeOperation(
+    bankId: string,
+    operationId: string,
+    signal?: AbortSignal,
+  ): Promise<HindsightKnowledgeOperationStatus | null> {
+    const raw = await this.#requestJson<unknown>(
+      "GET",
+      `/v1/default/knowledge-banks/${encodeURIComponent(bankId)}/operations/${encodeURIComponent(operationId)}`,
+      { signal, allow404: true },
+    );
+    if (!isRecord(raw)) return null;
+    return {
+      operationId: readOptionalString(raw.operation_id) ?? operationId,
+      status: readOptionalString(raw.status) ?? "pending",
+      errorMessage: readOptionalString(raw.error_message) ?? readOptionalString(raw.error),
+    };
+  }
+
+  async searchKnowledgeBank(
+    bankId: string,
+    input: HindsightKnowledgeSearchRequest,
+    signal?: AbortSignal,
+  ): Promise<readonly HindsightKnowledgeSearchResult[]> {
+    const body: Record<string, unknown> = {
+      query: input.query,
+      budget: input.budget ?? "mid",
+      max_tokens: input.maxTokens ?? 4096,
+      enable_reranking: input.enableReranking ?? true,
+    };
+    if (input.tags && input.tags.length > 0) {
+      body.tags = [...input.tags];
+      body.tags_match = input.tagsMatch ?? "all_strict";
+    }
+    if (input.mediaTypes && input.mediaTypes.length > 0) {
+      body.media_types = [...input.mediaTypes];
+    }
+    const raw = await this.#requestJson<unknown>(
+      "POST",
+      `/v1/default/knowledge-banks/${encodeURIComponent(bankId)}/search`,
+      {
+        body,
+        timeoutMs: DEFAULT_KB_SEARCH_TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
+      },
+    );
+    if (!isRecord(raw) || !Array.isArray(raw.results)) return [];
+    const results: HindsightKnowledgeSearchResult[] = [];
+    for (const entry of raw.results) {
+      if (!isRecord(entry)) continue;
+      const documentId = readOptionalString(entry.document_id);
+      if (!documentId) continue;
+      results.push({
+        index: Math.max(0, Math.round(readNumber(entry.index, 0))),
+        mediaType: readOptionalString(entry.media_type) ?? "text",
+        text: typeof entry.text === "string" ? entry.text : "",
+        page: readOptionalInt(entry.page, 1),
+        startMs: readOptionalInt(entry.start_ms, 0),
+        endMs: readOptionalInt(entry.end_ms, 0),
+        score: typeof entry.score === "number" && Number.isFinite(entry.score) ? entry.score : null,
+        passageUrl: readOptionalString(entry.passage_url),
+        documentId,
+        filename: readOptionalString(entry.filename),
+        tags: readStringArray(entry.tags),
+        documentUrl: readOptionalString(entry.document_url),
+      });
+    }
+    return results;
+  }
+
+  async fetchKnowledgePassageMedia(
+    bankId: string,
+    documentId: string,
+    passageIndex: number,
+    signal?: AbortSignal,
+  ): Promise<HindsightKnowledgePassageMedia> {
+    const response = await this.#sendRequest(
+      "GET",
+      `/v1/default/knowledge-banks/${encodeURIComponent(bankId)}/documents/${encodeURIComponent(documentId)}/passages/${String(passageIndex)}/media`,
+      {
+        accept: "*/*",
+        timeoutMs: DEFAULT_KB_MEDIA_TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
+      },
+    );
+    if (!response.ok) {
+      await this.#throwHttpError(response);
+    }
+    const contentType = response.headers.get("content-type")?.trim() || "application/octet-stream";
+    const rawLength = response.headers.get("content-length")?.trim();
+    const parsedLength = rawLength && /^\d+$/u.test(rawLength) ? Number(rawLength) : null;
+    const bytes = Buffer.from(await response.arrayBuffer());
+    return {
+      contentType,
+      contentLength: parsedLength ?? bytes.byteLength,
+      bytes,
     };
   }
 }

@@ -37,8 +37,7 @@ export interface SidecarConfig {
   readonly siliconflowEmbeddingModel?: string | null;
   readonly siliconflowRerankModel?: string | null;
   readonly libraryDir?: string;
-  readonly zgBin?: string | null;
-  readonly libraryEmbeddingModel?: string;
+  readonly libraryKnowledgeBankId?: string;
   readonly fetchTimeoutMs: number;
 }
 
@@ -92,6 +91,21 @@ function readGeminiTestOrigin(env: NodeJS.ProcessEnv): string | null {
   return url.origin;
 }
 
+export const DEFAULT_LIBRARY_KNOWLEDGE_BANK_ID = "workbench-library";
+
+function readLibraryKnowledgeBankId(raw: string | undefined): string {
+  const value = (raw ?? DEFAULT_LIBRARY_KNOWLEDGE_BANK_ID).trim();
+  if (value.length === 0) return DEFAULT_LIBRARY_KNOWLEDGE_BANK_ID;
+  if (value.startsWith("_") || value.length > 128 || /[\u0000-\u001f\u007f/\\\s]/u.test(value)) {
+    throw new SidecarError(
+      "invalid_config",
+      "WORKBENCH_LIBRARY_KB_ID must not start with '_' or contain whitespace or path separators.",
+      500,
+    );
+  }
+  return value;
+}
+
 export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig {
   const homeDir = (env.HOME?.trim() || os.homedir()).replace(/\/+$/u, "");
   const t3StateDir = (env.T3_STATE_DIR?.trim() || path.join(homeDir, ".t3", "userdata")).replace(
@@ -134,9 +148,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
   const libraryDir = (
     env.WORKBENCH_LIBRARY_DIR?.trim() || path.join(workbenchDataDir, "library")
   ).replace(/\/+$/u, "");
-  const zgBin = env.WORKBENCH_ZG_BIN?.trim() || null;
-  const libraryEmbeddingModel =
-    env.WORKBENCH_LIBRARY_EMBEDDING_MODEL?.trim() || "local/qwen3-embedding-0.6b";
+  const libraryKnowledgeBankId = readLibraryKnowledgeBankId(env.WORKBENCH_LIBRARY_KB_ID);
 
   return {
     host: env.HOST?.trim() || "127.0.0.1",
@@ -163,8 +175,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     siliconflowEmbeddingModel,
     siliconflowRerankModel,
     libraryDir,
-    zgBin,
-    libraryEmbeddingModel,
+    libraryKnowledgeBankId,
     fetchTimeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 15000,
   };
 }
