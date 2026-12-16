@@ -263,25 +263,29 @@ function buildGeminiListEvalCode(): string {
       return { ok: false, preCheck: true, errorCode: "wrong_origin", error: "Current tab is not on gemini.google.com" };
     }
     const collect = () => {
-      const out = [];
-      const seen = new Set();
-      const nodes = document.querySelectorAll('conversations-list a[href*="/app/"], a[href*="/app/"], [data-test-id="conversation"]');
+      const byId = new Map();
+      const scoped = document.querySelectorAll('conversations-list a[href*="/app/"], conversations-list [data-test-id="conversation"]');
+      const nodes = scoped.length > 0 ? scoped : document.querySelectorAll('a[href*="/app/"], [data-test-id="conversation"]');
       for (const el of nodes) {
         const anchor = el.tagName === "A" ? el : el.closest("a") || el.querySelector("a");
         const href = anchor ? (anchor.getAttribute("href") || "") : "";
         const match = /\\/app\\/([A-Za-z0-9_-]+)/u.exec(href);
         const id = match ? match[1] : "";
-        if (!id || seen.has(id)) continue;
+        if (!id) continue;
         const text = (el.textContent || "").replace(/\\s+/gu, " ").trim();
-        seen.add(id);
-        out.push({
-          id,
-          title: text || "未命名对话",
-          url: "https://gemini.google.com/app/" + id,
-          updatedAt: null,
-        });
+        const prev = byId.get(id);
+        if (!prev) {
+          byId.set(id, {
+            id,
+            title: text || "未命名对话",
+            url: "https://gemini.google.com/app/" + id,
+            updatedAt: null,
+          });
+        } else if (prev.title === "未命名对话" && text) {
+          prev.title = text;
+        }
       }
-      return out;
+      return Array.from(byId.values());
     };
     const deadline = Date.now() + 8000;
     let items = collect();
