@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -16,6 +18,28 @@ const SAFE_REMOTE_BIN_RE = /^[A-Za-z0-9~./_-]{1,256}$/u;
 const DEFAULT_OPENCLI_BIN = "~/.local/bin/opencli";
 const DEFAULT_TIMEOUT_MS = 45_000;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+// Linux sun_path is 108 bytes (macOS 104) and OpenSSH appends a 17-byte random bind suffix.
+const MAX_CONTROL_SOCKET_BYTES = 84;
+
+export function resolveControlSocketTarget(
+  controlDir: string | null,
+  sshHost: string,
+): { readonly dir: string; readonly socketPath: string } | null {
+  if (!controlDir) return null;
+  const hostHash = createHash("sha256").update(sshHost).digest("hex").slice(0, 12);
+  const socketName = `s-${hostHash}`;
+  const preferredPath = path.join(controlDir, socketName);
+  if (Buffer.byteLength(preferredPath, "utf8") <= MAX_CONTROL_SOCKET_BYTES) {
+    return { dir: controlDir, socketPath: preferredPath };
+  }
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "u";
+  const fallbackDir = path.join(os.tmpdir(), `t3-ssh-${uid}`);
+  const fallbackPath = path.join(fallbackDir, socketName);
+  if (Buffer.byteLength(fallbackPath, "utf8") <= MAX_CONTROL_SOCKET_BYTES) {
+    return { dir: fallbackDir, socketPath: fallbackPath };
+  }
+  return null;
+}
 
 export interface SlackBrowserSendInput {
   readonly channelId: string;
@@ -146,7 +170,7 @@ function translateOpenCliFailure(
     return new SidecarError(
       "slack_browser_auth_required",
       `${sshHost} 的 Chrome 浏览器中 Slack 未登录或会话已失效，请在 Chrome 打开 https://app.slack.com 登录后重试。`,
-      502,
+      503,
     );
   }
   if (combined.includes("not_in_channel") || combined.includes("channel_not_found")) {
@@ -166,7 +190,7 @@ function translateOpenCliFailure(
   return new SidecarError(
     "slack_browser_send_failed",
     `通过 ${sshHost} 真实浏览器发送 Slack 消息失败：${detail || "未知错误"}`,
-    502,
+    503,
   );
 }
 
@@ -179,7 +203,7 @@ function parseOpenCliMessage(
   const rawMessage = isRecord(data.message) ? data.message : null;
   const ts = readString(data, "ts") ?? (rawMessage ? readString(rawMessage, "ts") : null) ?? "";
   if (!ts) {
-    throw new SidecarError("invalid_response", "OpenCLI Slack 发送结果缺少返回时间戳。", 502);
+    throw new SidecarError("invalid_response", "OpenCLI Slack 发送结果缺少返回时间戳。", 503);
   }
   const channel = readString(data, "channel") ?? fallbackChannel;
   const userId =
@@ -252,14 +276,15 @@ export class OpenCliSlackSender implements SlackBrowserSender {
     const teamId = input.teamId ? validateSlackId(input.teamId, "teamId") : undefined;
     const textBase64 = Buffer.from(input.text, "utf8").toString("base64");
 
-    const sshArgs: string[] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
-    if (this.#controlDir) {
-      await mkdir(this.#controlDir, { recursive: true, mode: 0o700 }).catch(() => undefined);
+    const sshArgs: string[] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"];
+    const controlTarget = resolveControlSocketTarget(this.#controlDir, this.#sshHost);
+    if (controlTarget) {
+      await mkdir(controlTarget.dir, { recursive: true, mode: 0o700 }).catch(() => undefined);
       sshArgs.push(
         "-o",
         "ControlMaster=auto",
         "-o",
-        `ControlPath=${path.join(this.#controlDir, "opencli-%C")}`,
+        `ControlPath=${controlTarget.socketPath}`,
         "-o",
         "ControlPersist=120",
       );
@@ -333,7 +358,7 @@ export class OpenCliSlackSender implements SlackBrowserSender {
       throw new SidecarError(
         "invalid_response",
         `OpenCLI 返回了无法解析的响应：${(stdout || stderr).trim().slice(0, 200)}`,
-        502,
+        503,
       );
     }
     if (parsed.ok !== true) {

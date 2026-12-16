@@ -30,6 +30,7 @@ import {
 import {
   OpenCliSlackSender,
   extractFirstJsonObject,
+  resolveControlSocketTarget,
   type SlackBrowserSendInput,
 } from "../src/slack/opencliSender.ts";
 import { SlackService } from "../src/slack/service.ts";
@@ -1654,6 +1655,19 @@ describe("Slack sidecar module", () => {
       assert.equal(sent.message?.userId, "U_ME");
       assert.equal(capturedCalls.length, 1);
       assert.equal(capturedCalls[0]?.file, "ssh");
+      const controlPathArg =
+        capturedCalls[0]?.args.find((arg) => arg.startsWith("ControlPath=")) ?? "";
+      assert.ok(controlPathArg.startsWith("ControlPath="));
+      assert.ok(
+        Buffer.byteLength(controlPathArg.slice("ControlPath=".length), "utf8") <= 84,
+        `ControlPath must stay <= 84 bytes for Linux/macOS sun_path: ${controlPathArg}`,
+      );
+      const longControlTarget = resolveControlSocketTarget(
+        "/very/long/directory/name/that/would/exceed/linux/unix/domain/socket/sun_path/limits/ssh-ctl",
+        "baozhu-mac",
+      );
+      assert.ok(longControlTarget);
+      assert.ok(Buffer.byteLength(longControlTarget.socketPath, "utf8") <= 84);
       const remoteCmd = capturedCalls[0]?.args.at(-1) ?? "";
       const expectedB64 = Buffer.from(specialText, "utf8").toString("base64");
       assert.ok(remoteCmd.includes(`--channel C_DOT --text-base64 ${expectedB64}`));
