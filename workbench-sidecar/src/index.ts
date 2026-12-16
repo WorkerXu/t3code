@@ -43,6 +43,7 @@ import { SecretStore } from "./shared/secrets.ts";
 import { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
 import { Installer } from "./skills/installer.ts";
 import { SkillsShService } from "./skills/skills-sh.ts";
+import { OpenCliConversationService } from "./opencli/conversations.ts";
 import { SlackClient } from "./slack/client.ts";
 import { SlackConfigStore } from "./slack/configStore.ts";
 import { SlackMentionService } from "./slack/mentions.ts";
@@ -326,6 +327,14 @@ const slackService = new SlackService({
   libraryEngine: libraryRunner,
   logger,
 });
+const openCliConversations = new OpenCliConversationService({
+  ...(config.slackOpenCliDaemonUrl ? { daemonUrl: config.slackOpenCliDaemonUrl } : {}),
+  ...(config.slackOpenCliSshHost ? { sshHost: config.slackOpenCliSshHost } : {}),
+  ...(config.slackOpenCliBin ? { opencliBin: config.slackOpenCliBin } : {}),
+  ...(config.slackOpenCliTimeoutMs ? { timeoutMs: config.slackOpenCliTimeoutMs } : {}),
+  controlDir: path.join(config.workbenchDataDir, "ssh-ctl"),
+  logger,
+});
 const slackMentions = new SlackMentionService({
   reader: slackService,
 });
@@ -470,6 +479,9 @@ const server = createServer({
   slack: {
     service: slackService,
     mentions: slackMentions,
+  },
+  opencli: {
+    conversations: openCliConversations,
   },
   hostDisk: hostDiskService,
   promptPredict: promptPredictService,

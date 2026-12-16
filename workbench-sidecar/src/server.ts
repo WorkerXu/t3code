@@ -52,6 +52,7 @@ import {
 } from "./shared/modelService.ts";
 import { SecretStore } from "./shared/secrets.ts";
 import type { WorkbenchSettingsStore } from "./shared/settingsStore.ts";
+import { handleOpenCliRoute, type OpenCliRouteDeps } from "./opencli/routes.ts";
 import { handleSlackRoute, type SlackRouteDeps } from "./slack/routes.ts";
 import { ProjectWorkspacesReader } from "./state/ProjectWorkspacesReader.ts";
 import type { ThreadLaunchRelationReader } from "./state/ThreadLaunchRelations.ts";
@@ -97,6 +98,7 @@ export interface ServerDependencies {
   readonly library?: LibraryRouteDeps;
   readonly archify?: ArchifyRouteDeps;
   readonly slack?: SlackRouteDeps;
+  readonly opencli?: OpenCliRouteDeps;
   readonly hostDisk?: HostDiskServiceLike;
   readonly promptPredict?: PromptPredictServiceLike;
   readonly tools?: ToolsRouteDeps;
@@ -156,6 +158,7 @@ const LIBRARY_PREFIX = "/api/workbench/library/";
 const LIBRARY_EXT_PREFIX = "/api/workbench/library/ext/";
 const ARCHIFY_PREFIX = "/api/workbench/archify/";
 const SLACK_PREFIX = "/api/workbench/slack/";
+const OPENCLI_PREFIX = "/api/workbench/opencli/";
 const WEBPAGE_SCRAPE_PATH = "/api/workbench/webpage/scrape";
 const MENTIONS_PREFIX = "/api/workbench/mentions/";
 const TOOLS_PREFIX = "/api/workbench/tools/";
@@ -1477,6 +1480,26 @@ export function createServer(dependencies: ServerDependencies): http.Server {
             requireLocalEnvironment(environmentId, await localEnvironment.get());
           },
           requireJsonContentType,
+        },
+      );
+      return;
+    }
+
+    if (pathname.startsWith(OPENCLI_PREFIX)) {
+      if (!dependencies.opencli) {
+        throw new SidecarError("service_unavailable", "OpenCLI module is not configured.", 503);
+      }
+      await handleOpenCliRoute(
+        pathname.slice(OPENCLI_PREFIX.length),
+        request,
+        response,
+        url,
+        dependencies.opencli,
+        {
+          requireSessionScope,
+          requireLocalEnv: async (environmentId) => {
+            requireLocalEnvironment(environmentId, await localEnvironment.get());
+          },
         },
       );
       return;
