@@ -1700,4 +1700,86 @@ describe("WorkbenchMentionPicker", () => {
     expect(selected.every((chip) => chip.itemId.startsWith("sl:"))).toBe(true);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("lists recent 15 ChatGPT conversations, filters by search, refreshes, and selects with inline read metadata", async () => {
+    using env = stubFetch();
+    const requestUrls: string[] = [];
+    const items = Array.from({ length: 18 }, (_, i) => ({
+      id: `cg-id-${String(i + 1)}`,
+      title: i === 16 ? "Archify 特殊架构问答" : `ChatGPT 对话 ${String(i + 1)}`,
+      url: `https://chatgpt.com/c/cg-id-${String(i + 1)}`,
+      updatedAt: "2026-12-16T04:00:00Z",
+    }));
+
+    env.fetchMock.mockImplementation(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requestUrls.push(url);
+      if (url.includes("/api/workbench/opencli/conversations")) {
+        return jsonResponse({
+          provider: "chatgpt",
+          items,
+          total: items.length,
+          cached: false,
+          fetchedAt: Date.now(),
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    const selected: WorkbenchMentionChip[] = [];
+    const onClose = vi.fn();
+    await using _screen = await render(
+      <WorkbenchMentionPicker
+        source="chatgpt"
+        environmentId="env-local"
+        onSelect={(chips) => selected.push(...chips)}
+        onClose={onClose}
+      />,
+    );
+
+    const dialog = document.body.querySelector<HTMLDivElement>(
+      'div[data-opencli-conversation-picker="chatgpt"]',
+    );
+    expect(dialog).not.toBeNull();
+    await vi.waitFor(() =>
+      expect(dialog!.querySelectorAll("button[data-opencli-conversation-option]").length).toBe(15),
+    );
+
+    // Search filters across cached 18 items and finds item #17
+    const searchInput = dialog!.querySelector<HTMLInputElement>(
+      "input[data-opencli-picker-search]",
+    )!;
+    await userEvent.type(searchInput, "Archify");
+    await vi.waitFor(() =>
+      expect(dialog!.querySelectorAll("button[data-opencli-conversation-option]").length).toBe(1),
+    );
+    expect(dialog!.textContent).toContain("Archify 特殊架构问答");
+
+    // Click refresh button triggers refresh=1 query
+    await userEvent.click(
+      dialog!.querySelector<HTMLButtonElement>("button[data-opencli-picker-refresh]")!,
+    );
+    await vi.waitFor(() => expect(requestUrls.some((url) => url.includes("refresh=1"))).toBe(true));
+
+    // Clicking option immediately attaches inline chip and closes
+    await userEvent.click(
+      dialog!.querySelector<HTMLButtonElement>(
+        'button[data-opencli-conversation-option="cg-id-17"]',
+      )!,
+    );
+    expect(selected).toHaveLength(1);
+    expect(selected[0]).toMatchObject({
+      sourceId: "chatgpt",
+      itemId: "chatgpt:cg-id-17",
+      label: "ChatGPT · Archify 特殊架构问答",
+      inlineOpenCliConversation: {
+        provider: "chatgpt",
+        conversationId: "cg-id-17",
+        title: "Archify 特殊架构问答",
+        url: "https://chatgpt.com/c/cg-id-17",
+      },
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

@@ -7,6 +7,10 @@ import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { useMemoryAssistStore, type SelectedMemoryItem } from "../memory-assist/memoryAssistStore";
 import { parseCamoucatContextRecord } from "./camoucatContextRecords";
 import {
+  parseOpenCliContextRecord,
+  parseOpenCliConversationContextRecord,
+} from "./opencliContextRecords";
+import {
   encodeLibraryFileMentionItemId,
   encodeLibrarySnippetMentionItemId,
   encodeMcpToolMentionItemId,
@@ -806,6 +810,96 @@ describe("workbenchSendContext", () => {
     });
     expect(applied.text).toContain("t3-context://v1/workbench-camoucat/");
     expect(applied.context?.records).toHaveLength(1);
+  });
+
+  it("expands @opencli, @chatgpt, and @gemini mentions into inline context records with read instructions and skill paths without sidecar or attachments", async () => {
+    const draftKey = "draft:opencli-inline";
+    useWorkbenchMentionStore.getState().setMentions(draftKey, [
+      {
+        sourceId: "opencli",
+        itemId: "browser",
+        label: "OpenCLI 浏览器",
+      },
+      {
+        sourceId: "chatgpt",
+        itemId: "chatgpt:6b21e88e-fb94-83ec-b0b7-2734fa8b0f34",
+        label: "ChatGPT · Archify功能介绍",
+        inlineOpenCliConversation: {
+          provider: "chatgpt",
+          conversationId: "6b21e88e-fb94-83ec-b0b7-2734fa8b0f34",
+          title: "Archify功能介绍",
+          url: "https://chatgpt.com/c/6b21e88e-fb94-83ec-b0b7-2734fa8b0f34",
+          updatedAt: "2026-12-16T01:46:47Z",
+        },
+      },
+      {
+        sourceId: "gemini",
+        itemId: "gemini:02c295e72f9060cb",
+        label: "Gemini · OpenViking与Hindsight对比",
+        inlineOpenCliConversation: {
+          provider: "gemini",
+          conversationId: "02c295e72f9060cb",
+          title: "OpenViking与Hindsight对比",
+          url: "https://gemini.google.com/app/02c295e72f9060cb",
+          updatedAt: null,
+        },
+      },
+    ]);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+      atom === localEnvironmentIdAtom ? ENV_ID : undefined,
+    );
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const snapshot = snapshotWorkbenchExtras(draftKey, ENV_ID);
+    const prepared = await prepareWorkbenchSendContext({
+      environmentId: ENV_ID,
+      threadId: "t-opencli",
+      draftKey,
+      promptText: "结合这两段历史对话并帮我查一下页面状态",
+      workspaceRoot: "/work/proj",
+      latestCompactionId: null,
+      providerInstanceId: "codex",
+      freshSession: true,
+      isFirstTurn: true,
+      usesAttachmentUploads: false,
+      extrasSnapshot: snapshot,
+    });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(prepared.attachments).toEqual([]);
+    expect(prepared.contextRecords).toHaveLength(3);
+
+    const parsedOpenCli = parseOpenCliContextRecord(prepared.contextRecords[0]);
+    expect(parsedOpenCli?.payload.content).toContain("/home/ubuntu/.local/bin/opencli");
+    expect(parsedOpenCli?.payload.content).toContain(
+      "/home/ubuntu/.agent/skills/opencli-usage/SKILL.md",
+    );
+    expect(parsedOpenCli?.payload.content).toContain(
+      "/home/ubuntu/.agent/skills/opencli-browser/SKILL.md",
+    );
+
+    const parsedChatGpt = parseOpenCliConversationContextRecord(prepared.contextRecords[1]);
+    expect(parsedChatGpt?.payload.provider).toBe("chatgpt");
+    expect(parsedChatGpt?.payload.content).toContain(
+      "opencli chatgpt detail 6b21e88e-fb94-83ec-b0b7-2734fa8b0f34 --markdown -f json",
+    );
+
+    const parsedGemini = parseOpenCliConversationContextRecord(prepared.contextRecords[2]);
+    expect(parsedGemini?.payload.provider).toBe("gemini");
+    expect(parsedGemini?.payload.content).toContain(
+      "opencli gemini detail 02c295e72f9060cb -f json",
+    );
+
+    const applied = applyWorkbenchContextToMessage({
+      text: "结合这两段历史对话并帮我查一下页面状态",
+      context: undefined,
+      contextRecords: prepared.contextRecords,
+    });
+    expect(applied.text).toContain("t3-context://v1/workbench-opencli/");
+    expect(applied.text).toContain("t3-context://v1/workbench-chatgpt/");
+    expect(applied.text).toContain("t3-context://v1/workbench-gemini/");
+    expect(applied.context?.records).toHaveLength(3);
   });
 
   it("merges mcp-tool inline context records with external mentions and memory items, and aborts cleanly on expand failure", async () => {

@@ -21,6 +21,10 @@ import {
 import { buildArchifyContextRecords } from "./archifyContextRecords";
 import { buildCamoucatContextRecords } from "./camoucatContextRecords";
 import { buildMcpToolContextRecords } from "./mcpToolContextRecords";
+import {
+  buildOpenCliContextRecords,
+  buildOpenCliConversationContextRecords,
+} from "./opencliContextRecords";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
 export type ExpandWorkbenchMentionsResult =
@@ -124,6 +128,8 @@ export async function expandWorkbenchMentionsForSend(input: {
   const requestId = `wm-${Date.now()}-${expandSeq}`;
   const inlineArchifyChips: WorkbenchMentionChip[] = [];
   const inlineCamoucatChips: WorkbenchMentionChip[] = [];
+  const inlineOpenCliChips: WorkbenchMentionChip[] = [];
+  const inlineOpenCliConversationChips: WorkbenchMentionChip[] = [];
   const inlineMcpToolChips: WorkbenchMentionChip[] = [];
   const payload: WorkbenchMentionExpandItem[] = [];
   for (const chip of input.mentions) {
@@ -133,6 +139,14 @@ export async function expandWorkbenchMentionsForSend(input: {
     }
     if (chip.sourceId === "camoucat") {
       inlineCamoucatChips.push(chip);
+      continue;
+    }
+    if (chip.sourceId === "opencli") {
+      inlineOpenCliChips.push(chip);
+      continue;
+    }
+    if (chip.sourceId === "chatgpt" || chip.sourceId === "gemini") {
+      inlineOpenCliConversationChips.push(chip);
       continue;
     }
     if (chip.sourceId === "mcp-tool") {
@@ -269,6 +283,22 @@ export async function expandWorkbenchMentionsForSend(input: {
       ...buildCamoucatContextRecords({
         requestId,
         chips: inlineCamoucatChips,
+      }),
+    );
+  }
+  if (inlineOpenCliChips.length > 0) {
+    contextRecords.push(
+      ...buildOpenCliContextRecords({
+        requestId,
+        chips: inlineOpenCliChips,
+      }),
+    );
+  }
+  if (inlineOpenCliConversationChips.length > 0) {
+    contextRecords.push(
+      ...buildOpenCliConversationContextRecords({
+        requestId,
+        chips: inlineOpenCliConversationChips,
       }),
     );
   }

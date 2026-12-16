@@ -1221,7 +1221,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     readonly query: string;
   } | null>(null);
   const [workbenchMentionPicker, setWorkbenchMentionPicker] = useState<{
-    readonly source: "dingtalk" | "jarvis" | "library" | "mcp-tool" | "slack";
+    readonly source:
+      | "chatgpt"
+      | "dingtalk"
+      | "gemini"
+      | "jarvis"
+      | "library"
+      | "mcp-tool"
+      | "slack";
     readonly initialQuery?: string;
   } | null>(null);
   const [memoryPickerOpen, setMemoryPickerOpen] = useState(false);
@@ -2312,6 +2319,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       } else if (item.source === "camoucat") {
         useWorkbenchMentionStore.getState().addMention(composerDraftTargetKey, {
           sourceId: "camoucat",
+          itemId: "browser",
+          label: item.label,
+        });
+      } else if (item.source === "opencli") {
+        useWorkbenchMentionStore.getState().addMention(composerDraftTargetKey, {
+          sourceId: "opencli",
           itemId: "browser",
           label: item.label,
         });

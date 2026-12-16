@@ -65,11 +65,12 @@ import {
   encodeLibrarySnippetMentionItemId,
 } from "./mentionItems";
 import { McpToolMentionPicker } from "./McpToolMentionPicker";
+import { OpenCliConversationPicker } from "./OpenCliConversationPicker";
 import { SlackMentionPicker } from "../slack/SlackMentionPicker";
 import type { WorkbenchMentionChip } from "./workbenchMentionStore";
 
 export interface WorkbenchMentionPickerProps {
-  readonly source: "dingtalk" | "jarvis" | "library" | "mcp-tool" | "slack";
+  readonly source: "chatgpt" | "dingtalk" | "gemini" | "jarvis" | "library" | "mcp-tool" | "slack";
   readonly environmentId: string;
   readonly projectId?: string | null | undefined;
   readonly threadId?: string | null | undefined;
@@ -171,6 +172,14 @@ export function WorkbenchMentionPicker({
       <SlackMentionPicker
         key={environmentId}
         environmentId={environmentId}
+        onSelect={onSelect}
+        onClose={onClose}
+      />
+    ) : source === "chatgpt" || source === "gemini" ? (
+      <OpenCliConversationPicker
+        key={`${environmentId}:${source}`}
+        environmentId={environmentId}
+        provider={source}
         onSelect={onSelect}
         onClose={onClose}
       />

@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts";
 import {
   BlocksIcon,
+  BotIcon,
   BrainIcon,
   BugIcon,
   FolderIcon,
@@ -29,6 +30,7 @@ import {
   PlugIcon,
   SettingsIcon,
   SearchIcon,
+  TerminalIcon,
   UserRoundIcon,
   type LucideIcon,
 } from "lucide-react";
@@ -88,7 +90,17 @@ export type ComposerCommandItem =
   | {
       id: string;
       type: "workbench-mention";
-      source: "camoucat" | "dingtalk" | "jarvis" | "memory" | "library" | "mcp-tool" | "slack";
+      source:
+        | "camoucat"
+        | "chatgpt"
+        | "dingtalk"
+        | "gemini"
+        | "jarvis"
+        | "memory"
+        | "library"
+        | "mcp-tool"
+        | "opencli"
+        | "slack";
       label: string;
       description: string;
     }
@@ -390,6 +402,12 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
           />
         ) : props.item.source === "camoucat" ? (
           <GlobeIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
+        ) : props.item.source === "opencli" ? (
+          <TerminalIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
+        ) : props.item.source === "chatgpt" ? (
+          <MessagesSquareIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
+        ) : props.item.source === "gemini" ? (
+          <BotIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
         ) : props.item.source === "slack" ? (
           <HashIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
         ) : props.item.source === "memory" ? (

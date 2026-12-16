@@ -200,6 +200,9 @@ const MCP_TOOL_KEYWORDS = [
   "firecrawl",
 ];
 const CAMOUCAT_KEYWORDS = ["camoucat", "camoufox", "browser", "浏览器"];
+const OPENCLI_KEYWORDS = ["opencli", "chrome", "browser", "浏览器", "日常浏览器", "登录态"];
+const CHATGPT_KEYWORDS = ["chatgpt", "gpt", "openai"];
+const GEMINI_KEYWORDS = ["gemini", "google"];
 
 const MCP_TOOL_GENERIC_QUERIES = new Set([
   "mcp",
@@ -305,6 +308,42 @@ export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionC
       source: "mcp-tool",
       label: "MCP 工具",
       description: "搜索并指定本次对话调用的具体 MCP 工具",
+    });
+  }
+  if (
+    needle.length === 0 ||
+    CHATGPT_KEYWORDS.some((kw) => kw.includes(needle) || needle.includes(kw))
+  ) {
+    items.push({
+      id: "workbench-mention:chatgpt",
+      type: "workbench-mention",
+      source: "chatgpt",
+      label: "ChatGPT 对话",
+      description: "搜索并引用最近 15 条 ChatGPT 对话，按需由 Agent 读取内容",
+    });
+  }
+  if (
+    needle.length === 0 ||
+    GEMINI_KEYWORDS.some((kw) => kw.includes(needle) || needle.includes(kw))
+  ) {
+    items.push({
+      id: "workbench-mention:gemini",
+      type: "workbench-mention",
+      source: "gemini",
+      label: "Gemini 对话",
+      description: "搜索并引用最近 15 条 Gemini 对话，按需由 Agent 读取内容",
+    });
+  }
+  if (
+    needle.length === 0 ||
+    OPENCLI_KEYWORDS.some((kw) => kw.includes(needle) || needle.includes(kw))
+  ) {
+    items.push({
+      id: "workbench-mention:opencli",
+      type: "workbench-mention",
+      source: "opencli",
+      label: "OpenCLI 浏览器",
+      description: "让 Agent 使用 OpenCLI 操作日常 Chrome（复用登录态）",
     });
   }
   if (

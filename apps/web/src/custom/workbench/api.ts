@@ -4211,3 +4211,70 @@ export async function fetchLibraryArchifyBlueprint(
     mtimeMs: typeof raw.mtimeMs === "number" && Number.isFinite(raw.mtimeMs) ? raw.mtimeMs : null,
   };
 }
+
+export type OpenCliConversationProvider = "chatgpt" | "gemini";
+
+export interface OpenCliConversationItemData {
+  readonly id: string;
+  readonly title: string;
+  readonly url: string;
+  readonly updatedAt: string | null;
+}
+
+export interface OpenCliConversationsResponseData {
+  readonly provider: OpenCliConversationProvider;
+  readonly items: readonly OpenCliConversationItemData[];
+  readonly total: number;
+  readonly cached: boolean;
+  readonly fetchedAt: number;
+}
+
+export async function fetchOpenCliConversations(
+  environmentId: string,
+  provider: OpenCliConversationProvider,
+  options: {
+    readonly query?: string;
+    readonly limit?: number;
+    readonly refresh?: boolean;
+    readonly signal?: AbortSignal;
+  } = {},
+): Promise<OpenCliConversationsResponseData> {
+  const params = new URLSearchParams({ environmentId, provider });
+  if (options.query?.trim()) params.set("query", options.query.trim());
+  if (typeof options.limit === "number") params.set("limit", String(options.limit));
+  if (options.refresh) params.set("refresh", "1");
+  const raw = await requestJson<Record<string, unknown>>(
+    `/opencli/conversations?${params.toString()}`,
+    {
+      method: "GET",
+      ...(options.signal ? { signal: options.signal } : {}),
+    },
+  );
+  const rawItems = Array.isArray(raw.items) ? raw.items : [];
+  const items: OpenCliConversationItemData[] = [];
+  for (const entry of rawItems) {
+    if (!isRecord(entry) || typeof entry.id !== "string" || !entry.id.trim()) continue;
+    const id = entry.id.trim();
+    const title =
+      typeof entry.title === "string" && entry.title.trim() ? entry.title.trim() : "未命名对话";
+    const fallbackUrl =
+      provider === "chatgpt"
+        ? `https://chatgpt.com/c/${id}`
+        : `https://gemini.google.com/app/${id}`;
+    const url =
+      typeof entry.url === "string" && entry.url.startsWith("https://") ? entry.url : fallbackUrl;
+    const updatedAt =
+      typeof entry.updatedAt === "string" && entry.updatedAt.trim() ? entry.updatedAt.trim() : null;
+    items.push({ id, title, url, updatedAt });
+  }
+  return {
+    provider: raw.provider === "gemini" ? "gemini" : provider,
+    items,
+    total: typeof raw.total === "number" && Number.isFinite(raw.total) ? raw.total : items.length,
+    cached: raw.cached === true,
+    fetchedAt:
+      typeof raw.fetchedAt === "number" && Number.isFinite(raw.fetchedAt)
+        ? raw.fetchedAt
+        : Date.now(),
+  };
+}

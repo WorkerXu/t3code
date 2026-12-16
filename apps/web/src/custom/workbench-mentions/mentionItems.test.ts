@@ -98,6 +98,9 @@ describe("workbench mention items & store", () => {
       "jarvis",
       "library",
       "mcp-tool",
+      "chatgpt",
+      "gemini",
+      "opencli",
       "camoucat",
     ]);
     expect(defaultItems.some((i) => i.label.includes("抓取网页内容"))).toBe(false);
@@ -133,10 +136,21 @@ describe("workbench mention items & store", () => {
       "memory",
       "mcp-tool",
     ]);
+    expect(matchWorkbenchMentionMenuItems("chatgpt").map((i) => i.source)).toEqual(["chatgpt"]);
+    expect(matchWorkbenchMentionMenuItems("gpt").map((i) => i.source)).toEqual(["chatgpt"]);
+    expect(matchWorkbenchMentionMenuItems("gemini").map((i) => i.source)).toEqual(["gemini"]);
+    expect(matchWorkbenchMentionMenuItems("opencli").map((i) => i.source)).toEqual(["opencli"]);
+    expect(matchWorkbenchMentionMenuItems("chrome").map((i) => i.source)).toEqual(["opencli"]);
     expect(matchWorkbenchMentionMenuItems("camoucat").map((i) => i.source)).toEqual(["camoucat"]);
     expect(matchWorkbenchMentionMenuItems("camoufox").map((i) => i.source)).toEqual(["camoucat"]);
-    expect(matchWorkbenchMentionMenuItems("browser").map((i) => i.source)).toEqual(["camoucat"]);
-    expect(matchWorkbenchMentionMenuItems("浏览器").map((i) => i.source)).toEqual(["camoucat"]);
+    expect(matchWorkbenchMentionMenuItems("browser").map((i) => i.source)).toEqual([
+      "opencli",
+      "camoucat",
+    ]);
+    expect(matchWorkbenchMentionMenuItems("浏览器").map((i) => i.source)).toEqual([
+      "opencli",
+      "camoucat",
+    ]);
     expect(matchWorkbenchMentionMenuItems("unrelated-xyz")).toEqual([]);
   });
 

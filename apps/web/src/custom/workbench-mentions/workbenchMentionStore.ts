@@ -10,6 +10,14 @@ interface InlineMcpToolPayload {
   readonly sourceLabel?: string | undefined;
 }
 
+export interface InlineOpenCliConversationPayload {
+  readonly provider: "chatgpt" | "gemini";
+  readonly conversationId: string;
+  readonly title: string;
+  readonly url: string;
+  readonly updatedAt?: string | null;
+}
+
 export interface InlineArchifyNodeSource {
   readonly path: string;
   readonly line?: number;
@@ -96,10 +104,13 @@ export type WorkbenchMentionSourceId =
   | "archify-node"
   | "archify-diff"
   | "camoucat"
+  | "chatgpt"
   | "dingtalk"
+  | "gemini"
   | "jarvis"
   | "library"
   | "mcp-tool"
+  | "opencli"
   | "slack";
 
 export interface WorkbenchMentionChip {
@@ -109,6 +120,7 @@ export interface WorkbenchMentionChip {
   readonly sublabel?: string;
   readonly inlineMcpTool?: InlineMcpToolPayload | undefined;
   readonly inlineArchify?: InlineArchifyPayload | undefined;
+  readonly inlineOpenCliConversation?: InlineOpenCliConversationPayload | undefined;
 }
 
 function formatArchifyNodeChipLabel(nodes: readonly InlineArchifyNodeEntry[]): string {

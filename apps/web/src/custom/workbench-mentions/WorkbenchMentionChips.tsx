@@ -1,13 +1,16 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Chinese-only custom workbench mention chips */
 import {
+  BotIcon,
   BugIcon,
   GitCompareArrowsIcon,
   GlobeIcon,
   HashIcon,
   LibraryBigIcon,
   MessageSquareDotIcon,
+  MessagesSquareIcon,
   NetworkIcon,
   PlugIcon,
+  TerminalIcon,
   XIcon,
 } from "lucide-react";
 
@@ -37,6 +40,12 @@ export function WorkbenchMentionChips({ draftKey }: { readonly draftKey: string 
             <MessageSquareDotIcon className="size-3 shrink-0 text-primary" />
           ) : chip.sourceId === "camoucat" ? (
             <GlobeIcon className="size-3 shrink-0 text-primary" />
+          ) : chip.sourceId === "opencli" ? (
+            <TerminalIcon className="size-3 shrink-0 text-primary" />
+          ) : chip.sourceId === "chatgpt" ? (
+            <MessagesSquareIcon className="size-3 shrink-0 text-primary" />
+          ) : chip.sourceId === "gemini" ? (
+            <BotIcon className="size-3 shrink-0 text-primary" />
           ) : chip.sourceId === "slack" ? (
             <HashIcon className="size-3 shrink-0 text-primary" />
           ) : chip.sourceId === "library" ? (

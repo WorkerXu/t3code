@@ -2,13 +2,16 @@ import type { ComposerContextRecord } from "@t3tools/contracts";
 import {
   BookCheckIcon,
   BookOpenIcon,
+  BotIcon,
   BrainIcon,
   ExternalLinkIcon,
   GitCompareArrowsIcon,
   GlobeIcon,
+  MessagesSquareIcon,
   NetworkIcon,
   PlugIcon,
   ScanSearchIcon,
+  TerminalIcon,
   ZapIcon,
 } from "lucide-react";
 import type { ReactNode } from "react";
@@ -24,6 +27,10 @@ import {
   stripArchifyTagForDisplay,
 } from "../workbench-mentions/archifyContextRecords";
 import { parseCamoucatContextRecord } from "../workbench-mentions/camoucatContextRecords";
+import {
+  parseOpenCliContextRecord,
+  parseOpenCliConversationContextRecord,
+} from "../workbench-mentions/opencliContextRecords";
 import {
   parseMcpToolContextRecord,
   stripMcpToolTagForDisplay,
@@ -299,6 +306,82 @@ export function renderCustomUserMessageContextChip(input: {
             <div className="min-w-0 truncate text-xs font-medium text-popover-foreground">
               {payload.title}
             </div>
+          </div>
+          <div className="max-h-64 overflow-y-auto px-2 py-2">
+            <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-popover-foreground">
+              {payload.content}
+            </pre>
+          </div>
+        </div>
+      </ContextChipPopover>
+    );
+  }
+
+  const parsedOpenCli = parseOpenCliContextRecord(input.record);
+  if (parsedOpenCli) {
+    const { payload } = parsedOpenCli;
+    const chipLabel = input.reference.label || payload.title;
+    return (
+      <ContextChipPopover
+        kind="mention"
+        icon={<TerminalIcon aria-hidden="true" />}
+        label={chipLabel}
+        accessibleLabel={payload.title}
+        copyMarkdown={input.copyMarkdown}
+      >
+        <div className="max-w-full overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-border/60 px-2 py-1.5">
+            <div className="min-w-0 truncate text-xs font-medium text-popover-foreground">
+              {payload.title}
+            </div>
+          </div>
+          <div className="max-h-64 overflow-y-auto px-2 py-2">
+            <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-popover-foreground">
+              {payload.content}
+            </pre>
+          </div>
+        </div>
+      </ContextChipPopover>
+    );
+  }
+
+  const parsedOpenCliConv = parseOpenCliConversationContextRecord(input.record);
+  if (parsedOpenCliConv) {
+    const { payload } = parsedOpenCliConv;
+    const chipLabel = input.reference.label || payload.title;
+    const safeUrl = toSafeHttpUrl(payload.url);
+    return (
+      <ContextChipPopover
+        kind="mention"
+        icon={
+          payload.provider === "chatgpt" ? (
+            <MessagesSquareIcon aria-hidden="true" />
+          ) : (
+            <BotIcon aria-hidden="true" />
+          )
+        }
+        label={chipLabel}
+        accessibleLabel={payload.title}
+        copyMarkdown={input.copyMarkdown}
+      >
+        <div className="max-w-full overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-border/60 px-2 py-1.5">
+            <div className="min-w-0 truncate text-xs font-medium text-popover-foreground">
+              {payload.title}
+            </div>
+            {safeUrl ? (
+              <a
+                href={safeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex shrink-0 items-center gap-1 text-2xs text-primary hover:underline"
+              >
+                <span className="max-w-40 truncate">
+                  {payload.provider === "chatgpt" ? "chatgpt.com" : "gemini.google.com"}
+                </span>
+                <ExternalLinkIcon className="size-3 shrink-0" aria-hidden="true" />
+              </a>
+            ) : null}
           </div>
           <div className="max-h-64 overflow-y-auto px-2 py-2">
             <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-popover-foreground">
