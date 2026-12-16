@@ -515,7 +515,8 @@ describe("ArchifyViewer", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    // Part A: FilePreviewArchifyControls starts in native preview, toggles to ArchifyViewer, and saves to library
+    // Part A: FilePreviewArchifyControls defaults to interactive ArchifyViewer for verified Archify HTML,
+    // allows toggling back to native preview, and saves to library
     await using _previewScreen = await render(
       <ToastProvider>
         <FilePreviewEnhancementHarness
@@ -535,7 +536,18 @@ describe("ArchifyViewer", () => {
       expect(btn).toBeDefined();
       return btn!;
     });
-    expect(document.querySelector("[data-native-preview='true']")).not.toBeNull();
+    await vi.waitFor(() => {
+      expect(
+        document.querySelector("iframe[sandbox='allow-scripts allow-downloads allow-modals']"),
+      ).not.toBeNull();
+    });
+
+    await act(async () => {
+      enhanceButton.click();
+    });
+    await vi.waitFor(() => {
+      expect(document.querySelector("[data-native-preview='true']")).not.toBeNull();
+    });
 
     await act(async () => {
       enhanceButton.click();

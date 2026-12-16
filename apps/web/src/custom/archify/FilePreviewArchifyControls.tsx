@@ -39,7 +39,7 @@ export function useFilePreviewArchifyState(input: {
     readonly path: string;
     readonly item: ArchifyProbeItem | null;
   } | null>(null);
-  const [enhancedForPath, setEnhancedForPath] = useState<string | null>(null);
+  const [nativeOverrideForPath, setNativeOverrideForPath] = useState<string | null>(null);
   const prevRevisionRef = useRef<{ readonly path: string; readonly revision: string } | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- probes local HTML files via batched Sidecar endpoint to detect Archify diagrams
@@ -73,7 +73,8 @@ export function useFilePreviewArchifyState(input: {
 
   const probeItem = candidatePath && probeState?.path === candidatePath ? probeState.item : null;
   const isArchify = probeItem?.isArchify === true;
-  const enhancedMode = isArchify && candidatePath !== null && enhancedForPath === candidatePath;
+  const enhancedMode =
+    isArchify && candidatePath !== null && nativeOverrideForPath !== candidatePath;
 
   return {
     isArchify,
@@ -81,7 +82,7 @@ export function useFilePreviewArchifyState(input: {
     enhancedMode,
     setEnhancedMode: (next: boolean) => {
       if (!candidatePath) return;
-      setEnhancedForPath(next ? candidatePath : null);
+      setNativeOverrideForPath(next ? null : candidatePath);
     },
   };
 }
