@@ -449,7 +449,7 @@ function SlackMessageRow({
         data-slack-hover-actions={message.ts}
         className={cn(
           slackStyles.hoverToolbar,
-          "absolute top-1 right-2.5 z-10 flex items-center gap-0.5 rounded-lg p-0.5 shadow-sm transition-opacity any-hover:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+          "absolute -top-3 right-3 z-10 flex items-center gap-0.5 rounded-lg p-0.5 opacity-0 shadow-md transition-opacity group-hover:opacity-100 group-focus-within:opacity-100",
         )}
       >
         {!inThreadView ? (
@@ -2460,7 +2460,10 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
           <div
             ref={messageListRef}
             data-slack-message-list=""
-            className={cn(slackStyles.canvas, "flex min-h-0 flex-1 flex-col overflow-y-auto py-2")}
+            className={cn(
+              slackStyles.canvas,
+              "flex min-h-0 flex-1 flex-col overflow-y-auto pt-4 pb-2",
+            )}
           >
             {activeThreadTs !== null ? (
               loadingThread && threadMessages.length === 0 ? (
