@@ -1,15 +1,76 @@
 import type { SlackConversationData } from "../workbench/api";
 
-export interface SlackTextSegment {
+interface SlackTextSegment {
   readonly kind: "text" | "link" | "mention";
   readonly start: number;
   readonly text: string;
   readonly href?: string;
 }
 
+export type SlackInlineRun =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "bold"; readonly text: string }
+  | { readonly kind: "italic"; readonly text: string }
+  | { readonly kind: "strike"; readonly text: string }
+  | { readonly kind: "code"; readonly text: string }
+  | { readonly kind: "link"; readonly text: string; readonly href: string }
+  | { readonly kind: "mention"; readonly text: string };
+
+type SlackRichBlock =
+  | { readonly kind: "paragraph"; readonly runs: readonly SlackInlineRun[] }
+  | { readonly kind: "blockquote"; readonly runs: readonly SlackInlineRun[] }
+  | { readonly kind: "codeblock"; readonly text: string };
+
 const SLACK_TOKEN_RE = /<((?:https?:\/\/[^>|]+|mailto:[^>|]+|[#@][^>|]+))(?:\|([^>]+))?>/gu;
 
-export function parseSlackMessageSegments(text: string): readonly SlackTextSegment[] {
+const SLACK_COMMON_EMOJI: Readonly<Record<string, string>> = {
+  wave: "👋",
+  white_check_mark: "✅",
+  heavy_check_mark: "✔️",
+  check: "✅",
+  x: "❌",
+  tada: "🎉",
+  rocket: "🚀",
+  eyes: "👀",
+  thumbsup: "👍",
+  "+1": "👍",
+  thumbsdown: "👎",
+  "-1": "👎",
+  fire: "🔥",
+  sparkles: "✨",
+  warning: "⚠️",
+  bulb: "💡",
+  memo: "📝",
+  wrench: "🔧",
+  bug: "🐛",
+  thinking_face: "🤔",
+  pray: "🙏",
+  smile: "😄",
+  slightly_smiling_face: "🙂",
+  robot_face: "🤖",
+  hourglass_flowing_sand: "⏳",
+  mag: "🔍",
+  link: "🔗",
+  pushpin: "📌",
+  lock: "🔒",
+  key: "🔑",
+  zap: "⚡",
+  "100": "💯",
+  heart: "❤️",
+  clap: "👏",
+  ok_hand: "👌",
+};
+
+const EMOJI_SHORTCODE_RE = /:([a-z0-9_+-]+):/giu;
+
+function replaceCommonSlackEmoji(text: string): string {
+  return text.replace(EMOJI_SHORTCODE_RE, (full, code: string) => {
+    const mapped = SLACK_COMMON_EMOJI[code.toLowerCase()];
+    return mapped ?? full;
+  });
+}
+
+function parseSlackMessageSegments(text: string): readonly SlackTextSegment[] {
   if (!text) return [];
   const segments: SlackTextSegment[] = [];
   let lastIndex = 0;
@@ -57,6 +118,130 @@ export function parseSlackMessageSegments(text: string): readonly SlackTextSegme
   return segments;
 }
 
+const INLINE_FORMAT_RE =
+  /(`[^`\n]+`)|(<(?:https?:\/\/[^>|]+|mailto:[^>|]+|[#@][^>|]+)(?:\|[^>]+)?>)|(https?:\/\/[^\s<>()]+)|((?:^|[\s(（[【])@[A-Za-z0-9._\u4e00-\u9fff-]+)|(\*[^*\n]+\*)|(~[^~\n]+~)/gu;
+
+function parseSlackInlineRuns(text: string): readonly SlackInlineRun[] {
+  if (!text) return [];
+  const runs: SlackInlineRun[] = [];
+  let lastIndex = 0;
+
+  for (const match of text.matchAll(INLINE_FORMAT_RE)) {
+    const start = match.index ?? 0;
+    const raw = match[0];
+    if (start > lastIndex) {
+      runs.push({ kind: "text", text: replaceCommonSlackEmoji(text.slice(lastIndex, start)) });
+    }
+
+    const codeMatch = match[1];
+    const angleMatch = match[2];
+    const urlMatch = match[3];
+    const plainMentionMatch = match[4];
+    const boldMatch = match[5];
+    const strikeMatch = match[6];
+
+    if (codeMatch) {
+      runs.push({ kind: "code", text: codeMatch.slice(1, -1) });
+    } else if (angleMatch) {
+      const inner = angleMatch.slice(1, -1);
+      const pipeIdx = inner.indexOf("|");
+      const target = pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner;
+      const label = pipeIdx >= 0 ? inner.slice(pipeIdx + 1) : undefined;
+      if (target.startsWith("http://") || target.startsWith("https://")) {
+        runs.push({ kind: "link", text: label ?? target, href: target });
+      } else if (target.startsWith("mailto:")) {
+        runs.push({ kind: "link", text: label ?? target.slice(7), href: target });
+      } else if (target.startsWith("#")) {
+        runs.push({ kind: "mention", text: `#${label ?? target.slice(1)}` });
+      } else if (target.startsWith("@")) {
+        runs.push({ kind: "mention", text: `@${label ?? target.slice(1)}` });
+      } else {
+        runs.push({ kind: "text", text: angleMatch });
+      }
+    } else if (urlMatch) {
+      const trimmedUrl = urlMatch.replace(/[.,;:!?)\]}]+$/u, "");
+      const trailing = urlMatch.slice(trimmedUrl.length);
+      runs.push({ kind: "link", text: trimmedUrl, href: trimmedUrl });
+      if (trailing) {
+        runs.push({ kind: "text", text: trailing });
+      }
+    } else if (plainMentionMatch) {
+      const atIdx = plainMentionMatch.indexOf("@");
+      if (atIdx > 0) {
+        runs.push({ kind: "text", text: plainMentionMatch.slice(0, atIdx) });
+      }
+      runs.push({ kind: "mention", text: plainMentionMatch.slice(atIdx) });
+    } else if (boldMatch && boldMatch.length > 2) {
+      runs.push({ kind: "bold", text: replaceCommonSlackEmoji(boldMatch.slice(1, -1)) });
+    } else if (strikeMatch && strikeMatch.length > 2) {
+      runs.push({ kind: "strike", text: replaceCommonSlackEmoji(strikeMatch.slice(1, -1)) });
+    } else {
+      runs.push({ kind: "text", text: replaceCommonSlackEmoji(raw) });
+    }
+
+    lastIndex = start + raw.length;
+  }
+
+  if (lastIndex < text.length) {
+    runs.push({ kind: "text", text: replaceCommonSlackEmoji(text.slice(lastIndex)) });
+  }
+  return runs;
+}
+
+export function parseSlackRichBlocks(text: string): readonly SlackRichBlock[] {
+  if (!text) return [];
+  const blocks: SlackRichBlock[] = [];
+  const fenceParts = text.split(/```/u);
+
+  for (let idx = 0; idx < fenceParts.length; idx += 1) {
+    const part = fenceParts[idx] ?? "";
+    const isCodeBlock = idx % 2 === 1 && idx < fenceParts.length - 1;
+    if (isCodeBlock) {
+      const cleaned = part.replace(/^\r?\n/u, "").replace(/\r?\n$/u, "");
+      if (cleaned.length > 0) {
+        blocks.push({ kind: "codeblock", text: cleaned });
+      }
+      continue;
+    }
+
+    const lines = part.split(/\r?\n/u);
+    let paragraphLines: string[] = [];
+    let quoteLines: string[] = [];
+
+    const flushParagraph = () => {
+      if (paragraphLines.length === 0) return;
+      const joined = paragraphLines.join("\n");
+      if (joined.length > 0) {
+        blocks.push({ kind: "paragraph", runs: parseSlackInlineRuns(joined) });
+      }
+      paragraphLines = [];
+    };
+
+    const flushQuote = () => {
+      if (quoteLines.length === 0) return;
+      const joined = quoteLines.join("\n");
+      if (joined.length > 0) {
+        blocks.push({ kind: "blockquote", runs: parseSlackInlineRuns(joined) });
+      }
+      quoteLines = [];
+    };
+
+    for (const line of lines) {
+      if (/^>\s?/u.test(line)) {
+        flushParagraph();
+        quoteLines.push(line.replace(/^>\s?/u, ""));
+      } else {
+        flushQuote();
+        paragraphLines.push(line);
+      }
+    }
+    flushQuote();
+    flushParagraph();
+  }
+
+  return blocks;
+}
+
 export function formatSlackPlainPreview(text: string, maxLength = 60): string {
   const plain = parseSlackMessageSegments(text)
     .map((seg) => seg.text)
@@ -65,6 +250,37 @@ export function formatSlackPlainPreview(text: string, maxLength = 60): string {
     .trim();
   if (plain.length <= maxLength) return plain;
   return `${plain.slice(0, maxLength - 1)}…`;
+}
+
+export function getSlackDayKey(createdAtMs: number): string {
+  if (!Number.isFinite(createdAtMs) || createdAtMs <= 0) return "";
+  const date = new Date(createdAtMs);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+export function formatSlackDateDivider(createdAtMs: number): string {
+  if (!Number.isFinite(createdAtMs) || createdAtMs <= 0) return "";
+  const date = new Date(createdAtMs);
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfDate = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const diffDays = Math.round((startOfToday - startOfDate) / 86_400_000);
+  if (diffDays === 0) return "今天";
+  if (diffDays === 1) return "昨天";
+  const weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+  const weekday = weekdays[date.getDay()] ?? "";
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${date.getMonth() + 1}月${date.getDate()}日 ${weekday}`;
+  }
+  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+}
+
+export function formatSlackTimeOnly(createdAtMs: number): string {
+  if (!Number.isFinite(createdAtMs) || createdAtMs <= 0) return "";
+  const date = new Date(createdAtMs);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 export function formatSlackTimestamp(createdAtMs: number): string {
@@ -82,6 +298,13 @@ export function formatSlackTimestamp(createdAtMs: number): string {
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+export function formatSlackTsTime(ts: string | null): string {
+  if (!ts) return "";
+  const sec = Number.parseFloat(ts);
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  return formatSlackTimestamp(Math.round(sec * 1000));
+}
+
 export function formatSlackConversationTitle(conv: SlackConversationData): string {
   const name = conv.displayName || conv.name || conv.id;
   if (conv.type === "im" || conv.type === "mpim") return name;
@@ -93,4 +316,13 @@ export function formatSlackFileSize(sizeBytes: number): string {
   if (sizeBytes < 1024) return `${sizeBytes} B`;
   if (sizeBytes < 1024 * 1024) return `${(sizeBytes / 1024).toFixed(1)} KB`;
   return `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function pickSlackAvatarToneIndex(seed: string, isBot: boolean, paletteSize = 7): number {
+  if (isBot || paletteSize <= 1) return 0;
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return hash % paletteSize;
 }

@@ -8,6 +8,7 @@ import {
   BotIcon,
   CheckIcon,
   ChevronDownIcon,
+  ChevronRightIcon,
   CopyIcon,
   ExternalLinkIcon,
   GripVerticalIcon,
@@ -89,11 +90,28 @@ import {
 } from "./slackCompanionStore";
 import {
   formatSlackConversationTitle,
+  formatSlackDateDivider,
   formatSlackFileSize,
   formatSlackPlainPreview,
+  formatSlackTimeOnly,
   formatSlackTimestamp,
-  parseSlackMessageSegments,
+  formatSlackTsTime,
+  getSlackDayKey,
+  parseSlackRichBlocks,
+  pickSlackAvatarToneIndex,
+  type SlackInlineRun,
 } from "./slackFormat";
+import slackStyles from "./slackTheme.module.css";
+
+const SLACK_AVATAR_TONE_CLASSES = [
+  slackStyles.avatarTone0,
+  slackStyles.avatarTone1,
+  slackStyles.avatarTone2,
+  slackStyles.avatarTone3,
+  slackStyles.avatarTone4,
+  slackStyles.avatarTone5,
+  slackStyles.avatarTone6,
+] as const;
 
 const ACTIVE_POLL_INTERVAL_MS = 2_500;
 
@@ -125,53 +143,163 @@ function copyTextToClipboard(text: string): Promise<boolean> {
   return Promise.resolve(false);
 }
 
-function renderConversationIcon(conv: SlackConversationData) {
+function renderConversationIcon(conv: SlackConversationData, active = false) {
+  const iconTone = active ? "text-white" : slackStyles.inkMuted;
   if (conv.type === "im" || conv.type === "mpim") {
     return conv.isBot ? (
-      <BotIcon className="size-3.5 shrink-0 text-primary" />
+      <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+        <BotIcon className={cn("size-3.5", active ? "text-white" : slackStyles.accentIcon)} />
+        <span
+          aria-hidden="true"
+          className={cn(
+            slackStyles.presenceDot,
+            slackStyles.presenceRing,
+            "absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full",
+          )}
+        />
+      </span>
     ) : (
-      <UserIcon className="size-3.5 shrink-0 text-muted-foreground" />
+      <UserIcon className={cn("size-3.5 shrink-0", iconTone)} />
     );
   }
   if (conv.type === "private_channel") {
-    return <LockIcon className="size-3.5 shrink-0 text-muted-foreground" />;
+    return <LockIcon className={cn("size-3.5 shrink-0", iconTone)} />;
   }
-  return <HashIcon className="size-3.5 shrink-0 text-muted-foreground" />;
+  return <HashIcon className={cn("size-3.5 shrink-0", iconTone)} />;
+}
+
+function SlackAvatar({
+  avatarUrl,
+  name,
+  seed,
+  isBot,
+  size = "md",
+}: {
+  readonly avatarUrl: string | null;
+  readonly name: string;
+  readonly seed: string;
+  readonly isBot: boolean;
+  readonly size?: "sm" | "md";
+}) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const showImage = Boolean(avatarUrl && failedUrl !== avatarUrl);
+  const sizeClass =
+    size === "sm"
+      ? cn(slackStyles.avatarSm, "size-5 text-3xs")
+      : cn(slackStyles.avatar, "size-8 text-xs");
+
+  if (showImage && avatarUrl) {
+    return (
+      <img
+        src={avatarUrl}
+        alt={name}
+        loading="lazy"
+        onError={() => setFailedUrl(avatarUrl)}
+        className={cn(sizeClass, slackStyles.canvasSubtle, "shrink-0 object-cover")}
+      />
+    );
+  }
+
+  const initial = (Array.from(name.trim())[0] ?? "S").toUpperCase();
+  const toneIndex = pickSlackAvatarToneIndex(seed, isBot, SLACK_AVATAR_TONE_CLASSES.length);
+  return (
+    <span
+      className={cn(
+        sizeClass,
+        "inline-flex shrink-0 items-center justify-center font-bold select-none",
+        SLACK_AVATAR_TONE_CLASSES[toneIndex],
+      )}
+    >
+      {isBot ? <BotIcon className={size === "sm" ? "size-3" : "size-4"} /> : initial}
+    </span>
+  );
+}
+
+function renderInlineRuns(runs: readonly SlackInlineRun[], blockKey: string) {
+  return runs.map((run, idx) => {
+    const key = `${blockKey}:${idx}:${run.kind}`;
+    if (run.kind === "link") {
+      return (
+        <a
+          key={key}
+          href={run.href}
+          target="_blank"
+          rel="noreferrer"
+          className={cn(slackStyles.link, "underline-offset-2 hover:underline")}
+        >
+          {run.text}
+        </a>
+      );
+    }
+    if (run.kind === "mention") {
+      return (
+        <span key={key} className={cn(slackStyles.mention, "px-1 py-px font-medium")}>
+          {run.text}
+        </span>
+      );
+    }
+    if (run.kind === "code") {
+      return (
+        <code key={key} className={cn(slackStyles.codeInline, "px-1 py-px font-mono")}>
+          {run.text}
+        </code>
+      );
+    }
+    if (run.kind === "bold") {
+      return (
+        <strong key={key} className={cn(slackStyles.ink, "font-bold")}>
+          {run.text}
+        </strong>
+      );
+    }
+    if (run.kind === "strike") {
+      return (
+        <del key={key} className="opacity-75">
+          {run.text}
+        </del>
+      );
+    }
+    return <span key={key}>{run.text}</span>;
+  });
 }
 
 function SlackMessageText({ text }: { readonly text: string }) {
-  const segments = parseSlackMessageSegments(text);
-  if (segments.length === 0) {
-    return <span className="italic text-muted-foreground">[无文本内容]</span>;
+  const blocks = parseSlackRichBlocks(text);
+  if (blocks.length === 0) {
+    return <span className={cn(slackStyles.inkMuted, "italic")}>[无文本内容]</span>;
   }
   return (
-    <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground">
-      {segments.map((segment) => {
-        const segmentKey = `${segment.kind}:${segment.start}`;
-        if (segment.kind === "link" && segment.href) {
+    <div className={cn(slackStyles.msgBody, "space-y-1")}>
+      {blocks.map((block, idx) => {
+        const blockKey = `${block.kind}:${idx}`;
+        if (block.kind === "codeblock") {
           return (
-            <a
-              key={segmentKey}
-              href={segment.href}
-              target="_blank"
-              rel="noreferrer"
-              className="text-primary underline decoration-primary/40 underline-offset-2 hover:decoration-primary"
+            <pre
+              key={blockKey}
+              className={cn(
+                slackStyles.codeBlock,
+                "overflow-x-auto rounded-md px-2.5 py-2 font-mono leading-relaxed",
+              )}
             >
-              {segment.text}
-            </a>
+              <code>{block.text}</code>
+            </pre>
           );
         }
-        if (segment.kind === "mention") {
+        if (block.kind === "blockquote") {
           return (
-            <span
-              key={segmentKey}
-              className="rounded bg-primary/10 px-1 py-0.5 font-medium text-primary"
+            <blockquote
+              key={blockKey}
+              className={cn(slackStyles.blockquote, "whitespace-pre-wrap break-words pl-3")}
             >
-              {segment.text}
-            </span>
+              {renderInlineRuns(block.runs, blockKey)}
+            </blockquote>
           );
         }
-        return <span key={segmentKey}>{segment.text}</span>;
+        return (
+          <div key={blockKey} className="whitespace-pre-wrap break-words">
+            {renderInlineRuns(block.runs, blockKey)}
+          </div>
+        );
       })}
     </div>
   );
@@ -199,15 +327,24 @@ function SlackMessageAttachments({
               type="button"
               aria-label={`预览图片 ${displayName}`}
               onClick={() => onPreviewImage({ url: rawUrl, name: displayName })}
-              className="group/img relative w-fit max-w-full cursor-pointer overflow-hidden rounded-lg border border-border bg-muted/40 text-left outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset"
+              className={cn(
+                slackStyles.card,
+                "group/img relative w-fit max-w-full cursor-pointer overflow-hidden rounded-lg text-left outline-hidden ring-ring transition-colors focus-visible:ring-2 focus-visible:ring-inset",
+              )}
             >
               <img
                 src={rawUrl}
                 alt={displayName}
-                className="max-h-48 max-w-full object-contain"
+                className="max-h-52 max-w-full object-contain"
                 loading="lazy"
               />
-              <span className="block truncate border-t border-border/60 bg-card/90 px-2 py-1 text-2xs text-muted-foreground">
+              <span
+                className={cn(
+                  slackStyles.canvas,
+                  slackStyles.inkMuted,
+                  "block truncate border-t border-border/60 px-2.5 py-1 text-2xs",
+                )}
+              >
                 {displayName}
               </span>
             </button>
@@ -220,12 +357,15 @@ function SlackMessageAttachments({
             href={rawUrl}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-background/80 px-2 py-1 text-xs text-foreground transition-colors hover:bg-accent"
+            className={cn(
+              slackStyles.outlineBtn,
+              "inline-flex max-w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors",
+            )}
           >
-            <PaperclipIcon className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="truncate font-medium">{displayName}</span>
+            <PaperclipIcon className={cn(slackStyles.link, "size-3.5 shrink-0")} />
+            <span className={cn(slackStyles.ink, "truncate font-medium")}>{displayName}</span>
             {sizeLabel ? (
-              <span className="shrink-0 text-2xs text-muted-foreground">{sizeLabel}</span>
+              <span className={cn(slackStyles.inkMuted, "shrink-0 text-2xs")}>{sizeLabel}</span>
             ) : null}
           </a>
         );
@@ -234,9 +374,43 @@ function SlackMessageAttachments({
   );
 }
 
+function isSlackCompactContinuation(
+  prev: SlackMessageData | undefined,
+  curr: SlackMessageData,
+): boolean {
+  if (!prev) return false;
+  if (getSlackDayKey(prev.createdAtMs) !== getSlackDayKey(curr.createdAtMs)) return false;
+  const sameSender =
+    (prev.userId !== null && prev.userId === curr.userId) ||
+    (prev.userId === null && curr.userId === null && prev.senderName === curr.senderName);
+  if (!sameSender) return false;
+  if (prev.botId !== curr.botId || prev.isBot !== curr.isBot) return false;
+  const deltaMs = curr.createdAtMs - prev.createdAtMs;
+  return deltaMs >= 0 && deltaMs <= 5 * 60 * 1000;
+}
+
+function SlackDateDivider({ label }: { readonly label: string }) {
+  if (!label) return null;
+  return (
+    <div
+      data-slack-date-divider=""
+      className="relative my-2 flex items-center justify-center px-3.5 select-none"
+    >
+      <div
+        aria-hidden="true"
+        className={cn(slackStyles.dateLine, "absolute inset-x-0 top-1/2 h-px")}
+      />
+      <span className={cn(slackStyles.datePill, "relative z-10 rounded-full px-3 py-0.5")}>
+        {label}
+      </span>
+    </div>
+  );
+}
+
 function SlackMessageRow({
   environmentId,
   message,
+  compact,
   inThreadView,
   savingLibraryKey,
   onOpenThread,
@@ -246,6 +420,7 @@ function SlackMessageRow({
 }: {
   readonly environmentId: string;
   readonly message: SlackMessageData;
+  readonly compact: boolean;
   readonly inThreadView: boolean;
   readonly savingLibraryKey: string | null;
   readonly onOpenThread: (threadTs: string) => void;
@@ -255,108 +430,171 @@ function SlackMessageRow({
 }) {
   const saveKey = `msg:${message.ts}`;
   const isSaving = savingLibraryKey === saveKey;
+  const latestReplyLabel = formatSlackTsTime(message.latestReplyTs);
+  const timeLabel = inThreadView
+    ? formatSlackTimestamp(message.createdAtMs)
+    : formatSlackTimeOnly(message.createdAtMs);
 
   return (
     <article
       data-slack-message-ts={message.ts}
+      data-slack-compact={compact ? "true" : "false"}
       className={cn(
-        "group rounded-xl border px-3 py-2 transition-colors",
-        message.isMine
-          ? "border-primary/25 bg-primary/5"
-          : "border-border/60 bg-background/70 hover:border-border",
+        "group relative flex gap-2.5 px-3.5",
+        slackStyles.msgRow,
+        compact ? "py-0.5" : "pt-2 pb-1.5",
       )}
     >
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
+      <div
+        data-slack-hover-actions={message.ts}
+        className={cn(
+          slackStyles.hoverToolbar,
+          "absolute top-1 right-2.5 z-10 flex items-center gap-0.5 rounded-lg p-0.5 shadow-sm transition-opacity any-hover:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+        )}
+      >
+        {!inThreadView ? (
+          <SharedTooltipTrigger
+            label="在线程中回复"
+            render={
+              <button
+                type="button"
+                data-slack-reply-thread={message.ts}
+                aria-label="在线程中回复"
+                onClick={() => onOpenThread(message.ts)}
+                className={cn(
+                  slackStyles.hoverBtn,
+                  "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 font-medium transition-colors",
+                )}
+              >
+                <MessageSquareReplyIcon className="size-3.5" />
+                <span className="hidden sm:inline">回复</span>
+              </button>
+            }
+          />
+        ) : null}
+        <SharedTooltipTrigger
+          label="引到当前 T3 对话"
+          render={
+            <button
+              type="button"
+              data-slack-cite-message={message.ts}
+              aria-label="引到当前对话"
+              onClick={() => onCiteMessage(message)}
+              className={cn(
+                slackStyles.hoverBtnCite,
+                "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 font-medium transition-colors",
+              )}
+            >
+              <QuoteIcon className="size-3" />
+              <span>引用</span>
+            </button>
+          }
+        />
+        <SharedTooltipTrigger
+          label="存入本地资料库"
+          render={
+            <button
+              type="button"
+              data-slack-save-library={message.ts}
+              aria-label={isSaving ? "保存中…" : "存入资料库"}
+              disabled={isSaving}
+              onClick={() => onSaveMessageToLibrary(message)}
+              className={cn(
+                slackStyles.hoverBtn,
+                "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+              )}
+            >
+              <BookmarkPlusIcon className="size-3.5" />
+              <span className="sr-only">{isSaving ? "保存中…" : "存入资料库"}</span>
+            </button>
+          }
+        />
+      </div>
+
+      <div className="w-8 shrink-0">
+        {compact ? (
           <span
             className={cn(
-              "inline-flex size-5 shrink-0 items-center justify-center rounded-full text-2xs font-semibold",
-              message.isBot
-                ? "bg-primary/15 text-primary"
-                : message.isMine
-                  ? "bg-secondary text-secondary-foreground"
-                  : "bg-muted text-muted-foreground",
+              slackStyles.msgCompactTime,
+              "block text-center opacity-0 transition-opacity group-hover:opacity-100 tabular-nums",
             )}
           >
+            {formatSlackTimeOnly(message.createdAtMs)}
+          </span>
+        ) : (
+          <div className="mt-0.5">
+            <SlackAvatar
+              avatarUrl={message.senderAvatarUrl}
+              name={message.senderName}
+              seed={message.userId ?? message.senderName}
+              isBot={message.isBot}
+            />
+          </div>
+        )}
+      </div>
+
+      <div className="min-w-0 flex-1">
+        {!compact ? (
+          <div className="mb-0.5 flex flex-wrap items-baseline gap-1.5">
+            <span className={cn(slackStyles.msgSender, "truncate")}>{message.senderName}</span>
             {message.isBot ? (
-              <BotIcon className="size-3" />
-            ) : (
-              (Array.from(message.senderName)[0] ?? "S")
-            )}
-          </span>
-          <span className="truncate text-xs font-semibold text-foreground">
-            {message.senderName}
-          </span>
-          {message.isBot ? (
-            <span className="shrink-0 rounded bg-primary/10 px-1 py-0.5 text-3xs font-medium text-primary">
-              APP
-            </span>
-          ) : null}
-          <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
-            {formatSlackTimestamp(message.createdAtMs)}
-          </span>
-          {message.editedTs ? (
-            <span className="shrink-0 text-3xs text-muted-foreground">已编辑</span>
-          ) : null}
-        </div>
-      </div>
+              <span className={cn(slackStyles.appBadge, "shrink-0 px-1 py-px")}>APP</span>
+            ) : null}
+            <span className={cn(slackStyles.msgTime, "shrink-0 tabular-nums")}>{timeLabel}</span>
+            {message.editedTs ? (
+              <span className={cn(slackStyles.msgTime, "shrink-0")}>(已编辑)</span>
+            ) : null}
+          </div>
+        ) : null}
 
-      <div className="mt-1">
         <SlackMessageText text={message.text} />
-      </div>
 
-      <SlackMessageAttachments
-        environmentId={environmentId}
-        files={message.files}
-        onPreviewImage={onPreviewImage}
-      />
+        <SlackMessageAttachments
+          environmentId={environmentId}
+          files={message.files}
+          onPreviewImage={onPreviewImage}
+        />
 
-      <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
-        <div className="flex items-center gap-1.5">
-          {!inThreadView && message.replyCount > 0 ? (
-            <button
-              type="button"
-              data-slack-open-thread={message.ts}
-              onClick={() => onOpenThread(message.ts)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-2xs font-medium text-primary transition-colors hover:bg-primary/15"
+        {!inThreadView && message.replyCount > 0 ? (
+          <button
+            type="button"
+            data-slack-open-thread={message.ts}
+            onClick={() => onOpenThread(message.ts)}
+            className={cn(
+              slackStyles.threadBar,
+              "group/thread mt-1 -ml-1.5 inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-left transition-all",
+            )}
+          >
+            <span
+              className={cn(
+                slackStyles.accentBadge,
+                slackStyles.avatarSm,
+                "inline-flex size-5 shrink-0 items-center justify-center",
+              )}
             >
               <MessageSquareTextIcon className="size-3" />
-              <span>{message.replyCount} 条回复</span>
-            </button>
-          ) : !inThreadView ? (
-            <button
-              type="button"
-              data-slack-reply-thread={message.ts}
-              onClick={() => onOpenThread(message.ts)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-2xs text-muted-foreground opacity-80 transition-colors hover:bg-accent hover:text-foreground group-hover:opacity-100"
+            </span>
+            <span
+              className={cn(
+                slackStyles.link,
+                "shrink-0 text-xs font-bold group-hover/thread:underline",
+              )}
             >
-              <MessageSquareReplyIcon className="size-3" />
-              <span>回复线程</span>
-            </button>
-          ) : null}
-        </div>
-
-        <div className="flex items-center gap-1 opacity-85 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-          <button
-            type="button"
-            data-slack-cite-message={message.ts}
-            onClick={() => onCiteMessage(message)}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-card px-1.5 py-0.5 text-2xs font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-accent"
-          >
-            <QuoteIcon className="size-3 text-primary" />
-            <span>引到当前对话</span>
+              {message.replyCount} 条回复
+            </span>
+            {latestReplyLabel ? (
+              <span className={cn(slackStyles.msgTime, "truncate")}>
+                最后回复 {latestReplyLabel}
+              </span>
+            ) : null}
+            <ChevronRightIcon
+              className={cn(
+                slackStyles.inkMuted,
+                "ml-auto size-3.5 shrink-0 opacity-0 transition-opacity group-hover/thread:opacity-100",
+              )}
+            />
           </button>
-          <button
-            type="button"
-            data-slack-save-library={message.ts}
-            disabled={isSaving}
-            onClick={() => onSaveMessageToLibrary(message)}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-card px-1.5 py-0.5 text-2xs font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <BookmarkPlusIcon className="size-3" />
-            <span>{isSaving ? "保存中…" : "存入资料库"}</span>
-          </button>
-        </div>
+        ) : null}
       </div>
     </article>
   );
@@ -406,13 +644,13 @@ function SlackPersonaQuickBindCard({
   return (
     <div
       data-slack-unbound-card={personaKey}
-      className="m-3 flex flex-col gap-3 rounded-xl border border-border bg-background/80 p-4"
+      className={cn(slackStyles.card, "m-3.5 flex flex-col gap-3 rounded-xl p-4 shadow-xs")}
     >
       <div className="flex items-start justify-between gap-2">
         <div>
-          <div className="text-sm font-semibold text-foreground">一键绑定 {label}</div>
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            选择 {label} 所在的 Slack 私聊或频道，之后点顶部胶囊即可直达。
+          <div className={cn(slackStyles.ink, "text-sm font-bold")}>一键绑定 {label}</div>
+          <p className={cn(slackStyles.inkMuted, "mt-0.5 text-xs")}>
+            选择 {label} 所在的 Slack 私聊或频道，之后点顶部标签即可直达。
           </p>
         </div>
         <button
@@ -420,19 +658,25 @@ function SlackPersonaQuickBindCard({
           aria-label="刷新 Slack 会话"
           onClick={onRefreshConversations}
           disabled={loadingConversations}
-          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+          className={cn(
+            slackStyles.outlineBtn,
+            "inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md disabled:opacity-50",
+          )}
         >
           <RefreshCwIcon className={cn("size-3.5", loadingConversations && "animate-spin")} />
         </button>
       </div>
 
       <label className="flex flex-col gap-1 text-xs">
-        <span className="font-medium text-foreground">选择私聊或频道</span>
+        <span className={cn(slackStyles.ink, "font-semibold")}>选择私聊或频道</span>
         <select
           aria-label={`快速绑定 ${label} 会话`}
           value={channelId}
           onChange={(event) => setChannelId(event.target.value)}
-          className="h-8 rounded-md border border-input bg-card px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30"
+          className={cn(
+            slackStyles.select,
+            "h-8 rounded-md px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30",
+          )}
         >
           <option value="">请选择 Slack 会话…</option>
           {conversations.map((conv) => (
@@ -444,14 +688,17 @@ function SlackPersonaQuickBindCard({
       </label>
 
       {isChannel ? (
-        <div className="flex flex-col gap-2 rounded-lg border border-border/70 bg-muted/30 p-2.5">
+        <div className={cn(slackStyles.subcard, "flex flex-col gap-2 rounded-lg p-2.5")}>
           <label className="flex flex-col gap-1 text-xs">
-            <span className="font-medium text-foreground">指定 {label} 机器人成员</span>
+            <span className={cn(slackStyles.ink, "font-semibold")}>指定 {label} 机器人成员</span>
             <select
               aria-label={`快速绑定 ${label} 机器人`}
               value={botUserId}
               onChange={(event) => setBotUserId(event.target.value)}
-              className="h-8 rounded-md border border-input bg-card px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30"
+              className={cn(
+                slackStyles.select,
+                "h-8 rounded-md px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30",
+              )}
             >
               <option value="">不指定机器人</option>
               {sortedUsers.map((user) => (
@@ -461,12 +708,12 @@ function SlackPersonaQuickBindCard({
               ))}
             </select>
           </label>
-          <label className="flex items-center gap-2 text-xs text-foreground">
+          <label className={cn(slackStyles.ink, "flex items-center gap-2 text-xs")}>
             <input
               type="checkbox"
               checked={autoMentionInChannel}
               onChange={(event) => setAutoMentionInChannel(event.target.checked)}
-              className="size-3.5 rounded border-input accent-primary"
+              className={cn(slackStyles.checkbox, "size-3.5 rounded")}
             />
             <span>发送时自动 @该机器人</span>
           </label>
@@ -477,9 +724,17 @@ function SlackPersonaQuickBindCard({
         <Button size="xs" variant="ghost" onClick={onOpenSettings}>
           打开完整设置
         </Button>
-        <Button size="xs" disabled={!channelId || saving} onClick={() => void handleConfirm()}>
+        <button
+          type="button"
+          disabled={!channelId || saving}
+          onClick={() => void handleConfirm()}
+          className={cn(
+            slackStyles.btnGreen,
+            "inline-flex h-7 cursor-pointer items-center justify-center rounded-md px-3 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45",
+          )}
+        >
           {saving ? "绑定中…" : `立即绑定 ${label}`}
-        </Button>
+        </button>
       </div>
     </div>
   );
@@ -710,32 +965,43 @@ function SlackSettingsPanel({
   return (
     <div
       data-slack-settings-panel=""
-      className="flex flex-1 flex-col gap-3 overflow-y-auto p-3 text-xs"
+      className={cn(
+        slackStyles.canvasSubtle,
+        "flex flex-1 flex-col gap-3 overflow-y-auto p-3 text-xs",
+      )}
     >
       {status?.configured ? (
         <div className="flex items-center justify-between gap-2">
-          <span className="font-semibold text-foreground">Slack 接入与绑定</span>
+          <span className={cn(slackStyles.ink, "text-sm font-bold")}>Slack 接入与绑定</span>
           <Button size="xs" variant="ghost" onClick={onBackToChat}>
             返回聊天
           </Button>
         </div>
       ) : null}
 
-      <section className="flex flex-col gap-2.5 rounded-xl border border-border bg-background/80 p-3">
+      <section className={cn(slackStyles.card, "flex flex-col gap-2.5 rounded-xl p-3 shadow-2xs")}>
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-foreground">30 秒极简接入 Slack</span>
+          <span className={cn(slackStyles.ink, "text-xs font-bold")}>30 秒极简接入 Slack</span>
           <a
             href={manifestUrl}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-1 text-2xs font-medium text-primary hover:underline"
+            className={cn(
+              slackStyles.link,
+              "inline-flex items-center gap-1 text-2xs font-medium hover:underline",
+            )}
           >
             <span>打开 api.slack.com/apps</span>
             <ExternalLinkIcon className="size-3" />
           </a>
         </div>
 
-        <ol className="list-decimal space-y-1 pl-4 text-2xs leading-relaxed text-muted-foreground">
+        <ol
+          className={cn(
+            slackStyles.inkMuted,
+            "list-decimal space-y-1 pl-4 text-2xs leading-relaxed",
+          )}
+        >
           <li>点击下方复制 Slack App Manifest。</li>
           <li>在 api.slack.com/apps 选择 Create New App → From a manifest 并粘贴。</li>
           <li>安装到工作区后，复制 User OAuth Token（xoxp- 开头）填到下方验证保存。</li>
@@ -747,12 +1013,16 @@ function SlackSettingsPanel({
             data-slack-copy-manifest=""
             disabled={copyingManifest}
             onClick={() => void handleCopyManifest()}
-            className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+            className={cn(
+              slackStyles.outlineBtn,
+              slackStyles.ink,
+              "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors disabled:opacity-50",
+            )}
           >
             {manifestCopied ? (
               <CheckIcon className="size-3.5 text-success" />
             ) : (
-              <CopyIcon className="size-3.5 text-primary" />
+              <CopyIcon className={cn(slackStyles.accentIcon, "size-3.5")} />
             )}
             <span>
               {copyingManifest
@@ -767,20 +1037,23 @@ function SlackSettingsPanel({
         {status?.configured ? (
           <div
             data-slack-connected-card=""
-            className="flex items-center justify-between gap-2 rounded-lg border border-success/30 bg-success/10 px-2.5 py-2"
+            className={cn(
+              slackStyles.connectedBox,
+              "flex items-center justify-between gap-2 rounded-lg px-2.5 py-2",
+            )}
           >
             <div className="min-w-0">
-              <div className="flex items-center gap-1.5 font-medium text-foreground">
-                <span className="inline-block size-2 rounded-full bg-success" />
+              <div className={cn(slackStyles.ink, "flex items-center gap-1.5 font-semibold")}>
+                <span className={cn(slackStyles.presenceDot, "inline-block size-2 rounded-full")} />
                 <span className="truncate">{status.teamName ?? "Slack Workspace"}</span>
                 {status.userName ? (
-                  <span className="truncate text-2xs text-muted-foreground">
+                  <span className={cn(slackStyles.inkMuted, "truncate text-2xs font-normal")}>
                     · @{status.userName}
                   </span>
                 ) : null}
               </div>
               {status.maskedToken ? (
-                <div className="mt-0.5 truncate font-mono text-2xs text-muted-foreground">
+                <div className={cn(slackStyles.inkMuted, "mt-0.5 truncate font-mono text-2xs")}>
                   {status.maskedToken}
                 </div>
               ) : null}
@@ -790,7 +1063,10 @@ function SlackSettingsPanel({
               data-slack-delete-token=""
               disabled={deletingToken}
               onClick={() => void handleDeleteToken()}
-              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-destructive/30 bg-card px-2 text-2xs font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:opacity-50"
+              className={cn(
+                slackStyles.dangerBtn,
+                "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors disabled:opacity-50",
+              )}
             >
               <Trash2Icon className="size-3" />
               <span>{deletingToken ? "清除中…" : "清除"}</span>
@@ -820,33 +1096,42 @@ function SlackSettingsPanel({
               }
             />
           </div>
-          <Button
-            size="xs"
+          <button
+            type="button"
             data-slack-save-token=""
             disabled={savingToken}
             onClick={() => void handleSaveToken()}
+            className={cn(
+              slackStyles.btnGreen,
+              "inline-flex h-7 shrink-0 cursor-pointer items-center justify-center rounded-md px-2.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+            )}
           >
             {savingToken ? "验证中…" : "验证并保存"}
-          </Button>
+          </button>
         </div>
 
         {tokenError ? (
-          <div role="alert" className="text-2xs text-destructive">
+          <div role="alert" className={cn(slackStyles.dangerText, "text-2xs")}>
             {tokenError}
           </div>
         ) : null}
       </section>
 
       {status?.configured ? (
-        <section className="flex flex-col gap-2.5 rounded-xl border border-border bg-background/80 p-3">
+        <section
+          className={cn(slackStyles.card, "flex flex-col gap-2.5 rounded-xl p-3 shadow-2xs")}
+        >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-foreground">Muse 与 Dot 绑定</span>
+            <span className={cn(slackStyles.ink, "text-xs font-bold")}>Muse 与 Dot 绑定</span>
             <button
               type="button"
               aria-label="刷新频道与成员"
               onClick={onRefreshConversations}
               disabled={loadingConversations}
-              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2 text-2xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+              className={cn(
+                slackStyles.outlineBtn,
+                "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-2xs disabled:opacity-50",
+              )}
             >
               <RefreshCwIcon className={cn("size-3", loadingConversations && "animate-spin")} />
               <span>刷新列表</span>
@@ -857,20 +1142,24 @@ function SlackSettingsPanel({
           {renderPersonaEditor("dot", dotForm, setDotForm)}
 
           {personaError ? (
-            <div role="alert" className="text-2xs text-destructive">
+            <div role="alert" className={cn(slackStyles.dangerText, "text-2xs")}>
               {personaError}
             </div>
           ) : null}
 
           <div className="flex justify-end">
-            <Button
-              size="xs"
+            <button
+              type="button"
               data-slack-save-personas=""
               disabled={savingPersonas}
               onClick={() => void handleSavePersonas()}
+              className={cn(
+                slackStyles.btnGreen,
+                "inline-flex h-7 cursor-pointer items-center justify-center rounded-md px-3 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+              )}
             >
               {savingPersonas ? "保存中…" : "保存绑定"}
-            </Button>
+            </button>
           </div>
         </section>
       ) : null}
@@ -1042,6 +1331,13 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
           if (!active || inflight !== controller) return;
           setMessages(res.messages);
           setMessagesError(null);
+          if (initial) {
+            window.requestAnimationFrame(() => {
+              if (messageListRef.current) {
+                messageListRef.current.scrollTop = messageListRef.current.scrollHeight;
+              }
+            });
+          }
           const latestTs = res.messages.at(-1)?.ts;
           if (latestTs && lastMarkedTsByChannelRef.current.get(activeChannelId) !== latestTs) {
             lastMarkedTsByChannelRef.current.set(activeChannelId, latestTs);
@@ -1539,6 +1835,12 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
       conv.name.toLocaleLowerCase().includes(needle)
     );
   });
+  const filteredChannelConvs = filteredConversations.filter(
+    (conv) => conv.type === "public_channel" || conv.type === "private_channel",
+  );
+  const filteredDirectConvs = filteredConversations.filter(
+    (conv) => conv.type === "im" || conv.type === "mpim",
+  );
 
   const showAutoMentionHint =
     (activeTab === "muse" || activeTab === "dot") &&
@@ -1585,6 +1887,10 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
           }
         : { width: `${width}px` };
 
+  const activeChannelType = activeConversation?.type ?? activePersonaBinding?.channelType ?? null;
+  const activeChannelDisplayName = activeChannelTitle.replace(/^#/u, "");
+  const activeThreadRepliesCount = Math.max(0, threadMessages.length - 1);
+
   return (
     <aside
       ref={dockRef}
@@ -1595,14 +1901,16 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
       data-slack-floating-custom={isCustomFloating ? "true" : "false"}
       style={dockStyle}
       className={cn(
+        slackStyles.dockShell,
         mode === "float"
           ? cn(
-              "fixed z-[60] flex max-w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-2xl border border-border bg-card/95 text-card-foreground shadow-2xl backdrop-blur-md",
+              slackStyles.dockShellFloat,
+              "fixed z-[60] flex max-w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-xl border shadow-2xl",
               !isCustomFloating && "top-[calc(var(--workspace-topbar-height,52px)+4px)] right-3",
               !isCustomFloating && effectiveFloatHeight === null && "bottom-3",
-              draggingWindow && "ring-1 ring-primary/40",
+              draggingWindow && slackStyles.dockShellDragging,
             )
-          : "relative flex h-full max-w-[55vw] shrink-0 flex-col overflow-hidden border-l border-border bg-card pt-(--workspace-topbar-height) text-card-foreground",
+          : "relative flex h-full max-w-[55vw] shrink-0 flex-col overflow-hidden border-l pt-(--workspace-topbar-height)",
       )}
     >
       <div
@@ -1624,14 +1932,20 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
             useSlackCompanionStore.getState().setWidth(width - 20);
           }
         }}
-        className="absolute inset-y-0 left-0 z-20 w-1.5 cursor-col-resize outline-hidden transition-colors hover:bg-primary/30 focus-visible:bg-primary/40"
+        className={cn(
+          slackStyles.resizeEdge,
+          "absolute inset-y-0 left-0 z-20 w-1.5 cursor-col-resize outline-hidden transition-colors",
+        )}
       />
       {mode === "float" && isCustomFloating ? (
         <div
           aria-hidden="true"
           data-slack-resize-right=""
           onMouseDown={handleRightResizeMouseDown}
-          className="absolute inset-y-0 right-0 z-20 w-1.5 cursor-col-resize transition-colors hover:bg-primary/30"
+          className={cn(
+            slackStyles.resizeEdge,
+            "absolute inset-y-0 right-0 z-20 w-1.5 cursor-col-resize transition-colors",
+          )}
         />
       ) : null}
       {mode === "float" ? (
@@ -1643,7 +1957,10 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
             aria-valuemin={SLACK_COMPANION_MIN_HEIGHT}
             data-slack-resize-bottom=""
             onMouseDown={(event) => handleBottomResizeMouseDown(event, false)}
-            className="absolute inset-x-3 bottom-0 z-20 h-1.5 cursor-row-resize transition-colors hover:bg-primary/30"
+            className={cn(
+              slackStyles.resizeEdge,
+              "absolute inset-x-3 bottom-0 z-20 h-1.5 cursor-row-resize transition-colors",
+            )}
           />
           <div
             aria-hidden="true"
@@ -1659,8 +1976,9 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
         onMouseDown={handleHeaderMouseDown}
         onDoubleClick={handleHeaderDoubleClick}
         className={cn(
-          "flex shrink-0 items-center justify-between gap-1.5 border-b border-border/80 bg-card/90 px-2.5 py-2",
-          mode === "dock" && "border-t border-border/80",
+          slackStyles.topbar,
+          "flex shrink-0 items-center justify-between gap-1.5 px-2.5 py-2",
+          mode === "dock" && slackStyles.topbarDock,
           mode === "float" && (draggingWindow ? "cursor-grabbing select-none" : "cursor-grab"),
         )}
       >
@@ -1671,13 +1989,20 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
               render={
                 <span
                   aria-hidden="true"
-                  className="inline-flex shrink-0 items-center text-muted-foreground/60"
+                  className="inline-flex shrink-0 items-center text-white/55 hover:text-white/85"
                 >
                   <GripVerticalIcon className="size-3.5" />
                 </span>
               }
             />
-          ) : null}
+          ) : (
+            <span
+              aria-hidden="true"
+              className="mr-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-white/15 font-bold text-white"
+            >
+              <HashIcon className="size-3" />
+            </span>
+          )}
           <button
             type="button"
             data-slack-tab="muse"
@@ -1688,10 +2013,10 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
               store.setActiveTab("muse");
             }}
             className={cn(
-              "relative inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset",
+              "relative inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-semibold transition-colors outline-hidden ring-white/50 focus-visible:ring-2 focus-visible:ring-inset",
               activeTab === "muse" && !showSettingsView
-                ? "bg-primary text-primary-foreground shadow-xs"
-                : "bg-muted/80 text-muted-foreground hover:bg-accent hover:text-foreground",
+                ? "bg-white/20 text-white shadow-xs"
+                : "text-white/75 hover:bg-white/10 hover:text-white",
             )}
           >
             <span>Muse</span>
@@ -1699,7 +2024,7 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
               <span
                 aria-label="Muse 有未读回复"
                 data-slack-tab-unread="muse"
-                className="inline-block size-1.5 rounded-full bg-destructive"
+                className={cn(slackStyles.topbarUnread, "inline-block size-2 rounded-full")}
               />
             ) : null}
           </button>
@@ -1714,10 +2039,10 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
               store.setActiveTab("dot");
             }}
             className={cn(
-              "relative inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset",
+              "relative inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-semibold transition-colors outline-hidden ring-white/50 focus-visible:ring-2 focus-visible:ring-inset",
               activeTab === "dot" && !showSettingsView
-                ? "bg-primary text-primary-foreground shadow-xs"
-                : "bg-muted/80 text-muted-foreground hover:bg-accent hover:text-foreground",
+                ? "bg-white/20 text-white shadow-xs"
+                : "text-white/75 hover:bg-white/10 hover:text-white",
             )}
           >
             <span>Dot</span>
@@ -1725,7 +2050,7 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
               <span
                 aria-label="Dot 有未读回复"
                 data-slack-tab-unread="dot"
-                className="inline-block size-1.5 rounded-full bg-destructive"
+                className={cn(slackStyles.topbarUnread, "inline-block size-2 rounded-full")}
               />
             ) : null}
           </button>
@@ -1739,14 +2064,15 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
                   aria-label="切换 Slack 频道或私聊"
                   disabled={!status?.configured}
                   className={cn(
-                    "inline-flex h-7 min-w-0 max-w-32 cursor-pointer items-center gap-1 rounded-full px-2 text-xs font-medium transition-colors outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset disabled:cursor-not-allowed disabled:opacity-50",
+                    "inline-flex h-7 min-w-0 max-w-36 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors outline-hidden ring-white/50 focus-visible:ring-2 focus-visible:ring-inset disabled:cursor-not-allowed disabled:opacity-45",
                     activeTab === "channel" && !showSettingsView
-                      ? "bg-secondary text-secondary-foreground"
-                      : "bg-muted/60 text-muted-foreground hover:bg-accent hover:text-foreground",
+                      ? "border-white/30 bg-white/20 text-white"
+                      : "border-white/15 bg-white/10 text-white/85 hover:bg-white/15 hover:text-white",
                   )}
                 >
-                  <span className="truncate">{selectedChannelLabel}</span>
-                  <ChevronDownIcon className="size-3 shrink-0" />
+                  <HashIcon className="size-3 shrink-0 opacity-75" />
+                  <span className="truncate">{selectedChannelLabel.replace(/^#/u, "")}</span>
+                  <ChevronDownIcon className="size-3 shrink-0 opacity-80" />
                 </button>
               }
             />
@@ -1759,75 +2085,155 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
               sideOffset={6}
               width="sm"
             >
-              <div className="flex items-center gap-1.5 border-b border-border/60 pb-2">
-                <div className="relative min-w-0 flex-1">
-                  <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                  <input
-                    type="text"
-                    aria-label="搜索 Slack 频道或私聊"
-                    data-slack-channel-search=""
-                    value={channelQuery}
-                    onChange={(event) => setChannelQuery(event.target.value)}
-                    placeholder="搜索频道或私聊…"
-                    className="h-7 w-full rounded-md border border-input bg-background pr-2 pl-7 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30"
-                  />
+              <div className={slackStyles.popoverTheme}>
+                <div className="flex items-center gap-1.5 border-b border-border/70 pb-2">
+                  <div className="relative min-w-0 flex-1">
+                    <SearchIcon
+                      className={cn(
+                        slackStyles.inkMuted,
+                        "pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2",
+                      )}
+                    />
+                    <input
+                      type="text"
+                      aria-label="搜索 Slack 频道或私聊"
+                      data-slack-channel-search=""
+                      value={channelQuery}
+                      onChange={(event) => setChannelQuery(event.target.value)}
+                      placeholder="跳转到频道或私聊…"
+                      className={cn(
+                        slackStyles.select,
+                        "h-7 w-full rounded-md pr-2 pl-7 text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30",
+                      )}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="刷新频道列表"
+                    onClick={() => void loadConversationsList(true)}
+                    disabled={loadingConversations}
+                    className={cn(
+                      slackStyles.outlineBtn,
+                      "inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md disabled:opacity-50",
+                    )}
+                  >
+                    <RefreshCwIcon
+                      className={cn("size-3.5", loadingConversations && "animate-spin")}
+                    />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  aria-label="刷新频道列表"
-                  onClick={() => void loadConversationsList(true)}
-                  disabled={loadingConversations}
-                  className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
-                >
-                  <RefreshCwIcon
-                    className={cn("size-3.5", loadingConversations && "animate-spin")}
-                  />
-                </button>
-              </div>
-              <div className="mt-1.5 flex max-h-64 flex-col gap-0.5 overflow-y-auto">
-                {loadingConversations && conversations.length === 0 ? (
-                  <div className="flex items-center justify-center gap-2 py-4 text-xs text-muted-foreground">
-                    <Spinner className="size-3.5" />
-                    <span>加载频道列表…</span>
-                  </div>
-                ) : filteredConversations.length === 0 ? (
-                  <div className="py-4 text-center text-xs text-muted-foreground">
-                    未找到匹配的频道或私聊
-                  </div>
-                ) : (
-                  filteredConversations.map((conv) => {
-                    const isSelected = activeTab === "channel" && selectedChannelId === conv.id;
-                    return (
-                      <button
-                        key={conv.id}
-                        type="button"
-                        data-slack-channel-option={conv.id}
-                        onClick={() => {
-                          const store = useSlackCompanionStore.getState();
-                          store.setSelectedChannelId(conv.id);
-                          store.setActiveTab("channel");
-                          store.setSettingsOpen(false);
-                          setChannelPopoverOpen(false);
-                          setChannelQuery("");
-                        }}
-                        className={cn(
-                          "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
-                          isSelected
-                            ? "bg-accent font-medium text-accent-foreground"
-                            : "text-foreground hover:bg-accent/60",
-                        )}
-                      >
-                        {renderConversationIcon(conv)}
-                        <span className="min-w-0 flex-1 truncate">{conv.displayName}</span>
-                        {conv.isBot ? (
-                          <span className="shrink-0 rounded bg-primary/10 px-1 py-0.5 text-3xs text-primary">
-                            APP
-                          </span>
-                        ) : null}
-                      </button>
-                    );
-                  })
-                )}
+                <div className="mt-1.5 flex max-h-72 flex-col gap-2 overflow-y-auto">
+                  {loadingConversations && conversations.length === 0 ? (
+                    <div
+                      className={cn(
+                        slackStyles.inkMuted,
+                        "flex items-center justify-center gap-2 py-4 text-xs",
+                      )}
+                    >
+                      <Spinner className="size-3.5" />
+                      <span>加载频道列表…</span>
+                    </div>
+                  ) : filteredConversations.length === 0 ? (
+                    <div className={cn(slackStyles.inkMuted, "py-4 text-center text-xs")}>
+                      未找到匹配的频道或私聊
+                    </div>
+                  ) : (
+                    <>
+                      {filteredChannelConvs.length > 0 ? (
+                        <div className="flex flex-col gap-0.5">
+                          <div
+                            className={cn(
+                              slackStyles.inkMuted,
+                              "px-2 py-0.5 text-2xs font-semibold",
+                            )}
+                          >
+                            频道
+                          </div>
+                          {filteredChannelConvs.map((conv) => {
+                            const isSelected =
+                              activeTab === "channel" && selectedChannelId === conv.id;
+                            return (
+                              <button
+                                key={conv.id}
+                                type="button"
+                                data-slack-channel-option={conv.id}
+                                onClick={() => {
+                                  const store = useSlackCompanionStore.getState();
+                                  store.setSelectedChannelId(conv.id);
+                                  store.setActiveTab("channel");
+                                  store.setSettingsOpen(false);
+                                  setChannelPopoverOpen(false);
+                                  setChannelQuery("");
+                                }}
+                                className={cn(
+                                  "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+                                  isSelected
+                                    ? cn(slackStyles.channelItemActive, "font-semibold")
+                                    : slackStyles.channelItem,
+                                )}
+                              >
+                                {renderConversationIcon(conv, isSelected)}
+                                <span className="min-w-0 flex-1 truncate">{conv.displayName}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                      {filteredDirectConvs.length > 0 ? (
+                        <div className="flex flex-col gap-0.5">
+                          <div
+                            className={cn(
+                              slackStyles.inkMuted,
+                              "px-2 py-0.5 text-2xs font-semibold",
+                            )}
+                          >
+                            私聊
+                          </div>
+                          {filteredDirectConvs.map((conv) => {
+                            const isSelected =
+                              activeTab === "channel" && selectedChannelId === conv.id;
+                            return (
+                              <button
+                                key={conv.id}
+                                type="button"
+                                data-slack-channel-option={conv.id}
+                                onClick={() => {
+                                  const store = useSlackCompanionStore.getState();
+                                  store.setSelectedChannelId(conv.id);
+                                  store.setActiveTab("channel");
+                                  store.setSettingsOpen(false);
+                                  setChannelPopoverOpen(false);
+                                  setChannelQuery("");
+                                }}
+                                className={cn(
+                                  "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+                                  isSelected
+                                    ? cn(slackStyles.channelItemActive, "font-semibold")
+                                    : slackStyles.channelItem,
+                                )}
+                              >
+                                {renderConversationIcon(conv, isSelected)}
+                                <span className="min-w-0 flex-1 truncate">{conv.displayName}</span>
+                                {conv.isBot ? (
+                                  <span
+                                    className={cn(
+                                      "shrink-0 px-1 py-px",
+                                      isSelected
+                                        ? "rounded bg-white/20 text-3xs font-semibold text-white"
+                                        : slackStyles.appBadge,
+                                    )}
+                                  >
+                                    APP
+                                  </span>
+                                ) : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </>
+                  )}
+                </div>
               </div>
             </PopoverPopup>
           </Popover>
@@ -1843,12 +2249,17 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
                 aria-label={mode === "float" ? "停靠右侧分屏" : "切换悬浮浮层"}
                 aria-pressed={mode === "dock"}
                 onClick={() => useSlackCompanionStore.getState().toggleMode()}
-                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset"
+                className={cn(
+                  "inline-flex size-7 cursor-pointer items-center justify-center rounded-md transition-colors outline-hidden ring-white/50 focus-visible:ring-2 focus-visible:ring-inset",
+                  mode === "dock"
+                    ? "bg-white/20 text-white"
+                    : "text-white/75 hover:bg-white/15 hover:text-white",
+                )}
               >
                 {mode === "float" ? (
                   <PinIcon className="size-3.5" />
                 ) : (
-                  <PinOffIcon className="size-3.5 text-primary" />
+                  <PinOffIcon className="size-3.5" />
                 )}
               </button>
             }
@@ -1863,10 +2274,10 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
                 aria-pressed={settingsOpen}
                 onClick={() => useSlackCompanionStore.getState().setSettingsOpen(!settingsOpen)}
                 className={cn(
-                  "inline-flex size-7 cursor-pointer items-center justify-center rounded-md transition-colors outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset",
+                  "inline-flex size-7 cursor-pointer items-center justify-center rounded-md transition-colors outline-hidden ring-white/50 focus-visible:ring-2 focus-visible:ring-inset",
                   settingsOpen
-                    ? "bg-accent text-foreground"
-                    : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                    ? "bg-white/20 text-white"
+                    : "text-white/75 hover:bg-white/15 hover:text-white",
                 )}
               >
                 <SlidersHorizontalIcon className="size-3.5" />
@@ -1881,7 +2292,7 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
                 data-slack-close-button=""
                 aria-label="收起 Slack 伴随舱"
                 onClick={() => useSlackCompanionStore.getState().setOpen(false)}
-                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset"
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-white/75 transition-colors hover:bg-white/15 hover:text-white outline-hidden ring-white/50 focus-visible:ring-2 focus-visible:ring-inset"
               >
                 <PanelRightCloseIcon className="size-3.5" />
               </button>
@@ -1891,7 +2302,12 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
       </header>
 
       {loadingStatus ? (
-        <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
+        <div
+          className={cn(
+            slackStyles.inkMuted,
+            "flex flex-1 items-center justify-center gap-2 text-xs",
+          )}
+        >
           <Spinner className="size-4" />
           <span>正在连接 Slack…</span>
         </div>
@@ -1908,7 +2324,7 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
         />
       ) : activeChannelId === null ? (
         activeTab === "muse" || activeTab === "dot" ? (
-          <div className="flex-1 overflow-y-auto">
+          <div className={cn(slackStyles.canvasSubtle, "flex-1 overflow-y-auto")}>
             <SlackPersonaQuickBindCard
               personaKey={activeTab}
               conversations={conversations}
@@ -1920,14 +2336,24 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
             />
           </div>
         ) : (
-          <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-muted-foreground">
-            <HashIcon className="size-6 opacity-50" />
+          <div
+            className={cn(
+              slackStyles.inkMuted,
+              "flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs",
+            )}
+          >
+            <HashIcon className="size-6 opacity-45" />
             <span>请从顶部「频道」下拉列表选择一个会话</span>
           </div>
         )
       ) : (
         <>
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-muted/25 px-3 py-1.5 text-xs">
+          <div
+            className={cn(
+              slackStyles.subheader,
+              "flex shrink-0 items-center justify-between gap-2 px-3.5 py-2",
+            )}
+          >
             {activeThreadTs !== null ? (
               <>
                 <div className="flex min-w-0 items-center gap-1.5">
@@ -1936,13 +2362,18 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
                     data-slack-thread-back=""
                     aria-label="返回主会话"
                     onClick={() => useSlackCompanionStore.getState().setActiveThreadTs(null)}
-                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    className={cn(
+                      slackStyles.hoverBtn,
+                      "inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors",
+                    )}
                   >
                     <ArrowLeftIcon className="size-3.5" />
-                    <span>返回</span>
                   </button>
-                  <span className="truncate font-semibold text-foreground">
-                    Thread · {activeChannelTitle}
+                  <span className={cn(slackStyles.ink, "shrink-0 text-sm font-extrabold")}>
+                    线程
+                  </span>
+                  <span className={cn(slackStyles.inkMuted, "truncate text-xs")}>
+                    {activeChannelTitle}
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
@@ -1950,9 +2381,12 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
                     type="button"
                     data-slack-cite-thread={activeThreadTs}
                     onClick={handleCiteCurrentThread}
-                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2 text-2xs font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-accent"
+                    className={cn(
+                      slackStyles.outlineBtnCite,
+                      "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
+                    )}
                   >
-                    <QuoteIcon className="size-3 text-primary" />
+                    <QuoteIcon className="size-3" />
                     <span>引到当前对话</span>
                   </button>
                   <button
@@ -1960,7 +2394,10 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
                     data-slack-save-thread-library=""
                     disabled={savingLibraryKey === `thread:${activeThreadTs}`}
                     onClick={() => void handleSaveThreadToLibrary()}
-                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2 text-2xs font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-accent hover:text-foreground disabled:opacity-50"
+                    className={cn(
+                      slackStyles.outlineBtn,
+                      "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors disabled:opacity-50",
+                    )}
                   >
                     <LibraryBigIcon className="size-3" />
                     <span>
@@ -1972,16 +2409,50 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
             ) : (
               <>
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate font-semibold text-foreground">
-                    {activeChannelTitle}
+                  {activeChannelType === "im" || activeChannelType === "mpim" ? (
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        slackStyles.presenceDot,
+                        "inline-block size-2.5 shrink-0 rounded-full",
+                      )}
+                    />
+                  ) : activeChannelType === "private_channel" ? (
+                    <LockIcon className={cn(slackStyles.ink, "size-3.5 shrink-0")} />
+                  ) : (
+                    <HashIcon className={cn(slackStyles.ink, "size-4 shrink-0")} />
+                  )}
+                  <span className={cn(slackStyles.channelTitle, "truncate")}>
+                    {activeChannelDisplayName}
                   </span>
                   {activeTab === "muse" || activeTab === "dot" ? (
-                    <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-0.5 text-3xs font-medium text-primary">
+                    <span className={cn(slackStyles.personaTag, "shrink-0 px-1.5 py-0.5")}>
                       {personaLabel(activeTab)}
                     </span>
                   ) : null}
+                  {activeConversation?.topic ? (
+                    <span
+                      className={cn(
+                        slackStyles.inkMuted,
+                        "hidden min-w-0 truncate border-l border-border/70 pl-2 text-xs sm:inline",
+                      )}
+                    >
+                      {activeConversation.topic}
+                    </span>
+                  ) : null}
                 </div>
-                <span className="shrink-0 text-2xs text-muted-foreground">实时同步</span>
+                <span
+                  className={cn(
+                    slackStyles.inkMuted,
+                    "inline-flex shrink-0 items-center gap-1.5 text-2xs",
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(slackStyles.presenceDot, "inline-block size-1.5 rounded-full")}
+                  />
+                  <span>实时同步</span>
+                </span>
               </>
             )}
           </div>
@@ -1989,74 +2460,130 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
           <div
             ref={messageListRef}
             data-slack-message-list=""
-            className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-3"
+            className={cn(slackStyles.canvas, "flex min-h-0 flex-1 flex-col overflow-y-auto py-2")}
           >
             {activeThreadTs !== null ? (
               loadingThread && threadMessages.length === 0 ? (
-                <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
+                <div
+                  className={cn(
+                    slackStyles.inkMuted,
+                    "flex flex-1 items-center justify-center gap-2 text-xs",
+                  )}
+                >
                   <Spinner className="size-4" />
                   <span>正在加载 Thread…</span>
                 </div>
               ) : threadError && threadMessages.length === 0 ? (
-                <div className="py-6 text-center text-xs text-destructive">{threadError}</div>
+                <div className={cn(slackStyles.dangerText, "px-4 py-6 text-center text-xs")}>
+                  {threadError}
+                </div>
               ) : threadMessages.length === 0 ? (
-                <div className="py-6 text-center text-xs text-muted-foreground">
+                <div className={cn(slackStyles.inkMuted, "px-4 py-6 text-center text-xs")}>
                   该 Thread 暂无消息
                 </div>
               ) : (
-                threadMessages.map((msg) => (
-                  <SlackMessageRow
-                    key={msg.ts}
-                    environmentId={environmentId}
-                    message={msg}
-                    inThreadView
-                    savingLibraryKey={savingLibraryKey}
-                    onOpenThread={(ts) => useSlackCompanionStore.getState().setActiveThreadTs(ts)}
-                    onCiteMessage={handleCiteMessage}
-                    onSaveMessageToLibrary={(item) => void handleSaveMessageToLibrary(item)}
-                    onPreviewImage={setPreviewImage}
-                  />
-                ))
+                threadMessages.map((msg, idx) => {
+                  const prev = idx > 1 ? threadMessages[idx - 1] : undefined;
+                  const compact = idx > 1 && isSlackCompactContinuation(prev, msg);
+                  return (
+                    <div key={msg.ts}>
+                      <SlackMessageRow
+                        environmentId={environmentId}
+                        message={msg}
+                        compact={compact}
+                        inThreadView
+                        savingLibraryKey={savingLibraryKey}
+                        onOpenThread={(ts) =>
+                          useSlackCompanionStore.getState().setActiveThreadTs(ts)
+                        }
+                        onCiteMessage={handleCiteMessage}
+                        onSaveMessageToLibrary={(item) => void handleSaveMessageToLibrary(item)}
+                        onPreviewImage={setPreviewImage}
+                      />
+                      {idx === 0 ? (
+                        <div
+                          data-slack-thread-divider=""
+                          className="my-2 flex items-center gap-2.5 px-3.5 select-none"
+                        >
+                          <span className={cn(slackStyles.msgTime, "shrink-0 font-medium")}>
+                            {activeThreadRepliesCount > 0
+                              ? `${activeThreadRepliesCount} 条回复`
+                              : "暂无回复"}
+                          </span>
+                          <div className={cn(slackStyles.dateLine, "h-px flex-1")} />
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })
               )
             ) : loadingMessages && messages.length === 0 ? (
-              <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
+              <div
+                className={cn(
+                  slackStyles.inkMuted,
+                  "flex flex-1 items-center justify-center gap-2 text-xs",
+                )}
+              >
                 <Spinner className="size-4" />
                 <span>正在加载消息…</span>
               </div>
             ) : messagesError && messages.length === 0 ? (
-              <div className="py-6 text-center text-xs text-destructive">{messagesError}</div>
+              <div className={cn(slackStyles.dangerText, "px-4 py-6 text-center text-xs")}>
+                {messagesError}
+              </div>
             ) : messages.length === 0 ? (
-              <div className="py-8 text-center text-xs text-muted-foreground">
-                暂无历史消息，发一句开始聊吧
+              <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 py-8 text-center">
+                <div
+                  className={cn(
+                    slackStyles.accentBadge,
+                    "inline-flex size-10 items-center justify-center rounded-xl",
+                  )}
+                >
+                  <HashIcon className="size-5" />
+                </div>
+                <div className={cn(slackStyles.ink, "text-sm font-bold")}>{activeChannelTitle}</div>
+                <p className={cn(slackStyles.inkMuted, "text-xs")}>暂无历史消息，发一句开始聊吧</p>
               </div>
             ) : (
-              messages.map((msg) => (
-                <SlackMessageRow
-                  key={msg.ts}
-                  environmentId={environmentId}
-                  message={msg}
-                  inThreadView={false}
-                  savingLibraryKey={savingLibraryKey}
-                  onOpenThread={(ts) => useSlackCompanionStore.getState().setActiveThreadTs(ts)}
-                  onCiteMessage={handleCiteMessage}
-                  onSaveMessageToLibrary={(item) => void handleSaveMessageToLibrary(item)}
-                  onPreviewImage={setPreviewImage}
-                />
-              ))
+              messages.map((msg, idx) => {
+                const prev = idx > 0 ? messages[idx - 1] : undefined;
+                const dayKey = getSlackDayKey(msg.createdAtMs);
+                const prevDayKey = prev ? getSlackDayKey(prev.createdAtMs) : "";
+                const showDateDivider = dayKey !== "" && (idx === 0 || dayKey !== prevDayKey);
+                const compact = !showDateDivider && isSlackCompactContinuation(prev, msg);
+                return (
+                  <div key={msg.ts}>
+                    {showDateDivider ? (
+                      <SlackDateDivider label={formatSlackDateDivider(msg.createdAtMs)} />
+                    ) : null}
+                    <SlackMessageRow
+                      environmentId={environmentId}
+                      message={msg}
+                      compact={compact}
+                      inThreadView={false}
+                      savingLibraryKey={savingLibraryKey}
+                      onOpenThread={(ts) => useSlackCompanionStore.getState().setActiveThreadTs(ts)}
+                      onCiteMessage={handleCiteMessage}
+                      onSaveMessageToLibrary={(item) => void handleSaveMessageToLibrary(item)}
+                      onPreviewImage={setPreviewImage}
+                    />
+                  </div>
+                );
+              })
             )}
           </div>
 
-          <div className="shrink-0 border-t border-border/80 bg-card/95 p-2.5">
-            {showAutoMentionHint ? (
-              <div
-                data-slack-auto-mention-hint=""
-                className="mb-1.5 flex items-center gap-1 text-2xs text-muted-foreground"
-              >
-                <AtSignIcon className="size-3 text-primary" />
-                <span>将自动 @{autoMentionTargetName} 发送</span>
-              </div>
-            ) : null}
-            <div className="flex items-end gap-1.5 rounded-xl border border-input bg-background px-2.5 py-1.5 focus-within:border-ring focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/25">
+          <div className={cn(slackStyles.canvas, "shrink-0 px-3 pt-1.5 pb-3")}>
+            <div className={cn(slackStyles.composerBox, "overflow-hidden rounded-lg")}>
+              {showAutoMentionHint ? (
+                <div
+                  data-slack-auto-mention-hint=""
+                  className={cn(slackStyles.composerHint, "flex items-center gap-1.5 px-2.5 py-1")}
+                >
+                  <AtSignIcon className={cn(slackStyles.link, "size-3 shrink-0")} />
+                  <span>将自动 @{autoMentionTargetName} 发送</span>
+                </div>
+              ) : null}
               <textarea
                 aria-label={activeThreadTs ? "在 Thread 中回复" : `发消息给 ${activeChannelTitle}`}
                 data-slack-composer-input=""
@@ -2066,22 +2593,32 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
                   useSlackCompanionStore.getState().setDraft(draftKey, event.target.value)
                 }
                 onKeyDown={handleComposerKeyDown}
-                placeholder={
-                  activeThreadTs
-                    ? "在 Thread 中回复…（Enter 发送，Shift+Enter 换行）"
-                    : `给 ${activeChannelTitle} 发消息…（Enter 发送，Shift+Enter 换行）`
-                }
-                className="max-h-32 min-h-10 min-w-0 flex-1 resize-none bg-transparent text-xs leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
+                placeholder={activeThreadTs ? "回复线程…" : `给 ${activeChannelTitle} 发消息`}
+                className={cn(
+                  slackStyles.composerInput,
+                  "block max-h-36 min-h-11 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 leading-relaxed outline-none",
+                )}
               />
-              <Button
-                size="icon-sm"
-                data-slack-send-button=""
-                aria-label="发送 Slack 消息"
-                disabled={sending || draftText.trim().length === 0}
-                onClick={() => void handleSend()}
-              >
-                {sending ? <Spinner className="size-3.5" /> : <SendIcon className="size-3.5" />}
-              </Button>
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+                <span className={cn(slackStyles.msgTime, "truncate opacity-85 select-none")}>
+                  Enter 发送 · Shift+Enter 换行
+                </span>
+                <button
+                  type="button"
+                  data-slack-send-button=""
+                  aria-label="发送 Slack 消息"
+                  disabled={sending || draftText.trim().length === 0}
+                  onClick={() => void handleSend()}
+                  className={cn(
+                    "inline-flex h-7 w-8 shrink-0 items-center justify-center rounded-md transition-colors outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset",
+                    sending || draftText.trim().length === 0
+                      ? cn(slackStyles.sendDisabled, "cursor-not-allowed")
+                      : cn(slackStyles.btnGreen, "cursor-pointer shadow-xs"),
+                  )}
+                >
+                  {sending ? <Spinner className="size-3.5" /> : <SendIcon className="size-3.5" />}
+                </button>
+              </div>
             </div>
           </div>
         </>

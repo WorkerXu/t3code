@@ -1,0 +1,456 @@
+/* Slack-inspired theme tokens and scoped styles for the custom Slack Companion Dock. */
+
+.dockShell {
+  --slack-aubergine: #3f0e40;
+  --slack-aubergine-border: #522653;
+  --slack-aubergine-accent: #4a154b;
+  --slack-canvas: #ffffff;
+  --slack-canvas-subtle: #f8f8f8;
+  --slack-canvas-hover: #f8f8f8;
+  --slack-surface-muted: #f4f4f4;
+  --slack-badge-bg: #e8e8e8;
+  --slack-border: #e2e2e2;
+  --slack-border-card: #dddddd;
+  --slack-border-input: #bbbbbb;
+  --slack-border-focus: #1d1c1d;
+  --slack-ink: #1d1c1d;
+  --slack-ink-quote: #454445;
+  --slack-ink-muted: #616061;
+  --slack-ink-disabled: #b8b8b8;
+  --slack-link: #1264a3;
+  --slack-active-channel: #1164a3;
+  --slack-mention-bg: #e8f5fa;
+  --slack-mention-fg: #1264a3;
+  --slack-green: #007a5a;
+  --slack-green-hover: #148567;
+  --slack-presence: #2bac76;
+  --slack-crimson: #e01e5a;
+  --slack-code-fg: #e01e5a;
+  --slack-code-bg: #f4f4f4;
+  --slack-pill-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+
+  background-color: var(--slack-canvas);
+  color: var(--slack-ink);
+  border-color: var(--slack-border-card);
+}
+
+:global(.dark) .dockShell,
+:global(.dark) .popoverTheme {
+  --slack-aubergine: #2b142c;
+  --slack-aubergine-border: #3d1d3f;
+  --slack-aubergine-accent: #d59ee0;
+  --slack-canvas: #1a1d21;
+  --slack-canvas-subtle: #1a1d21;
+  --slack-canvas-hover: #222529;
+  --slack-surface-muted: #222529;
+  --slack-badge-bg: #2c2d30;
+  --slack-border: #2c2d30;
+  --slack-border-card: #35373b;
+  --slack-border-input: #565856;
+  --slack-border-focus: #9a9b9e;
+  --slack-ink: #d1d2d3;
+  --slack-ink-quote: #b9babd;
+  --slack-ink-muted: #ababad;
+  --slack-ink-disabled: #565856;
+  --slack-link: #57b3e8;
+  --slack-active-channel: #1164a3;
+  --slack-mention-bg: #1d3a4c;
+  --slack-mention-fg: #66b9e8;
+  --slack-green: #007a5a;
+  --slack-green-hover: #148567;
+  --slack-presence: #2bac76;
+  --slack-crimson: #e01e5a;
+  --slack-code-fg: #e8912d;
+  --slack-code-bg: #222529;
+  --slack-pill-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+/* Popover renders in a portal outside .dockShell, so provide the same light tokens. */
+.popoverTheme {
+  --slack-aubergine-accent: #4a154b;
+  --slack-canvas: #ffffff;
+  --slack-surface-muted: #f4f4f4;
+  --slack-badge-bg: #e8e8e8;
+  --slack-border-card: #dddddd;
+  --slack-border-input: #bbbbbb;
+  --slack-ink: #1d1c1d;
+  --slack-ink-muted: #616061;
+  --slack-link: #1264a3;
+  --slack-active-channel: #1164a3;
+  --slack-presence: #2bac76;
+}
+
+.dockShellFloat {
+  border-color: color-mix(in srgb, var(--slack-aubergine) 28%, var(--slack-border-card));
+}
+
+.dockShellDragging {
+  box-shadow:
+    0 24px 48px rgba(0, 0, 0, 0.22),
+    0 0 0 2px color-mix(in srgb, var(--slack-aubergine-accent) 45%, transparent);
+}
+
+.topbar {
+  background-color: var(--slack-aubergine);
+  border-bottom: 1px solid var(--slack-aubergine-border);
+  color: #ffffff;
+}
+
+.topbarDock {
+  border-top: 1px solid var(--slack-aubergine-border);
+}
+
+.topbarUnread {
+  background-color: var(--slack-crimson);
+  box-shadow: 0 0 0 2px var(--slack-aubergine);
+}
+
+.subheader {
+  background-color: var(--slack-canvas);
+  border-bottom: 1px solid var(--slack-border);
+}
+
+.channelTitle {
+  color: var(--slack-ink);
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: -0.015em;
+}
+
+.personaTag {
+  background-color: color-mix(in srgb, var(--slack-aubergine-accent) 13%, transparent);
+  color: var(--slack-aubergine-accent);
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.presenceDot {
+  background-color: var(--slack-presence);
+}
+
+.presenceRing {
+  box-shadow: 0 0 0 1.5px var(--slack-canvas);
+}
+
+.canvas {
+  background-color: var(--slack-canvas);
+}
+
+.canvasSubtle {
+  background-color: var(--slack-canvas-subtle);
+}
+
+.card {
+  background-color: var(--slack-canvas);
+  border: 1px solid var(--slack-border-card);
+}
+
+:global(.dark) .card {
+  background-color: var(--slack-surface-muted);
+}
+
+.subcard {
+  background-color: var(--slack-canvas-subtle);
+  border: 1px solid var(--slack-border);
+}
+
+.ink {
+  color: var(--slack-ink);
+}
+
+.inkMuted {
+  color: var(--slack-ink-muted);
+}
+
+.link {
+  color: var(--slack-link);
+}
+
+.accentIcon {
+  color: var(--slack-aubergine-accent);
+}
+
+.accentBadge {
+  background-color: color-mix(in srgb, var(--slack-aubergine-accent) 12%, transparent);
+  color: var(--slack-aubergine-accent);
+}
+
+.msgRow {
+  transition: background-color 120ms ease;
+}
+
+.msgRow:hover {
+  background-color: var(--slack-canvas-hover);
+}
+
+.msgSender {
+  color: var(--slack-ink);
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.msgBody {
+  color: var(--slack-ink);
+  font-size: 13.5px;
+  line-height: 1.46;
+}
+
+.msgTime {
+  color: var(--slack-ink-muted);
+  font-size: 11px;
+}
+
+.msgCompactTime {
+  color: var(--slack-ink-muted);
+  font-size: 10px;
+  line-height: 1;
+  padding-top: 3px;
+}
+
+.appBadge {
+  background-color: var(--slack-badge-bg);
+  color: var(--slack-ink-muted);
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.mention {
+  background-color: var(--slack-mention-bg);
+  color: var(--slack-mention-fg);
+  border-radius: 3px;
+}
+
+.codeInline {
+  background-color: var(--slack-code-bg);
+  color: var(--slack-code-fg);
+  border: 1px solid var(--slack-border);
+  border-radius: 3px;
+  font-size: 12px;
+}
+
+.codeBlock {
+  background-color: var(--slack-canvas-subtle);
+  color: var(--slack-ink);
+  border: 1px solid var(--slack-border);
+  font-size: 12px;
+}
+
+:global(.dark) .codeBlock {
+  background-color: var(--slack-surface-muted);
+}
+
+.blockquote {
+  border-left: 3.5px solid var(--slack-border-card);
+  color: var(--slack-ink-quote);
+  font-size: 13px;
+}
+
+.dateLine {
+  background-color: var(--slack-border);
+}
+
+.datePill {
+  background-color: var(--slack-canvas);
+  border: 1px solid var(--slack-border-card);
+  color: var(--slack-ink);
+  font-size: 11px;
+  font-weight: 700;
+  box-shadow: var(--slack-pill-shadow);
+}
+
+.hoverToolbar {
+  background-color: var(--slack-canvas);
+  border: 1px solid var(--slack-border-card);
+}
+
+.hoverBtn {
+  color: var(--slack-ink-muted);
+  font-size: 11px;
+}
+
+.hoverBtn:hover {
+  background-color: var(--slack-surface-muted);
+  color: var(--slack-ink);
+}
+
+.hoverBtnCite {
+  color: var(--slack-link);
+  font-size: 11px;
+}
+
+.hoverBtnCite:hover {
+  background-color: var(--slack-mention-bg);
+}
+
+.threadBar {
+  border: 1px solid transparent;
+}
+
+.threadBar:hover {
+  background-color: var(--slack-canvas);
+  border-color: var(--slack-border-card);
+}
+
+.outlineBtn {
+  background-color: var(--slack-canvas);
+  border: 1px solid var(--slack-border-card);
+  color: var(--slack-ink-muted);
+}
+
+.outlineBtn:hover {
+  background-color: var(--slack-surface-muted);
+  color: var(--slack-ink);
+}
+
+.outlineBtnCite {
+  background-color: var(--slack-canvas);
+  border: 1px solid var(--slack-border-card);
+  color: var(--slack-link);
+}
+
+.outlineBtnCite:hover {
+  background-color: var(--slack-mention-bg);
+}
+
+.btnGreen {
+  background-color: var(--slack-green);
+  color: #ffffff;
+}
+
+.btnGreen:hover:not(:disabled) {
+  background-color: var(--slack-green-hover);
+}
+
+.sendDisabled {
+  background-color: transparent;
+  color: var(--slack-ink-disabled);
+}
+
+.composerBox {
+  background-color: var(--slack-canvas);
+  border: 1px solid var(--slack-border-input);
+  transition: border-color 140ms ease;
+}
+
+:global(.dark) .composerBox {
+  background-color: var(--slack-surface-muted);
+}
+
+.composerBox:focus-within {
+  border-color: var(--slack-border-focus);
+}
+
+.composerHint {
+  background-color: var(--slack-canvas-subtle);
+  border-bottom: 1px solid var(--slack-border);
+  color: var(--slack-ink-muted);
+  font-size: 11px;
+}
+
+.composerInput {
+  color: var(--slack-ink);
+  font-size: 13.5px;
+}
+
+.composerInput::placeholder {
+  color: var(--slack-ink-muted);
+  opacity: 0.78;
+}
+
+.select {
+  background-color: var(--slack-canvas);
+  border: 1px solid var(--slack-border-input);
+  color: var(--slack-ink);
+}
+
+.select:focus-visible {
+  border-color: var(--slack-link);
+}
+
+.checkbox {
+  accent-color: var(--slack-green);
+}
+
+.connectedBox {
+  background-color: color-mix(in srgb, var(--slack-green) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--slack-green) 32%, transparent);
+}
+
+.dangerBtn {
+  background-color: var(--slack-canvas);
+  border: 1px solid color-mix(in srgb, var(--slack-crimson) 32%, transparent);
+  color: var(--slack-crimson);
+}
+
+.dangerBtn:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--slack-crimson) 10%, transparent);
+}
+
+.dangerText {
+  color: var(--slack-crimson);
+}
+
+.channelItem {
+  color: var(--slack-ink);
+}
+
+.channelItem:hover {
+  background-color: var(--slack-surface-muted);
+}
+
+.channelItemActive {
+  background-color: var(--slack-active-channel);
+  color: #ffffff;
+}
+
+.resizeEdge:hover,
+.resizeEdge:focus-visible {
+  background-color: color-mix(in srgb, var(--slack-link) 38%, transparent);
+}
+
+.avatar {
+  border-radius: 6px;
+}
+
+.avatarSm {
+  border-radius: 4px;
+}
+
+.avatarTone0 {
+  background-color: #4a154b;
+  color: #ffffff;
+}
+
+.avatarTone1 {
+  background-color: #1264a3;
+  color: #ffffff;
+}
+
+.avatarTone2 {
+  background-color: #007a5a;
+  color: #ffffff;
+}
+
+.avatarTone3 {
+  background-color: #cd2553;
+  color: #ffffff;
+}
+
+.avatarTone4 {
+  background-color: #c47c0e;
+  color: #ffffff;
+}
+
+.avatarTone5 {
+  background-color: #3655b3;
+  color: #ffffff;
+}
+
+.avatarTone6 {
+  background-color: #6b3fa0;
+  color: #ffffff;
+}
