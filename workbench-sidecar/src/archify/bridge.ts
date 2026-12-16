@@ -11,11 +11,7 @@ export const ARCHIFY_VIEWER_CSP =
 
 export function validateBridgeToken(token: string): string {
   if (typeof token !== "string" || !BRIDGE_TOKEN_RE.test(token)) {
-    throw new SidecarError(
-      "invalid_request",
-      '"bridgeToken" must match /^[0-9a-f-]{36}$/i.',
-      400,
-    );
+    throw new SidecarError("invalid_request", '"bridgeToken" must match /^[0-9a-f-]{36}$/i.', 400);
   }
   return token;
 }
@@ -29,16 +25,21 @@ export function serializeInlineScriptJson(value: unknown): string {
     .replace(/\u2029/gu, "\\u2029");
 }
 
-function injectDataEmbedAttribute(html: string): string {
-  return html.replace(/<html\b([^>]*)>/iu, (full, rawAttrs: string) => {
-    if (/\bdata-embed\s*=/iu.test(rawAttrs)) {
-      const updated = rawAttrs.replace(
-        /\bdata-embed\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/iu,
-        'data-embed="true"',
-      );
-      return `<html${updated}>`;
+function injectHtmlAttributes(
+  html: string,
+  attrs: ReadonlyArray<readonly [string, string]>,
+): string {
+  return html.replace(/<html\b([^>]*)>/iu, (_full, rawAttrs: string) => {
+    let updated = rawAttrs;
+    for (const [name, value] of attrs) {
+      const attrRe = new RegExp(`\\b${name}\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s>]+)`, "iu");
+      if (attrRe.test(updated)) {
+        updated = updated.replace(attrRe, `${name}="${value}"`);
+      } else {
+        updated = `${updated} ${name}="${value}"`;
+      }
     }
-    return `<html${rawAttrs} data-embed="true">`;
+    return `<html${updated}>`;
   });
 }
 
@@ -72,15 +73,37 @@ function buildBridgePayloadBlock(config: {
   const serializedConfig = serializeInlineScriptJson(config);
   const styleBlock = `<style data-t3-bridge-ui="true">
 #btn-focus-copy, #route-probe-copy, .route-probe-copy-link { display: none !important; }
+html[data-t3-embed="true"][data-present="true"] body {
+  --archify-page-top: 0.35rem;
+  padding: 0.35rem !important;
+}
+html[data-t3-embed="true"][data-present="true"] .container {
+  height: calc(100dvh - 0.7rem) !important;
+  gap: 0 !important;
+  max-width: none !important;
+}
+html[data-t3-embed="true"][data-present="true"] .header,
+html[data-t3-embed="true"][data-present="true"] .toolbar,
+html[data-t3-embed="true"][data-present="true"] .cards,
+html[data-t3-embed="true"][data-present="true"] .page-feedback,
+html[data-t3-embed="true"][data-present="true"] .overview-map {
+  display: none !important;
+}
+html[data-t3-embed="true"][data-present="true"] .diagram-container {
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
 .t3-archify-ask-btn {
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
-  padding: 0.2rem 0.55rem;
+  margin-top: 0.2rem;
+  padding: 0.22rem 0.55rem;
   border-radius: 0.375rem;
-  border: 1px solid currentColor;
+  border: 1px solid var(--frontend-stroke, currentColor);
   background: transparent;
-  color: inherit;
+  color: var(--frontend-stroke, inherit);
   font: inherit;
   font-size: 0.72rem;
   font-weight: 600;
@@ -261,7 +284,10 @@ function buildBridgePayloadBlock(config: {
         });
         actions.appendChild(btn);
       }
-      btn.hidden = !activeId;
+      var shouldHideBtn = !activeId;
+      if (btn.hidden !== shouldHideBtn) {
+        btn.hidden = shouldHideBtn;
+      }
       return;
     }
 
@@ -281,7 +307,10 @@ function buildBridgePayloadBlock(config: {
       document.body.appendChild(fab);
     }
     if (fab) {
-      fab.hidden = !activeId;
+      var shouldHideFab = !activeId;
+      if (fab.hidden !== shouldHideFab) {
+        fab.hidden = shouldHideFab;
+      }
     }
   }
 
@@ -289,7 +318,7 @@ function buildBridgePayloadBlock(config: {
     var ids = ["btn-focus-copy", "route-probe-copy"];
     for (var i = 0; i < ids.length; i += 1) {
       var el = document.getElementById(ids[i]);
-      if (el) el.setAttribute("hidden", "");
+      if (el && !el.hasAttribute("hidden")) el.setAttribute("hidden", "");
     }
   }
 
@@ -343,7 +372,7 @@ function buildBridgePayloadBlock(config: {
         var sources = activeId ? readNodeSources(activeId) : [];
         var source = idx >= 0 && idx < sources.length ? sources[idx] : null;
         var href = (source && typeof source.href === "string" && source.href) || sourceEl.getAttribute("href") || "";
-        if (event.altKey && /^https?:\/\//i.test(href)) {
+        if (event.altKey && /^https?:\\/\\//i.test(href)) {
           post({ type: "t3-archify:open-external", href: href });
           return;
         }
@@ -368,7 +397,7 @@ function buildBridgePayloadBlock(config: {
     var anchor = target.closest("a[href]");
     if (anchor) {
       var rawHref = (anchor.getAttribute("href") || "").trim();
-      if (/^https?:\/\//i.test(rawHref)) {
+      if (/^https?:\\/\\//i.test(rawHref)) {
         event.preventDefault();
         event.stopPropagation();
         post({ type: "t3-archify:open-external", href: rawHref });
@@ -472,7 +501,15 @@ export function injectArchifyBridge(input: InjectArchifyBridgeInput): string {
   let output = input.html;
 
   if (input.embed === true) {
-    output = injectDataEmbedAttribute(output);
+    output = injectHtmlAttributes(
+      output,
+      input.kind === "diagram"
+        ? [
+            ["data-t3-embed", "true"],
+            ["data-present", "true"],
+          ]
+        : [["data-t3-embed", "true"]],
+    );
   }
 
   output = injectCspMetaTag(output);

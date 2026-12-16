@@ -81,19 +81,25 @@ function makeConfig(overrides: Partial<SidecarConfig> = {}): SidecarConfig {
   };
 }
 
-function makeSampleDiagramHtml(options: {
-  readonly title?: string;
-  readonly subtitle?: string;
-  readonly repoUrl?: string;
-  readonly revision?: string;
-  readonly verifiedEvidence?: boolean;
-  readonly extraBody?: string;
-} = {}): string {
+function makeSampleDiagramHtml(
+  options: {
+    readonly title?: string;
+    readonly subtitle?: string;
+    readonly repoUrl?: string;
+    readonly revision?: string;
+    readonly verifiedEvidence?: boolean;
+    readonly extraBody?: string;
+  } = {},
+): string {
   const title = options.title ?? "Checkout Platform Rollout";
   const subtitle = options.subtitle ?? "Edge to ledger write flow";
   const evidenceJson =
     options.verifiedEvidence === false
-      ? JSON.stringify({ verified: false, repository: { url: "https://github.com/acme/shop", revision: "abc1234" }, nodes: {} })
+      ? JSON.stringify({
+          verified: false,
+          repository: { url: "https://github.com/acme/shop", revision: "abc1234" },
+          nodes: {},
+        })
       : JSON.stringify({
           verified: true,
           referenceCount: 2,
@@ -178,9 +184,7 @@ function makeSampleExplainerHtml(title = "为什么缓存未命中会变慢？")
         reasons: ["命中时直接返回内存值", "未命中需等待数据库查询", "同步回填位于响应路径上"],
         scope: "旁路缓存读路径",
       },
-      panels: [
-        { id: "p1", title: "耗时拆分", summary: "数据库 RT 占总延迟 78%。" },
-      ],
+      panels: [{ id: "p1", title: "耗时拆分", summary: "数据库 RT 占总延迟 78%。" }],
       sources: {
         s1: { title: "Cache Client", path: "src/cache/client.ts" },
       },
@@ -338,11 +342,19 @@ interface MockStoredDoc {
 async function startMinimalMockKbServer(): Promise<{
   readonly baseUrl: string;
   readonly docs: Map<string, MockStoredDoc>;
-  readonly ingestedTexts: Array<{ readonly documentId: string; readonly text: string; readonly filename: string }>;
+  readonly ingestedTexts: Array<{
+    readonly documentId: string;
+    readonly text: string;
+    readonly filename: string;
+  }>;
   close: () => Promise<void>;
 }> {
   const docs = new Map<string, MockStoredDoc>();
-  const ingestedTexts: Array<{ readonly documentId: string; readonly text: string; readonly filename: string }> = [];
+  const ingestedTexts: Array<{
+    readonly documentId: string;
+    readonly text: string;
+    readonly filename: string;
+  }> = [];
 
   const readBody = async (req: IncomingMessage): Promise<string> => {
     const chunks: Buffer[] = [];
@@ -385,7 +397,10 @@ async function startMinimalMockKbServer(): Promise<{
       }
     }
 
-    if (/^\/v1\/default\/knowledge-banks\/[^/]+\/documents$/u.test(url.pathname) && method === "GET") {
+    if (
+      /^\/v1\/default\/knowledge-banks\/[^/]+\/documents$/u.test(url.pathname) &&
+      method === "GET"
+    ) {
       send(200, {
         documents: [...docs.values()].map((d) => ({
           document_id: d.document_id,
@@ -398,14 +413,19 @@ async function startMinimalMockKbServer(): Promise<{
       return;
     }
 
-    const delMatch = /^\/v1\/default\/knowledge-banks\/[^/]+\/documents\/([^/]+)$/u.exec(url.pathname);
+    const delMatch = /^\/v1\/default\/knowledge-banks\/[^/]+\/documents\/([^/]+)$/u.exec(
+      url.pathname,
+    );
     if (delMatch && method === "DELETE") {
       docs.delete(decodeURIComponent(delMatch[1]!));
       send(200, { ok: true });
       return;
     }
 
-    if (/^\/v1\/default\/knowledge-banks\/[^/]+\/ingest$/u.test(url.pathname) && method === "POST") {
+    if (
+      /^\/v1\/default\/knowledge-banks\/[^/]+\/ingest$/u.test(url.pathname) &&
+      method === "POST"
+    ) {
       const parsed = JSON.parse(await readBody(req)) as {
         items: Array<{ document_id: string; text: string; filename?: string; tags?: string[] }>;
       };
@@ -429,7 +449,10 @@ async function startMinimalMockKbServer(): Promise<{
       return;
     }
 
-    if (/^\/v1\/default\/knowledge-banks\/[^/]+\/search$/u.test(url.pathname) && method === "POST") {
+    if (
+      /^\/v1\/default\/knowledge-banks\/[^/]+\/search$/u.test(url.pathname) &&
+      method === "POST"
+    ) {
       const parsed = JSON.parse(await readBody(req)) as { query: string };
       const q = (parsed.query ?? "").toLowerCase();
       const results: unknown[] = [];
@@ -520,7 +543,9 @@ describe("Archify security: workspace roots & symlink rejection (P0-2)", () => {
       assert.equal(roots.effectiveCwd, await fs.realpath(worktreeRoot));
 
       // Relative path resolves against worktreePath first
-      const relResolved = await resolveWorkspacePath(roots, "diagrams/arch.html", { expect: "file" });
+      const relResolved = await resolveWorkspacePath(roots, "diagrams/arch.html", {
+        expect: "file",
+      });
       assert.equal(relResolved.realPath, await fs.realpath(wtDiagram));
 
       // Absolute path inside project.workspaceRoot & sub-repo allowed
@@ -532,25 +557,34 @@ describe("Archify security: workspace roots & symlink rejection (P0-2)", () => {
       // Traversal outside allowed roots -> 403
       await assert.rejects(
         () => resolveWorkspacePath(roots, "../outside-secret/secret.html", { expect: "file" }),
-        (err: unknown) => err instanceof SidecarError && err.status === 403 && err.code === "path_outside_workspace",
+        (err: unknown) =>
+          err instanceof SidecarError &&
+          err.status === 403 &&
+          err.code === "path_outside_workspace",
       );
       await assert.rejects(
         () => resolveWorkspacePath(roots, outsideFile, { expect: "file" }),
-        (err: unknown) => err instanceof SidecarError && err.status === 403 && err.code === "path_outside_workspace",
+        (err: unknown) =>
+          err instanceof SidecarError &&
+          err.status === 403 &&
+          err.code === "path_outside_workspace",
       );
 
       // Symlink traversal (intermediate dir, escaping file, AND internal symlink) -> 403
       await assert.rejects(
         () => resolveWorkspacePath(roots, "escape-dir/secret.html", { expect: "file" }),
-        (err: unknown) => err instanceof SidecarError && err.status === 403 && err.code === "symlink_not_allowed",
+        (err: unknown) =>
+          err instanceof SidecarError && err.status === 403 && err.code === "symlink_not_allowed",
       );
       await assert.rejects(
         () => resolveWorkspacePath(roots, "diagrams/escape-file.html", { expect: "file" }),
-        (err: unknown) => err instanceof SidecarError && err.status === 403 && err.code === "symlink_not_allowed",
+        (err: unknown) =>
+          err instanceof SidecarError && err.status === 403 && err.code === "symlink_not_allowed",
       );
       await assert.rejects(
         () => resolveWorkspacePath(roots, "diagrams/internal-link.html", { expect: "file" }),
-        (err: unknown) => err instanceof SidecarError && err.status === 403 && err.code === "symlink_not_allowed",
+        (err: unknown) =>
+          err instanceof SidecarError && err.status === 403 && err.code === "symlink_not_allowed",
       );
 
       // Unknown threadId -> 404
@@ -591,7 +625,9 @@ describe("Archify detect, blueprint pairing (P0-4), digest & bridge injection", 
       assert.equal(getArchifyDetectionCacheSize(), 1);
 
       // Unverified evidence -> hasSourceEvidence: false
-      const unverified = detectArchifyHtmlContent(makeSampleDiagramHtml({ verifiedEvidence: false }));
+      const unverified = detectArchifyHtmlContent(
+        makeSampleDiagramHtml({ verifiedEvidence: false }),
+      );
       assert.equal(unverified.isArchify, true);
       assert.equal(unverified.hasSourceEvidence, false);
 
@@ -604,7 +640,10 @@ describe("Archify detect, blueprint pairing (P0-4), digest & bridge injection", 
       assert.equal(expDet.title, "为什么缓存未命中会变慢？");
 
       // Non-Archify plain HTML
-      assert.equal(detectArchifyHtmlContent("<!doctype html><html><body><h1>Hi</h1></body></html>").isArchify, false);
+      assert.equal(
+        detectArchifyHtmlContent("<!doctype html><html><body><h1>Hi</h1></body></html>").isArchify,
+        false,
+      );
 
       // Semantic digest WITH blueprint JSON
       const bp = makeSampleBlueprintJson();
@@ -675,7 +714,12 @@ describe("Archify detect, blueprint pairing (P0-4), digest & bridge injection", 
           artifact: { sha256: htmlSha, bytes: htmlBytes.byteLength },
         }),
       );
-      const res1 = await pairWorkspaceBlueprint({ htmlRealPath: html1, htmlBuffer: htmlBytes, kind: "diagram", workspace });
+      const res1 = await pairWorkspaceBlueprint({
+        htmlRealPath: html1,
+        htmlBuffer: htmlBytes,
+        kind: "diagram",
+        workspace,
+      });
       assert.equal(res1.hasBlueprint, true);
       assert.equal(res1.blueprintPairing, "verified");
       assert.equal(res1.blueprintPath, ir1);
@@ -694,7 +738,12 @@ describe("Archify detect, blueprint pairing (P0-4), digest & bridge injection", 
           specification: { sha256: "0".repeat(64) },
         }),
       );
-      const res2 = await pairWorkspaceBlueprint({ htmlRealPath: html2, htmlBuffer: htmlBytes, kind: "diagram", workspace });
+      const res2 = await pairWorkspaceBlueprint({
+        htmlRealPath: html2,
+        htmlBuffer: htmlBytes,
+        kind: "diagram",
+        workspace,
+      });
       assert.equal(res2.hasBlueprint, false);
 
       // 3. Delivery pointing outside workspace / symlink -> fails closed
@@ -704,11 +753,13 @@ describe("Archify detect, blueprint pairing (P0-4), digest & bridge injection", 
       const outsideIr = path.join(outsideDir, "escape.json");
       await fs.writeFile(html3, htmlBytes);
       await fs.writeFile(outsideIr, bpBytes);
-      await fs.writeFile(
-        path.join(d3, "arch.delivery.json"),
-        JSON.stringify({ input: outsideIr }),
-      );
-      const res3 = await pairWorkspaceBlueprint({ htmlRealPath: html3, htmlBuffer: htmlBytes, kind: "diagram", workspace });
+      await fs.writeFile(path.join(d3, "arch.delivery.json"), JSON.stringify({ input: outsideIr }));
+      const res3 = await pairWorkspaceBlueprint({
+        htmlRealPath: html3,
+        htmlBuffer: htmlBytes,
+        kind: "diagram",
+        workspace,
+      });
       assert.equal(res3.hasBlueprint, false);
 
       // 4. Weak pairing: no delivery, unique candidate.json + unrelated package.json
@@ -719,14 +770,24 @@ describe("Archify detect, blueprint pairing (P0-4), digest & bridge injection", 
       await fs.writeFile(html4, htmlBytes);
       await fs.writeFile(cand4, bpBytes);
       await fs.writeFile(path.join(d4, "package.json"), JSON.stringify({ name: "unrelated" }));
-      const res4 = await pairWorkspaceBlueprint({ htmlRealPath: html4, htmlBuffer: htmlBytes, kind: "diagram", workspace });
+      const res4 = await pairWorkspaceBlueprint({
+        htmlRealPath: html4,
+        htmlBuffer: htmlBytes,
+        kind: "diagram",
+        workspace,
+      });
       assert.equal(res4.hasBlueprint, true);
       assert.equal(res4.blueprintPairing, "weak");
       assert.equal(res4.blueprintPath, cand4);
 
       // 5. Ambiguous weak pairing: two valid IR JSONs -> rejected
       await fs.writeFile(path.join(d4, "second.json"), bpBytes);
-      const res5 = await pairWorkspaceBlueprint({ htmlRealPath: html4, htmlBuffer: htmlBytes, kind: "diagram", workspace });
+      const res5 = await pairWorkspaceBlueprint({
+        htmlRealPath: html4,
+        htmlBuffer: htmlBytes,
+        kind: "diagram",
+        workspace,
+      });
       assert.equal(res5.hasBlueprint, false);
 
       // 6. Invalid candidate.json missing required IR keys -> rejected
@@ -735,7 +796,12 @@ describe("Archify detect, blueprint pairing (P0-4), digest & bridge injection", 
       const html6 = path.join(d6, "arch.html");
       await fs.writeFile(html6, htmlBytes);
       await fs.writeFile(path.join(d6, "candidate.json"), JSON.stringify({ nodes: [] }));
-      const res6 = await pairWorkspaceBlueprint({ htmlRealPath: html6, htmlBuffer: htmlBytes, kind: "diagram", workspace });
+      const res6 = await pairWorkspaceBlueprint({
+        htmlRealPath: html6,
+        htmlBuffer: htmlBytes,
+        kind: "diagram",
+        workspace,
+      });
       assert.equal(res6.hasBlueprint, false);
 
       // 7. Explainer weak pairing via candidate.archify.md
@@ -745,7 +811,11 @@ describe("Archify detect, blueprint pairing (P0-4), digest & bridge injection", 
       const md7 = path.join(d7, "candidate.archify.md");
       await fs.writeFile(html7, makeSampleExplainerHtml(), "utf8");
       await fs.writeFile(md7, "# 缓存解释\n\n详细说明正文。", "utf8");
-      const res7 = await pairWorkspaceBlueprint({ htmlRealPath: html7, kind: "explainer", workspace });
+      const res7 = await pairWorkspaceBlueprint({
+        htmlRealPath: html7,
+        kind: "explainer",
+        workspace,
+      });
       assert.equal(res7.hasBlueprint, true);
       assert.equal(res7.blueprintPairing, "weak");
       assert.equal(res7.format, "markdown");
@@ -781,7 +851,13 @@ describe("Archify detect, blueprint pairing (P0-4), digest & bridge injection", 
       hasSourceEvidence: true,
       embed: false,
     });
-    assert.match(fullView, new RegExp(`<head>\\s*<meta http-equiv="Content-Security-Policy" content="${ARCHIFY_VIEWER_CSP.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}">`, "u"));
+    assert.match(
+      fullView,
+      new RegExp(
+        `<head>\\s*<meta http-equiv="Content-Security-Policy" content="${ARCHIFY_VIEWER_CSP.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}">`,
+        "u",
+      ),
+    );
     assert.equal(fullView.includes('data-embed="true"'), false);
     assert.equal(fullView.includes('</script><script>alert("xss")'), false);
     assert.match(fullView, /\\u003c\/script\\u003e\\u003cscript\\u003ealert/u);
@@ -793,12 +869,20 @@ describe("Archify detect, blueprint pairing (P0-4), digest & bridge injection", 
     assert.match(fullView, /t3-archify:open-external/u);
     assert.match(fullView, /t3-archify:export-fallback/u);
     // Injected before the FINAL </body>, not the string literal inside the earlier script
-    const bridgeIdx = fullView.lastIndexOf('<script data-t3-bridge-ui="true">');
+    const bridgeStartTag = '<script data-t3-bridge-ui="true">';
+    const bridgeIdx = fullView.lastIndexOf(bridgeStartTag);
+    const bridgeEndIdx = fullView.indexOf("</script>", bridgeIdx);
     const lastBodyIdx = fullView.toLowerCase().lastIndexOf("</body>");
     const fakeBodyIdx = fullView.indexOf('var s = "</body>"');
     assert.ok(bridgeIdx > fakeBodyIdx && bridgeIdx < lastBodyIdx);
+    assert.ok(bridgeEndIdx > bridgeIdx);
+    // Injected bridge JS must parse cleanly as valid JavaScript (guards template-literal escaping bugs)
+    const bridgeScriptBody = fullView.slice(bridgeIdx + bridgeStartTag.length, bridgeEndIdx);
+    assert.doesNotThrow(() => new Function(bridgeScriptBody));
+    assert.doesNotMatch(fullView, /<html[^>]*data-t3-embed="true"/u);
+    assert.doesNotMatch(fullView, /<html[^>]*data-present="true"/u);
 
-    // embed: true -> adds data-embed="true" on <html>
+    // embed: true on diagram -> uses interactive data-t3-embed + data-present (NOT static data-embed)
     const embedView = injectArchifyBridge({
       html: rawHtml,
       bridgeToken: TEST_BRIDGE_TOKEN,
@@ -807,7 +891,26 @@ describe("Archify detect, blueprint pairing (P0-4), digest & bridge injection", 
       hasSourceEvidence: false,
       embed: true,
     });
-    assert.match(embedView, /<html[^>]*data-embed="true"[^>]*>/u);
+    assert.match(embedView, /<html[^>]*data-t3-embed="true"[^>]*>/u);
+    assert.match(embedView, /<html[^>]*data-present="true"[^>]*>/u);
+    assert.equal(embedView.includes('data-embed="true"'), false);
+
+    // embed: true on explainer -> sets data-t3-embed without forcing diagram presentation stage
+    const embedExplainer = injectArchifyBridge({
+      html: "<!DOCTYPE html><html><head></head><body><main>doc</main></body></html>",
+      bridgeToken: TEST_BRIDGE_TOKEN,
+      kind: "explainer",
+      title: "Explainer",
+      hasSourceEvidence: false,
+      embed: true,
+    });
+    assert.match(embedExplainer, /<html[^>]*data-t3-embed="true"[^>]*>/u);
+    assert.doesNotMatch(embedExplainer, /<html[^>]*data-present="true"/u);
+    const expStart = embedExplainer.lastIndexOf(bridgeStartTag);
+    const expEnd = embedExplainer.indexOf("</script>", expStart);
+    assert.doesNotThrow(
+      () => new Function(embedExplainer.slice(expStart + bridgeStartTag.length, expEnd)),
+    );
 
     // Missing <head> -> prepends CSP meta at document start
     const headless = injectArchifyBridge({
@@ -817,7 +920,11 @@ describe("Archify detect, blueprint pairing (P0-4), digest & bridge injection", 
       title: "Headless",
       hasSourceEvidence: false,
     });
-    assert.ok(headless.startsWith(`<meta http-equiv="Content-Security-Policy" content="${ARCHIFY_VIEWER_CSP}">`));
+    assert.ok(
+      headless.startsWith(
+        `<meta http-equiv="Content-Security-Policy" content="${ARCHIFY_VIEWER_CSP}">`,
+      ),
+    );
   });
 });
 
@@ -857,13 +964,19 @@ describe("Archify library dual-bundle storage, cascade transactions & rollback (
 
       // Public path access into .archify-blueprints is rejected
       await assert.rejects(
-        () => storage.resolveExistingFile(`架构图/${ARCHIFY_BLUEPRINTS_DIR}/checkout.archify.html.json`),
+        () =>
+          storage.resolveExistingFile(
+            `架构图/${ARCHIFY_BLUEPRINTS_DIR}/checkout.archify.html.json`,
+          ),
         (err: unknown) => err instanceof SidecarError && err.status === 400,
       );
 
       // listRecursiveTree attaches archify metadata and hides .archify-blueprints
       const tree1 = await storage.listRecursiveTree("");
-      assert.equal(tree1.folders.some((f) => f.path.includes(ARCHIFY_BLUEPRINTS_DIR)), false);
+      assert.equal(
+        tree1.folders.some((f) => f.path.includes(ARCHIFY_BLUEPRINTS_DIR)),
+        false,
+      );
       assert.equal(tree1.files.length, 2);
       const f1 = tree1.files.find((f) => f.path === "架构图/checkout.archify.html")!;
       assert.deepEqual(f1.archify, {
@@ -890,7 +1003,11 @@ describe("Archify library dual-bundle storage, cascade transactions & rollback (
       await storage.createFolder("归档");
       const archiveBpDir = path.join(storage.rootDir, "归档", ARCHIFY_BLUEPRINTS_DIR);
       await fs.mkdir(archiveBpDir, { recursive: true });
-      await fs.writeFile(path.join(archiveBpDir, "moved.html.json"), '{"stale":"leftover"}', "utf8");
+      await fs.writeFile(
+        path.join(archiveBpDir, "moved.html.json"),
+        '{"stale":"leftover"}',
+        "utf8",
+      );
 
       const moved = await storage.renameOrMoveFile(
         "架构图/plain-architecture.html",
@@ -1031,7 +1148,10 @@ describe("Unified readIndexableText across Hindsight KB index, search & mentions
       await engine.triggerIndex({ wait: true });
 
       // notes.md stayed untouched (not re-ingested), while both Archify HTMLs were indexed as clean Markdown!
-      assert.equal(mockKb.ingestedTexts.some((i) => i.filename === "notes.md"), false);
+      assert.equal(
+        mockKb.ingestedTexts.some((i) => i.filename === "notes.md"),
+        false,
+      );
       const indexedBundle = mockKb.ingestedTexts.find((i) => i.filename === savedBundle.entry.path);
       assert.ok(indexedBundle);
       assert.match(indexedBundle.text, /Core Payment Zone/u);
@@ -1165,7 +1285,10 @@ describe("Archify git repo matching & diff-context (branch, unstaged, commit, tu
       await runGit(repoDir, ["remote", "add", "origin", "git@github.com:acme/shop.git"]);
 
       await fs.mkdir(path.join(repoDir, "apps", "web", "src"), { recursive: true });
-      await fs.writeFile(path.join(repoDir, "apps", "web", "src", "index.ts"), "export const a = 1;\n");
+      await fs.writeFile(
+        path.join(repoDir, "apps", "web", "src", "index.ts"),
+        "export const a = 1;\n",
+      );
       await runGit(repoDir, ["add", "."]);
       await runGit(repoDir, ["commit", "-m", "initial"]);
       const baseSha = await runGit(repoDir, ["rev-parse", "HEAD"]);
@@ -1219,7 +1342,9 @@ describe("Archify git repo matching & diff-context (branch, unstaged, commit, tu
       assert.equal(branchDiff.totalDeletions, 1);
       assert.equal(branchDiff.truncated, false);
       assert.ok(branchDiff.moduleSummary.some((m) => m.module === "apps/web" && m.fileCount === 1));
-      assert.ok(branchDiff.moduleSummary.some((m) => m.module === "packages/ledger" && m.fileCount === 1));
+      assert.ok(
+        branchDiff.moduleSummary.some((m) => m.module === "packages/ledger" && m.fileCount === 1),
+      );
 
       // 2. kind: "commit" -> recommendedSkill: "archify-pr"
       const commitDiff = await collectArchifyDiffContext({
@@ -1242,7 +1367,11 @@ describe("Archify git repo matching & diff-context (branch, unstaged, commit, tu
       });
       assert.equal(unstagedDiff.recommendedSkill, "archify-compare");
       assert.equal(unstagedDiff.totalChangedFiles, 2);
-      assert.ok(unstagedDiff.files.some((f) => f.path === "untracked.ts" && f.status === "?" && f.additions === 2));
+      assert.ok(
+        unstagedDiff.files.some(
+          (f) => f.path === "untracked.ts" && f.status === "?" && f.additions === 2,
+        ),
+      );
 
       const turnDiff = await collectArchifyDiffContext({
         repoPath: repoDir,
@@ -1265,7 +1394,8 @@ describe("Archify git repo matching & diff-context (branch, unstaged, commit, tu
               throw err;
             },
           }),
-        (err: unknown) => err instanceof SidecarError && err.status === 504 && err.code === "git_timeout",
+        (err: unknown) =>
+          err instanceof SidecarError && err.status === 504 && err.code === "git_timeout",
       );
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
@@ -1395,14 +1525,26 @@ describe("HTTP integration: library raw CSP sandbox (P0-1) + /api/workbench/arch
     };
 
     try {
-      // --- 1. P0-1: Library raw CSP sandbox header ---
-      assert.equal(shouldSandboxRawResponse({ name: "a.html", mimeType: "text/html; charset=utf-8" }), true);
+      // P0-1: Library raw CSP sandbox header
+      assert.equal(
+        shouldSandboxRawResponse({ name: "a.html", mimeType: "text/html; charset=utf-8" }),
+        true,
+      );
       assert.equal(shouldSandboxRawResponse({ name: "a.htm", mimeType: "text/plain" }), true);
-      assert.equal(shouldSandboxRawResponse({ name: "icon.svg", mimeType: "application/octet-stream" }), true);
+      assert.equal(
+        shouldSandboxRawResponse({ name: "icon.svg", mimeType: "application/octet-stream" }),
+        true,
+      );
       assert.equal(shouldSandboxRawResponse({ name: "blob", mimeType: "image/svg+xml" }), true);
-      assert.equal(shouldSandboxRawResponse({ name: "data.xml", mimeType: "application/xml; charset=utf-8" }), true);
+      assert.equal(
+        shouldSandboxRawResponse({ name: "data.xml", mimeType: "application/xml; charset=utf-8" }),
+        true,
+      );
       assert.equal(shouldSandboxRawResponse({ name: "feed", mimeType: "text/xml" }), true);
-      assert.equal(shouldSandboxRawResponse({ name: "notes.md", mimeType: "text/markdown; charset=utf-8" }), false);
+      assert.equal(
+        shouldSandboxRawResponse({ name: "notes.md", mimeType: "text/markdown; charset=utf-8" }),
+        false,
+      );
       assert.equal(shouldSandboxRawResponse({ name: "pic.png", mimeType: "image/png" }), false);
 
       await storage.saveTextFile({
@@ -1432,7 +1574,10 @@ describe("HTTP integration: library raw CSP sandbox (P0-1) + /api/workbench/arch
         { headers: { cookie: "t3_session=ok" } },
       );
       assert.equal(rawHtmlDownloadRes.status, 200);
-      assert.equal(rawHtmlDownloadRes.headers.get("content-security-policy"), LIBRARY_RAW_SANDBOX_CSP);
+      assert.equal(
+        rawHtmlDownloadRes.headers.get("content-security-policy"),
+        LIBRARY_RAW_SANDBOX_CSP,
+      );
       assert.match(rawHtmlDownloadRes.headers.get("content-disposition") ?? "", /^attachment;/u);
 
       const rawXmlRes = await fetch(
@@ -1449,8 +1594,7 @@ describe("HTTP integration: library raw CSP sandbox (P0-1) + /api/workbench/arch
       assert.equal(rawMdRes.status, 200);
       assert.equal(rawMdRes.headers.get("content-security-policy"), null);
 
-      // --- 2. POST /api/workbench/archify/probe ---
-      // Reject missing threadId even when forged workspaceRoot is passed
+      // POST /api/workbench/archify/probe: reject missing threadId even when forged workspaceRoot is passed
       const probeNoThread = await fetch(`${baseUrl}/api/workbench/archify/probe`, {
         method: "POST",
         headers,
@@ -1499,7 +1643,7 @@ describe("HTTP integration: library raw CSP sandbox (P0-1) + /api/workbench/arch
       assert.equal(probeBody.items[2]?.isArchify, false);
       assert.equal(probeBody.items[3]?.isArchify, false);
 
-      // --- 3. POST /api/workbench/archify/view (workspace + security guards) ---
+      // POST /api/workbench/archify/view (workspace + security guards)
       const viewOk = await fetch(`${baseUrl}/api/workbench/archify/view`, {
         method: "POST",
         headers,
@@ -1574,7 +1718,7 @@ describe("HTTP integration: library raw CSP sandbox (P0-1) + /api/workbench/arch
       });
       assert.equal(viewPlain.status, 400);
 
-      // --- 4. POST /api/workbench/library/archify/save & GET /blueprint & view(library) ---
+      // POST /api/workbench/library/archify/save & GET /blueprint & view(library)
       const saveRes = await fetch(`${baseUrl}/api/workbench/library/archify/save`, {
         method: "POST",
         headers,
@@ -1690,9 +1834,11 @@ describe("HTTP integration: library raw CSP sandbox (P0-1) + /api/workbench/arch
       };
       assert.equal(viewLibBody.hasBlueprint, true);
       assert.equal(viewLibBody.repoRoot, null);
-      assert.match(viewLibBody.html, /data-embed="true"/u);
+      assert.match(viewLibBody.html, /data-t3-embed="true"/u);
+      assert.match(viewLibBody.html, /data-present="true"/u);
+      assert.equal(viewLibBody.html.includes('data-embed="true"'), false);
 
-      // --- 5. POST /api/workbench/archify/diff-context ---
+      // POST /api/workbench/archify/diff-context
       const diffOk = await fetch(`${baseUrl}/api/workbench/archify/diff-context`, {
         method: "POST",
         headers,
