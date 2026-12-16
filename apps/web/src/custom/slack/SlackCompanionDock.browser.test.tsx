@@ -924,4 +924,214 @@ describe("SlackCompanionDock browser workflow", () => {
     });
     expect(dockEl.getAttribute("data-slack-floating-custom")).toBe("false");
   });
+
+  it("auto-scrolls to newest messages on initial load and polling when near bottom, and shows jump pill when scrolled up", async () => {
+    const channelMessages = Array.from({ length: 24 }, (_, idx) => ({
+      ts: `1760000${String(100 + idx).padStart(3, "0")}.000100`,
+      threadTs: null,
+      channelId: "D_MUSE",
+      userId: idx % 2 === 0 ? "U_MUSE" : "U_ME",
+      botId: idx % 2 === 0 ? "B_MUSE" : null,
+      senderName: idx % 2 === 0 ? "Muse" : "alice",
+      senderAvatarUrl: null,
+      isBot: idx % 2 === 0,
+      isMine: idx % 2 === 1,
+      text: `历史消息第 ${idx + 1} 条：用于撑开滚动容器高度的多行内容测试。`,
+      rawText: `历史消息第 ${idx + 1} 条`,
+      createdAtMs: 1_760_000_100_000 + idx * 600_000,
+      replyCount: 0,
+      replyUsersCount: 0,
+      latestReplyTs: null,
+      editedTs: null,
+      files: [],
+    }));
+    let pollCount = 0;
+
+    using _env = setupSlackTestEnv(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({
+          ok: true,
+          pid: 100,
+          uptimeMs: 100,
+          localEnvironmentId: "env-local",
+        });
+      }
+      if (url.includes("/api/workbench/slack/status")) {
+        return jsonResponse({
+          configured: true,
+          teamId: "T_ACME",
+          teamName: "Acme Workspace",
+          userId: "U_ME",
+          userName: "alice",
+          maskedToken: "xoxp-****-1234",
+          personas: {
+            muse: {
+              channelId: "D_MUSE",
+              channelName: "Muse",
+              channelType: "im",
+              botUserId: "U_MUSE",
+              botDisplayName: "Muse",
+              autoMentionInChannel: true,
+            },
+            dot: {
+              channelId: null,
+              channelName: null,
+              channelType: null,
+              botUserId: null,
+              botDisplayName: null,
+              autoMentionInChannel: true,
+            },
+          },
+        });
+      }
+      if (url.includes("/api/workbench/slack/conversations")) {
+        return jsonResponse({
+          conversations: [
+            {
+              id: "D_MUSE",
+              name: "Muse",
+              displayName: "Muse",
+              type: "im",
+              isPrivate: true,
+              isMember: true,
+              userId: "U_MUSE",
+              isBot: true,
+              topic: null,
+              unreadCount: 0,
+              lastReadTs: null,
+              latestTs: channelMessages.at(-1)?.ts ?? null,
+            },
+          ],
+          users: [],
+        });
+      }
+      if (url.includes("/api/workbench/slack/summary")) {
+        return jsonResponse({
+          configured: true,
+          hasAnyUnread: false,
+          muse: { channelId: "D_MUSE", hasUnread: false, latestTs: null, lastReadTs: null },
+          dot: { channelId: null, hasUnread: false, latestTs: null, lastReadTs: null },
+        });
+      }
+      if (url.includes("/api/workbench/slack/messages")) {
+        pollCount += 1;
+        return jsonResponse({
+          channelId: "D_MUSE",
+          channelName: "Muse",
+          messages: [...channelMessages],
+          hasMore: false,
+          nextCursor: null,
+        });
+      }
+      if (url.includes("/api/workbench/slack/mark-read")) {
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <ToastProvider>
+        <SharedTooltipProvider>
+          <SidebarProvider>
+            <div className="flex h-dvh w-full">
+              <div className="flex-1 p-4">
+                <SidebarMenu className="flex-row">
+                  <SidebarWorkbenchLauncher environmentId="env-local" />
+                </SidebarMenu>
+              </div>
+              <SlackCompanionDock environmentId={LOCAL_ENV_ID} />
+            </div>
+          </SidebarProvider>
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-companion-trigger]")!,
+    );
+    await expect.element(page.getByText("历史消息第 24 条", { exact: false })).toBeVisible();
+
+    const listEl = document.querySelector<HTMLElement>("[data-slack-message-list]")!;
+    expect(listEl.scrollHeight).toBeGreaterThan(listEl.clientHeight);
+    await vi.waitFor(() => {
+      expect(listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight).toBeLessThanOrEqual(4);
+    });
+
+    // Next poll delivers a new message while user is at the bottom -> auto-scrolls to the new bottom
+    const prevPolls = pollCount;
+    channelMessages.push({
+      ts: "1760000900.000100",
+      threadTs: null,
+      channelId: "D_MUSE",
+      userId: "U_MUSE",
+      botId: "B_MUSE",
+      senderName: "Muse",
+      senderAvatarUrl: null,
+      isBot: true,
+      isMine: false,
+      text: "轮询到达的新回复 1",
+      rawText: "轮询到达的新回复 1",
+      createdAtMs: 1_760_020_000_000,
+      replyCount: 0,
+      replyUsersCount: 0,
+      latestReplyTs: null,
+      editedTs: null,
+      files: [],
+    });
+
+    await vi.waitFor(
+      () => {
+        expect(pollCount).toBeGreaterThan(prevPolls);
+        expect(listEl.textContent).toContain("轮询到达的新回复 1");
+        expect(listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight).toBeLessThanOrEqual(4);
+      },
+      { timeout: 6_000 },
+    );
+
+    // User scrolls up to read older messages; another polled message should NOT yank scroll, and shows jump pill
+    await act(async () => {
+      listEl.scrollTop = 0;
+      listEl.dispatchEvent(new Event("scroll", { bubbles: false }));
+    });
+    const pollsBeforeSecond = pollCount;
+    channelMessages.push({
+      ts: "1760000950.000100",
+      threadTs: null,
+      channelId: "D_MUSE",
+      userId: "U_MUSE",
+      botId: "B_MUSE",
+      senderName: "Muse",
+      senderAvatarUrl: null,
+      isBot: true,
+      isMine: false,
+      text: "轮询到达的新回复 2",
+      rawText: "轮询到达的新回复 2",
+      createdAtMs: 1_760_021_000_000,
+      replyCount: 0,
+      replyUsersCount: 0,
+      latestReplyTs: null,
+      editedTs: null,
+      files: [],
+    });
+
+    await vi.waitFor(
+      () => {
+        expect(pollCount).toBeGreaterThan(pollsBeforeSecond);
+        expect(listEl.textContent).toContain("轮询到达的新回复 2");
+        expect(document.querySelector("button[data-slack-jump-latest]")).not.toBeNull();
+      },
+      { timeout: 6_000 },
+    );
+    expect(listEl.scrollTop).toBe(0);
+
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-jump-latest]")!,
+    );
+    await vi.waitFor(() => {
+      expect(document.querySelector("button[data-slack-jump-latest]")).toBeNull();
+      expect(listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight).toBeLessThanOrEqual(8);
+    });
+  });
 });

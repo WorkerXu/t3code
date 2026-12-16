@@ -407,6 +407,15 @@
   color: #ffffff;
 }
 
+.jumpLatestPill {
+  background-color: var(--slack-active-channel);
+  color: #ffffff;
+}
+
+.jumpLatestPill:hover {
+  background-color: var(--slack-link);
+}
+
 .resizeEdge:hover,
 .resizeEdge:focus-visible {
   background-color: color-mix(in srgb, var(--slack-link) 38%, transparent);
