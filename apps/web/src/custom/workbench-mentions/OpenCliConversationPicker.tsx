@@ -83,7 +83,6 @@ export function OpenCliConversationPicker({
         sourceId: provider,
         itemId: `${provider}:${item.id}`,
         label: `${providerLabel} · ${item.title}`,
-        sublabel: "由 Agent 按需读取",
         inlineOpenCliConversation: {
           provider,
           conversationId: item.id,
@@ -197,20 +196,15 @@ export function OpenCliConversationPicker({
         tabIndex={-1}
         className="flex max-h-[80vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl outline-none"
       >
-        <div className="flex items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
+        <div className="flex items-center justify-between gap-2 border-b border-border/70 px-4 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
             {provider === "chatgpt" ? (
               <MessagesSquareIcon className="size-4 shrink-0 text-primary" />
             ) : (
               <BotIcon className="size-4 shrink-0 text-primary" />
             )}
-            <div className="min-w-0">
-              <div className="truncate text-sm font-semibold text-foreground">
-                引用 {providerLabel} 历史对话
-              </div>
-              <div className="truncate text-2xs text-muted-foreground">
-                默认显示最近 15 条，选中后仅注入读取指令，由 Agent 按需拉取正文
-              </div>
+            <div className="truncate text-sm font-semibold text-foreground">
+              {providerLabel} 对话
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
@@ -231,7 +225,7 @@ export function OpenCliConversationPicker({
           </div>
         </div>
 
-        <div className="border-b border-border/60 px-4 py-2.5">
+        <div className="border-b border-border/60 px-4 py-2">
           <div className="flex items-center gap-2">
             <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
             <div className="min-w-0 flex-1">
@@ -264,17 +258,17 @@ export function OpenCliConversationPicker({
                     handleSelectItem(filteredItems[clampedActiveIndex]!);
                   }
                 }}
-                placeholder={`搜索 ${providerLabel} 对话标题或 ID…`}
+                placeholder="搜索对话…"
               />
             </div>
           </div>
         </div>
 
-        <div className="flex min-h-48 flex-1 flex-col overflow-y-auto p-2">
+        <div className="flex min-h-48 flex-1 flex-col overflow-y-auto p-1.5">
           {loading ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
+            <div className="flex flex-1 items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
               <Spinner className="size-4" />
-              <span>正在从日常 Chrome 读取 {providerLabel} 最近对话…</span>
+              <span>加载中…</span>
             </div>
           ) : error ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-8 text-center">
@@ -283,17 +277,12 @@ export function OpenCliConversationPicker({
               </div>
               <Button size="xs" variant="outline" onClick={() => void loadList(true)}>
                 <RefreshCwIcon className="size-3.5" />
-                <span>重新拉取</span>
+                <span>重试</span>
               </Button>
             </div>
           ) : filteredItems.length === 0 ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-1.5 py-10 text-center text-xs text-muted-foreground">
-              <span>{needle ? "未找到匹配的对话" : `暂无可读的 ${providerLabel} 对话记录`}</span>
-              {!needle ? (
-                <span className="text-2xs">
-                  请确认 Mac 的 Chrome 已登录 {providerLabel} 且至少有一条历史对话
-                </span>
-              ) : null}
+            <div className="flex flex-1 items-center justify-center py-10 text-xs text-muted-foreground">
+              <span>{needle ? "未找到匹配对话" : "暂无历史对话"}</span>
             </div>
           ) : (
             <div
@@ -319,24 +308,23 @@ export function OpenCliConversationPicker({
                       data-opencli-conversation-option={item.id}
                       onMouseEnter={() => setActiveIndex(idx)}
                       onClick={() => handleSelectItem(item)}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-3 px-3 py-2 text-left outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-xs font-medium text-foreground">
-                          {item.title}
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-2 text-2xs text-muted-foreground">
-                          <span className="truncate font-mono">{item.id}</span>
-                          {updatedLabel ? <span className="shrink-0">{updatedLabel}</span> : null}
-                        </div>
-                      </div>
+                      <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+                        {item.title}
+                      </span>
+                      {updatedLabel ? (
+                        <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+                          {updatedLabel}
+                        </span>
+                      ) : null}
                     </button>
                     <a
                       href={item.url}
                       target="_blank"
                       rel="noopener noreferrer"
                       aria-label={`在浏览器打开 ${item.title}`}
-                      className="mr-1.5 inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-background hover:text-foreground"
+                      className="mr-1 inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-background hover:text-foreground"
                     >
                       <ExternalLinkIcon className="size-3.5" />
                     </a>
@@ -345,15 +333,6 @@ export function OpenCliConversationPicker({
               })}
             </div>
           )}
-        </div>
-
-        <div className="flex items-center justify-between border-t border-border/60 px-4 py-2 text-2xs text-muted-foreground">
-          <span>
-            {items.length > 0
-              ? `显示 ${String(filteredItems.length)} / 共缓存 ${String(items.length)} 条`
-              : "支持 ↑↓ 选择、Enter 引用、Esc 关闭"}
-          </span>
-          <span>点击条目即刻引用</span>
         </div>
       </div>
     </div>

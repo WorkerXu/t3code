@@ -1745,6 +1745,8 @@ describe("WorkbenchMentionPicker", () => {
     await vi.waitFor(() =>
       expect(dialog!.querySelectorAll("button[data-opencli-conversation-option]").length).toBe(15),
     );
+    // Conversation IDs must never be exposed in user-facing row text
+    expect(dialog!.textContent).not.toContain("cg-id-1");
 
     // Search filters across cached 18 items and finds item #17
     const searchInput = dialog!.querySelector<HTMLInputElement>(

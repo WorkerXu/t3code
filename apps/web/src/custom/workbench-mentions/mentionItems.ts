@@ -319,7 +319,7 @@ export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionC
       type: "workbench-mention",
       source: "chatgpt",
       label: "ChatGPT 对话",
-      description: "搜索并引用最近 15 条 ChatGPT 对话，按需由 Agent 读取内容",
+      description: "引用最近 ChatGPT 对话",
     });
   }
   if (
@@ -331,7 +331,7 @@ export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionC
       type: "workbench-mention",
       source: "gemini",
       label: "Gemini 对话",
-      description: "搜索并引用最近 15 条 Gemini 对话，按需由 Agent 读取内容",
+      description: "引用最近 Gemini 对话",
     });
   }
   if (
@@ -343,7 +343,7 @@ export function matchWorkbenchMentionMenuItems(query: string): WorkbenchMentionC
       type: "workbench-mention",
       source: "opencli",
       label: "OpenCLI 浏览器",
-      description: "让 Agent 使用 OpenCLI 操作日常 Chrome（复用登录态）",
+      description: "使用日常 Chrome 浏览器",
     });
   }
   if (
