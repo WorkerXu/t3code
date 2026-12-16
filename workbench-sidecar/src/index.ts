@@ -46,6 +46,7 @@ import { SkillsShService } from "./skills/skills-sh.ts";
 import { SlackClient } from "./slack/client.ts";
 import { SlackConfigStore } from "./slack/configStore.ts";
 import { SlackMentionService } from "./slack/mentions.ts";
+import { OpenCliSlackSender } from "./slack/opencliSender.ts";
 import { SlackService } from "./slack/service.ts";
 import { ReadOnlyRelationWorker, serveReadOnlyWorker } from "./state/readOnlyWorker.ts";
 import {
@@ -306,9 +307,19 @@ const slackClient = new SlackClient({
   timeoutMs: Math.max(config.fetchTimeoutMs, 15_000),
   logger,
 });
+const slackBrowserSender = config.slackOpenCliSshHost
+  ? new OpenCliSlackSender({
+      sshHost: config.slackOpenCliSshHost,
+      ...(config.slackOpenCliBin ? { opencliBin: config.slackOpenCliBin } : {}),
+      ...(config.slackOpenCliTimeoutMs ? { timeoutMs: config.slackOpenCliTimeoutMs } : {}),
+      controlDir: path.join(config.workbenchDataDir, "ssh-ctl"),
+      logger,
+    })
+  : undefined;
 const slackService = new SlackService({
   configStore: slackConfigStore,
   client: slackClient,
+  ...(slackBrowserSender ? { browserSender: slackBrowserSender } : {}),
   libraryStorage,
   libraryEngine: libraryRunner,
   logger,

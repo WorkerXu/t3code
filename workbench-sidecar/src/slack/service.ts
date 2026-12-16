@@ -8,11 +8,13 @@ import { maskSecret } from "../shared/sanitize.ts";
 import {
   SLACK_MAX_FILE_BYTES,
   type SlackClient,
+  type SlackPostMessageResult,
   type SlackRawConversation,
   type SlackRawMessage,
   type SlackUsersDirectory,
   formatSlackMessageText,
 } from "./client.ts";
+import type { SlackBrowserSender } from "./opencliSender.ts";
 import {
   type SlackConfigStore,
   compareSlackTs,
@@ -292,6 +294,7 @@ export interface SlackReadOnlyReader {
 export interface SlackServiceOptions {
   readonly configStore: SlackConfigStore;
   readonly client: SlackClient;
+  readonly browserSender?: SlackBrowserSender;
   readonly libraryStorage?: LibraryStorage;
   readonly libraryEngine?: Pick<LibraryIndexEngine, "triggerIndex">;
   readonly logger?: Pick<Logger, "debug" | "info" | "warn" | "error" | "registerSecret">;
@@ -310,6 +313,7 @@ interface AuthCacheEntry {
 export class SlackService implements SlackReadOnlyReader {
   readonly #configStore: SlackConfigStore;
   readonly #client: SlackClient;
+  readonly #browserSender: SlackBrowserSender | undefined;
   readonly #libraryStorage: LibraryStorage | undefined;
   readonly #libraryEngine: Pick<LibraryIndexEngine, "triggerIndex"> | undefined;
   readonly #logger:
@@ -324,6 +328,7 @@ export class SlackService implements SlackReadOnlyReader {
   constructor(options: SlackServiceOptions) {
     this.#configStore = options.configStore;
     this.#client = options.client;
+    this.#browserSender = options.browserSender;
     this.#libraryStorage = options.libraryStorage;
     this.#libraryEngine = options.libraryEngine;
     this.#logger = options.logger;
@@ -770,7 +775,6 @@ export class SlackService implements SlackReadOnlyReader {
       );
     }
 
-    const token = await this.#requireConfiguredToken();
     const settings = await this.#configStore.readSettings();
 
     let finalText = trimmedText;
@@ -790,20 +794,49 @@ export class SlackService implements SlackReadOnlyReader {
       }
     }
 
-    const [posted, usersDir, identity] = await Promise.all([
-      this.#client.postMessage(token, {
-        channelId,
-        text: finalText,
-        ...(threadTs ? { threadTs } : {}),
-        signal: input.signal,
-      }),
-      this.#client.listUsers(token, { signal: input.signal }).catch((): SlackUsersDirectory => ({
-        users: [],
-        usersById: new Map(),
-        usersByBotId: new Map(),
-      })),
-      this.#resolveIdentitySoft(token, input.signal),
-    ]);
+    const emptyUsersDir: SlackUsersDirectory = {
+      users: [],
+      usersById: new Map(),
+      usersByBotId: new Map(),
+    };
+
+    let posted: SlackPostMessageResult;
+    let usersDir: SlackUsersDirectory;
+    let identity: SlackAuthIdentity | null;
+
+    if (this.#browserSender) {
+      const token = await this.#configStore.readToken();
+      const cachedTeamId = this.#authCache?.identity?.teamId ?? undefined;
+      [posted, usersDir, identity] = await Promise.all([
+        this.#browserSender.sendMessage({
+          channelId,
+          text: finalText,
+          ...(threadTs ? { threadTs } : {}),
+          ...(cachedTeamId ? { teamId: cachedTeamId } : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
+        }),
+        token
+          ? this.#client
+              .listUsers(token, { signal: input.signal })
+              .catch((): SlackUsersDirectory => emptyUsersDir)
+          : Promise.resolve(emptyUsersDir),
+        token ? this.#resolveIdentitySoft(token, input.signal) : Promise.resolve(null),
+      ]);
+    } else {
+      const token = await this.#requireConfiguredToken();
+      [posted, usersDir, identity] = await Promise.all([
+        this.#client.postMessage(token, {
+          channelId,
+          text: finalText,
+          ...(threadTs ? { threadTs } : {}),
+          signal: input.signal,
+        }),
+        this.#client
+          .listUsers(token, { signal: input.signal })
+          .catch((): SlackUsersDirectory => emptyUsersDir),
+        this.#resolveIdentitySoft(token, input.signal),
+      ]);
+    }
 
     await this.#configStore.setLastReadTs(channelId, posted.ts);
 

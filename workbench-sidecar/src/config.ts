@@ -38,6 +38,9 @@ export interface SidecarConfig {
   readonly siliconflowRerankModel?: string | null;
   readonly libraryDir?: string;
   readonly libraryKnowledgeBankId?: string;
+  readonly slackOpenCliSshHost?: string | null;
+  readonly slackOpenCliBin?: string;
+  readonly slackOpenCliTimeoutMs?: number;
   readonly fetchTimeoutMs: number;
 }
 
@@ -149,6 +152,17 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     env.WORKBENCH_LIBRARY_DIR?.trim() || path.join(workbenchDataDir, "library")
   ).replace(/\/+$/u, "");
   const libraryKnowledgeBankId = readLibraryKnowledgeBankId(env.WORKBENCH_LIBRARY_KB_ID);
+  const rawSlackOpenCliHost = env.WORKBENCH_SLACK_OPENCLI_SSH_HOST?.trim() ?? "";
+  const slackOpenCliSshHost =
+    rawSlackOpenCliHost && !/^(?:off|none|false|0)$/iu.test(rawSlackOpenCliHost)
+      ? rawSlackOpenCliHost
+      : null;
+  const slackOpenCliBin = env.WORKBENCH_SLACK_OPENCLI_BIN?.trim() || "~/.local/bin/opencli";
+  const rawSlackOpenCliTimeout = Number(env.WORKBENCH_SLACK_OPENCLI_TIMEOUT_MS ?? "45000");
+  const slackOpenCliTimeoutMs =
+    Number.isFinite(rawSlackOpenCliTimeout) && rawSlackOpenCliTimeout >= 5_000
+      ? rawSlackOpenCliTimeout
+      : 45_000;
 
   return {
     host: env.HOST?.trim() || "127.0.0.1",
@@ -176,6 +190,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     siliconflowRerankModel,
     libraryDir,
     libraryKnowledgeBankId,
+    slackOpenCliSshHost,
+    slackOpenCliBin,
+    slackOpenCliTimeoutMs,
     fetchTimeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 15000,
   };
 }

@@ -27,6 +27,11 @@ import {
   decodeSlackMentionItemId,
   encodeSlackMentionItemId,
 } from "../src/slack/mentions.ts";
+import {
+  OpenCliSlackSender,
+  extractFirstJsonObject,
+  type SlackBrowserSendInput,
+} from "../src/slack/opencliSender.ts";
 import { SlackService } from "../src/slack/service.ts";
 import type { ThreadLaunchRelationReader } from "../src/state/ThreadLaunchRelations.ts";
 import { jsonResponse } from "./helpers.ts";
@@ -1598,6 +1603,203 @@ describe("Slack sidecar module", () => {
       assert.equal(formatted, "Ping @fallback <raw> dev@example.com");
     } finally {
       await harness.close();
+    }
+  });
+
+  test("OpenCliSlackSender encodes text safely as base64 over SSH, parses envelopes, translates errors, and routes SlackService.sendMessage without OAuth fallback", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "t3-slack-opencli-test-"));
+    try {
+      const capturedCalls: Array<{ readonly file: string; readonly args: readonly string[] }> = [];
+      const sender = new OpenCliSlackSender({
+        sshHost: "baozhu-mac",
+        opencliBin: "~/.local/bin/opencli",
+        controlDir: path.join(tmpDir, "ssh-ctl"),
+        execFileImpl: async (file, args) => {
+          capturedCalls.push({ file, args });
+          return {
+            stdout:
+              JSON.stringify({
+                ok: true,
+                data: {
+                  ok: true,
+                  channel: "C_DOT",
+                  ts: "1797390500.123456",
+                  threadTs: "1797390400.000001",
+                  userId: "U_ME",
+                  text: "<@U_DOT> 你好 $(whoami) `id`\n第二行",
+                  message: {
+                    ts: "1797390500.123456",
+                    thread_ts: "1797390400.000001",
+                    user: "U_ME",
+                    text: "<@U_DOT> 你好 $(whoami) `id`\n第二行",
+                    bot_id: null,
+                  },
+                },
+              }) + "\n\n  Update available: v2.1.0 -> v2.2.0\n",
+            stderr: "",
+          };
+        },
+      });
+
+      const specialText = "<@U_DOT> 你好 $(whoami) `id`\n第二行";
+      const sent = await sender.sendMessage({
+        channelId: "C_DOT",
+        text: specialText,
+        threadTs: "1797390400.000001",
+        teamId: "T_TEAM",
+      });
+      assert.equal(sent.ts, "1797390500.123456");
+      assert.equal(sent.channel, "C_DOT");
+      assert.equal(sent.message?.botId, null);
+      assert.equal(sent.message?.userId, "U_ME");
+      assert.equal(capturedCalls.length, 1);
+      assert.equal(capturedCalls[0]?.file, "ssh");
+      const remoteCmd = capturedCalls[0]?.args.at(-1) ?? "";
+      const expectedB64 = Buffer.from(specialText, "utf8").toString("base64");
+      assert.ok(remoteCmd.includes(`--channel C_DOT --text-base64 ${expectedB64}`));
+      assert.ok(remoteCmd.includes("--thread-ts 1797390400.000001"));
+      assert.ok(remoteCmd.includes("--team T_TEAM"));
+      assert.equal(remoteCmd.includes("$(whoami)"), false);
+
+      assert.deepEqual(extractFirstJsonObject('{"ok":true,"data":{"ts":"1.2"}}\nUpdate notice'), {
+        ok: true,
+        data: { ts: "1.2" },
+      });
+
+      // Error translations: SSH unreachable & extension offline
+      const unreachableSender = new OpenCliSlackSender({
+        sshHost: "baozhu-mac",
+        execFileImpl: async () => {
+          throw Object.assign(new Error("ssh failed"), {
+            stderr: "ssh: connect to host 127.0.0.1 port 2235: Connection refused",
+          });
+        },
+      });
+      await assert.rejects(
+        () => unreachableSender.sendMessage({ channelId: "C_DOT", text: "hi" }),
+        (err: unknown) =>
+          err instanceof Error &&
+          "code" in err &&
+          (err as { code: string }).code === "slack_browser_unreachable",
+      );
+
+      const bridgeOfflineSender = new OpenCliSlackSender({
+        sshHost: "baozhu-mac",
+        execFileImpl: async () => ({
+          stdout: JSON.stringify({
+            ok: false,
+            error: {
+              code: "BRIDGE_ERROR",
+              message: "Browser Bridge extension not connected",
+            },
+          }),
+          stderr: "",
+        }),
+      });
+      await assert.rejects(
+        () => bridgeOfflineSender.sendMessage({ channelId: "C_DOT", text: "hi" }),
+        (err: unknown) =>
+          err instanceof Error &&
+          "code" in err &&
+          (err as { code: string }).code === "slack_browser_bridge_offline",
+      );
+
+      // SlackService routes sendMessage through browserSender (with autoMention, no OAuth postMessage)
+      const secrets = new SecretStore(path.join(tmpDir, "secrets"));
+      const configStore = new SlackConfigStore({ dataDir: tmpDir, secrets });
+      await configStore.saveToken(VALID_TOKEN);
+      await configStore.updatePersonas({
+        dot: {
+          channelId: "C_DOT",
+          channelName: "dot",
+          kind: "channel",
+          botUserId: "U_DOT",
+          botDisplayName: "Dot",
+          autoMention: true,
+        },
+      });
+
+      let oauthPostCalled = false;
+      const client = new SlackClient({
+        fetchImpl: (async (url) => {
+          const u = String(url);
+          if (u.includes("chat.postMessage")) {
+            oauthPostCalled = true;
+            return jsonResponse({ ok: false, error: "should_not_use_oauth_post" });
+          }
+          if (u.includes("auth.test")) {
+            return jsonResponse({
+              ok: true,
+              team_id: "T_TEAM",
+              team: "openclaude",
+              user_id: "U_ME",
+              user: "baozhu",
+            });
+          }
+          if (u.includes("users.list")) {
+            return jsonResponse({
+              ok: true,
+              members: [
+                {
+                  id: "U_ME",
+                  name: "baozhu",
+                  real_name: "Baozhu",
+                  profile: { display_name: "Baozhu" },
+                },
+                { id: "U_DOT", name: "dot", is_bot: true, profile: { display_name: "Dot" } },
+              ],
+            });
+          }
+          return jsonResponse({ ok: true });
+        }) as FetchLike,
+      });
+
+      const browserPayloads: SlackBrowserSendInput[] = [];
+      const service = new SlackService({
+        configStore,
+        client,
+        browserSender: {
+          async sendMessage(sendInput) {
+            browserPayloads.push(sendInput);
+            return {
+              ts: "1797390600.000100",
+              channel: sendInput.channelId,
+              message: {
+                ts: "1797390600.000100",
+                threadTs: sendInput.threadTs ?? null,
+                userId: "U_ME",
+                botId: null,
+                username: null,
+                botProfileName: null,
+                subtype: null,
+                text: sendInput.text,
+                editedTs: null,
+                replyCount: 0,
+                latestReplyTs: null,
+                files: [],
+              },
+            };
+          },
+        },
+      });
+
+      // Warm auth cache so cached teamId is forwarded
+      await service.getStatus({ refresh: true });
+      const msg = await service.sendMessage({
+        channelId: "C_DOT",
+        text: "请回复测试",
+        personaKey: "dot",
+      });
+      assert.equal(oauthPostCalled, false);
+      assert.equal(browserPayloads.length, 1);
+      assert.equal(browserPayloads[0]?.text, "<@U_DOT> 请回复测试");
+      assert.equal(browserPayloads[0]?.teamId, "T_TEAM");
+      assert.equal(msg.botId, null);
+      assert.equal(msg.mine, true);
+      assert.equal(msg.ts, "1797390600.000100");
+      assert.equal(msg.senderName, "Baozhu");
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 });
