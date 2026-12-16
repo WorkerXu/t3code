@@ -17,7 +17,7 @@ const execFileAsync = promisify(execFile);
 const SAFE_SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/u;
 const SAFE_REMOTE_BIN_RE = /^[A-Za-z0-9~./_-]{1,256}$/u;
 const DEFAULT_OPENCLI_BIN = "~/.local/bin/opencli";
-const DEFAULT_DAEMON_SESSION = "t3-slack-fast";
+const DEFAULT_DAEMON_SESSION = "site:slack";
 const SLACK_CLIENT_URL = "https://app.slack.com/client";
 const DEFAULT_TIMEOUT_MS = 45_000;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -507,8 +507,9 @@ export class OpenCliSlackSender implements SlackBrowserSender {
           id,
           action,
           session: this.#daemonSession,
-          surface: "browser",
+          surface: "adapter",
           siteSession: "persistent",
+          windowMode: "background",
           timeout: timeoutSeconds,
           deadlineAt: Date.now() + timeoutMs,
           ...params,

@@ -57,7 +57,7 @@ describe("OpenCLI conversations module", () => {
       });
 
       if (body.action === "tabs") {
-        if (body.session === "t3-chatgpt-list") {
+        if (body.session === "site:chatgpt") {
           return jsonResponse({
             ok: true,
             data: [{ page: "PAGE_CG_1", url: "https://chatgpt.com/" }],
@@ -68,7 +68,7 @@ describe("OpenCLI conversations module", () => {
       if (body.action === "navigate") {
         return jsonResponse({
           ok: true,
-          page: body.session === "t3-chatgpt-list" ? "PAGE_CG_2" : "PAGE_GM_1",
+          page: body.session === "site:chatgpt" ? "PAGE_CG_2" : "PAGE_GM_1",
         });
       }
       if (body.action === "exec") {
@@ -76,7 +76,7 @@ describe("OpenCLI conversations module", () => {
           failStaleOnce = false;
           return jsonResponse({ ok: false, error: "Page not found: PAGE_CG_1" });
         }
-        if (body.session === "t3-chatgpt-list") {
+        if (body.session === "site:chatgpt") {
           return jsonResponse({
             ok: true,
             page: body.page ?? "PAGE_CG_1",
@@ -132,7 +132,7 @@ describe("OpenCLI conversations module", () => {
     assert.equal(cgFirst.items[0]?.id, "cg-1");
     assert.deepEqual(
       calls.map((c) => `${c.session}:${c.action}:${c.page ?? ""}`),
-      ["t3-chatgpt-list:tabs:", "t3-chatgpt-list:exec:PAGE_CG_1"],
+      ["site:chatgpt:tabs:", "site:chatgpt:exec:PAGE_CG_1"],
     );
 
     // 2. Subsequent search within 60s uses cache (0 daemon calls)

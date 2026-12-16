@@ -70,13 +70,13 @@ interface ProviderConfig {
 
 const PROVIDER_CONFIG: Readonly<Record<OpenCliConversationProvider, ProviderConfig>> = {
   chatgpt: {
-    session: "t3-chatgpt-list",
+    session: "site:chatgpt",
     origin: "https://chatgpt.com",
     entryUrl: "https://chatgpt.com/",
     displayName: "ChatGPT",
   },
   gemini: {
-    session: "t3-gemini-list",
+    session: "site:gemini",
     origin: "https://gemini.google.com",
     entryUrl: "https://gemini.google.com/app",
     displayName: "Gemini",
@@ -509,8 +509,9 @@ export class OpenCliConversationService {
           id,
           action,
           session: PROVIDER_CONFIG[provider].session,
-          surface: "browser",
+          surface: "adapter",
           siteSession: "persistent",
+          windowMode: "background",
           timeout: timeoutSeconds,
           deadlineAt: Date.now() + timeoutMs,
           ...params,
