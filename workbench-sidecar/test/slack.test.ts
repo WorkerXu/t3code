@@ -17,6 +17,7 @@ import type { SkillsShService } from "../src/skills/skills-sh.ts";
 import {
   SLACK_MAX_FILE_BYTES,
   SlackClient,
+  extractTextFromSlackBlocks,
   formatSlackMessageText,
   validateSlackPrivateFileUrl,
 } from "../src/slack/client.ts";
@@ -1815,5 +1816,325 @@ describe("Slack sidecar module", () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("OpenCliSlackSender daemon HTTP fast path caches Slack tab, recovers pre-send, and falls back to SSH only when tunnel is unreachable", async () => {
+    const daemonRequests: Array<{
+      readonly action: string;
+      readonly page?: string;
+      readonly url?: string;
+    }> = [];
+    let execCount = 0;
+    let shouldFailStaleOnce = false;
+    let shouldFailWrongOriginOnce = false;
+
+    const daemonFetch: FetchLike = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        action: string;
+        page?: string;
+        url?: string;
+        code?: string;
+      };
+      daemonRequests.push({
+        action: body.action,
+        ...(body.page ? { page: body.page } : {}),
+        ...(body.url ? { url: body.url } : {}),
+      });
+
+      if (body.action === "tabs") {
+        if (execCount === 0) {
+          return jsonResponse({
+            ok: true,
+            data: [
+              { page: "PAGE_OTHER", url: "https://example.com" },
+              { page: "PAGE_SLACK_1", url: "https://app.slack.com/client/T_TEAM/D_DOT" },
+            ],
+          });
+        }
+        return jsonResponse({ ok: true, data: [] });
+      }
+      if (body.action === "navigate") {
+        return jsonResponse({ ok: true, page: "PAGE_SLACK_2" });
+      }
+      if (body.action === "exec") {
+        execCount += 1;
+        if (shouldFailStaleOnce) {
+          shouldFailStaleOnce = false;
+          return jsonResponse({ ok: false, error: "Page not found: PAGE_SLACK_1" });
+        }
+        if (shouldFailWrongOriginOnce) {
+          shouldFailWrongOriginOnce = false;
+          return jsonResponse({
+            ok: true,
+            page: body.page,
+            data: {
+              ok: false,
+              preSend: true,
+              errorCode: "wrong_origin",
+              error: "Current tab is not on app.slack.com",
+            },
+          });
+        }
+        return jsonResponse({
+          ok: true,
+          page: body.page ?? "PAGE_SLACK_1",
+          data: {
+            ok: true,
+            channel: "D_DOT",
+            ts: `179739900${execCount}.000100`,
+            userId: "U_ME",
+            text: "ok",
+            message: {
+              ts: `179739900${execCount}.000100`,
+              user: "U_ME",
+              text: "ok",
+              bot_id: null,
+            },
+          },
+        });
+      }
+      return jsonResponse({ ok: false, error: "unexpected" }, 500);
+    };
+
+    let sshFallbackCalls = 0;
+    const sender = new OpenCliSlackSender({
+      daemonUrl: "http://127.0.0.1:19825",
+      sshHost: "baozhu-mac",
+      fetchImpl: daemonFetch,
+      execFileImpl: async () => {
+        sshFallbackCalls += 1;
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              ok: true,
+              channel: "D_DOT",
+              ts: "1797399999.000100",
+              userId: "U_ME",
+              text: "ssh fallback",
+              message: {
+                ts: "1797399999.000100",
+                user: "U_ME",
+                text: "ssh fallback",
+                bot_id: null,
+              },
+            },
+          }),
+          stderr: "",
+        };
+      },
+    });
+
+    // 1st send discovers existing Slack tab via `tabs` + calls `exec`
+    const first = await sender.sendMessage({ channelId: "D_DOT", text: "first" });
+    assert.equal(first.ts, "1797399001.000100");
+    assert.deepEqual(
+      daemonRequests.map((r) => `${r.action}:${r.page ?? ""}`),
+      ["tabs:", "exec:PAGE_SLACK_1"],
+    );
+
+    // 2nd send uses cached page ID -> ONLY 1 `exec` call
+    daemonRequests.length = 0;
+    const second = await sender.sendMessage({ channelId: "D_DOT", text: "second" });
+    assert.equal(second.ts, "1797399002.000100");
+    assert.deepEqual(
+      daemonRequests.map((r) => `${r.action}:${r.page ?? ""}`),
+      ["exec:PAGE_SLACK_1"],
+    );
+
+    // Pre-send stale page recovery: re-lists tabs, navigates when empty, retries exec once
+    daemonRequests.length = 0;
+    shouldFailStaleOnce = true;
+    const third = await sender.sendMessage({ channelId: "D_DOT", text: "third" });
+    assert.equal(third.ts, "1797399004.000100");
+    assert.deepEqual(
+      daemonRequests.map((r) => `${r.action}:${r.page ?? ""}`),
+      ["exec:PAGE_SLACK_1", "tabs:", "navigate:", "exec:PAGE_SLACK_2"],
+    );
+
+    // Pre-send wrong_origin recovery also retries once without falling back to SSH
+    daemonRequests.length = 0;
+    shouldFailWrongOriginOnce = true;
+    const fourth = await sender.sendMessage({ channelId: "D_DOT", text: "fourth" });
+    assert.equal(fourth.ts, "1797399006.000100");
+    assert.equal(sshFallbackCalls, 0);
+
+    // Transport unreachable (ECONNREFUSED) falls back cleanly to SSH CLI
+    const fallbackSender = new OpenCliSlackSender({
+      daemonUrl: "http://127.0.0.1:19825",
+      sshHost: "baozhu-mac",
+      fetchImpl: async () => {
+        throw Object.assign(new TypeError("fetch failed"), {
+          cause: { code: "ECONNREFUSED" },
+        });
+      },
+      execFileImpl: async () => {
+        sshFallbackCalls += 1;
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              ok: true,
+              channel: "D_DOT",
+              ts: "1797399888.000100",
+              userId: "U_ME",
+              text: "fallback",
+              message: {
+                ts: "1797399888.000100",
+                user: "U_ME",
+                text: "fallback",
+                bot_id: null,
+              },
+            },
+          }),
+          stderr: "",
+        };
+      },
+    });
+    const fallbackRes = await fallbackSender.sendMessage({ channelId: "D_DOT", text: "fallback" });
+    assert.equal(fallbackRes.ts, "1797399888.000100");
+    assert.equal(sshFallbackCalls, 1);
+
+    // Extension disconnected does NOT fall back to SSH (same Chrome browser is offline)
+    let sshShouldNotRun = 0;
+    const offlineSender = new OpenCliSlackSender({
+      daemonUrl: "http://127.0.0.1:19825",
+      sshHost: "baozhu-mac",
+      fetchImpl: async () =>
+        jsonResponse({
+          ok: false,
+          errorCode: "extension_disconnected",
+          error: "Browser Bridge extension not connected",
+        }),
+      execFileImpl: async () => {
+        sshShouldNotRun += 1;
+        return { stdout: "", stderr: "" };
+      },
+    });
+    await assert.rejects(
+      () => offlineSender.sendMessage({ channelId: "D_DOT", text: "offline" }),
+      (err: unknown) =>
+        err instanceof Error &&
+        "code" in err &&
+        (err as { code: string }).code === "slack_browser_bridge_offline",
+    );
+    assert.equal(sshShouldNotRun, 0);
+  });
+
+  test("extractTextFromSlackBlocks preserves rich_text paragraphs, links, ordered/bullet lists, inline styles, emoji, and block kit structures", async () => {
+    const dotRichTextBlocks = [
+      {
+        type: "rich_text",
+        elements: [
+          {
+            type: "rich_text_section",
+            elements: [
+              {
+                type: "link",
+                url: "https://github.com/heygen-com/hyperframes",
+                text: "HyperFrames",
+              },
+              {
+                type: "text",
+                text: " (107,020 ★) 是 HeyGen 开源的框架。\n\n它和 ComfyUI 分工不同。\n\n要不要看看四站实战？\n\n",
+              },
+            ],
+          },
+          {
+            type: "rich_text_list",
+            style: "ordered",
+            indent: 0,
+            elements: [
+              {
+                type: "rich_text_section",
+                elements: [{ type: "text", text: "查四站，重点看教学视频" }],
+              },
+              {
+                type: "rich_text_section",
+                elements: [{ type: "text", text: "跳过，看下一个" }],
+              },
+            ],
+          },
+          {
+            type: "rich_text_list",
+            style: "bullet",
+            indent: 1,
+            elements: [
+              {
+                type: "rich_text_section",
+                elements: [
+                  { type: "text", text: "重点", style: { bold: true } },
+                  { type: "text", text: " 与 " },
+                  { type: "text", text: "斜体", style: { italic: true } },
+                  { type: "text", text: " 和 " },
+                  { type: "text", text: "删除", style: { strike: true } },
+                  { type: "text", text: " 以及 " },
+                  { type: "text", text: "pnpm dev", style: { code: true } },
+                  { type: "text", text: " " },
+                  { type: "emoji", name: "wave", unicode: "1f44b" },
+                ],
+              },
+            ],
+          },
+          {
+            type: "rich_text_quote",
+            elements: [{ type: "text", text: "引用第一行\n引用第二行" }],
+          },
+          {
+            type: "rich_text_preformatted",
+            elements: [{ type: "text", text: "const x = 1;\nconsole.log(x);" }],
+          },
+        ],
+      },
+      { type: "divider" },
+      { type: "header", text: { type: "plain_text", text: "总结" } },
+      {
+        type: "section",
+        text: { type: "mrkdwn", text: "主段落" },
+        fields: [{ type: "mrkdwn", text: "*字段*：值" }],
+      },
+    ];
+
+    const extracted = extractTextFromSlackBlocks(dotRichTextBlocks);
+    assert.equal(
+      extracted,
+      [
+        "[HyperFrames](https://github.com/heygen-com/hyperframes) (107,020 ★) 是 HeyGen 开源的框架。\n\n它和 ComfyUI 分工不同。\n\n要不要看看四站实战？",
+        "1. 查四站，重点看教学视频\n2. 跳过，看下一个\n  - **重点** 与 _斜体_ 和 ~~删除~~ 以及 `pnpm dev` 👋",
+        "> 引用第一行\n> 引用第二行",
+        "```\nconst x = 1;\nconsole.log(x);\n```",
+        "---",
+        "### 总结",
+        "主段落\n*字段*：值",
+      ].join("\n\n"),
+    );
+
+    // SlackClient.getConversationHistory prefers structured blocks over flattened entry.text
+    const client = new SlackClient({
+      fetchImpl: (async () =>
+        jsonResponse({
+          ok: true,
+          messages: [
+            {
+              ts: "1797394023.382619",
+              user: "U_DOT",
+              bot_id: "B_DOT",
+              text: "flattened text 1. item 2. item",
+              blocks: dotRichTextBlocks.slice(0, 1),
+            },
+          ],
+          has_more: false,
+        })) as FetchLike,
+    });
+    const history = await client.getConversationHistory(VALID_TOKEN, "D_DOT");
+    assert.equal(history.messages.length, 1);
+    assert.ok(
+      history.messages[0]?.text.includes("\n\n1. 查四站，重点看教学视频\n2. 跳过，看下一个"),
+    );
+    assert.ok(
+      history.messages[0]?.text.startsWith(
+        "[HyperFrames](https://github.com/heygen-com/hyperframes)",
+      ),
+    );
   });
 });

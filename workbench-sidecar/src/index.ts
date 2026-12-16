@@ -307,15 +307,17 @@ const slackClient = new SlackClient({
   timeoutMs: Math.max(config.fetchTimeoutMs, 15_000),
   logger,
 });
-const slackBrowserSender = config.slackOpenCliSshHost
-  ? new OpenCliSlackSender({
-      sshHost: config.slackOpenCliSshHost,
-      ...(config.slackOpenCliBin ? { opencliBin: config.slackOpenCliBin } : {}),
-      ...(config.slackOpenCliTimeoutMs ? { timeoutMs: config.slackOpenCliTimeoutMs } : {}),
-      controlDir: path.join(config.workbenchDataDir, "ssh-ctl"),
-      logger,
-    })
-  : undefined;
+const slackBrowserSender =
+  config.slackOpenCliDaemonUrl || config.slackOpenCliSshHost
+    ? new OpenCliSlackSender({
+        ...(config.slackOpenCliDaemonUrl ? { daemonUrl: config.slackOpenCliDaemonUrl } : {}),
+        ...(config.slackOpenCliSshHost ? { sshHost: config.slackOpenCliSshHost } : {}),
+        ...(config.slackOpenCliBin ? { opencliBin: config.slackOpenCliBin } : {}),
+        ...(config.slackOpenCliTimeoutMs ? { timeoutMs: config.slackOpenCliTimeoutMs } : {}),
+        controlDir: path.join(config.workbenchDataDir, "ssh-ctl"),
+        logger,
+      })
+    : undefined;
 const slackService = new SlackService({
   configStore: slackConfigStore,
   client: slackClient,

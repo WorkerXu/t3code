@@ -38,6 +38,7 @@ export interface SidecarConfig {
   readonly siliconflowRerankModel?: string | null;
   readonly libraryDir?: string;
   readonly libraryKnowledgeBankId?: string;
+  readonly slackOpenCliDaemonUrl?: string | null;
   readonly slackOpenCliSshHost?: string | null;
   readonly slackOpenCliBin?: string;
   readonly slackOpenCliTimeoutMs?: number;
@@ -90,6 +91,25 @@ function readGeminiTestOrigin(env: NodeJS.ProcessEnv): string | null {
       "WORKBENCH_GEMINI_TEST_ORIGIN must be a loopback HTTP origin.",
       500,
     );
+  }
+  return url.origin;
+}
+
+function readLoopbackHttpUrl(raw: string | undefined, envName: string): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed || /^(?:off|none|false|0)$/iu.test(trimmed)) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new SidecarError("invalid_config", `${envName} must be a valid HTTP URL.`, 500);
+  }
+  const host = url.hostname.toLowerCase();
+  if (
+    url.protocol !== "http:" ||
+    (host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]")
+  ) {
+    throw new SidecarError("invalid_config", `${envName} must be a loopback HTTP URL.`, 500);
   }
   return url.origin;
 }
@@ -152,6 +172,10 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     env.WORKBENCH_LIBRARY_DIR?.trim() || path.join(workbenchDataDir, "library")
   ).replace(/\/+$/u, "");
   const libraryKnowledgeBankId = readLibraryKnowledgeBankId(env.WORKBENCH_LIBRARY_KB_ID);
+  const slackOpenCliDaemonUrl = readLoopbackHttpUrl(
+    env.WORKBENCH_SLACK_OPENCLI_DAEMON_URL,
+    "WORKBENCH_SLACK_OPENCLI_DAEMON_URL",
+  );
   const rawSlackOpenCliHost = env.WORKBENCH_SLACK_OPENCLI_SSH_HOST?.trim() ?? "";
   const slackOpenCliSshHost =
     rawSlackOpenCliHost && !/^(?:off|none|false|0)$/iu.test(rawSlackOpenCliHost)
@@ -190,6 +214,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): SidecarConfig 
     siliconflowRerankModel,
     libraryDir,
     libraryKnowledgeBankId,
+    slackOpenCliDaemonUrl,
     slackOpenCliSshHost,
     slackOpenCliBin,
     slackOpenCliTimeoutMs,

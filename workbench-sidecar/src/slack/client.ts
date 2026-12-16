@@ -339,6 +339,238 @@ function parseRawFile(entry: unknown): SlackRawFile | null {
   };
 }
 
+function decodeSlackEmojiUnicode(unicode: string): string | null {
+  const parts = unicode.trim().split("-");
+  if (parts.length === 0) return null;
+  const codePoints: number[] = [];
+  for (const part of parts) {
+    if (!/^[0-9a-fA-F]{2,6}$/u.test(part)) return null;
+    const cp = Number.parseInt(part, 16);
+    if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff) return null;
+    codePoints.push(cp);
+  }
+  try {
+    return String.fromCodePoint(...codePoints);
+  } catch {
+    return null;
+  }
+}
+
+function applyRichTextStyleToLine(
+  rawLine: string,
+  styleObj: Readonly<Record<string, unknown>>,
+): string {
+  if (!rawLine) return rawLine;
+  const leadingMatch = /^(\s*)/u.exec(rawLine);
+  const trailingMatch = /(\s*)$/u.exec(rawLine);
+  const leading = leadingMatch?.[1] ?? "";
+  const trailing = trailingMatch?.[1] ?? "";
+  const core = rawLine.slice(leading.length, rawLine.length - trailing.length);
+  if (!core) return rawLine;
+
+  let styled = core;
+  if (styleObj.code === true) {
+    styled = `\`${styled}\``;
+  } else {
+    if (styleObj.strike === true) styled = `~~${styled}~~`;
+    if (styleObj.italic === true) styled = `_${styled}_`;
+    if (styleObj.bold === true) styled = `**${styled}**`;
+  }
+  return `${leading}${styled}${trailing}`;
+}
+
+function applyRichTextStyle(rawText: string, styleObj: unknown): string {
+  if (!rawText || !isRecord(styleObj)) return rawText;
+  if (
+    styleObj.code !== true &&
+    styleObj.strike !== true &&
+    styleObj.italic !== true &&
+    styleObj.bold !== true
+  ) {
+    return rawText;
+  }
+  if (!rawText.includes("\n")) {
+    return applyRichTextStyleToLine(rawText, styleObj);
+  }
+  return rawText
+    .split("\n")
+    .map((line) => applyRichTextStyleToLine(line, styleObj))
+    .join("\n");
+}
+
+function renderRichTextInlineElements(elements: unknown, preservePlain = false): string {
+  if (!Array.isArray(elements)) return "";
+  let out = "";
+  for (const el of elements) {
+    if (!isRecord(el)) continue;
+    const type = readString(el, "type");
+    if (type === "text") {
+      const text = typeof el.text === "string" ? el.text : "";
+      out += preservePlain ? text : applyRichTextStyle(text, el.style);
+    } else if (type === "link") {
+      const url = readString(el, "url") ?? "";
+      const label = typeof el.text === "string" ? el.text.trim() : "";
+      if (!url) {
+        out += label;
+      } else if (preservePlain) {
+        out += label || url;
+      } else {
+        const rendered = label && label !== url ? `[${label}](${url})` : url;
+        out += applyRichTextStyle(rendered, el.style);
+      }
+    } else if (type === "user") {
+      const userId = readString(el, "user_id");
+      if (userId) out += `<@${userId}>`;
+    } else if (type === "channel") {
+      const channelId = readString(el, "channel_id");
+      if (channelId) out += `<#${channelId}>`;
+    } else if (type === "usergroup") {
+      const groupId = readString(el, "usergroup_id");
+      if (groupId) out += `<!subteam^${groupId}>`;
+    } else if (type === "broadcast") {
+      const range = readString(el, "range");
+      if (range) out += `<!${range}>`;
+    } else if (type === "emoji") {
+      const unicode = readString(el, "unicode");
+      const decoded = unicode ? decodeSlackEmojiUnicode(unicode) : null;
+      const name = readString(el, "name");
+      out += decoded ?? (name ? `:${name}:` : "");
+    } else if (type === "date") {
+      const fallback = readString(el, "fallback");
+      if (fallback) out += fallback;
+    }
+  }
+  return out;
+}
+
+function renderRichTextBlock(block: Readonly<Record<string, unknown>>): string {
+  if (!Array.isArray(block.elements)) return "";
+  const chunks: Array<{ readonly type: string; readonly text: string }> = [];
+  for (const elem of block.elements) {
+    if (!isRecord(elem)) continue;
+    const type = readString(elem, "type");
+    if (type === "rich_text_section") {
+      const rendered = renderRichTextInlineElements(elem.elements).replace(/^\n+|\n+$/gu, "");
+      if (rendered.trim().length > 0) chunks.push({ type, text: rendered });
+    } else if (type === "rich_text_list") {
+      const style = readString(elem, "style") === "ordered" ? "ordered" : "bullet";
+      const rawIndent =
+        typeof elem.indent === "number" && Number.isFinite(elem.indent) ? elem.indent : 0;
+      const indent = "  ".repeat(Math.max(0, Math.min(4, Math.floor(rawIndent))));
+      const rawOffset =
+        typeof elem.offset === "number" && Number.isFinite(elem.offset) ? elem.offset : 0;
+      const offset = Math.max(0, Math.floor(rawOffset));
+      const items = Array.isArray(elem.elements) ? elem.elements : [];
+      const listLines: string[] = [];
+      let itemIndex = 0;
+      for (const item of items) {
+        if (!isRecord(item)) continue;
+        const line = renderRichTextInlineElements(item.elements).replace(/\n+$/gu, "").trim();
+        if (!line) continue;
+        itemIndex += 1;
+        const marker = style === "ordered" ? `${String(offset + itemIndex)}. ` : "- ";
+        listLines.push(`${indent}${marker}${line}`);
+      }
+      if (listLines.length > 0) chunks.push({ type, text: listLines.join("\n") });
+    } else if (type === "rich_text_preformatted") {
+      const codeText = renderRichTextInlineElements(elem.elements, true).replace(/^\n+|\n+$/gu, "");
+      if (codeText.length > 0) {
+        chunks.push({ type, text: `\`\`\`\n${codeText}\n\`\`\`` });
+      }
+    } else if (type === "rich_text_quote") {
+      const quoteText = renderRichTextInlineElements(elem.elements).replace(/^\n+|\n+$/gu, "");
+      if (quoteText.trim().length > 0) {
+        chunks.push({
+          type,
+          text: quoteText
+            .split("\n")
+            .map((line) => `> ${line}`)
+            .join("\n"),
+        });
+      }
+    }
+  }
+  let combined = "";
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunk = chunks[i]!;
+    if (i > 0) {
+      const prev = chunks[i - 1]!;
+      const separator =
+        prev.type === "rich_text_list" && chunk.type === "rich_text_list" ? "\n" : "\n\n";
+      combined += separator;
+    }
+    combined += chunk.text;
+  }
+  return combined;
+}
+
+function readBlockTextObject(value: unknown): string {
+  if (!isRecord(value)) return "";
+  return typeof value.text === "string" ? value.text : "";
+}
+
+export function extractTextFromSlackBlocks(blocks: unknown): string {
+  if (!Array.isArray(blocks) || blocks.length === 0) return "";
+  const parts: string[] = [];
+  for (const block of blocks) {
+    if (!isRecord(block)) continue;
+    const type = readString(block, "type");
+    if (type === "rich_text") {
+      const rendered = renderRichTextBlock(block);
+      if (rendered) parts.push(rendered);
+    } else if (type === "section") {
+      const sectionParts: string[] = [];
+      const mainText = readBlockTextObject(block.text).trim();
+      if (mainText) sectionParts.push(mainText);
+      if (Array.isArray(block.fields)) {
+        for (const field of block.fields) {
+          const fieldText = readBlockTextObject(field).trim();
+          if (fieldText) sectionParts.push(fieldText);
+        }
+      }
+      if (sectionParts.length > 0) parts.push(sectionParts.join("\n"));
+    } else if (type === "header") {
+      const headerText = readBlockTextObject(block.text).trim();
+      if (headerText) parts.push(`### ${headerText}`);
+    } else if (type === "markdown") {
+      const body =
+        (typeof block.body === "string" ? block.body : null) ??
+        (typeof block.text === "string" ? block.text : "") ??
+        "";
+      if (body.trim()) parts.push(body.trim());
+    } else if (type === "context") {
+      const ctxParts: string[] = [];
+      if (Array.isArray(block.elements)) {
+        for (const elem of block.elements) {
+          const t = readBlockTextObject(elem).trim();
+          if (t) ctxParts.push(t);
+        }
+      }
+      if (ctxParts.length > 0) parts.push(ctxParts.join(" · "));
+    } else if (type === "divider") {
+      parts.push("---");
+    }
+  }
+  return parts.join("\n\n").trim();
+}
+
+function extractTextFromSlackAttachments(attachments: unknown): string {
+  if (!Array.isArray(attachments) || attachments.length === 0) return "";
+  const parts: string[] = [];
+  for (const attachment of attachments) {
+    if (!isRecord(attachment)) continue;
+    const text =
+      (typeof attachment.text === "string" && attachment.text.trim()
+        ? attachment.text.trim()
+        : "") ||
+      (typeof attachment.fallback === "string" && attachment.fallback.trim()
+        ? attachment.fallback.trim()
+        : "");
+    if (text) parts.push(text);
+  }
+  return parts.join("\n\n");
+}
+
 function parseRawMessage(entry: unknown): SlackRawMessage | null {
   if (!isRecord(entry)) return null;
   const ts = readString(entry, "ts");
@@ -350,7 +582,9 @@ function parseRawMessage(entry: unknown): SlackRawMessage | null {
   const botProfile = isRecord(entry.bot_profile) ? entry.bot_profile : null;
   const botProfileName = botProfile ? readString(botProfile, "name") : null;
   const subtype = readString(entry, "subtype");
-  const text = typeof entry.text === "string" ? entry.text : "";
+  const blockText = extractTextFromSlackBlocks(entry.blocks);
+  const rawEntryText = typeof entry.text === "string" ? entry.text : "";
+  const text = blockText || rawEntryText || extractTextFromSlackAttachments(entry.attachments);
   const edited = isRecord(entry.edited) ? entry.edited : null;
   const editedTs = edited ? readString(edited, "ts") : null;
   const rawReplyCount = entry.reply_count;
