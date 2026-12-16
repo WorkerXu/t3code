@@ -872,6 +872,7 @@ describe("workbenchSendContext", () => {
 
     const parsedOpenCli = parseOpenCliContextRecord(prepared.contextRecords[0]);
     expect(parsedOpenCli?.payload.content).toContain("/home/ubuntu/.local/bin/opencli");
+    expect(parsedOpenCli?.payload.content).toContain("opencli browser close --session");
     expect(parsedOpenCli?.payload.content).toContain(
       "/home/ubuntu/.agent/skills/opencli-usage/SKILL.md",
     );

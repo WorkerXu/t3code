@@ -20,6 +20,7 @@ const OPENCLI_BROWSER_SKILL_PATH = "/home/ubuntu/.agent/skills/opencli-browser/S
 const OPENCLI_CONTEXT = [
   "使用 OpenCLI 操控用户日常 Chrome 浏览器完成当前任务（复用真实登录态，严禁导出或打印 Cookie/Token）。",
   `本机命令入口：${OPENCLI_BIN_PATH}（已加入 PATH，可直接执行 opencli list <关键词>、opencli browser ... 等命令，自动转发到 Mac 真实 Chrome）。`,
+  "标签页清理要求：任务结束后务必执行 opencli browser close --session <会话名> 关闭本次新开的临时标签页；不要改动用户主窗口的标签页，也不要关闭 Slack、ChatGPT、Gemini 的常驻站点标签页。",
   "操作前请按需先读取技能文档：",
   `- ${OPENCLI_USAGE_SKILL_PATH}`,
   `- ${OPENCLI_BROWSER_SKILL_PATH}`,
@@ -51,7 +52,7 @@ function buildConversationReadInstruction(payload: InlineOpenCliConversationPayl
       `- 对话 ID：${safeId}`,
       `- 链接：${safeUrl}`,
       `- 读取命令：opencli chatgpt detail ${safeId} --markdown -f json`,
-      `（若包含 Deep Research 报告，可补充执行 opencli chatgpt deep-research-result ${safeId} -f json）`,
+      `（若包含 Deep Research 报告，可补充执行 opencli chatgpt deep-research-result ${safeId} -f json；直接用上述命令复用常驻标签页，不要另开新标签页或关闭常驻页）`,
     ].join("\n");
   }
   return [
@@ -60,7 +61,7 @@ function buildConversationReadInstruction(payload: InlineOpenCliConversationPayl
     `- 对话 ID：${safeId}`,
     `- 链接：${safeUrl}`,
     `- 读取命令：opencli gemini detail ${safeId} -f json`,
-    `（若包含 Deep Research 报告，可补充执行 opencli gemini deep-research-result ${safeId} -f json）`,
+    `（若包含 Deep Research 报告，可补充执行 opencli gemini deep-research-result ${safeId} -f json；直接用上述命令复用常驻标签页，不要另开新标签页或关闭常驻页）`,
   ].join("\n");
 }
 
