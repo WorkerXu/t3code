@@ -2,6 +2,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import {
+  AlertCircleIcon,
   ArrowDownIcon,
   ArrowLeftIcon,
   AtSignIcon,
@@ -24,6 +25,7 @@ import {
   PinOffIcon,
   QuoteIcon,
   RefreshCwIcon,
+  RotateCcwIcon,
   SearchIcon,
   SendIcon,
   SlidersHorizontalIcon,
@@ -229,6 +231,26 @@ function SlackAvatar({
   );
 }
 
+const SLACK_LIST_INDENT_CLASSES = [
+  "",
+  slackStyles.richListIndent1,
+  slackStyles.richListIndent2,
+  slackStyles.richListIndent3,
+] as const;
+
+interface OptimisticSlackMessage {
+  readonly localId: string;
+  readonly streamKey: string;
+  readonly channelId: string;
+  readonly threadTs: string | null;
+  readonly personaKey?: SlackPersonaKey;
+  readonly rawInputText: string;
+  readonly displayText: string;
+  readonly createdAtMs: number;
+  readonly status: "sending" | "failed";
+  readonly errorMessage: string | null;
+}
+
 function renderInlineRuns(runs: readonly SlackInlineRun[], blockKey: string) {
   return runs.map((run, idx) => {
     const key = `${blockKey}:${idx}:${run.kind}`;
@@ -262,14 +284,21 @@ function renderInlineRuns(runs: readonly SlackInlineRun[], blockKey: string) {
     if (run.kind === "bold") {
       return (
         <strong key={key} className={cn(slackStyles.ink, "font-bold")}>
-          {run.text}
+          {renderInlineRuns(run.runs, key)}
         </strong>
+      );
+    }
+    if (run.kind === "italic") {
+      return (
+        <em key={key} className="italic">
+          {renderInlineRuns(run.runs, key)}
+        </em>
       );
     }
     if (run.kind === "strike") {
       return (
         <del key={key} className="opacity-75">
-          {run.text}
+          {renderInlineRuns(run.runs, key)}
         </del>
       );
     }
@@ -283,7 +312,7 @@ function SlackMessageText({ text }: { readonly text: string }) {
     return <span className={cn(slackStyles.inkMuted, "italic")}>[无文本内容]</span>;
   }
   return (
-    <div className={cn(slackStyles.msgBody, "space-y-1")}>
+    <div data-slack-rich-body="" className={cn(slackStyles.msgBody, "space-y-2")}>
       {blocks.map((block, idx) => {
         const blockKey = `${block.kind}:${idx}`;
         if (block.kind === "codeblock") {
@@ -309,13 +338,197 @@ function SlackMessageText({ text }: { readonly text: string }) {
             </blockquote>
           );
         }
+        if (block.kind === "divider") {
+          return <hr key={blockKey} className={slackStyles.richDivider} />;
+        }
+        if (block.kind === "heading") {
+          const headingClass =
+            block.level === 1
+              ? slackStyles.richHeading1
+              : block.level === 2
+                ? slackStyles.richHeading2
+                : slackStyles.richHeading3;
+          return (
+            <div key={blockKey} className={cn(headingClass, "break-words")}>
+              {renderInlineRuns(block.runs, blockKey)}
+            </div>
+          );
+        }
+        if (block.kind === "ordered_list") {
+          return (
+            <ol key={blockKey} data-slack-list="ordered" className={slackStyles.richList}>
+              {block.items.map((item) => (
+                <li
+                  key={item.key}
+                  className={cn(
+                    slackStyles.richListItem,
+                    SLACK_LIST_INDENT_CLASSES[item.indent] ?? "",
+                  )}
+                >
+                  <span className={slackStyles.richListMarker}>{item.marker}</span>
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                    {renderInlineRuns(item.runs, item.key)}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          );
+        }
+        if (block.kind === "bullet_list") {
+          return (
+            <ul key={blockKey} data-slack-list="bullet" className={slackStyles.richList}>
+              {block.items.map((item) => (
+                <li
+                  key={item.key}
+                  className={cn(
+                    slackStyles.richListItem,
+                    SLACK_LIST_INDENT_CLASSES[item.indent] ?? "",
+                  )}
+                >
+                  <span className={slackStyles.richListMarker}>{item.marker}</span>
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                    {renderInlineRuns(item.runs, item.key)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          );
+        }
         return (
-          <div key={blockKey} className="whitespace-pre-wrap break-words">
+          <p key={blockKey} data-slack-paragraph="" className="whitespace-pre-wrap break-words">
             {renderInlineRuns(block.runs, blockKey)}
-          </div>
+          </p>
         );
       })}
     </div>
+  );
+}
+
+function SlackPendingMessageRow({
+  item,
+  senderName,
+  senderSeed,
+  senderAvatarUrl,
+  compact,
+  inThreadView,
+  onRetry,
+  onRestoreDraft,
+  onDismiss,
+}: {
+  readonly item: OptimisticSlackMessage;
+  readonly senderName: string;
+  readonly senderSeed: string;
+  readonly senderAvatarUrl: string | null;
+  readonly compact: boolean;
+  readonly inThreadView: boolean;
+  readonly onRetry: (entry: OptimisticSlackMessage) => void;
+  readonly onRestoreDraft: (entry: OptimisticSlackMessage) => void;
+  readonly onDismiss: (localId: string) => void;
+}) {
+  const timeLabel = inThreadView
+    ? formatSlackTimestamp(item.createdAtMs)
+    : formatSlackTimeOnly(item.createdAtMs);
+  const isFailed = item.status === "failed";
+
+  return (
+    <article
+      data-slack-pending-id={item.localId}
+      data-slack-pending-status={item.status}
+      className={cn(
+        "relative flex gap-2.5 px-3.5",
+        slackStyles.msgRow,
+        compact ? "py-0.5" : "pt-2 pb-1.5",
+        isFailed && slackStyles.pendingFailedRow,
+      )}
+    >
+      <div className="w-8 shrink-0">
+        {compact ? (
+          <span className={cn(slackStyles.msgCompactTime, "block text-center tabular-nums")}>
+            {formatSlackTimeOnly(item.createdAtMs)}
+          </span>
+        ) : (
+          <div className={cn("mt-0.5", !isFailed && slackStyles.pendingSending)}>
+            <SlackAvatar
+              avatarUrl={senderAvatarUrl}
+              name={senderName}
+              seed={senderSeed}
+              isBot={false}
+            />
+          </div>
+        )}
+      </div>
+
+      <div className="min-w-0 flex-1">
+        {!compact ? (
+          <div className="mb-0.5 flex flex-wrap items-baseline gap-1.5">
+            <span className={cn(slackStyles.msgSender, "truncate")}>{senderName}</span>
+            <span className={cn(slackStyles.msgTime, "shrink-0 tabular-nums")}>{timeLabel}</span>
+            {!isFailed ? (
+              <span className={cn(slackStyles.msgTime, "inline-flex shrink-0 items-center gap-1")}>
+                <Spinner className="size-2.5" />
+                <span>发送中…</span>
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className={cn(!isFailed && slackStyles.pendingSending)}>
+          <SlackMessageText text={item.displayText} />
+        </div>
+
+        {compact && !isFailed ? (
+          <div className={cn(slackStyles.msgTime, "mt-0.5 inline-flex items-center gap-1")}>
+            <Spinner className="size-2.5" />
+            <span>发送中…</span>
+          </div>
+        ) : null}
+
+        {isFailed ? (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <span className={cn(slackStyles.pendingErrorBar, "inline-flex items-center gap-1")}>
+              <AlertCircleIcon className="size-3.5 shrink-0" />
+              <span>发送失败：{item.errorMessage || "请稍后重试"}</span>
+            </span>
+            <button
+              type="button"
+              data-slack-retry-message={item.localId}
+              onClick={() => onRetry(item)}
+              className={cn(
+                slackStyles.pendingActionBtn,
+                slackStyles.pendingActionRetry,
+                "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 transition-colors outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset",
+              )}
+            >
+              <RotateCcwIcon className="size-3" />
+              <span>重试</span>
+            </button>
+            <button
+              type="button"
+              data-slack-restore-draft={item.localId}
+              onClick={() => onRestoreDraft(item)}
+              className={cn(
+                slackStyles.pendingActionBtn,
+                "inline-flex h-6 cursor-pointer items-center rounded-md px-2 transition-colors outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset",
+              )}
+            >
+              放回输入框
+            </button>
+            <button
+              type="button"
+              aria-label="移除失败消息"
+              data-slack-dismiss-failed={item.localId}
+              onClick={() => onDismiss(item.localId)}
+              className={cn(
+                slackStyles.hoverBtn,
+                "inline-flex size-6 cursor-pointer items-center justify-center rounded-md transition-colors outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset",
+              )}
+            >
+              <XIcon className="size-3.5" />
+            </button>
+          </div>
+        ) : null}
+      </div>
+    </article>
   );
 }
 
@@ -1225,7 +1438,7 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
   const [loadingThread, setLoadingThread] = useState(false);
   const [threadError, setThreadError] = useState<string | null>(null);
 
-  const [sending, setSending] = useState(false);
+  const [pendingMessages, setPendingMessages] = useState<readonly OptimisticSlackMessage[]>([]);
   const [savingLibraryKey, setSavingLibraryKey] = useState<string | null>(null);
   const [previewImage, setPreviewImage] = useState<{
     readonly url: string;
@@ -1239,6 +1452,7 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
   const isNearBottomRef = useRef(true);
   const forceScrollBottomRef = useRef(false);
   const lastTailSigByStreamRef = useRef<Map<string, string>>(new Map());
+  const pendingSeqRef = useRef(0);
 
   const activePersonaBinding: SlackPersonaBindingData | null =
     activeTab === "muse"
@@ -1282,9 +1496,18 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
     threadState?.streamKey === activeStreamKey
       ? threadState.items
       : [];
-  const activeStreamTailSig = computeStreamTailSignature(
+  const activePendingMessages = activeStreamKey
+    ? pendingMessages.filter((item) => item.streamKey === activeStreamKey)
+    : [];
+  const pendingTailSig = activePendingMessages
+    .map((item) => `${item.localId}:${item.status}`)
+    .join("|");
+  const baseStreamTailSig = computeStreamTailSignature(
     activeThreadTs !== null ? threadMessages : messages,
   );
+  const activeStreamTailSig = pendingTailSig
+    ? `${baseStreamTailSig}#${pendingTailSig}`
+    : baseStreamTailSig;
   const hasUnseenBelow = unseenStreamKey !== null && unseenStreamKey === activeStreamKey;
 
   const draftKey = activeStreamKey ?? `tab:${activeTab}`;
@@ -1553,6 +1776,7 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
       setUsers([]);
       setMessagesState(null);
       setThreadState(null);
+      setPendingMessages([]);
       setUnseenStreamKey(null);
       useSlackCompanionStore.getState().setSummary(null);
     }
@@ -1886,76 +2110,167 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
     }
   };
 
-  const handleSend = async () => {
-    const trimmed = draftText.trim();
-    if (!trimmed || !activeChannelId || sending) return;
-    setSending(true);
+  const showAutoMentionHint =
+    (activeTab === "muse" || activeTab === "dot") &&
+    activePersonaBinding !== null &&
+    activePersonaBinding.channelId !== null &&
+    (activeConversation?.type ?? activePersonaBinding.channelType) !== "im" &&
+    activePersonaBinding.autoMentionInChannel;
+
+  const autoMentionTargetName =
+    activePersonaBinding?.botDisplayName ||
+    (activeTab === "muse" ? "Muse" : activeTab === "dot" ? "Dot" : "");
+
+  const currentUserRecord = status?.userId
+    ? (users.find((u) => u.id === status.userId) ?? null)
+    : null;
+  const currentUserDisplayName = currentUserRecord?.displayName || status?.userName || "我";
+  const currentUserSeed = status?.userId || currentUserDisplayName;
+  const currentUserAvatarUrl = currentUserRecord?.avatarUrl ?? null;
+
+  const dispatchPendingMessage = async (entry: OptimisticSlackMessage) => {
     try {
       const res = await sendSlackMessage(environmentId, {
-        channelId: activeChannelId,
-        text: trimmed,
-        ...(activeThreadTs ? { threadTs: activeThreadTs } : {}),
-        ...(activeTab === "muse" || activeTab === "dot" ? { personaKey: activeTab } : {}),
+        channelId: entry.channelId,
+        text: entry.rawInputText,
+        ...(entry.threadTs ? { threadTs: entry.threadTs } : {}),
+        ...(entry.personaKey ? { personaKey: entry.personaKey } : {}),
       });
-      useSlackCompanionStore.getState().clearDraft(draftKey);
-      const sentStreamKey = `${activeChannelId}:${activeThreadTs ?? "main"}`;
-      forceScrollBottomRef.current = true;
-      isNearBottomRef.current = true;
-      setUnseenStreamKey(null);
-      setScrollNonce((n) => n + 1);
-      if (activeThreadTs) {
+      setPendingMessages((prev) => prev.filter((item) => item.localId !== entry.localId));
+      if (isScrollElementNearBottom(messageListRef.current)) {
+        forceScrollBottomRef.current = true;
+        isNearBottomRef.current = true;
+        setUnseenStreamKey((curr) => (curr === entry.streamKey ? null : curr));
+        setScrollNonce((n) => n + 1);
+      }
+      if (entry.threadTs) {
         if (res.message) {
           const sentMsg = res.message;
           setThreadState((prev) => {
-            const base = prev?.streamKey === sentStreamKey ? prev.items : [];
+            if (prev && prev.streamKey !== entry.streamKey) return prev;
+            const base = prev?.streamKey === entry.streamKey ? prev.items : [];
             const nextItems = base.some((m) => m.ts === sentMsg.ts) ? base : [...base, sentMsg];
             lastTailSigByStreamRef.current.set(
-              sentStreamKey,
+              entry.streamKey,
               computeStreamTailSignature(nextItems),
             );
-            return { streamKey: sentStreamKey, items: nextItems };
+            return { streamKey: entry.streamKey, items: nextItems };
           });
         } else {
-          const refreshed = await fetchSlackThread(environmentId, activeChannelId, activeThreadTs, {
+          const refreshed = await fetchSlackThread(environmentId, entry.channelId, entry.threadTs, {
             limit: 50,
           });
           lastTailSigByStreamRef.current.set(
-            sentStreamKey,
+            entry.streamKey,
             computeStreamTailSignature(refreshed.messages),
           );
-          setThreadState({ streamKey: sentStreamKey, items: refreshed.messages });
+          setThreadState((prev) =>
+            prev && prev.streamKey !== entry.streamKey
+              ? prev
+              : { streamKey: entry.streamKey, items: refreshed.messages },
+          );
         }
       } else if (res.message) {
         const sentMsg = res.message;
         setMessagesState((prev) => {
-          const base = prev?.channelId === activeChannelId ? prev.items : [];
+          if (prev && prev.channelId !== entry.channelId) return prev;
+          const base = prev?.channelId === entry.channelId ? prev.items : [];
           const nextItems = base.some((m) => m.ts === sentMsg.ts) ? base : [...base, sentMsg];
-          lastTailSigByStreamRef.current.set(sentStreamKey, computeStreamTailSignature(nextItems));
-          return { channelId: activeChannelId, items: nextItems };
+          lastTailSigByStreamRef.current.set(
+            entry.streamKey,
+            computeStreamTailSignature(nextItems),
+          );
+          return { channelId: entry.channelId, items: nextItems };
         });
       } else {
-        const refreshed = await fetchSlackMessages(environmentId, activeChannelId, { limit: 40 });
+        const refreshed = await fetchSlackMessages(environmentId, entry.channelId, { limit: 40 });
         lastTailSigByStreamRef.current.set(
-          sentStreamKey,
+          entry.streamKey,
           computeStreamTailSignature(refreshed.messages),
         );
-        setMessagesState({ channelId: activeChannelId, items: refreshed.messages });
+        setMessagesState((prev) =>
+          prev && prev.channelId !== entry.channelId
+            ? prev
+            : { channelId: entry.channelId, items: refreshed.messages },
+        );
       }
     } catch (err) {
+      const errorMessage = err instanceof WorkbenchApiError ? err.message : "请稍后重试。";
+      setPendingMessages((prev) =>
+        prev.map((item) =>
+          item.localId === entry.localId ? { ...item, status: "failed", errorMessage } : item,
+        ),
+      );
       toastManager.add({
         type: "error",
         title: "发送 Slack 消息失败",
-        description: err instanceof WorkbenchApiError ? err.message : "请稍后重试。",
+        description: errorMessage,
       });
-    } finally {
-      setSending(false);
     }
+  };
+
+  const handleSend = () => {
+    const trimmed = draftText.trim();
+    if (!trimmed || !activeChannelId) return;
+    const streamKey = `${activeChannelId}:${activeThreadTs ?? "main"}`;
+    const personaKey = activeTab === "muse" || activeTab === "dot" ? activeTab : undefined;
+    const needsAutoMentionPrefix =
+      showAutoMentionHint &&
+      autoMentionTargetName.length > 0 &&
+      !trimmed.includes(`@${autoMentionTargetName}`);
+    const displayText = needsAutoMentionPrefix ? `@${autoMentionTargetName} ${trimmed}` : trimmed;
+    pendingSeqRef.current += 1;
+    const entry: OptimisticSlackMessage = {
+      localId: `pending-${Date.now()}-${pendingSeqRef.current}`,
+      streamKey,
+      channelId: activeChannelId,
+      threadTs: activeThreadTs,
+      ...(personaKey ? { personaKey } : {}),
+      rawInputText: trimmed,
+      displayText,
+      createdAtMs: Date.now(),
+      status: "sending",
+      errorMessage: null,
+    };
+
+    useSlackCompanionStore.getState().clearDraft(draftKey);
+    forceScrollBottomRef.current = true;
+    isNearBottomRef.current = true;
+    setUnseenStreamKey(null);
+    setPendingMessages((prev) => [...prev, entry]);
+    setScrollNonce((n) => n + 1);
+    void dispatchPendingMessage(entry);
+  };
+
+  const handleRetryPending = (entry: OptimisticSlackMessage) => {
+    const retrying: OptimisticSlackMessage = {
+      ...entry,
+      status: "sending",
+      errorMessage: null,
+      createdAtMs: Date.now(),
+    };
+    setPendingMessages((prev) =>
+      prev.map((item) => (item.localId === entry.localId ? retrying : item)),
+    );
+    void dispatchPendingMessage(retrying);
+  };
+
+  const handleRestorePendingDraft = (entry: OptimisticSlackMessage) => {
+    const store = useSlackCompanionStore.getState();
+    const existing = store.draftsByKey[entry.streamKey] ?? "";
+    const nextDraft = existing.trim() ? `${existing}\n${entry.rawInputText}` : entry.rawInputText;
+    store.setDraft(entry.streamKey, nextDraft);
+    setPendingMessages((prev) => prev.filter((item) => item.localId !== entry.localId));
+  };
+
+  const handleDismissPending = (localId: string) => {
+    setPendingMessages((prev) => prev.filter((item) => item.localId !== localId));
   };
 
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      void handleSend();
+      handleSend();
     }
   };
 
@@ -1973,17 +2288,6 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
   const filteredDirectConvs = filteredConversations.filter(
     (conv) => conv.type === "im" || conv.type === "mpim",
   );
-
-  const showAutoMentionHint =
-    (activeTab === "muse" || activeTab === "dot") &&
-    activePersonaBinding !== null &&
-    activePersonaBinding.channelId !== null &&
-    (activeConversation?.type ?? activePersonaBinding.channelType) !== "im" &&
-    activePersonaBinding.autoMentionInChannel;
-
-  const autoMentionTargetName =
-    activePersonaBinding?.botDisplayName ||
-    (activeTab === "muse" ? "Muse" : activeTab === "dot" ? "Dot" : "");
 
   const museUnread = Boolean(
     summary?.muse.hasUnread && !(activeTab === "muse" && !showSettingsView),
@@ -2614,48 +2918,74 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
                   <div className={cn(slackStyles.dangerText, "px-4 py-6 text-center text-xs")}>
                     {threadError}
                   </div>
-                ) : threadMessages.length === 0 ? (
+                ) : threadMessages.length === 0 && activePendingMessages.length === 0 ? (
                   <div className={cn(slackStyles.inkMuted, "px-4 py-6 text-center text-xs")}>
                     该 Thread 暂无消息
                   </div>
                 ) : (
-                  threadMessages.map((msg, idx) => {
-                    const prev = idx > 1 ? threadMessages[idx - 1] : undefined;
-                    const compact = idx > 1 && isSlackCompactContinuation(prev, msg);
-                    return (
-                      <div key={msg.ts}>
-                        <SlackMessageRow
-                          environmentId={environmentId}
-                          message={msg}
+                  <>
+                    {threadMessages.map((msg, idx) => {
+                      const prev = idx > 1 ? threadMessages[idx - 1] : undefined;
+                      const compact = idx > 1 && isSlackCompactContinuation(prev, msg);
+                      return (
+                        <div key={msg.ts}>
+                          <SlackMessageRow
+                            environmentId={environmentId}
+                            message={msg}
+                            compact={compact}
+                            inThreadView
+                            savingLibraryKey={savingLibraryKey}
+                            onOpenThread={(ts) =>
+                              useSlackCompanionStore.getState().setActiveThreadTs(ts)
+                            }
+                            onCiteMessage={handleCiteMessage}
+                            onSaveMessageToLibrary={(item) => void handleSaveMessageToLibrary(item)}
+                            onPreviewImage={setPreviewImage}
+                            onImageLoad={handleMessageImageLoad}
+                          />
+                          {idx === 0 ? (
+                            <div
+                              data-slack-thread-divider=""
+                              className="my-2 flex items-center gap-2.5 px-3.5 select-none"
+                            >
+                              <span className={cn(slackStyles.msgTime, "shrink-0 font-medium")}>
+                                {activeThreadRepliesCount > 0
+                                  ? `${activeThreadRepliesCount} 条回复`
+                                  : "暂无回复"}
+                              </span>
+                              <div className={cn(slackStyles.dateLine, "h-px flex-1")} />
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                    {activePendingMessages.map((item, pIdx) => {
+                      const prevReal =
+                        pIdx === 0 && threadMessages.length > 1 ? threadMessages.at(-1) : undefined;
+                      const compact =
+                        pIdx > 0 ||
+                        (prevReal !== undefined &&
+                          prevReal.isMine &&
+                          !prevReal.isBot &&
+                          item.createdAtMs - prevReal.createdAtMs <= 5 * 60 * 1000);
+                      return (
+                        <SlackPendingMessageRow
+                          key={item.localId}
+                          item={item}
+                          senderName={currentUserDisplayName}
+                          senderSeed={currentUserSeed}
+                          senderAvatarUrl={currentUserAvatarUrl}
                           compact={compact}
                           inThreadView
-                          savingLibraryKey={savingLibraryKey}
-                          onOpenThread={(ts) =>
-                            useSlackCompanionStore.getState().setActiveThreadTs(ts)
-                          }
-                          onCiteMessage={handleCiteMessage}
-                          onSaveMessageToLibrary={(item) => void handleSaveMessageToLibrary(item)}
-                          onPreviewImage={setPreviewImage}
-                          onImageLoad={handleMessageImageLoad}
+                          onRetry={handleRetryPending}
+                          onRestoreDraft={handleRestorePendingDraft}
+                          onDismiss={handleDismissPending}
                         />
-                        {idx === 0 ? (
-                          <div
-                            data-slack-thread-divider=""
-                            className="my-2 flex items-center gap-2.5 px-3.5 select-none"
-                          >
-                            <span className={cn(slackStyles.msgTime, "shrink-0 font-medium")}>
-                              {activeThreadRepliesCount > 0
-                                ? `${activeThreadRepliesCount} 条回复`
-                                : "暂无回复"}
-                            </span>
-                            <div className={cn(slackStyles.dateLine, "h-px flex-1")} />
-                          </div>
-                        ) : null}
-                      </div>
-                    );
-                  })
+                      );
+                    })}
+                  </>
                 )
-              ) : loadingMessages && messages.length === 0 ? (
+              ) : loadingMessages && messages.length === 0 && activePendingMessages.length === 0 ? (
                 <div
                   className={cn(
                     slackStyles.inkMuted,
@@ -2665,11 +2995,11 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
                   <Spinner className="size-4" />
                   <span>正在加载消息…</span>
                 </div>
-              ) : messagesError && messages.length === 0 ? (
+              ) : messagesError && messages.length === 0 && activePendingMessages.length === 0 ? (
                 <div className={cn(slackStyles.dangerText, "px-4 py-6 text-center text-xs")}>
                   {messagesError}
                 </div>
-              ) : messages.length === 0 ? (
+              ) : messages.length === 0 && activePendingMessages.length === 0 ? (
                 <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 py-8 text-center">
                   <div
                     className={cn(
@@ -2687,34 +3017,73 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
                   </p>
                 </div>
               ) : (
-                messages.map((msg, idx) => {
-                  const prev = idx > 0 ? messages[idx - 1] : undefined;
-                  const dayKey = getSlackDayKey(msg.createdAtMs);
-                  const prevDayKey = prev ? getSlackDayKey(prev.createdAtMs) : "";
-                  const showDateDivider = dayKey !== "" && (idx === 0 || dayKey !== prevDayKey);
-                  const compact = !showDateDivider && isSlackCompactContinuation(prev, msg);
-                  return (
-                    <div key={msg.ts}>
-                      {showDateDivider ? (
-                        <SlackDateDivider label={formatSlackDateDivider(msg.createdAtMs)} />
-                      ) : null}
-                      <SlackMessageRow
-                        environmentId={environmentId}
-                        message={msg}
-                        compact={compact}
-                        inThreadView={false}
-                        savingLibraryKey={savingLibraryKey}
-                        onOpenThread={(ts) =>
-                          useSlackCompanionStore.getState().setActiveThreadTs(ts)
-                        }
-                        onCiteMessage={handleCiteMessage}
-                        onSaveMessageToLibrary={(item) => void handleSaveMessageToLibrary(item)}
-                        onPreviewImage={setPreviewImage}
-                        onImageLoad={handleMessageImageLoad}
-                      />
-                    </div>
-                  );
-                })
+                <>
+                  {messages.map((msg, idx) => {
+                    const prev = idx > 0 ? messages[idx - 1] : undefined;
+                    const dayKey = getSlackDayKey(msg.createdAtMs);
+                    const prevDayKey = prev ? getSlackDayKey(prev.createdAtMs) : "";
+                    const showDateDivider = dayKey !== "" && (idx === 0 || dayKey !== prevDayKey);
+                    const compact = !showDateDivider && isSlackCompactContinuation(prev, msg);
+                    return (
+                      <div key={msg.ts}>
+                        {showDateDivider ? (
+                          <SlackDateDivider label={formatSlackDateDivider(msg.createdAtMs)} />
+                        ) : null}
+                        <SlackMessageRow
+                          environmentId={environmentId}
+                          message={msg}
+                          compact={compact}
+                          inThreadView={false}
+                          savingLibraryKey={savingLibraryKey}
+                          onOpenThread={(ts) =>
+                            useSlackCompanionStore.getState().setActiveThreadTs(ts)
+                          }
+                          onCiteMessage={handleCiteMessage}
+                          onSaveMessageToLibrary={(item) => void handleSaveMessageToLibrary(item)}
+                          onPreviewImage={setPreviewImage}
+                          onImageLoad={handleMessageImageLoad}
+                        />
+                      </div>
+                    );
+                  })}
+                  {activePendingMessages.map((item, pIdx) => {
+                    const prevReal = pIdx === 0 ? messages.at(-1) : undefined;
+                    const dayKey = getSlackDayKey(item.createdAtMs);
+                    const prevDayKey =
+                      pIdx > 0
+                        ? getSlackDayKey(activePendingMessages[pIdx - 1]!.createdAtMs)
+                        : prevReal
+                          ? getSlackDayKey(prevReal.createdAtMs)
+                          : "";
+                    const showDateDivider =
+                      dayKey !== "" && (prevDayKey === "" || dayKey !== prevDayKey);
+                    const compact =
+                      !showDateDivider &&
+                      (pIdx > 0 ||
+                        (prevReal !== undefined &&
+                          prevReal.isMine &&
+                          !prevReal.isBot &&
+                          item.createdAtMs - prevReal.createdAtMs <= 5 * 60 * 1000));
+                    return (
+                      <div key={item.localId}>
+                        {showDateDivider ? (
+                          <SlackDateDivider label={formatSlackDateDivider(item.createdAtMs)} />
+                        ) : null}
+                        <SlackPendingMessageRow
+                          item={item}
+                          senderName={currentUserDisplayName}
+                          senderSeed={currentUserSeed}
+                          senderAvatarUrl={currentUserAvatarUrl}
+                          compact={compact}
+                          inThreadView={false}
+                          onRetry={handleRetryPending}
+                          onRestoreDraft={handleRestorePendingDraft}
+                          onDismiss={handleDismissPending}
+                        />
+                      </div>
+                    );
+                  })}
+                </>
               )}
             </div>
 
@@ -2768,16 +3137,16 @@ function SlackCompanionDockPanel({ environmentId }: { readonly environmentId: st
                   type="button"
                   data-slack-send-button=""
                   aria-label="发送 Slack 消息"
-                  disabled={sending || draftText.trim().length === 0}
-                  onClick={() => void handleSend()}
+                  disabled={draftText.trim().length === 0}
+                  onClick={handleSend}
                   className={cn(
                     "inline-flex h-7 w-8 shrink-0 items-center justify-center rounded-md transition-colors outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset",
-                    sending || draftText.trim().length === 0
+                    draftText.trim().length === 0
                       ? cn(slackStyles.sendDisabled, "cursor-not-allowed")
                       : cn(slackStyles.btnGreen, "cursor-pointer shadow-xs"),
                   )}
                 >
-                  {sending ? <Spinner className="size-3.5" /> : <SendIcon className="size-3.5" />}
+                  <SendIcon className="size-3.5" />
                 </button>
               </div>
             </div>

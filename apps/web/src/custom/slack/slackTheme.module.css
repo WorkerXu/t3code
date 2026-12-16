@@ -249,6 +249,104 @@
   font-size: 13px;
 }
 
+.richHeading1 {
+  color: var(--slack-ink);
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.35;
+}
+
+.richHeading2 {
+  color: var(--slack-ink);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.38;
+}
+
+.richHeading3 {
+  color: var(--slack-ink);
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.richDivider {
+  border: 0;
+  border-top: 1px solid var(--slack-border);
+  margin: 6px 0;
+}
+
+.richList {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.richListItem {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.richListIndent1 {
+  padding-left: 16px;
+}
+
+.richListIndent2 {
+  padding-left: 32px;
+}
+
+.richListIndent3 {
+  padding-left: 48px;
+}
+
+.richListMarker {
+  color: var(--slack-ink-muted);
+  flex-shrink: 0;
+  min-width: 16px;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.pendingSending {
+  opacity: 0.68;
+}
+
+.pendingFailedRow {
+  background-color: color-mix(in srgb, var(--slack-crimson) 6%, transparent);
+}
+
+.pendingErrorBar {
+  color: var(--slack-crimson);
+  font-size: 11.5px;
+}
+
+.pendingActionBtn {
+  border: 1px solid var(--slack-border-card);
+  background-color: var(--slack-canvas);
+  color: var(--slack-ink);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pendingActionBtn:hover {
+  background-color: var(--slack-surface-muted);
+}
+
+.pendingActionRetry {
+  border-color: color-mix(in srgb, var(--slack-crimson) 38%, transparent);
+  color: var(--slack-crimson);
+}
+
+.pendingActionRetry:hover {
+  background-color: color-mix(in srgb, var(--slack-crimson) 10%, transparent);
+}
+
 .dateLine {
   background-color: var(--slack-border);
 }

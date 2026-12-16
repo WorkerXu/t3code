@@ -1134,4 +1134,303 @@ describe("SlackCompanionDock browser workflow", () => {
       expect(listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight).toBeLessThanOrEqual(8);
     });
   });
+
+  it("renders rich Slack blocks (markdown links, paragraphs, ordered/bullet lists, inline styles) and supports optimistic sending with inline retry and draft restore", async () => {
+    await page.viewport(1280, 800);
+
+    const richMessageText = [
+      "[HyperFrames](https://github.com/heygen-com/hyperframes) (107,020 ★) 是 **HeyGen** 开源的框架，支持 _斜体_ 与 ~~旧方案~~ 和 `pnpm build`。",
+      "它和 ComfyUI 分工不同：前者负责排片。",
+      "### 下一步选项",
+      "1. 查四站，重点看教学视频\n2. 跳过，看下一个",
+      "- **重点项目**\n  - 子项说明",
+      "---",
+    ].join("\n\n");
+
+    const channelMessages: Array<Record<string, unknown>> = [
+      {
+        ts: "1797394023.382619",
+        threadTs: null,
+        channelId: "D_MUSE",
+        userId: "U_MUSE",
+        botId: "B_MUSE",
+        senderName: "Muse",
+        senderAvatarUrl: null,
+        isBot: true,
+        isMine: false,
+        text: richMessageText,
+        rawText: richMessageText,
+        createdAtMs: 1_797_394_023_000,
+        replyCount: 0,
+        replyUsersCount: 0,
+        latestReplyTs: null,
+        editedTs: null,
+        files: [],
+      },
+    ];
+
+    let sendAttempt = 0;
+    let resolveFirstSend: ((res: Response) => void) | null = null;
+    let shouldFailNextSend = false;
+
+    using _env = setupSlackTestEnv(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/workbench/health")) {
+        return jsonResponse({
+          ok: true,
+          pid: 100,
+          uptimeMs: 100,
+          localEnvironmentId: "env-local",
+        });
+      }
+      if (url.includes("/api/workbench/slack/status")) {
+        return jsonResponse({
+          configured: true,
+          teamId: "T_ACME",
+          teamName: "Acme Workspace",
+          userId: "U_ME",
+          userName: "alice",
+          maskedToken: "xoxp-****-1234",
+          personas: {
+            muse: {
+              channelId: "D_MUSE",
+              channelName: "Muse",
+              channelType: "im",
+              botUserId: "U_MUSE",
+              botDisplayName: "Muse",
+              autoMentionInChannel: true,
+            },
+            dot: {
+              channelId: null,
+              channelName: null,
+              channelType: null,
+              botUserId: null,
+              botDisplayName: null,
+              autoMentionInChannel: true,
+            },
+          },
+        });
+      }
+      if (url.includes("/api/workbench/slack/conversations")) {
+        return jsonResponse({
+          conversations: [
+            {
+              id: "D_MUSE",
+              name: "Muse",
+              displayName: "Muse",
+              type: "im",
+              isPrivate: true,
+              isMember: true,
+              userId: "U_MUSE",
+              isBot: true,
+              topic: null,
+              unreadCount: 0,
+              lastReadTs: null,
+              latestTs: "1797394023.382619",
+            },
+          ],
+          users: [
+            {
+              id: "U_ME",
+              name: "alice",
+              displayName: "Alice",
+              realName: "Alice",
+              isBot: false,
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/workbench/slack/summary")) {
+        return jsonResponse({
+          configured: true,
+          hasAnyUnread: false,
+          muse: { channelId: "D_MUSE", hasUnread: false, latestTs: null, lastReadTs: null },
+          dot: { channelId: null, hasUnread: false, latestTs: null, lastReadTs: null },
+        });
+      }
+      if (url.includes("/api/workbench/slack/messages")) {
+        return jsonResponse({
+          channelId: "D_MUSE",
+          channelName: "Muse",
+          messages: [...channelMessages],
+          hasMore: false,
+          nextCursor: null,
+        });
+      }
+      if (url.includes("/api/workbench/slack/mark-read")) {
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes("/api/workbench/slack/send") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { text: string; channelId: string };
+        sendAttempt += 1;
+        if (sendAttempt === 1) {
+          return await new Promise<Response>((resolve) => {
+            resolveFirstSend = resolve;
+          });
+        }
+        if (shouldFailNextSend) {
+          shouldFailNextSend = false;
+          return jsonResponse(
+            {
+              error: {
+                code: "slack_browser_bridge_offline",
+                message: "Chrome OpenCLI 扩展未连接",
+              },
+            },
+            503,
+          );
+        }
+        const created = {
+          ts: `179739500${sendAttempt}.000100`,
+          threadTs: null,
+          channelId: body.channelId,
+          userId: "U_ME",
+          botId: null,
+          senderName: "Alice",
+          senderAvatarUrl: null,
+          isBot: false,
+          isMine: true,
+          text: body.text,
+          rawText: body.text,
+          createdAtMs: 1_797_395_000_000 + sendAttempt * 1000,
+          replyCount: 0,
+          replyUsersCount: 0,
+          latestReplyTs: null,
+          editedTs: null,
+          files: [],
+        };
+        channelMessages.push(created);
+        return jsonResponse({
+          ok: true,
+          channelId: body.channelId,
+          ts: created.ts,
+          threadTs: null,
+          message: created,
+        });
+      }
+      return jsonResponse({ error: { code: "not_found", message: url } }, 404);
+    });
+
+    await using _screen = await render(
+      <ToastProvider>
+        <SharedTooltipProvider>
+          <SidebarProvider>
+            <div className="flex h-dvh w-full">
+              <div className="flex-1 p-4">
+                <SidebarMenu className="flex-row">
+                  <SidebarWorkbenchLauncher environmentId="env-local" />
+                </SidebarMenu>
+              </div>
+              <SlackCompanionDock environmentId={LOCAL_ENV_ID} />
+            </div>
+          </SidebarProvider>
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-companion-trigger]")!,
+    );
+    await expect.element(page.getByText("HyperFrames")).toBeVisible();
+
+    // 1. Verify rich text rendering: clickable markdown link (no raw brackets), paragraphs, lists, styles
+    const msgRow = document.querySelector<HTMLElement>(
+      '[data-slack-message-ts="1797394023.382619"]',
+    )!;
+    const linkEl = msgRow.querySelector<HTMLAnchorElement>(
+      'a[href="https://github.com/heygen-com/hyperframes"]',
+    );
+    expect(linkEl).not.toBeNull();
+    expect(linkEl?.textContent).toBe("HyperFrames");
+    expect(msgRow.textContent).not.toContain("[HyperFrames](");
+    expect(msgRow.querySelectorAll("[data-slack-paragraph]").length).toBe(2);
+    expect(msgRow.querySelectorAll('[data-slack-list="ordered"] li').length).toBe(2);
+    expect(msgRow.querySelectorAll('[data-slack-list="bullet"] li').length).toBe(2);
+    expect(msgRow.querySelector("strong")?.textContent).toBe("HeyGen");
+    expect(msgRow.querySelector("em")?.textContent).toBe("斜体");
+    expect(msgRow.querySelector("del")?.textContent).toBe("旧方案");
+    expect(msgRow.querySelector("code")?.textContent).toBe("pnpm build");
+    expect(msgRow.querySelector("hr")).not.toBeNull();
+
+    // 2. Optimistic sending: pressing Enter clears composer and shows "sending" immediately before HTTP resolves
+    const composer = document.querySelector<HTMLTextAreaElement>(
+      "textarea[data-slack-composer-input]",
+    )!;
+    await userEvent.type(composer, "先发一条乐观消息{Enter}");
+    expect(composer.value).toBe("");
+    const pendingSendingRow = document.querySelector<HTMLElement>(
+      '[data-slack-pending-status="sending"]',
+    );
+    expect(pendingSendingRow).not.toBeNull();
+    expect(pendingSendingRow?.textContent).toContain("先发一条乐观消息");
+    expect(pendingSendingRow?.textContent).toContain("发送中");
+    expect(composer.disabled).toBe(false);
+
+    // Resolving send swaps optimistic row cleanly for confirmed server message
+    const confirmedMsg = {
+      ts: "1797395001.000100",
+      threadTs: null,
+      channelId: "D_MUSE",
+      userId: "U_ME",
+      botId: null,
+      senderName: "Alice",
+      senderAvatarUrl: null,
+      isBot: false,
+      isMine: true,
+      text: "先发一条乐观消息",
+      rawText: "先发一条乐观消息",
+      createdAtMs: 1_797_395_001_000,
+      replyCount: 0,
+      replyUsersCount: 0,
+      latestReplyTs: null,
+      editedTs: null,
+      files: [],
+    };
+    channelMessages.push(confirmedMsg);
+    resolveFirstSend!(
+      jsonResponse({
+        ok: true,
+        channelId: "D_MUSE",
+        ts: confirmedMsg.ts,
+        threadTs: null,
+        message: confirmedMsg,
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-slack-pending-status="sending"]')).toBeNull();
+      expect(document.querySelector('[data-slack-message-ts="1797395001.000100"]')).not.toBeNull();
+    });
+
+    // 3. Failed send shows inline Retry + Restore to composer actions
+    shouldFailNextSend = true;
+    await userEvent.type(composer, "会失败后重试的消息{Enter}");
+    await vi.waitFor(() => {
+      const failedRow = document.querySelector<HTMLElement>('[data-slack-pending-status="failed"]');
+      expect(failedRow).not.toBeNull();
+      expect(failedRow?.textContent).toContain("Chrome OpenCLI 扩展未连接");
+    });
+
+    // Click Retry -> succeeds and replaces failed row with real message
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-retry-message]")!,
+    );
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-slack-pending-status="failed"]')).toBeNull();
+      expect(document.querySelector('[data-slack-message-ts="1797395003.000100"]')).not.toBeNull();
+    });
+
+    // 4. Another failed send -> click "放回输入框" restores text into composer and removes failed row
+    shouldFailNextSend = true;
+    await userEvent.type(composer, "放回草稿重试{Enter}");
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-slack-pending-status="failed"]')).not.toBeNull();
+    });
+    await userEvent.click(
+      document.querySelector<HTMLButtonElement>("button[data-slack-restore-draft]")!,
+    );
+    expect(document.querySelector('[data-slack-pending-status="failed"]')).toBeNull();
+    expect(composer.value).toBe("放回草稿重试");
+  });
 });
